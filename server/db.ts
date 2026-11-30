@@ -148,8 +148,20 @@ function buildEmptyServerDayRecord(
   };
 }
 
+export class RemoteDbUnavailableError extends Error {
+  statusCode = 503;
+  code = 'REMOTE_DB_UNAVAILABLE';
+  constructor(message = 'Supabase / PostgreSQL database is temporarily unreachable. Retrying connection automatically.') {
+    super(message);
+    this.name = 'RemoteDbUnavailableError';
+  }
+}
+
 export function getResetEpoch(): string | undefined {
   if (currentResetEpoch) return currentResetEpoch;
+  if (hasRemoteDbEnvConfigured()) {
+    return undefined;
+  }
   try {
     if (fs.existsSync(DATA_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(DATA_FILE, 'utf-8'));
@@ -164,6 +176,9 @@ export function getResetEpoch(): string | undefined {
 
 export function getResetDateIST(): string | undefined {
   if (currentResetDateIST) return currentResetDateIST;
+  if (hasRemoteDbEnvConfigured()) {
+    return undefined;
+  }
   try {
     if (fs.existsSync(DATA_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(DATA_FILE, 'utf-8'));
@@ -205,7 +220,8 @@ let initDbPromise: Promise<{
 }> | null = null;
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
-const DATA_FILE = path.join(DATA_DIR, 'database.json');
+const DATA_FILE = path.join(DATA_DIR, '.runtime-db-cache.json');
+const LEGACY_DATA_FILE = path.join(DATA_DIR, 'database.json');
 const BRANCH_CREDENTIALS_FILE = path.join(DATA_DIR, 'branch-credentials.json');
 
 // Ensure data directory exists
@@ -271,11 +287,37 @@ function isPlaceholderKey(key?: string): boolean {
   );
 }
 
-// Persistent local file storage initialized cleanly from today (zero baseline)
+export function hasRemoteDbEnvConfigured(): boolean {
+  const dbUrl = cleanEnvValue(process.env.SUPABASE_DB_URL || process.env.DATABASE_URL);
+  const isPgUrl = Boolean(
+    dbUrl &&
+      !isPlaceholderDatabaseUrl(dbUrl) &&
+      (dbUrl.startsWith('postgres://') || dbUrl.startsWith('postgresql://'))
+  );
+  if (isPgUrl) return true;
+  const supabaseUrl = cleanEnvValue(process.env.SUPABASE_URL);
+  const secretEnv = cleanEnvValue(
+    process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY
+  );
+  const pubEnv = cleanEnvValue(
+    process.env.SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_ANON_KEY
+  );
+  return Boolean(
+    supabaseUrl &&
+      ((secretEnv && !isPlaceholderKey(secretEnv)) || (pubEnv && !isPlaceholderKey(pubEnv)))
+  );
+}
+
+// Persistent local file storage (used ONLY when no remote Supabase/PostgreSQL env is configured)
 function readLocalFile(): DatabaseState {
   try {
-    if (fs.existsSync(DATA_FILE)) {
-      const raw = fs.readFileSync(DATA_FILE, 'utf-8');
+    const sourceFile = fs.existsSync(DATA_FILE)
+      ? DATA_FILE
+      : !hasRemoteDbEnvConfigured() && fs.existsSync(LEGACY_DATA_FILE)
+      ? LEGACY_DATA_FILE
+      : null;
+    if (sourceFile) {
+      const raw = fs.readFileSync(sourceFile, 'utf-8');
       const parsed = JSON.parse(raw);
       if (parsed) {
         parsed.records = parsed.records || {};
@@ -382,6 +424,9 @@ function readLocalFile(): DatabaseState {
 }
 
 function writeLocalFile(state: DatabaseState) {
+  if (hasRemoteDbEnvConfigured()) {
+    return;
+  }
   try {
     fs.writeFileSync(DATA_FILE, JSON.stringify(state, null, 2), 'utf-8');
   } catch (err) {
@@ -396,6 +441,9 @@ function parseTs(ts?: string): number {
 }
 
 function mirrorToLocalFile(updater: (local: DatabaseState) => void) {
+  if (hasRemoteDbEnvConfigured() || isRemoteDbConfigured()) {
+    return;
+  }
   try {
     const local = readLocalFile();
     updater(local);
@@ -431,150 +479,52 @@ function scheduleStartupCloudBackupIfNeeded() {
 }
 
 async function seedSupabaseBaseline(client: SupabaseClient): Promise<void> {
-  const local = readLocalFile();
   const now = new Date().toISOString();
 
-  // Read system_meta resetEpoch if stored remotely
-  try {
-    const { data: metaRow } = await client
-      .from('battery_metadata')
-      .select('data')
-      .eq('key', 'system_meta')
-      .maybeSingle();
-    const metaData =
-      typeof metaRow?.data === 'string' ? JSON.parse(metaRow.data) : metaRow?.data;
-    if (metaData?.resetEpoch) {
-      currentResetEpoch = metaData.resetEpoch;
-      currentResetDateIST = metaData.resetDateIST || currentResetDateIST;
-      if (local.resetEpoch !== metaData.resetEpoch) {
-        local.resetEpoch = metaData.resetEpoch;
-        if (metaData.resetDateIST) {
-          local.resetDateIST = metaData.resetDateIST;
-        }
-        writeLocalFile(local);
-      }
-    }
-  } catch {}
+  // Supabase is the strict single source of truth: ONLY load remote system_meta
+  // and ensure minimal default structural metadata keys exist when missing.
+  // NEVER push or overwrite stock_records, serials, or ledgers from repo JSON files.
+  const { data: metaRow, error: metaErr } = await client
+    .from('battery_metadata')
+    .select('data')
+    .eq('key', 'system_meta')
+    .maybeSingle();
 
-  // Fetch existing Supabase stock records so we can bidirectionally merge by timestamp
-  const { data: existingRemoteRows, error: fetchErr } = await client
-    .from('stock_records')
-    .select('date, data, updated_at');
-
-  if (fetchErr) {
-    throw fetchErr;
+  if (metaErr && metaErr.code !== 'PGRST116') {
+    throw metaErr;
   }
 
-  const remoteByKey = new Map<string, { data: DayRecord; ts: number }>();
-  (existingRemoteRows || []).forEach((row: any) => {
-    const parsedData: DayRecord =
-      typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
-    const ts = Math.max(parseTs(parsedData?.lastModified), parseTs(row.updated_at));
-    remoteByKey.set(row.date, { data: parsedData, ts });
-  });
-
-  const localRecords = Object.values(local.records || {});
-  const rowsToUpsert: Array<{ date: string; data: DayRecord; updated_at: string }> = [];
-
-  for (const rec of localRecords) {
-    if (!rec || !rec.date) continue;
-    const storageKey = getBatteryRecordKey(rec.branchId, rec.date);
-    const localTs = parseTs(rec.lastModified);
-    const remoteEntry = remoteByKey.get(storageKey);
-    if (rec.isAutoGenerated && remoteEntry) continue;
-    if (!remoteEntry || (!rec.isAutoGenerated && localTs > remoteEntry.ts)) {
-      rowsToUpsert.push({
-        date: storageKey,
-        data: { ...rec, branchId: rec.branchId || DEFAULT_BRANCH_ID },
-        updated_at: rec.lastModified || now,
-      });
-    }
-  }
-
-  if (rowsToUpsert.length > 0) {
-    const { error: recErr } = await client
-      .from('stock_records')
-      .upsert(rowsToUpsert, { onConflict: 'date' });
-    if (recErr) {
-      throw recErr;
-    }
-  }
-
-  // Sync newer remote records down to local disk mirror as well
-  let localChanged = false;
-  remoteByKey.forEach((remoteEntry, key) => {
-    const existingLocal = local.records?.[key];
-    const existingTs = parseTs(existingLocal?.lastModified);
-    if (!existingLocal || remoteEntry.ts > existingTs) {
-      local.records[key] = remoteEntry.data;
-      localChanged = true;
-    }
-  });
-  if (localChanged) {
-    writeLocalFile(local);
+  const metaData =
+    typeof metaRow?.data === 'string' ? JSON.parse(metaRow.data) : metaRow?.data;
+  if (metaData?.resetEpoch) {
+    currentResetEpoch = metaData.resetEpoch;
+    currentResetDateIST = metaData.resetDateIST || currentResetDateIST;
   }
 
   const metaRows: Array<{ key: string; data: any; updated_at: string }> = [
     {
       key: 'columns',
-      data: local.columns?.length ? local.columns : DEFAULT_BATTERY_COLUMNS,
+      data: DEFAULT_BATTERY_COLUMNS,
       updated_at: now,
     },
     {
       key: 'team_members',
-      data: local.teamMembers?.length ? local.teamMembers : DEFAULT_TEAM_MEMBERS,
+      data: DEFAULT_TEAM_MEMBERS,
       updated_at: now,
     },
     {
       key: 'charger_columns',
-      data: local.chargerColumns?.length ? local.chargerColumns : DEFAULT_CHARGER_COLUMNS,
+      data: DEFAULT_CHARGER_COLUMNS,
       updated_at: now,
     },
   ];
-  if (local.chargerLedgers && Object.keys(local.chargerLedgers).length > 0) {
-    metaRows.push({
-      key: 'charger_ledgers',
-      data: local.chargerLedgers,
-      updated_at: now,
-    });
-  }
-  if (local.chargerSerials && Object.keys(local.chargerSerials).length > 0) {
-    metaRows.push({
-      key: 'charger_serials',
-      data: local.chargerSerials,
-      updated_at: now,
-    });
-  }
-  if (local.chargerRecords && Object.keys(local.chargerRecords).length > 0) {
-    metaRows.push({
-      key: 'charger_records',
-      data: local.chargerRecords,
-      updated_at: now,
-    });
-  }
-  if (local.vehicleRecords && Object.keys(local.vehicleRecords).length > 0) {
-    metaRows.push({
-      key: 'vehicle_records',
-      data: local.vehicleRecords,
-      updated_at: now,
-    });
-  }
 
-  await client.from('battery_metadata').upsert(metaRows, {
+  const { error: upsertMetaErr } = await client.from('battery_metadata').upsert(metaRows, {
     onConflict: 'key',
     ignoreDuplicates: true,
   });
-
-  const localSerialRows = Object.values(local.serials || {}).map((item) => ({
-    serial_no: item.serialNo,
-    data: item,
-    updated_at: now,
-  }));
-
-  if (localSerialRows.length > 0) {
-    await client
-      .from('battery_serials')
-      .upsert(localSerialRows, { onConflict: 'serial_no', ignoreDuplicates: true });
+  if (upsertMetaErr) {
+    throw upsertMetaErr;
   }
 }
 
@@ -603,6 +553,19 @@ export function getActiveStorageTarget(): 'postgresql' | 'supabase' | 'local_fil
 
 export function isRemoteDbConfigured(): boolean {
   return Boolean((isPostgresConnected && pgPool) || (isSupabaseReady && supabaseClient));
+}
+
+async function assertRemoteDbReadyIfConfigured(): Promise<void> {
+  if (!hasRemoteDbEnvConfigured()) return;
+  if (isRemoteDbConfigured()) return;
+  await ensureDbReady();
+  if (!isRemoteDbConfigured()) {
+    throw new RemoteDbUnavailableError(
+      supabaseLastError
+        ? `Remote database unavailable: ${supabaseLastError}`
+        : 'Remote Supabase / PostgreSQL database is temporarily unreachable. Retrying connection.'
+    );
+  }
 }
 
 function isTransientPgError(err: any): boolean {
@@ -768,12 +731,6 @@ export async function initDb(): Promise<{
           if (parsedMeta?.resetEpoch) {
             currentResetEpoch = parsedMeta.resetEpoch;
             currentResetDateIST = parsedMeta.resetDateIST || currentResetDateIST;
-            mirrorToLocalFile((local) => {
-              local.resetEpoch = parsedMeta.resetEpoch;
-              if (parsedMeta.resetDateIST) {
-                local.resetDateIST = parsedMeta.resetDateIST;
-              }
-            });
           }
         }
 
@@ -999,7 +956,18 @@ export async function initDb(): Promise<{
     }
   }
 
-  // Tier 3: Persistent local JSON file fallback
+  // Tier 3: Persistent local JSON file fallback (ONLY when no remote Supabase/Postgres is configured)
+  if (hasRemoteDbEnvConfigured()) {
+    console.warn(
+      '[DBMS] Remote DB (Supabase/PostgreSQL) is configured but unreachable right now; skipping local JSON stock fallback.'
+    );
+    return {
+      type: 'file_dbms',
+      ready: false,
+      error: supabaseLastError || 'Remote database temporarily unreachable',
+    };
+  }
+
   readLocalFile();
   await syncEnvAdminPasscodeToDb();
   console.log('[DBMS] Using persistent Local File DBMS at:', DATA_FILE);
@@ -1029,9 +997,13 @@ export function getDbStatus() {
     supabaseUrl &&
       ((secretEnv && !isPlaceholderKey(secretEnv)) || (pubEnv && !isPlaceholderKey(pubEnv)))
   );
+  const remoteConfigured = isPgUrl || supabaseConfigured;
+  const remoteConnected = isRemoteDbConfigured();
 
-  let engine = 'Persistent DBMS (Local JSON Cache)';
-  let storageLocation = DATA_FILE;
+  let engine = remoteConfigured
+    ? 'Remote Database Reconnecting (PostgreSQL / Supabase)'
+    : 'Persistent DBMS (Local JSON Cache)';
+  let storageLocation = remoteConfigured ? 'Remote Database (Reconnecting)' : DATA_FILE;
 
   if (isPg) {
     engine = 'PostgreSQL (Supabase / Cloud Direct)';
@@ -1040,16 +1012,20 @@ export function getDbStatus() {
     engine = `Supabase PostgreSQL (${supabaseProjectRef || 'Cloud REST'})`;
     storageLocation = supabaseUrl || 'Supabase Cloud';
   } else if (supabaseConfigured && supabaseNeedsSchema) {
-    engine = 'Supabase Connected (Awaiting SQL Schema) · Local Fallback';
+    engine = 'Supabase Connected (Awaiting SQL Schema)';
   } else if (supabaseConfigured && supabaseNeedsServiceKey) {
-    engine = 'Supabase Connected (Key / Permissions Needed) · Local Fallback';
+    engine = 'Supabase Connected (Key / Permissions Needed)';
   } else if (supabaseConfigured && supabaseLastError) {
-    engine = 'Supabase Key Invalid · Local Fallback';
+    engine = 'Supabase Connection Error (Retrying)';
   }
 
   return {
     engine,
-    status: 'connected',
+    status: remoteConfigured && !remoteConnected ? 'reconnecting' : 'connected',
+    storage: getActiveStorageTarget(),
+    postgresConnected: isPg,
+    remoteConfigured,
+    remoteConnected,
     hasPostgresUrl: isPgUrl,
     supabaseConfigured,
     supabaseReady: isSupabaseReady,
@@ -1119,6 +1095,8 @@ function mergeNormalizedRecordMap(
 }
 
 export async function getAllRecords(): Promise<Record<string, DayRecord>> {
+  await assertRemoteDbReadyIfConfigured();
+
   if (isPostgresConnected && pgPool) {
     const res = await pgQueryWithRetry(
       'SELECT date, data FROM stock_records ORDER BY updated_at DESC'
@@ -1129,9 +1107,6 @@ export async function getAllRecords(): Promise<Record<string, DayRecord>> {
     });
     const normalized: Record<string, DayRecord> = {};
     mergeNormalizedRecordMap(normalized, remoteMap);
-    mirrorToLocalFile((local) => {
-      local.records = normalized;
-    });
     return normalized;
   }
 
@@ -1150,9 +1125,6 @@ export async function getAllRecords(): Promise<Record<string, DayRecord>> {
     });
     const normalized: Record<string, DayRecord> = {};
     mergeNormalizedRecordMap(normalized, remoteMap);
-    mirrorToLocalFile((local) => {
-      local.records = normalized;
-    });
     return normalized;
   }
 
@@ -1164,34 +1136,28 @@ export async function getAllRecords(): Promise<Record<string, DayRecord>> {
 
 export async function getRecord(date: string): Promise<DayRecord | null> {
   if (typeof date !== 'string' || !date.trim()) return null;
+  await assertRemoteDbReadyIfConfigured();
 
   if (isPostgresConnected && pgPool) {
-    try {
-      const res = await pgQueryWithRetry('SELECT data FROM stock_records WHERE date = $1', [date]);
-      if (res.rows.length > 0) {
-        return typeof res.rows[0].data === 'string' ? JSON.parse(res.rows[0].data) : res.rows[0].data;
-      }
-      return null;
-    } catch (err) {
-      console.error('[DBMS] PG getRecord error:', err);
+    const res = await pgQueryWithRetry('SELECT data FROM stock_records WHERE date = $1', [date]);
+    if (res.rows.length > 0) {
+      return typeof res.rows[0].data === 'string' ? JSON.parse(res.rows[0].data) : res.rows[0].data;
     }
+    return null;
   }
 
   if (isSupabaseReady && supabaseClient) {
-    try {
-      const { data, error } = await supabaseClient
-        .from('stock_records')
-        .select('data')
-        .eq('date', date)
-        .maybeSingle();
-      if (!error) {
-        if (!data) return null;
-        return typeof data.data === 'string' ? JSON.parse(data.data) : data.data;
-      }
+    const { data, error } = await supabaseClient
+      .from('stock_records')
+      .select('data')
+      .eq('date', date)
+      .maybeSingle();
+    if (error) {
       console.error('[DBMS] Supabase getRecord error:', error.message);
-    } catch (err) {
-      console.error('[DBMS] Supabase getRecord exception:', err);
+      throw new Error(error.message || 'Supabase getRecord failed');
     }
+    if (!data) return null;
+    return typeof data.data === 'string' ? JSON.parse(data.data) : data.data;
   }
 
   const local = readLocalFile();
@@ -1452,6 +1418,7 @@ export async function saveRecord(record: DayRecord, actorLoginId?: string): Prom
 
 export async function deleteRecord(date: string): Promise<boolean> {
   if (typeof date !== 'string' || !date.trim()) return false;
+  await assertRemoteDbReadyIfConfigured();
 
   mirrorToLocalFile((local) => {
     if (local.records[date]) {
@@ -1485,11 +1452,17 @@ export async function deleteRecord(date: string): Promise<boolean> {
     }
   }
 
+  if (hasRemoteDbEnvConfigured()) {
+    return false;
+  }
+
   scheduleCloudSpaceBackup(`deleteRecord:${date}`);
   return true;
 }
 
 export async function getColumns(): Promise<BatteryColumn[]> {
+  await assertRemoteDbReadyIfConfigured();
+
   if (isPostgresConnected && pgPool) {
     const res = await pgQueryWithRetry("SELECT data FROM battery_metadata WHERE key = 'columns'");
     if (res.rows.length > 0 && res.rows[0].data) {
@@ -1536,6 +1509,8 @@ export async function saveColumns(columns: BatteryColumn[]): Promise<BatteryColu
 }
 
 export async function getTeamMembers(): Promise<TeamMember[]> {
+  await assertRemoteDbReadyIfConfigured();
+
   if (isPostgresConnected && pgPool) {
     const res = await pgQueryWithRetry("SELECT data FROM battery_metadata WHERE key = 'team_members'");
     if (res.rows.length > 0 && res.rows[0].data) {
@@ -1606,6 +1581,10 @@ export async function logAudit(action: string, details: any) {
     }
   }
 
+  if (hasRemoteDbEnvConfigured()) {
+    return;
+  }
+
   const local = readLocalFile();
   local.logs.unshift({ action, details, timestamp: new Date().toISOString() });
   if (local.logs.length > 100) local.logs = local.logs.slice(0, 100);
@@ -1614,6 +1593,8 @@ export async function logAudit(action: string, details: any) {
 
 // Battery Serial & Batch Tracker DBMS Functions
 export async function getAllSerials(): Promise<Record<string, BatterySerialItem>> {
+  await assertRemoteDbReadyIfConfigured();
+
   if (isPostgresConnected && pgPool) {
     const res = await pgQueryWithRetry(
       'SELECT serial_no, data FROM battery_serials ORDER BY updated_at DESC'
@@ -1621,9 +1602,6 @@ export async function getAllSerials(): Promise<Record<string, BatterySerialItem>
     const map: Record<string, BatterySerialItem> = {};
     res.rows.forEach((r) => {
       map[r.serial_no] = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
-    });
-    mirrorToLocalFile((local) => {
-      local.serials = map;
     });
     return map;
   }
@@ -1641,9 +1619,6 @@ export async function getAllSerials(): Promise<Record<string, BatterySerialItem>
     (data || []).forEach((r: any) => {
       map[r.serial_no] = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
     });
-    mirrorToLocalFile((local) => {
-      local.serials = map;
-    });
     return map;
   }
 
@@ -1653,34 +1628,28 @@ export async function getAllSerials(): Promise<Record<string, BatterySerialItem>
 
 export async function getSerial(serialNo: string): Promise<BatterySerialItem | null> {
   if (typeof serialNo !== 'string' || !serialNo.trim()) return null;
+  await assertRemoteDbReadyIfConfigured();
 
   if (isPostgresConnected && pgPool) {
-    try {
-      const res = await pgQueryWithRetry('SELECT data FROM battery_serials WHERE serial_no = $1', [serialNo]);
-      if (res.rows.length > 0) {
-        return typeof res.rows[0].data === 'string' ? JSON.parse(res.rows[0].data) : res.rows[0].data;
-      }
-      return null;
-    } catch (err) {
-      console.error('[DBMS] PG getSerial error:', err);
+    const res = await pgQueryWithRetry('SELECT data FROM battery_serials WHERE serial_no = $1', [serialNo]);
+    if (res.rows.length > 0) {
+      return typeof res.rows[0].data === 'string' ? JSON.parse(res.rows[0].data) : res.rows[0].data;
     }
+    return null;
   }
 
   if (isSupabaseReady && supabaseClient) {
-    try {
-      const { data, error } = await supabaseClient
-        .from('battery_serials')
-        .select('data')
-        .eq('serial_no', serialNo)
-        .maybeSingle();
-      if (!error) {
-        if (!data) return null;
-        return typeof data.data === 'string' ? JSON.parse(data.data) : data.data;
-      }
+    const { data, error } = await supabaseClient
+      .from('battery_serials')
+      .select('data')
+      .eq('serial_no', serialNo)
+      .maybeSingle();
+    if (error) {
       console.error('[DBMS] Supabase getSerial error:', error.message);
-    } catch (err) {
-      console.error('[DBMS] Supabase getSerial exception:', err);
+      throw new Error(error.message || 'Supabase getSerial failed');
     }
+    if (!data) return null;
+    return typeof data.data === 'string' ? JSON.parse(data.data) : data.data;
   }
 
   const local = readLocalFile();
@@ -1912,6 +1881,10 @@ export async function deleteSerial(serialNo: string): Promise<boolean> {
     }
   }
 
+  if (hasRemoteDbEnvConfigured()) {
+    return false;
+  }
+
   scheduleCloudSpaceBackup(`deleteSerial:${serialNo}`);
   return true;
 }
@@ -1921,6 +1894,8 @@ export async function deleteSerial(serialNo: string): Promise<boolean> {
 // =========================================================================
 
 async function readMetadataMap<T>(key: string): Promise<Record<string, T> | null> {
+  await assertRemoteDbReadyIfConfigured();
+
   if (isPostgresConnected && pgPool) {
     const res = await pgQueryWithRetry('SELECT data FROM battery_metadata WHERE key = $1', [key]);
     if (res.rows.length > 0 && res.rows[0].data) {
@@ -1994,6 +1969,8 @@ async function writeMetadataValue(
 }
 
 export async function getChargerColumns(): Promise<BatteryColumn[]> {
+  await assertRemoteDbReadyIfConfigured();
+
   if (isPostgresConnected && pgPool) {
     const res = await pgQueryWithRetry("SELECT data FROM battery_metadata WHERE key = 'charger_columns'");
     if (res.rows.length > 0 && res.rows[0].data) {
@@ -2046,9 +2023,6 @@ export async function getAllChargerLedgers(): Promise<Record<string, DayRecord>>
   if (remoteMap !== null) {
     const normalized: Record<string, DayRecord> = {};
     mergeNormalizedRecordMap(normalized, remoteMap);
-    mirrorToLocalFile((local) => {
-      local.chargerLedgers = normalized;
-    });
     return normalized;
   }
 
@@ -2281,9 +2255,6 @@ export async function getAllChargerSerials(): Promise<Record<string, BatterySeri
     Object.entries(remoteMap).forEach(([k, item]) => {
       if (item && item.serialNo) cleanRemote[k] = item;
     });
-    mirrorToLocalFile((local) => {
-      local.chargerSerials = cleanRemote;
-    });
     return cleanRemote;
   }
 
@@ -2389,9 +2360,6 @@ export async function deleteChargerSerial(serialNo: string): Promise<boolean> {
 export async function getChargerRecords(): Promise<Record<string, any>> {
   const remoteMap = await readMetadataMap<any>('charger_records');
   if (remoteMap !== null) {
-    mirrorToLocalFile((local) => {
-      local.chargerRecords = remoteMap;
-    });
     return remoteMap;
   }
 
@@ -2575,9 +2543,6 @@ export async function saveChargerRecord(
 export async function getVehicleRecords(): Promise<Record<string, any>> {
   const remoteMap = await readMetadataMap<any>('vehicle_records');
   if (remoteMap !== null) {
-    mirrorToLocalFile((local) => {
-      local.vehicleRecords = remoteMap;
-    });
     return remoteMap;
   }
 
@@ -2903,18 +2868,26 @@ export async function backupPermanentCodebase(
     }
   }
 
-  const local = readLocalFile();
-  local.records = mergedRecords;
-  if (serials && Object.keys(serials).length > 0) {
-    local.serials = { ...local.serials, ...serials };
+  const existingSerials = await getAllSerials().catch(() => ({}));
+  const mergedSerialCount = Object.keys({
+    ...existingSerials,
+    ...(serials || {}),
+  }).length;
+
+  if (!hasRemoteDbEnvConfigured()) {
+    const local = readLocalFile();
+    local.records = mergedRecords;
+    if (serials && Object.keys(serials).length > 0) {
+      local.serials = { ...local.serials, ...serials };
+    }
+    local.logs.unshift({
+      action: 'PERMANENT_CODEBASE_BACKUP',
+      timestamp: new Date().toISOString(),
+      details: 'Permanent stock and serial snapshot flushed to local cache',
+    });
+    if (local.logs.length > 200) local.logs = local.logs.slice(0, 200);
+    writeLocalFile(local);
   }
-  local.logs.unshift({
-    action: 'PERMANENT_CODEBASE_BACKUP',
-    timestamp: new Date().toISOString(),
-    details: 'Permanent stock and serial snapshot flushed to disk and cloud state',
-  });
-  if (local.logs.length > 200) local.logs = local.logs.slice(0, 200);
-  writeLocalFile(local);
 
   if (isPostgresConnected && pgPool) {
     try {
@@ -2973,7 +2946,7 @@ export async function backupPermanentCodebase(
     success: true,
     timestamp: new Date().toISOString(),
     recordCount: Object.keys(mergedRecords).length,
-    serialCount: Object.keys(local.serials).length,
+    serialCount: mergedSerialCount,
   };
 }
 
@@ -2982,6 +2955,8 @@ export async function backupPermanentCodebase(
 // =========================================================================
 
 export async function getBranchTransfers(): Promise<BranchTransfer[]> {
+  await assertRemoteDbReadyIfConfigured();
+
   if (isPostgresConnected && pgPool) {
     const res = await pgQueryWithRetry("SELECT data FROM battery_metadata WHERE key = 'branch_transfers'");
     if (res.rows.length > 0 && res.rows[0].data) {
@@ -3799,9 +3774,11 @@ async function ensureBranchCredentialsMap(): Promise<Record<string, BranchCreden
   // 1. Merge disk codebase credential file
   mergeCredentialMaps(merged, readBranchCredentialsDiskFile());
 
-  // 2. Merge local database.json mirror
-  const local = readLocalFile();
-  mergeCredentialMaps(merged, local.branchCredentials || {});
+  // 2. Merge local cache mirror only when running without remote DB
+  if (!hasRemoteDbEnvConfigured()) {
+    const local = readLocalFile();
+    mergeCredentialMaps(merged, local.branchCredentials || {});
+  }
 
   // 3. Merge remote DB if connected
   if (isPostgresConnected && pgPool) {

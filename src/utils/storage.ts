@@ -561,7 +561,12 @@ export function syncTodayOpeningFromLastEntry(
   const lastPrior = priorEntries[priorEntries.length - 1].rec;
 
   const targetTotals = calculateRecordTotals(targetRec, columns);
+  const hasAnyInValues = Object.values(targetRec.inStock || {}).some((v) => Number(v || 0) !== 0);
+  const hasAnyOutValues = Object.values(targetRec.outStock || {}).some((v) => Number(v || 0) !== 0);
   const hasTransactions =
+    hasAnyInValues ||
+    hasAnyOutValues ||
+    (Array.isArray(targetRec.transactions) && targetRec.transactions.length > 0) ||
     targetTotals.inStockTotal !== 0 ||
     targetTotals.outStockTotal !== 0 ||
     targetTotals.repair.in !== 0 ||

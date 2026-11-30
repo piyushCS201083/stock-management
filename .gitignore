@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+data/database.json
+data/.runtime-db-cache.json
+data/backups/

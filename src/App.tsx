@@ -297,7 +297,11 @@ export default function App() {
   const [transfers, setTransfers] = useState<BranchTransfer[]>([]);
   const [isReceivingGoods, setIsReceivingGoods] = useState<boolean>(false);
   const [backendStatus, setBackendStatus] = useState<BackendStatus | null>(null);
-  const isCloudDbConnected = Boolean(backendStatus?.supabaseReady || backendStatus?.hasPostgresUrl);
+  const isCloudDbConnected = Boolean(
+    backendStatus?.supabaseReady ||
+      backendStatus?.postgresConnected ||
+      backendStatus?.remoteConnected
+  );
 
   // Current active date automatically defaults to today's date in Indian Standard Time (IST)
   const [currentDate, setCurrentDate] = useState<string>(() => getIndianTodayDate());

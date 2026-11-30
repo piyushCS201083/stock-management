@@ -10,6 +10,7 @@ import {
   initDb,
   ensureDbReady,
   getActiveStorageTarget,
+  hasRemoteDbEnvConfigured,
   isRemoteDbConfigured,
   getDbStatus,
   getAllRecords,
@@ -956,11 +957,12 @@ app.get('/api/records', requireBranchAccess, requireBranchCategory('battery'), a
     res.json({
       success: true,
       data: scoped,
+      storage: getActiveStorageTarget(),
       resetEpoch: getResetEpoch(),
       resetDateIST: getResetDateIST(),
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -974,9 +976,9 @@ app.get('/api/records/:date', requireBranchAccess, requireBranchCategory('batter
     if (!record) {
       return res.status(404).json({ success: false, error: 'Record not found' });
     }
-    res.json({ success: true, data: record });
+    res.json({ success: true, data: record, storage: getActiveStorageTarget() });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -992,7 +994,7 @@ app.post('/api/records', requireBranchAccess, requireBranchCategory('battery'), 
     }
     const result = await saveRecordWithStatus(record, req.branchAccess?.loginId);
     const storage = getActiveStorageTarget();
-    const remoteRequired = isRemoteDbConfigured();
+    const remoteRequired = hasRemoteDbEnvConfigured();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
@@ -1011,7 +1013,7 @@ app.post('/api/records', requireBranchAccess, requireBranchCategory('battery'), 
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1022,12 +1024,15 @@ app.delete('/api/records/:date', requireBranchAccess, requireBranchCategory('bat
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
     const success = await deleteRecord(req.params.date);
+    if (!success && hasRemoteDbEnvConfigured()) {
+      return res.status(503).json({ success: false, error: 'Remote database delete failed' });
+    }
     if (success) {
       broadcastRealtime('RECORD_DELETED', { date: req.params.date }, [targetBranch]);
     }
     res.json({ success });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1035,9 +1040,9 @@ app.delete('/api/records/:date', requireBranchAccess, requireBranchCategory('bat
 app.get('/api/columns', requireBranchAccess, async (req, res) => {
   try {
     const columns = await getColumns();
-    res.json({ success: true, data: columns });
+    res.json({ success: true, data: columns, storage: getActiveStorageTarget() });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1049,7 +1054,7 @@ app.post('/api/columns', requireBranchAccess, requireBranchCategory('battery'), 
     }
     const result = await saveColumnsWithStatus(columns);
     const storage = getActiveStorageTarget();
-    const remoteRequired = isRemoteDbConfigured();
+    const remoteRequired = hasRemoteDbEnvConfigured();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
@@ -1068,7 +1073,7 @@ app.post('/api/columns', requireBranchAccess, requireBranchCategory('battery'), 
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1076,9 +1081,9 @@ app.post('/api/columns', requireBranchAccess, requireBranchCategory('battery'), 
 app.get('/api/team', requireBranchAccess, async (req, res) => {
   try {
     const team = await getTeamMembers();
-    res.json({ success: true, data: team });
+    res.json({ success: true, data: team, storage: getActiveStorageTarget() });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1090,7 +1095,7 @@ app.post('/api/team', requireBranchAccess, async (req, res) => {
     }
     const result = await saveTeamMembersWithStatus(team);
     const storage = getActiveStorageTarget();
-    const remoteRequired = isRemoteDbConfigured();
+    const remoteRequired = hasRemoteDbEnvConfigured();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
@@ -1109,7 +1114,7 @@ app.post('/api/team', requireBranchAccess, async (req, res) => {
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1127,11 +1132,12 @@ app.get('/api/serials', requireBranchAccess, requireBranchCategory('battery'), a
     res.json({
       success: true,
       data: scoped,
+      storage: getActiveStorageTarget(),
       resetEpoch: getResetEpoch(),
       resetDateIST: getResetDateIST(),
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1144,9 +1150,9 @@ app.get('/api/serials/:serialNo', requireBranchAccess, requireBranchCategory('ba
     if (!isBranchAllowed(req.branchAccess, item.branchId || DEFAULT_BRANCH_ID)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch serial' });
     }
-    res.json({ success: true, data: item });
+    res.json({ success: true, data: item, storage: getActiveStorageTarget() });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1162,7 +1168,7 @@ app.post('/api/serials', requireBranchAccess, requireBranchCategory('battery'), 
     }
     const result = await saveSerialWithStatus(item, req.branchAccess?.loginId);
     const storage = getActiveStorageTarget();
-    const remoteRequired = isRemoteDbConfigured();
+    const remoteRequired = hasRemoteDbEnvConfigured();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
@@ -1181,7 +1187,7 @@ app.post('/api/serials', requireBranchAccess, requireBranchCategory('battery'), 
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1201,7 +1207,7 @@ app.post('/api/serials/bulk', requireBranchAccess, requireBranchCategory('batter
     }
     const result = await bulkSaveSerialsWithStatus(items, req.branchAccess?.loginId);
     const storage = getActiveStorageTarget();
-    const remoteRequired = isRemoteDbConfigured();
+    const remoteRequired = hasRemoteDbEnvConfigured();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
@@ -1220,7 +1226,7 @@ app.post('/api/serials/bulk', requireBranchAccess, requireBranchCategory('batter
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1232,12 +1238,15 @@ app.delete('/api/serials/:serialNo', requireBranchAccess, requireBranchCategory(
       return res.status(403).json({ success: false, error: 'Access denied for this branch serial' });
     }
     const success = await deleteSerial(req.params.serialNo);
+    if (!success && hasRemoteDbEnvConfigured()) {
+      return res.status(503).json({ success: false, error: 'Remote database delete failed' });
+    }
     if (success) {
       broadcastRealtime('SERIAL_DELETED', { serialNo: req.params.serialNo }, [bId]);
     }
     res.json({ success });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1258,11 +1267,12 @@ app.get('/api/charger-records', requireBranchAccess, requireBranchCategory('char
     res.json({
       success: true,
       data: scoped,
+      storage: getActiveStorageTarget(),
       resetEpoch: getResetEpoch(),
       resetDateIST: getResetDateIST(),
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1276,9 +1286,9 @@ app.get('/api/charger-records/:date', requireBranchAccess, requireBranchCategory
     if (!record) {
       return res.status(404).json({ success: false, error: 'Charger record not found' });
     }
-    res.json({ success: true, data: record });
+    res.json({ success: true, data: record, storage: getActiveStorageTarget() });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1294,7 +1304,7 @@ app.post('/api/charger-records', requireBranchAccess, requireBranchCategory('cha
     }
     const result = await saveChargerLedgerWithStatus(record, req.branchAccess?.loginId);
     const storage = getActiveStorageTarget();
-    const remoteRequired = isRemoteDbConfigured();
+    const remoteRequired = hasRemoteDbEnvConfigured();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
@@ -1313,7 +1323,7 @@ app.post('/api/charger-records', requireBranchAccess, requireBranchCategory('cha
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1324,21 +1334,24 @@ app.delete('/api/charger-records/:date', requireBranchAccess, requireBranchCateg
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
     const success = await deleteChargerLedger(req.params.date);
+    if (!success && hasRemoteDbEnvConfigured()) {
+      return res.status(503).json({ success: false, error: 'Remote database delete failed' });
+    }
     if (success) {
       broadcastRealtime('CHARGER_RECORD_DELETED', { date: req.params.date }, [targetBranch]);
     }
     res.json({ success });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
 app.get('/api/charger-columns', requireBranchAccess, async (req, res) => {
   try {
     const columns = await getChargerColumns();
-    res.json({ success: true, data: columns });
+    res.json({ success: true, data: columns, storage: getActiveStorageTarget() });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1350,7 +1363,7 @@ app.post('/api/charger-columns', requireBranchAccess, requireBranchCategory('cha
     }
     const result = await saveChargerColumnsWithStatus(columns);
     const storage = getActiveStorageTarget();
-    const remoteRequired = isRemoteDbConfigured();
+    const remoteRequired = hasRemoteDbEnvConfigured();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
@@ -1369,7 +1382,7 @@ app.post('/api/charger-columns', requireBranchAccess, requireBranchCategory('cha
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1386,11 +1399,12 @@ app.get('/api/charger-serials', requireBranchAccess, requireBranchCategory('char
     res.json({
       success: true,
       data: scoped,
+      storage: getActiveStorageTarget(),
       resetEpoch: getResetEpoch(),
       resetDateIST: getResetDateIST(),
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1403,9 +1417,9 @@ app.get('/api/charger-serials/:serialNo', requireBranchAccess, requireBranchCate
     if (!isBranchAllowed(req.branchAccess, item.branchId || DEFAULT_BRANCH_ID)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch serial' });
     }
-    res.json({ success: true, data: item });
+    res.json({ success: true, data: item, storage: getActiveStorageTarget() });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1421,7 +1435,7 @@ app.post('/api/charger-serials', requireBranchAccess, requireBranchCategory('cha
     }
     const result = await saveChargerSerialWithStatus(item, req.branchAccess?.loginId);
     const storage = getActiveStorageTarget();
-    const remoteRequired = isRemoteDbConfigured();
+    const remoteRequired = hasRemoteDbEnvConfigured();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
@@ -1440,7 +1454,7 @@ app.post('/api/charger-serials', requireBranchAccess, requireBranchCategory('cha
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1460,7 +1474,7 @@ app.post('/api/charger-serials/bulk', requireBranchAccess, requireBranchCategory
     }
     const result = await bulkSaveChargerSerialsWithStatus(items, req.branchAccess?.loginId);
     const storage = getActiveStorageTarget();
-    const remoteRequired = isRemoteDbConfigured();
+    const remoteRequired = hasRemoteDbEnvConfigured();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
@@ -1479,7 +1493,7 @@ app.post('/api/charger-serials/bulk', requireBranchAccess, requireBranchCategory
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1491,12 +1505,15 @@ app.delete('/api/charger-serials/:serialNo', requireBranchAccess, requireBranchC
       return res.status(403).json({ success: false, error: 'Access denied for this branch serial' });
     }
     const success = await deleteChargerSerial(req.params.serialNo);
+    if (!success && hasRemoteDbEnvConfigured()) {
+      return res.status(503).json({ success: false, error: 'Remote database delete failed' });
+    }
     if (success) {
       broadcastRealtime('CHARGER_SERIAL_DELETED', { serialNo: req.params.serialNo }, [bId]);
     }
     res.json({ success });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1511,9 +1528,9 @@ app.get('/api/chargers', requireBranchAccess, requireBranchCategory('charger'), 
         scoped[k] = val;
       }
     });
-    res.json({ success: true, data: scoped });
+    res.json({ success: true, data: scoped, storage: getActiveStorageTarget() });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1528,7 +1545,7 @@ app.post('/api/chargers', requireBranchAccess, requireBranchCategory('charger'),
     }
     const saved = await saveChargerRecord(branchId, date, record, req.branchAccess?.loginId);
     const storage = getActiveStorageTarget();
-    const remoteRequired = isRemoteDbConfigured();
+    const remoteRequired = hasRemoteDbEnvConfigured();
     if (remoteRequired && !saved.persistedToRemote) {
       return res.status(503).json({
         success: false,
@@ -1547,7 +1564,7 @@ app.post('/api/chargers', requireBranchAccess, requireBranchCategory('charger'),
       remoteError: saved.remoteError,
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1562,9 +1579,9 @@ app.get('/api/vehicles', requireBranchAccess, requireBranchCategory('vehicle'), 
         scoped[k] = val;
       }
     });
-    res.json({ success: true, data: scoped });
+    res.json({ success: true, data: scoped, storage: getActiveStorageTarget() });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1579,7 +1596,7 @@ app.post('/api/vehicles', requireBranchAccess, requireBranchCategory('vehicle'),
     }
     const saved = await saveVehicleRecord(branchId, date, record, req.branchAccess?.loginId);
     const storage = getActiveStorageTarget();
-    const remoteRequired = isRemoteDbConfigured();
+    const remoteRequired = hasRemoteDbEnvConfigured();
     if (remoteRequired && !saved.persistedToRemote) {
       return res.status(503).json({
         success: false,
@@ -1598,7 +1615,7 @@ app.post('/api/vehicles', requireBranchAccess, requireBranchCategory('vehicle'),
       remoteError: saved.remoteError,
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1612,9 +1629,9 @@ app.get('/api/transfers', requireBranchAccess, async (req: express.Request & { b
           isBranchAllowed(req.branchAccess, t.toBranchId)) &&
         isCategoryAllowed(req.branchAccess, t.category || 'battery')
     );
-    res.json({ success: true, data: scoped });
+    res.json({ success: true, data: scoped, storage: getActiveStorageTarget() });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1636,7 +1653,7 @@ app.post('/api/transfers', requireBranchAccess, async (req: express.Request & { 
     }
     const result = await createBranchTransfer(body, req.branchAccess?.loginId);
     const storage = getActiveStorageTarget();
-    const remoteRequired = isRemoteDbConfigured();
+    const remoteRequired = hasRemoteDbEnvConfigured();
     const filteredTransfers = result.transfers.filter(
       (t) =>
         (isBranchAllowed(req.branchAccess, t.fromBranchId) ||
@@ -1663,7 +1680,7 @@ app.post('/api/transfers', requireBranchAccess, async (req: express.Request & { 
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(400).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
   }
 });
 
@@ -1685,7 +1702,7 @@ app.post('/api/transfers/receive', requireBranchAccess, async (req: express.Requ
     }
     const result = await receiveBranchTransfers(selections, receivedBy, req.branchAccess?.loginId);
     const storage = getActiveStorageTarget();
-    const remoteRequired = isRemoteDbConfigured();
+    const remoteRequired = hasRemoteDbEnvConfigured();
     const filteredTransfers = result.transfers.filter(
       (t) =>
         (isBranchAllowed(req.branchAccess, t.fromBranchId) ||
@@ -1717,7 +1734,7 @@ app.post('/api/transfers/receive', requireBranchAccess, async (req: express.Requ
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(400).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
   }
 });
 
@@ -1739,7 +1756,7 @@ app.delete('/api/transfers/:id', requireBranchAccess, async (req: express.Reques
     }
     res.json({ success: true, data: transfers });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 

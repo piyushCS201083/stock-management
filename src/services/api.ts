@@ -138,7 +138,11 @@ export interface BackendStatus {
   online: boolean;
   engine: string;
   url: string;
+  storage?: 'postgresql' | 'supabase' | 'local_file';
   storageLocation?: string;
+  postgresConnected?: boolean;
+  remoteConfigured?: boolean;
+  remoteConnected?: boolean;
   hasPostgresUrl?: boolean;
   supabaseConfigured?: boolean;
   supabaseReady?: boolean;
@@ -159,7 +163,11 @@ function mapHealthResponse(data: any, resolvedUrl: string): BackendStatus {
     online: true,
     engine: data.db?.engine || 'Cloud DBMS',
     url: resolvedUrl,
+    storage: data.db?.storage,
     storageLocation: data.db?.storageLocation,
+    postgresConnected: data.db?.postgresConnected,
+    remoteConfigured: data.db?.remoteConfigured,
+    remoteConnected: data.db?.remoteConnected,
     hasPostgresUrl: data.db?.hasPostgresUrl,
     supabaseConfigured: data.db?.supabaseConfigured,
     supabaseReady: data.db?.supabaseReady,
