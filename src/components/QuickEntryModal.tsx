@@ -20,6 +20,7 @@ import {
   Building2,
   Plus,
   Trash2,
+  AlertCircle,
 } from 'lucide-react';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
 import { AiSerialCameraModal } from './AiSerialCameraModal';
@@ -130,6 +131,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   const [lastScannedSerial, setLastScannedSerial] = useState<string | null>(null);
   const [validationAttempted, setValidationAttempted] = useState<boolean>(false);
   const serialInputRef = React.useRef<HTMLInputElement>(null);
+  const inSerialInputRef = React.useRef<HTMLInputElement>(null);
   const batchInputRef = React.useRef<HTMLInputElement>(null);
   const isBatchCustomRef = React.useRef<boolean>(false);
   const aiTypingTimerRef = React.useRef<number | null>(null);
@@ -137,8 +139,103 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
   const otherBranches = BRANCHES.filter((b) => b.id !== activeBranch.id);
 
+  const normalizedSerialMap = useMemo(() => {
+    const map = new Map<string, BatterySerialItem>();
+    Object.entries(serials).forEach(([key, item]) => {
+      const norm = (item?.serialNo || key || '').trim().toUpperCase();
+      if (norm && item) {
+        map.set(norm, item);
+      }
+    });
+    return map;
+  }, [serials]);
+
+  const validateInwardSerials = (raw: string) => {
+    const tokens = raw
+      .split(/[\n,;]+/)
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean);
+
+    const seen = new Set<string>();
+    const dupSet = new Set<string>();
+    const conflictMap = new Map<string, BatterySerialItem>();
+
+    tokens.forEach((sn) => {
+      if (seen.has(sn)) {
+        dupSet.add(sn);
+      } else {
+        seen.add(sn);
+      }
+      const existing = normalizedSerialMap.get(sn);
+      if (existing && !conflictMap.has(sn)) {
+        conflictMap.set(sn, existing);
+      }
+    });
+
+    const duplicateInInput = Array.from(dupSet);
+    const existingConflicts = Array.from(conflictMap.entries()).map(([serialNo, item]) => ({
+      serialNo,
+      item,
+    }));
+
+    return {
+      duplicateInInput,
+      existingConflicts,
+      hasError: duplicateInInput.length > 0 || existingConflicts.length > 0,
+    };
+  };
+
+  const isPrimaryInwardMode =
+    entryType === 'in' || entryType === 'repair_in' || entryType === 'service';
+
+  const primarySerialValidation = useMemo(() => {
+    if (!isPrimaryInwardMode) {
+      return {
+        duplicateInInput: [] as string[],
+        existingConflicts: [] as Array<{ serialNo: string; item: BatterySerialItem }>,
+        hasError: false,
+      };
+    }
+    return validateInwardSerials(serialInput);
+  }, [isPrimaryInwardMode, serialInput, normalizedSerialMap]);
+
+  const bothInSerialValidation = useMemo(() => {
+    if (entryType !== 'both') {
+      return {
+        duplicateInInput: [] as string[],
+        existingConflicts: [] as Array<{ serialNo: string; item: BatterySerialItem }>,
+        hasError: false,
+      };
+    }
+    return validateInwardSerials(inSerialInput);
+  }, [entryType, inSerialInput, normalizedSerialMap]);
+
+  const formatConflictStatus = (item: BatterySerialItem): string => {
+    const branchShort =
+      BRANCHES.find((b) => b.id === (item.branchId || DEFAULT_BRANCH_ID))?.shortName ||
+      item.branchId ||
+      'Branch 1';
+    const statusText =
+      item.status === 'in_stock'
+        ? 'Already in stock'
+        : item.status === 'in_repair'
+        ? 'Already in stock (Repair)'
+        : item.status === 'service_standby'
+        ? 'Already in stock (Service)'
+        : 'Already inwarded & dispatched';
+    return `${statusText} · ${item.modelName} · ${branchShort}${
+      item.inwardDate ? ` · Inward: ${item.inwardDate}` : ''
+    }`;
+  };
+
   const resolveModel = (id: string): BatteryColumn | undefined =>
-    id === 'service'
+    id === 'repair'
+      ? {
+          id: 'repair',
+          name: isCharger ? 'OLD CHARGER FOR REPAIR' : 'OLD BATTERY FOR REPAIR',
+          isSpecial: true,
+        }
+      : id === 'service'
       ? { id: 'service', name: isCharger ? 'SERVICE CHARGER' : 'SERVICE BATTERY', isSpecial: true }
       : columns.find((c) => c.id === id);
 
@@ -185,7 +282,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         setTargetBranchId('');
       }
       const effectiveColId =
-        selectedColId === 'service' || columns.some((c) => c.id === selectedColId)
+        selectedColId === 'repair' ||
+        selectedColId === 'service' ||
+        columns.some((c) => c.id === selectedColId)
           ? selectedColId
           : columns[0]?.id || selectedColId;
       if (effectiveColId !== selectedColId) {
@@ -198,6 +297,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     if (
+      selectedColId !== 'repair' &&
       selectedColId !== 'service' &&
       !columns.some((c) => c.id === selectedColId) &&
       columns[0]?.id
@@ -206,6 +306,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       return;
     }
     if (
+      inColId !== 'repair' &&
       inColId !== 'service' &&
       !columns.some((c) => c.id === inColId) &&
       columns[0]?.id
@@ -217,21 +318,22 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     }
   }, [isOpen, entryType, selectedColId, inColId, columns]);
 
+  const effectiveOutSerialModelId = entryType === 'repair_out' ? 'repair' : selectedColId;
+
   const inStockSerialsForOutModel = useMemo(() => {
-    const col =
-      selectedColId === 'service'
-        ? { id: 'service', name: isCharger ? 'SERVICE CHARGER' : 'SERVICE BATTERY' }
-        : columns.find((c) => c.id === selectedColId);
+    const col = resolveModel(effectiveOutSerialModelId);
     return Object.values(serials).filter(
       (s) =>
-        (selectedColId === 'service'
+        (effectiveOutSerialModelId === 'repair'
+          ? s.status === 'in_repair' || s.status === 'in_stock'
+          : effectiveOutSerialModelId === 'service'
           ? s.status === 'in_stock' || s.status === 'service_standby'
           : s.status === 'in_stock') &&
         (s.branchId || DEFAULT_BRANCH_ID) === activeBranch.id &&
-        (s.modelId === selectedColId ||
+        (s.modelId === effectiveOutSerialModelId ||
           (col && (s.modelName === col.name || s.batchNo === col.name)))
     );
-  }, [serials, activeBranch.id, selectedColId, columns, isCharger]);
+  }, [serials, activeBranch.id, effectiveOutSerialModelId, columns, isCharger]);
 
   const toggleOutSerialChip = (sn: string) => {
     setSerialInput((prev) => {
@@ -363,12 +465,24 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   if (!isOpen) return null;
 
   const handleAutoGenerateSerials = (colId: string, qty: number, target: 'primary' | 'both_in') => {
-    const colName = columns.find((c) => c.id === colId)?.name || serialPrefix;
+    const resolvedId =
+      target === 'primary' && (entryType === 'repair_in' || entryType === 'repair_out')
+        ? 'repair'
+        : target === 'primary' && entryType === 'service'
+        ? 'service'
+        : colId;
+    const colName = resolveModel(resolvedId)?.name || serialPrefix;
     const cleanPrefix = colName.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6).toUpperCase();
     const generated: string[] = [];
-    const baseNum = Math.floor(1000 + Math.random() * 9000);
-    for (let i = 0; i < qty; i++) {
-      generated.push(`${cleanPrefix}-${baseNum + i}`);
+    const generatedSet = new Set<string>();
+    let candidateNum = Math.floor(1000 + Math.random() * 9000);
+    while (generated.length < qty) {
+      const candidate = `${cleanPrefix}-${candidateNum}`;
+      candidateNum += 1;
+      if (!generatedSet.has(candidate) && !normalizedSerialMap.has(candidate)) {
+        generatedSet.add(candidate);
+        generated.push(candidate);
+      }
     }
     if (target === 'both_in') {
       setInSerialInput(generated.join(', '));
@@ -415,8 +529,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           const modelMatches =
             s.modelId === modelId || s.modelName === modelName || s.batchNo === modelName;
           if (!modelMatches) return false;
-          if (mode === 'repair_out') {
-            return s.status === 'in_repair' || (s.modelId === 'repair' && s.status === 'in_stock');
+          if (mode === 'repair_out' || modelId === 'repair') {
+            return s.status === 'in_repair' || s.status === 'in_stock';
           }
           if (modelId === 'service') {
             return s.status === 'service_standby' || s.status === 'in_stock';
@@ -447,9 +561,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       const suffixTag =
         mode === 'out' || mode === 'repair_out'
           ? 'OUT-'
-          : mode === 'repair_in'
+          : mode === 'repair_in' || (mode === 'in' && modelId === 'repair')
           ? 'REP-'
-          : mode === 'service'
+          : mode === 'service' || (mode === 'in' && modelId === 'service')
           ? 'SVC-'
           : '';
       let counter = 0;
@@ -457,7 +571,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       while (result.length < qty) {
         const candidate = `${serialPrefix}-${cleanPrefix}-${suffixTag}${randomBase + counter}`;
         counter += 1;
-        if (!alreadyAllocated.has(candidate) && !serials[candidate]) {
+        if (!alreadyAllocated.has(candidate) && !normalizedSerialMap.has(candidate)) {
           result.push(candidate);
           alreadyAllocated.add(candidate);
         }
@@ -476,13 +590,23 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     if (entryType !== 'both') {
       const missingSerial = buildSerialList(effectiveSerialInput).length === 0;
       const missingBatch = !batchNo.trim();
-      if (missingSerial || missingBatch) {
+      const dupCheck = isPrimaryInwardMode
+        ? validateInwardSerials(effectiveSerialInput)
+        : { duplicateInInput: [] as string[], existingConflicts: [], hasError: false };
+      if (missingSerial || missingBatch || dupCheck.hasError) {
         setValidationAttempted(true);
-        if (missingSerial) {
+        if (missingSerial || dupCheck.hasError) {
           serialInputRef.current?.focus();
         } else {
           batchInputRef.current?.focus();
         }
+        return;
+      }
+    } else {
+      const bothInDupCheck = validateInwardSerials(inSerialInput);
+      if (bothInDupCheck.hasError) {
+        setValidationAttempted(true);
+        inSerialInputRef.current?.focus();
         return;
       }
     }
@@ -507,23 +631,36 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       const inCol = resolveModel(inColId) || { id: inColId, name: inColId };
       const inFullCause =
         [inPartner.trim(), inCauseText.trim()].filter(Boolean).join(' , ') ||
-        `Inward stock (+${inQuantity})`;
+        (inColId === 'repair'
+          ? `Received for repair (+${inQuantity})`
+          : inColId === 'service'
+          ? `Service standby pool (+${inQuantity})`
+          : `Inward stock (+${inQuantity})`);
 
       updated.inStock[inColId] = (updated.inStock[inColId] || 0) + inQuantity;
-      updated.inCause[inColId] = updated.inCause[inColId]
-        ? `${updated.inCause[inColId]}\n${inFullCause}`
-        : inFullCause;
-      const inSummary = `${inCol.name}: ${inFullCause}`;
-      updated.totalInCause = updated.totalInCause
-        ? `${updated.totalInCause}\n${inSummary}`
-        : inSummary;
+      if (inColId === 'repair') {
+        updated.repairInCause = updated.repairInCause
+          ? `${updated.repairInCause}\n${inFullCause}`
+          : inFullCause;
+      } else {
+        updated.inCause[inColId] = updated.inCause[inColId]
+          ? `${updated.inCause[inColId]}\n${inFullCause}`
+          : inFullCause;
+        const inSummary = `${inCol.name}: ${inFullCause}`;
+        updated.totalInCause = updated.totalInCause
+          ? `${updated.totalInCause}\n${inSummary}`
+          : inSummary;
+      }
+
+      const inMode: SerialEntryPayload['type'] =
+        inColId === 'repair' ? 'repair_in' : inColId === 'service' ? 'service' : 'in';
 
       const inSerials = allocateSerialsForMovement({
         providedSerials: buildSerialList(inSerialInput),
         modelId: inCol.id,
         modelName: inCol.name,
         qty: inQuantity,
-        mode: 'in',
+        mode: inMode,
         alreadyAllocated,
       });
       inSerials.forEach((s) => {
@@ -532,7 +669,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           batchNo: batchNo.trim() || inCol.name,
           modelId: inCol.id,
           modelName: inCol.name,
-          type: 'in',
+          type: inMode,
           cause: inFullCause,
           partner: inPartner.trim() || undefined,
         });
@@ -545,7 +682,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         : vehicleOrLocation.trim();
       const outFullCause =
         [outLocationPart, partnerName.trim(), cause.trim()].filter(Boolean).join(' , ') ||
-        `Outward dispatch (-${quantity})`;
+        (selectedColId === 'repair'
+          ? `Sent for repair (-${quantity})`
+          : `Outward dispatch (-${quantity})`);
 
       const outItems = [
         { modelId: selectedColId, modelName: outCol.name, quantity },
@@ -566,20 +705,29 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
       outItems.forEach((item, idx) => {
         updated.outStock[item.modelId] = (updated.outStock[item.modelId] || 0) - item.quantity;
-        updated.outCause[item.modelId] = updated.outCause[item.modelId]
-          ? `${updated.outCause[item.modelId]}\n${outFullCause}`
-          : outFullCause;
-        const outSummary = `${item.modelName}: ${outFullCause}`;
-        updated.totalOutCause = updated.totalOutCause
-          ? `${updated.totalOutCause}\n${outSummary}`
-          : outSummary;
+        if (item.modelId === 'repair') {
+          updated.repairOutCause = updated.repairOutCause
+            ? `${updated.repairOutCause}\n${outFullCause}`
+            : outFullCause;
+        } else {
+          updated.outCause[item.modelId] = updated.outCause[item.modelId]
+            ? `${updated.outCause[item.modelId]}\n${outFullCause}`
+            : outFullCause;
+          const outSummary = `${item.modelName}: ${outFullCause}`;
+          updated.totalOutCause = updated.totalOutCause
+            ? `${updated.totalOutCause}\n${outSummary}`
+            : outSummary;
+        }
+
+        const outSerialType: SerialEntryPayload['type'] =
+          item.modelId === 'repair' ? 'repair_out' : 'out';
 
         const outSerialsForItem = allocateSerialsForMovement({
           providedSerials: idx === 0 ? manualOutSerials : [],
           modelId: item.modelId,
           modelName: item.modelName,
           qty: item.quantity,
-          mode: 'out',
+          mode: outSerialType,
           alreadyAllocated,
         });
         itemSerialsMap[idx] = outSerialsForItem;
@@ -590,7 +738,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             batchNo: batchNo.trim() || item.modelName,
             modelId: item.modelId,
             modelName: item.modelName,
-            type: 'out',
+            type: outSerialType,
             cause: outFullCause,
             partner: partnerName.trim() || targetBranch?.name || undefined,
             vehicle: outLocationPart || undefined,
@@ -613,13 +761,19 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       }
     } else {
       const locationPart =
-        entryType === 'out' && targetBranch ? `Sent to ${targetBranch.name}` : vehicleOrLocation.trim();
+        (entryType === 'out' || entryType === 'repair_out') && targetBranch
+          ? `Sent to ${targetBranch.name}`
+          : vehicleOrLocation.trim();
       const parts = [locationPart, partnerName.trim(), cause.trim()].filter(Boolean);
       const defaultCause =
         entryType === 'in'
-          ? `Inward stock (+${quantity})`
+          ? selectedColId === 'repair'
+            ? `Received for repair (+${quantity})`
+            : `Inward stock (+${quantity})`
           : entryType === 'out'
-          ? `Outward dispatch (-${quantity})`
+          ? selectedColId === 'repair'
+            ? `Sent for repair (-${quantity})`
+            : `Outward dispatch (-${quantity})`
           : entryType === 'repair_in'
           ? `Received for repair (+${quantity})`
           : entryType === 'repair_out'
@@ -630,13 +784,19 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       if (entryType === 'in') {
         const targetCol = resolveModel(selectedColId);
         updated.inStock[selectedColId] = (updated.inStock[selectedColId] || 0) + quantity;
-        updated.inCause[selectedColId] = updated.inCause[selectedColId]
-          ? `${updated.inCause[selectedColId]}\n${fullCause}`
-          : fullCause;
-        const summaryLine = `${targetCol?.name || selectedColId}: ${fullCause}`;
-        updated.totalInCause = updated.totalInCause
-          ? `${updated.totalInCause}\n${summaryLine}`
-          : summaryLine;
+        if (selectedColId === 'repair') {
+          updated.repairInCause = updated.repairInCause
+            ? `${updated.repairInCause}\n${fullCause}`
+            : fullCause;
+        } else {
+          updated.inCause[selectedColId] = updated.inCause[selectedColId]
+            ? `${updated.inCause[selectedColId]}\n${fullCause}`
+            : fullCause;
+          const summaryLine = `${targetCol?.name || selectedColId}: ${fullCause}`;
+          updated.totalInCause = updated.totalInCause
+            ? `${updated.totalInCause}\n${summaryLine}`
+            : summaryLine;
+        }
       } else if (entryType === 'out') {
         const outItems = [
           {
@@ -661,20 +821,29 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
         outItems.forEach((item, idx) => {
           updated.outStock[item.modelId] = (updated.outStock[item.modelId] || 0) - item.quantity;
-          updated.outCause[item.modelId] = updated.outCause[item.modelId]
-            ? `${updated.outCause[item.modelId]}\n${fullCause}`
-            : fullCause;
-          const summaryLine = `${item.modelName}: ${fullCause}`;
-          updated.totalOutCause = updated.totalOutCause
-            ? `${updated.totalOutCause}\n${summaryLine}`
-            : summaryLine;
+          if (item.modelId === 'repair') {
+            updated.repairOutCause = updated.repairOutCause
+              ? `${updated.repairOutCause}\n${fullCause}`
+              : fullCause;
+          } else {
+            updated.outCause[item.modelId] = updated.outCause[item.modelId]
+              ? `${updated.outCause[item.modelId]}\n${fullCause}`
+              : fullCause;
+            const summaryLine = `${item.modelName}: ${fullCause}`;
+            updated.totalOutCause = updated.totalOutCause
+              ? `${updated.totalOutCause}\n${summaryLine}`
+              : summaryLine;
+          }
+
+          const outSerialType: SerialEntryPayload['type'] =
+            item.modelId === 'repair' ? 'repair_out' : 'out';
 
           const allocatedForItem = allocateSerialsForMovement({
             providedSerials: idx === 0 ? manualOutSerials : [],
             modelId: item.modelId,
             modelName: item.modelName,
             qty: item.quantity,
-            mode: 'out',
+            mode: outSerialType,
             alreadyAllocated,
           });
           itemSerialsMap[idx] = allocatedForItem;
@@ -685,7 +854,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
               batchNo: batchNo.trim() || item.modelName,
               modelId: item.modelId,
               modelName: item.modelName,
-              type: 'out',
+              type: outSerialType,
               cause: fullCause,
               partner: partnerName.trim() || targetBranch?.name || undefined,
               vehicle: locationPart || undefined,
@@ -735,12 +904,19 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             ? { id: 'service', name: isCharger ? 'SERVICE CHARGER' : 'SERVICE BATTERY' }
             : resolveModel(selectedColId) || { id: selectedColId, name: selectedColId };
 
+        const resolvedSerialType: SerialEntryPayload['type'] =
+          entryType === 'in' && selectedColId === 'repair'
+            ? 'repair_in'
+            : entryType === 'in' && selectedColId === 'service'
+            ? 'service'
+            : entryType;
+
         const finalSerials = allocateSerialsForMovement({
           providedSerials: buildSerialList(effectiveSerialInput),
           modelId: targetModel.id,
           modelName: targetModel.name,
           qty: quantity,
-          mode: entryType,
+          mode: resolvedSerialType,
           alreadyAllocated,
         });
 
@@ -750,12 +926,30 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             batchNo: batchNo.trim() || targetModel.name,
             modelId: targetModel.id,
             modelName: targetModel.name,
-            type: entryType,
+            type: resolvedSerialType,
             cause: fullCause,
             partner: partnerName.trim() || targetBranch?.name || undefined,
             vehicle: locationPart || undefined,
           });
         });
+
+        if (entryType === 'repair_out' && targetBranch && onCreateBranchTransfer) {
+          transferPayload = {
+            toBranchId: targetBranch.id,
+            date: updated.date,
+            items: [
+              {
+                modelId: targetModel.id,
+                modelName: targetModel.name,
+                quantity,
+                serialNos: finalSerials,
+                notes: fullCause,
+              },
+            ],
+            partner: partnerName.trim() || undefined,
+            notes: cause.trim() || fullCause,
+          };
+        }
       }
     }
 
@@ -990,6 +1184,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                           {col.name} (Closing: {getModelCurrentClosing(col.id)} units)
                         </option>
                       ))}
+                      <option value="repair">
+                        {isCharger ? 'OLD CHARGER FOR REPAIR' : 'OLD BATTERY FOR REPAIR'} (Closing: {getModelCurrentClosing('repair')} units)
+                      </option>
                       <option value="service">
                         {isCharger ? 'SERVICE CHARGER' : 'SERVICE BATTERY'} (Closing: {getModelCurrentClosing('service')} units)
                       </option>
@@ -1027,32 +1224,57 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                   />
                 </div>
 
-                <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 min-w-0">
-                  <input
-                    type="text"
-                    placeholder="IN Serial Numbers (optional — auto-generated if blank)"
-                    value={inSerialInput}
-                    onChange={(e) => setInSerialInput(e.target.value)}
-                    className="w-full sm:w-auto sm:flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono border border-emerald-200 rounded-lg bg-white"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setScannerTarget('both_in');
-                      setIsScannerOpen(true);
-                    }}
-                    className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer shrink-0"
-                  >
-                    <Camera className="w-3.5 h-3.5" />
-                    <span>Scan</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleAutoGenerateSerials(inColId, inQuantity, 'both_in')}
-                    className="text-[11px] font-semibold text-emerald-800 underline cursor-pointer shrink-0"
-                  >
-                    Auto-fill
-                  </button>
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 min-w-0">
+                    <input
+                      ref={inSerialInputRef}
+                      type="text"
+                      placeholder="IN Serial Numbers (optional — auto-generated if blank)"
+                      value={inSerialInput}
+                      onChange={(e) => setInSerialInput(e.target.value)}
+                      className={`w-full sm:w-auto sm:flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono border rounded-lg bg-white ${
+                        bothInSerialValidation.hasError
+                          ? 'border-rose-500 ring-2 ring-rose-500/20 focus:outline-none focus:ring-rose-500'
+                          : 'border-emerald-200'
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setScannerTarget('both_in');
+                        setIsScannerOpen(true);
+                      }}
+                      className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      <Camera className="w-3.5 h-3.5" />
+                      <span>Scan</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleAutoGenerateSerials(inColId, inQuantity, 'both_in')}
+                      className="text-[11px] font-semibold text-emerald-800 underline cursor-pointer shrink-0"
+                    >
+                      Auto-fill
+                    </button>
+                  </div>
+                  {bothInSerialValidation.hasError && (
+                    <div className="p-2 rounded-lg bg-rose-50 border border-rose-300 text-[11px] text-rose-800 space-y-1">
+                      <div className="font-bold flex items-center gap-1.5">
+                        <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                        <span>Duplicate Serial Number — Inward Entry Blocked:</span>
+                      </div>
+                      {bothInSerialValidation.existingConflicts.map(({ serialNo, item }) => (
+                        <div key={serialNo} className="font-mono text-[10px] pl-5">
+                          <strong>{serialNo}</strong> — {formatConflictStatus(item)}
+                        </div>
+                      ))}
+                      {bothInSerialValidation.duplicateInInput.length > 0 && (
+                        <div className="font-mono text-[10px] pl-5">
+                          Entered more than once: <strong>{bothInSerialValidation.duplicateInInput.join(', ')}</strong>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1085,6 +1307,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                           {col.name} (Closing: {getModelCurrentClosing(col.id)} units)
                         </option>
                       ))}
+                      <option value="repair">
+                        {isCharger ? 'OLD CHARGER FOR REPAIR' : 'OLD BATTERY FOR REPAIR'} (Closing: {getModelCurrentClosing('repair')} units)
+                      </option>
                       <option value="service">
                         {isCharger ? 'SERVICE CHARGER' : 'SERVICE BATTERY'} (Closing: {getModelCurrentClosing('service')} units)
                       </option>
@@ -1212,6 +1437,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                           {col.name} (Closing: {getModelCurrentClosing(col.id)} units)
                         </option>
                       ))}
+                      <option value="repair">
+                        {isCharger ? 'OLD CHARGER FOR REPAIR' : 'OLD BATTERY FOR REPAIR'} (Closing: {getModelCurrentClosing('repair')} units)
+                      </option>
                       <option value="service">
                         {isCharger ? 'SERVICE CHARGER' : 'SERVICE BATTERY'} (Closing: {getModelCurrentClosing('service')} units)
                       </option>
@@ -1251,8 +1479,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 </div>
               )}
 
-              {/* Inter-Branch Transfer Option when OUT */}
-              {entryType === 'out' && (
+              {/* Inter-Branch Transfer Option when OUT or Repair OUT */}
+              {(entryType === 'out' || entryType === 'repair_out') && (
                 <div className="p-3 bg-amber-50/80 border border-amber-300 rounded-xl space-y-2.5">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <label className="flex items-center gap-1.5 text-xs font-bold text-amber-950">
@@ -1279,7 +1507,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                     ))}
                   </select>
 
-                  {targetBranchId && (
+                  {entryType === 'out' && targetBranchId && (
                     <div className="space-y-2 pt-1">
                       {extraOutItems.map((extra, idx) => (
                         <div key={idx} className="flex flex-wrap sm:flex-nowrap items-center gap-2 min-w-0">
@@ -1297,6 +1525,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                 {col.name} (Closing: {getModelCurrentClosing(col.id)} units)
                               </option>
                             ))}
+                            <option value="repair">
+                              {isCharger ? 'OLD CHARGER FOR REPAIR' : 'OLD BATTERY FOR REPAIR'} (Closing: {getModelCurrentClosing('repair')} units)
+                            </option>
                             <option value="service">
                               {isCharger ? 'SERVICE CHARGER' : 'SERVICE BATTERY'} (Closing: {getModelCurrentClosing('service')} units)
                             </option>
@@ -1516,10 +1747,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                   </div>
                 )}
 
-                {entryType === 'out' && inStockSerialsForOutModel.length > 0 && (
+                {(entryType === 'out' || entryType === 'repair_out') && inStockSerialsForOutModel.length > 0 && (
                   <div className="p-2 bg-white border border-blue-200 rounded-lg space-y-1.5">
                     <span className="text-[11px] font-bold text-slate-700 block">
-                      Tap In-Stock Serial from {activeBranch.shortName} ({selectedCol?.name}) to attach:
+                      Tap Available Serial from {activeBranch.shortName} ({resolveModel(effectiveOutSerialModelId)?.name}) to attach:
                     </span>
                     <div className="flex flex-wrap gap-1.5">
                       {inStockSerialsForOutModel.slice(0, 12).map((s) => {
@@ -1591,7 +1822,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                         className={`w-full min-w-0 pl-2.5 pr-20 sm:pr-24 py-2 text-xs font-mono font-medium border rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 shadow-2xs transition-all ${
                           isAiTypingSerial
                             ? 'border-indigo-500 ring-2 ring-indigo-500/30 focus:ring-indigo-500'
-                            : validationAttempted && buildSerialList(serialInput).length === 0
+                            : primarySerialValidation.hasError ||
+                              (validationAttempted && buildSerialList(serialInput).length === 0)
                             ? 'border-rose-500 ring-2 ring-rose-500/20 focus:ring-rose-500'
                             : 'border-blue-300 focus:ring-blue-500'
                         }`}
@@ -1609,6 +1841,27 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                         <span>Scan</span>
                       </button>
                     </div>
+                    {primarySerialValidation.hasError && (
+                      <div
+                        role="alert"
+                        className="mt-1.5 p-2 rounded-lg bg-rose-50 border border-rose-300 text-[11px] text-rose-800 space-y-1"
+                      >
+                        <div className="font-bold flex items-center gap-1.5">
+                          <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                          <span>Duplicate Serial Number — Entry Blocked:</span>
+                        </div>
+                        {primarySerialValidation.existingConflicts.map(({ serialNo, item }) => (
+                          <div key={serialNo} className="font-mono text-[10px] pl-5">
+                            <strong>{serialNo}</strong> — {formatConflictStatus(item)}
+                          </div>
+                        ))}
+                        {primarySerialValidation.duplicateInInput.length > 0 && (
+                          <div className="font-mono text-[10px] pl-5">
+                            Entered more than once: <strong>{primarySerialValidation.duplicateInInput.join(', ')}</strong>
+                          </div>
+                        )}
+                      </div>
+                    )}
                     {validationAttempted && buildSerialList(serialInput).length === 0 && (
                       <p className="mt-1 text-[11px] font-semibold text-rose-600">
                         Serial Number(s) is mandatory.
@@ -1679,7 +1932,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             >
               <Check className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-slate-600 shrink-0" />
               <span className="truncate">
-                {targetBranchId && (entryType === 'out' || entryType === 'both')
+                {targetBranchId && (entryType === 'out' || entryType === 'both' || entryType === 'repair_out')
                   ? 'Save & Send'
                   : 'Update Excel'}
               </span>
@@ -1703,7 +1956,17 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         isOpen={isScannerOpen}
         onClose={() => setIsScannerOpen(false)}
         onScanComplete={handleScanComplete}
-        initialModelName={selectedCol?.name}
+        initialModelName={
+          entryType === 'repair_in' || entryType === 'repair_out'
+            ? isCharger
+              ? 'OLD CHARGER FOR REPAIR'
+              : 'OLD BATTERY FOR REPAIR'
+            : entryType === 'service'
+            ? isCharger
+              ? 'SERVICE CHARGER'
+              : 'SERVICE BATTERY'
+            : selectedCol?.name
+        }
         category={category}
       />
 
@@ -1713,7 +1976,17 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         onClose={() => setIsAiCameraOpen(false)}
         onSerialsDetected={handleAiCameraDetected}
         category={category}
-        modelHint={selectedCol?.name}
+        modelHint={
+          entryType === 'repair_in' || entryType === 'repair_out'
+            ? isCharger
+              ? 'OLD CHARGER FOR REPAIR'
+              : 'OLD BATTERY FOR REPAIR'
+            : entryType === 'service'
+            ? isCharger
+              ? 'SERVICE CHARGER'
+              : 'SERVICE BATTERY'
+            : selectedCol?.name
+        }
       />
     </div>
   );
