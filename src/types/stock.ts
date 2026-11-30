@@ -17,7 +17,93 @@ export interface BranchInfo {
   badge?: string;
 }
 
-export type StockCategoryId = 'battery' | 'charger' | 'vehicle';
+export type StockCategoryId = 'battery' | 'charger' | 'vehicle' | 'chassis' | 'motor' | 'controller';
+
+export const FACTORY_BRANCH_ID = 'vehicle_factory';
+export const ALL_FACTORY_CATEGORIES: StockCategoryId[] = [
+  'vehicle',
+  'chassis',
+  'motor',
+  'controller',
+  'battery',
+  'charger',
+];
+export const FACTORY_COMPONENT_CATEGORIES: StockCategoryId[] = ['chassis', 'motor', 'controller'];
+
+export interface StockCategoryMeta {
+  id: StockCategoryId;
+  label: string;
+  plural: string;
+  upper: string;
+  prefix: string;
+  tableId: string;
+  tagline: string;
+}
+
+export const STOCK_CATEGORY_META: Record<StockCategoryId, StockCategoryMeta> = {
+  battery: {
+    id: 'battery',
+    label: 'Battery',
+    plural: 'Batteries',
+    upper: 'BATTERY',
+    prefix: 'BAT',
+    tableId: 'battery-stock-sheet-table',
+    tagline: 'Batteries & Cells',
+  },
+  charger: {
+    id: 'charger',
+    label: 'Charger',
+    plural: 'Chargers',
+    upper: 'CHARGER',
+    prefix: 'CHG',
+    tableId: 'charger-stock-sheet-table',
+    tagline: 'EV Chargers & Adapters',
+  },
+  vehicle: {
+    id: 'vehicle',
+    label: 'Vehicle',
+    plural: 'Vehicles',
+    upper: 'VEHICLE',
+    prefix: 'VEH',
+    tableId: 'vehicle-stock-sheet-table',
+    tagline: 'Electric Vehicles & Scooters',
+  },
+  chassis: {
+    id: 'chassis',
+    label: 'Chassis',
+    plural: 'Chassis Units',
+    upper: 'CHASSIS',
+    prefix: 'CHS',
+    tableId: 'chassis-stock-sheet-table',
+    tagline: 'Chassis Frames & Numbers',
+  },
+  motor: {
+    id: 'motor',
+    label: 'Motor',
+    plural: 'Motors',
+    upper: 'MOTOR',
+    prefix: 'MTR',
+    tableId: 'motor-stock-sheet-table',
+    tagline: 'Hub & Traction Motors',
+  },
+  controller: {
+    id: 'controller',
+    label: 'Controller',
+    plural: 'Controllers',
+    upper: 'CONTROLLER',
+    prefix: 'CTL',
+    tableId: 'controller-stock-sheet-table',
+    tagline: 'Motor Controllers & Units',
+  },
+};
+
+export function getCategoryMeta(category: StockCategoryId = 'battery'): StockCategoryMeta {
+  return STOCK_CATEGORY_META[category] || STOCK_CATEGORY_META.battery;
+}
+
+export function isFactoryOnlyCategory(category?: string | null): boolean {
+  return category === 'chassis' || category === 'motor' || category === 'controller';
+}
 
 export interface StockCategoryInfo {
   id: StockCategoryId;
@@ -102,6 +188,30 @@ export const DEFAULT_VEHICLE_COLUMNS: BatteryColumn[] = [
   { id: 'pulse', name: 'Pulse' },
 ];
 
+export const DEFAULT_CHASSIS_COLUMNS: BatteryColumn[] = [
+  { id: 'vista', name: 'Vista' },
+  { id: 'glider', name: 'Glider' },
+  { id: 'classic', name: 'Classic' },
+  { id: 'phantom', name: 'Phantom' },
+  { id: 'pulse', name: 'Pulse' },
+];
+
+export const DEFAULT_MOTOR_COLUMNS: BatteryColumn[] = [
+  { id: 'vista', name: 'Vista' },
+  { id: 'glider', name: 'Glider' },
+  { id: 'classic', name: 'Classic' },
+  { id: 'phantom', name: 'Phantom' },
+  { id: 'pulse', name: 'Pulse' },
+];
+
+export const DEFAULT_CONTROLLER_COLUMNS: BatteryColumn[] = [
+  { id: 'vista', name: 'Vista' },
+  { id: 'glider', name: 'Glider' },
+  { id: 'classic', name: 'Classic' },
+  { id: 'phantom', name: 'Phantom' },
+  { id: 'pulse', name: 'Pulse' },
+];
+
 export interface VehicleColourSection {
   modelId: string; // Ledger column ID ('classic', 'pulse', 'phantom', 'vista', 'glider', 'repair', 'service')
   label: string;   // Display name in Model x Colour table ('classic', 'pulse', 'phantom', 'vista', 'glider', 'old', 'own')
@@ -156,7 +266,7 @@ export function getSpecialModelLabel(
     if (modelId === 'repair') return 'OLD VEHICLE';
     return 'OWN VEHICLE';
   }
-  const upperCat = category === 'charger' ? 'CHARGER' : 'BATTERY';
+  const upperCat = getCategoryMeta(category).upper;
   if (modelId === 'repair') return `OLD ${upperCat} FOR REPAIR`;
   return variant === 'short' ? `SERVICE ${upperCat}` : `SERVICE ${upperCat} TOTAL`;
 }
@@ -207,7 +317,7 @@ export const BRANCH_LOGIN_ACCOUNTS: BranchLoginAccountMeta[] = [
     role: 'master',
     branchId: null,
     allowedBranchIds: BRANCHES.map((b) => b.id),
-    allowedCategories: ['battery', 'charger', 'vehicle'],
+    allowedCategories: [...ALL_FACTORY_CATEGORIES],
     label: 'Administrator (Master — All 5 Branches)',
     shortLabel: 'Master (All Branches)',
     isBuiltIn: true,
@@ -257,7 +367,7 @@ export const BRANCH_LOGIN_ACCOUNTS: BranchLoginAccountMeta[] = [
     role: 'branch',
     branchId: 'vehicle_factory',
     allowedBranchIds: ['vehicle_factory'],
-    allowedCategories: ['battery', 'charger', 'vehicle'],
+    allowedCategories: [...ALL_FACTORY_CATEGORIES],
     label: '5 - Vehicle Manufacturing Factory',
     shortLabel: 'Vehicle Factory',
     isBuiltIn: true,
@@ -304,7 +414,27 @@ export interface StockTransactionEntry {
   cause?: string;
   partner?: string;
   serialNos?: string[];
+  chassisNo?: string;
+  motorNo?: string;
+  controllerNo?: string;
+  colour?: string;
   performedBy: string; // authoritative loginId that recorded the transaction
+}
+
+export interface ManufacturingRecord {
+  id: string;
+  date: string; // DD-MM-YYYY
+  timestamp: string; // ISO string
+  branchId: 'vehicle_factory';
+  modelId: string;
+  modelName: string;
+  colour: string;
+  vehicleSerialNo: string;
+  chassisNo: string;
+  motorNo: string;
+  controllerNo: string;
+  performedBy: string;
+  notes?: string;
 }
 
 export interface DayRecord {
@@ -375,6 +505,9 @@ export interface BatterySerialItem {
   outwardBy?: string;
   lastUpdatedBy?: string;
   currentHolderOrLocation?: string;
+  chassisNo?: string;
+  motorNo?: string;
+  controllerNo?: string;
   history: BatteryMovementEvent[];
 }
 

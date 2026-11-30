@@ -6,6 +6,9 @@ import {
   DEFAULT_BATTERY_COLUMNS,
   DEFAULT_BRANCH_ID,
   DEFAULT_CHARGER_COLUMNS,
+  DEFAULT_CHASSIS_COLUMNS,
+  DEFAULT_CONTROLLER_COLUMNS,
+  DEFAULT_MOTOR_COLUMNS,
   DEFAULT_TEAM_MEMBERS,
   DEFAULT_VEHICLE_COLUMNS,
   StockTransactionEntry,
@@ -22,6 +25,12 @@ const STORAGE_KEYS = {
   CHARGER_COLUMNS: 'charger_columns_v1',
   VEHICLE_RECORDS: 'vehicle_ledgers_v1_ist',
   VEHICLE_COLUMNS: 'vehicle_columns_v1',
+  CHASSIS_RECORDS: 'chassis_ledgers_v1_ist',
+  CHASSIS_COLUMNS: 'chassis_columns_v1',
+  MOTOR_RECORDS: 'motor_ledgers_v1_ist',
+  MOTOR_COLUMNS: 'motor_columns_v1',
+  CONTROLLER_RECORDS: 'controller_ledgers_v1_ist',
+  CONTROLLER_COLUMNS: 'controller_columns_v1',
   TEAM: 'battery_stock_team_v3',
   SELECTED_DATE: 'battery_stock_selected_date_v3',
 };
@@ -65,11 +74,21 @@ export function clearAllLocalStockStorage(resetEpoch?: string, resetDateIST?: st
     localStorage.removeItem(STORAGE_KEYS.CHARGER_COLUMNS);
     localStorage.removeItem(STORAGE_KEYS.VEHICLE_RECORDS);
     localStorage.removeItem(STORAGE_KEYS.VEHICLE_COLUMNS);
+    localStorage.removeItem(STORAGE_KEYS.CHASSIS_RECORDS);
+    localStorage.removeItem(STORAGE_KEYS.CHASSIS_COLUMNS);
+    localStorage.removeItem(STORAGE_KEYS.MOTOR_RECORDS);
+    localStorage.removeItem(STORAGE_KEYS.MOTOR_COLUMNS);
+    localStorage.removeItem(STORAGE_KEYS.CONTROLLER_RECORDS);
+    localStorage.removeItem(STORAGE_KEYS.CONTROLLER_COLUMNS);
     localStorage.removeItem(STORAGE_KEYS.TEAM);
     localStorage.removeItem(STORAGE_KEYS.SELECTED_DATE);
     localStorage.removeItem('battery_stock_serials_v3');
     localStorage.removeItem('charger_serials_v1');
     localStorage.removeItem('vehicle_serials_v1');
+    localStorage.removeItem('chassis_serials_v1');
+    localStorage.removeItem('motor_serials_v1');
+    localStorage.removeItem('controller_serials_v1');
+    localStorage.removeItem('factory_manufacturing_logs_v1');
     localStorage.removeItem('charger_stock_records_v1');
     localStorage.removeItem('vehicle_stock_records_v1');
     localStorage.removeItem('battery_branch_transfers_v1');
@@ -79,6 +98,12 @@ export function clearAllLocalStockStorage(resetEpoch?: string, resetDateIST?: st
     localStorage.removeItem('charger_pending_serial_sync_keys_v1');
     localStorage.removeItem('vehicle_pending_sync_keys_v1');
     localStorage.removeItem('vehicle_pending_serial_sync_keys_v1');
+    localStorage.removeItem('chassis_pending_sync_keys_v1');
+    localStorage.removeItem('chassis_pending_serial_sync_keys_v1');
+    localStorage.removeItem('motor_pending_sync_keys_v1');
+    localStorage.removeItem('motor_pending_serial_sync_keys_v1');
+    localStorage.removeItem('controller_pending_sync_keys_v1');
+    localStorage.removeItem('controller_pending_serial_sync_keys_v1');
 
     // Also sweep any legacy or older version cache keys from previous deployments
     const keysToRemove: string[] = [];
@@ -98,7 +123,11 @@ export function clearAllLocalStockStorage(resetEpoch?: string, resetDateIST?: st
         k.startsWith('vehicle_ledgers_') ||
         k.startsWith('vehicle_columns_') ||
         k.startsWith('vehicle_serials_') ||
-        k.startsWith('vehicle_pending_')
+        k.startsWith('vehicle_pending_') ||
+        k.startsWith('chassis_') ||
+        k.startsWith('motor_') ||
+        k.startsWith('controller_') ||
+        k.startsWith('factory_manufacturing_')
       ) {
         keysToRemove.push(k);
       }
@@ -332,6 +361,132 @@ export function saveVehicleColumns(columns: BatteryColumn[]) {
     localStorage.setItem(STORAGE_KEYS.VEHICLE_COLUMNS, JSON.stringify(columns));
   } catch (e) {
     console.error('Failed to save vehicle columns', e);
+  }
+}
+
+export function loadChassisRecords(): Record<string, DayRecord> {
+  try {
+    const data = localStorage.getItem(STORAGE_KEYS.CHASSIS_RECORDS);
+    if (data) {
+      const parsed = JSON.parse(data);
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch (e) {
+    console.error('Failed to load chassis records', e);
+  }
+  return {};
+}
+
+export function saveChassisRecords(records: Record<string, DayRecord>) {
+  try {
+    localStorage.setItem(STORAGE_KEYS.CHASSIS_RECORDS, JSON.stringify(records));
+  } catch (e) {
+    console.error('Failed to save chassis records', e);
+  }
+}
+
+export function loadChassisColumns(): BatteryColumn[] {
+  try {
+    const data = localStorage.getItem(STORAGE_KEYS.CHASSIS_COLUMNS);
+    if (data) {
+      const parsed = JSON.parse(data);
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+  } catch (e) {
+    console.error('Failed to load chassis columns', e);
+  }
+  return DEFAULT_CHASSIS_COLUMNS;
+}
+
+export function saveChassisColumns(columns: BatteryColumn[]) {
+  try {
+    localStorage.setItem(STORAGE_KEYS.CHASSIS_COLUMNS, JSON.stringify(columns));
+  } catch (e) {
+    console.error('Failed to save chassis columns', e);
+  }
+}
+
+export function loadMotorRecords(): Record<string, DayRecord> {
+  try {
+    const data = localStorage.getItem(STORAGE_KEYS.MOTOR_RECORDS);
+    if (data) {
+      const parsed = JSON.parse(data);
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch (e) {
+    console.error('Failed to load motor records', e);
+  }
+  return {};
+}
+
+export function saveMotorRecords(records: Record<string, DayRecord>) {
+  try {
+    localStorage.setItem(STORAGE_KEYS.MOTOR_RECORDS, JSON.stringify(records));
+  } catch (e) {
+    console.error('Failed to save motor records', e);
+  }
+}
+
+export function loadMotorColumns(): BatteryColumn[] {
+  try {
+    const data = localStorage.getItem(STORAGE_KEYS.MOTOR_COLUMNS);
+    if (data) {
+      const parsed = JSON.parse(data);
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+  } catch (e) {
+    console.error('Failed to load motor columns', e);
+  }
+  return DEFAULT_MOTOR_COLUMNS;
+}
+
+export function saveMotorColumns(columns: BatteryColumn[]) {
+  try {
+    localStorage.setItem(STORAGE_KEYS.MOTOR_COLUMNS, JSON.stringify(columns));
+  } catch (e) {
+    console.error('Failed to save motor columns', e);
+  }
+}
+
+export function loadControllerRecords(): Record<string, DayRecord> {
+  try {
+    const data = localStorage.getItem(STORAGE_KEYS.CONTROLLER_RECORDS);
+    if (data) {
+      const parsed = JSON.parse(data);
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch (e) {
+    console.error('Failed to load controller records', e);
+  }
+  return {};
+}
+
+export function saveControllerRecords(records: Record<string, DayRecord>) {
+  try {
+    localStorage.setItem(STORAGE_KEYS.CONTROLLER_RECORDS, JSON.stringify(records));
+  } catch (e) {
+    console.error('Failed to save controller records', e);
+  }
+}
+
+export function loadControllerColumns(): BatteryColumn[] {
+  try {
+    const data = localStorage.getItem(STORAGE_KEYS.CONTROLLER_COLUMNS);
+    if (data) {
+      const parsed = JSON.parse(data);
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+  } catch (e) {
+    console.error('Failed to load controller columns', e);
+  }
+  return DEFAULT_CONTROLLER_COLUMNS;
+}
+
+export function saveControllerColumns(columns: BatteryColumn[]) {
+  try {
+    localStorage.setItem(STORAGE_KEYS.CONTROLLER_COLUMNS, JSON.stringify(columns));
+  } catch (e) {
+    console.error('Failed to save controller columns', e);
   }
 }
 

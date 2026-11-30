@@ -17,20 +17,28 @@ import type {
   BranchTransfer,
   BranchTransferItem,
   DayRecord,
+  ManufacturingRecord,
   StockCategoryId,
   StockTransactionEntry,
   TeamMember,
 } from '../src/types/stock.ts';
 import {
+  ALL_FACTORY_CATEGORIES,
   ALL_STOCK_CATEGORIES,
   BRANCHES,
   BRANCH_LOGIN_ACCOUNTS,
   DEFAULT_BATTERY_COLUMNS,
   DEFAULT_BRANCH_ID,
   DEFAULT_CHARGER_COLUMNS,
+  DEFAULT_CHASSIS_COLUMNS,
+  DEFAULT_CONTROLLER_COLUMNS,
+  DEFAULT_MOTOR_COLUMNS,
   DEFAULT_TEAM_MEMBERS,
   DEFAULT_VEHICLE_COLUMNS,
+  FACTORY_BRANCH_ID,
   getBatteryRecordKey,
+  getSpecialModelLabel,
+  normalizeVehicleColourName,
   parseBatteryRecordKey,
 } from '../src/types/stock.ts';
 import {
@@ -87,6 +95,16 @@ interface DatabaseState {
   vehicleLedgers?: Record<string, DayRecord>;
   vehicleColumns?: BatteryColumn[];
   vehicleSerials?: Record<string, BatterySerialItem>;
+  chassisLedgers?: Record<string, DayRecord>;
+  chassisColumns?: BatteryColumn[];
+  chassisSerials?: Record<string, BatterySerialItem>;
+  motorLedgers?: Record<string, DayRecord>;
+  motorColumns?: BatteryColumn[];
+  motorSerials?: Record<string, BatterySerialItem>;
+  controllerLedgers?: Record<string, DayRecord>;
+  controllerColumns?: BatteryColumn[];
+  controllerSerials?: Record<string, BatterySerialItem>;
+  manufacturingLogs?: Record<string, ManufacturingRecord>;
   chargerRecords?: Record<string, any>;
   vehicleRecords?: Record<string, any>;
   branchTransfers?: BranchTransfer[];
@@ -363,6 +381,56 @@ function readLocalFile(): DatabaseState {
             ? parsed.vehicleColumns
             : DEFAULT_VEHICLE_COLUMNS;
         parsed.vehicleSerials = parsed.vehicleSerials || {};
+        const todayForDefaults = getIndianTodayDateServer();
+        if (!parsed.chassisLedgers || typeof parsed.chassisLedgers !== 'object') {
+          parsed.chassisLedgers = {
+            [getBatteryRecordKey(FACTORY_BRANCH_ID, todayForDefaults)]: buildEmptyServerDayRecord(
+              todayForDefaults,
+              FACTORY_BRANCH_ID,
+              DEFAULT_CHASSIS_COLUMNS,
+              '1970-01-01T00:00:00.000Z',
+              true
+            ),
+          };
+        }
+        parsed.chassisColumns =
+          Array.isArray(parsed.chassisColumns) && parsed.chassisColumns.length > 0
+            ? parsed.chassisColumns
+            : DEFAULT_CHASSIS_COLUMNS;
+        parsed.chassisSerials = parsed.chassisSerials || {};
+        if (!parsed.motorLedgers || typeof parsed.motorLedgers !== 'object') {
+          parsed.motorLedgers = {
+            [getBatteryRecordKey(FACTORY_BRANCH_ID, todayForDefaults)]: buildEmptyServerDayRecord(
+              todayForDefaults,
+              FACTORY_BRANCH_ID,
+              DEFAULT_MOTOR_COLUMNS,
+              '1970-01-01T00:00:00.000Z',
+              true
+            ),
+          };
+        }
+        parsed.motorColumns =
+          Array.isArray(parsed.motorColumns) && parsed.motorColumns.length > 0
+            ? parsed.motorColumns
+            : DEFAULT_MOTOR_COLUMNS;
+        parsed.motorSerials = parsed.motorSerials || {};
+        if (!parsed.controllerLedgers || typeof parsed.controllerLedgers !== 'object') {
+          parsed.controllerLedgers = {
+            [getBatteryRecordKey(FACTORY_BRANCH_ID, todayForDefaults)]: buildEmptyServerDayRecord(
+              todayForDefaults,
+              FACTORY_BRANCH_ID,
+              DEFAULT_CONTROLLER_COLUMNS,
+              '1970-01-01T00:00:00.000Z',
+              true
+            ),
+          };
+        }
+        parsed.controllerColumns =
+          Array.isArray(parsed.controllerColumns) && parsed.controllerColumns.length > 0
+            ? parsed.controllerColumns
+            : DEFAULT_CONTROLLER_COLUMNS;
+        parsed.controllerSerials = parsed.controllerSerials || {};
+        parsed.manufacturingLogs = parsed.manufacturingLogs || {};
         if (parsed.resetEpoch && !currentResetEpoch) {
           currentResetEpoch = parsed.resetEpoch;
         }
@@ -438,6 +506,40 @@ function readLocalFile(): DatabaseState {
     vehicleLedgers: freshVehicleLedgers,
     vehicleColumns: DEFAULT_VEHICLE_COLUMNS,
     vehicleSerials: {},
+    chassisLedgers: {
+      [getBatteryRecordKey(FACTORY_BRANCH_ID, todayIST)]: buildEmptyServerDayRecord(
+        todayIST,
+        FACTORY_BRANCH_ID,
+        DEFAULT_CHASSIS_COLUMNS,
+        '1970-01-01T00:00:00.000Z',
+        true
+      ),
+    },
+    chassisColumns: DEFAULT_CHASSIS_COLUMNS,
+    chassisSerials: {},
+    motorLedgers: {
+      [getBatteryRecordKey(FACTORY_BRANCH_ID, todayIST)]: buildEmptyServerDayRecord(
+        todayIST,
+        FACTORY_BRANCH_ID,
+        DEFAULT_MOTOR_COLUMNS,
+        '1970-01-01T00:00:00.000Z',
+        true
+      ),
+    },
+    motorColumns: DEFAULT_MOTOR_COLUMNS,
+    motorSerials: {},
+    controllerLedgers: {
+      [getBatteryRecordKey(FACTORY_BRANCH_ID, todayIST)]: buildEmptyServerDayRecord(
+        todayIST,
+        FACTORY_BRANCH_ID,
+        DEFAULT_CONTROLLER_COLUMNS,
+        '1970-01-01T00:00:00.000Z',
+        true
+      ),
+    },
+    controllerColumns: DEFAULT_CONTROLLER_COLUMNS,
+    controllerSerials: {},
+    manufacturingLogs: {},
     chargerRecords: {},
     vehicleRecords: {},
     branchTransfers: [],
@@ -2791,6 +2893,1082 @@ export async function deleteVehicleSerial(serialNo: string): Promise<boolean> {
   return isRemoteDbConfigured() ? res.persistedToRemote : true;
 }
 
+// =========================================================================
+// Factory-Only Component Stock Registers (Chassis, Motor, Controller)
+// & Unified Vehicle Manufacturing Workflow (Branch 5: vehicle_factory)
+// =========================================================================
+
+export type FactoryComponentCategoryId = 'chassis' | 'motor' | 'controller';
+
+const COMPONENT_META_KEYS: Record<
+  FactoryComponentCategoryId,
+  {
+    ledgersKey: string;
+    columnsKey: string;
+    serialsKey: string;
+    defaultColumns: BatteryColumn[];
+    localLedgersField: 'chassisLedgers' | 'motorLedgers' | 'controllerLedgers';
+    localColumnsField: 'chassisColumns' | 'motorColumns' | 'controllerColumns';
+    localSerialsField: 'chassisSerials' | 'motorSerials' | 'controllerSerials';
+  }
+> = {
+  chassis: {
+    ledgersKey: 'chassis_ledgers',
+    columnsKey: 'chassis_columns',
+    serialsKey: 'chassis_serials',
+    defaultColumns: DEFAULT_CHASSIS_COLUMNS,
+    localLedgersField: 'chassisLedgers',
+    localColumnsField: 'chassisColumns',
+    localSerialsField: 'chassisSerials',
+  },
+  motor: {
+    ledgersKey: 'motor_ledgers',
+    columnsKey: 'motor_columns',
+    serialsKey: 'motor_serials',
+    defaultColumns: DEFAULT_MOTOR_COLUMNS,
+    localLedgersField: 'motorLedgers',
+    localColumnsField: 'motorColumns',
+    localSerialsField: 'motorSerials',
+  },
+  controller: {
+    ledgersKey: 'controller_ledgers',
+    columnsKey: 'controller_columns',
+    serialsKey: 'controller_serials',
+    defaultColumns: DEFAULT_CONTROLLER_COLUMNS,
+    localLedgersField: 'controllerLedgers',
+    localColumnsField: 'controllerColumns',
+    localSerialsField: 'controllerSerials',
+  },
+};
+
+export async function getComponentColumns(
+  category: FactoryComponentCategoryId
+): Promise<BatteryColumn[]> {
+  const cfg = COMPONENT_META_KEYS[category];
+  await assertRemoteDbReadyIfConfigured();
+
+  if (isPostgresConnected && pgPool) {
+    const res = await pgQueryWithRetry(
+      `SELECT data FROM battery_metadata WHERE key = $1`,
+      [cfg.columnsKey]
+    );
+    if (res.rows.length > 0 && res.rows[0].data) {
+      const parsed =
+        typeof res.rows[0].data === 'string' ? JSON.parse(res.rows[0].data) : res.rows[0].data;
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+    return cfg.defaultColumns;
+  }
+
+  if (isSupabaseReady && supabaseClient) {
+    const { data, error } = await supabaseClient
+      .from('battery_metadata')
+      .select('data')
+      .eq('key', cfg.columnsKey)
+      .maybeSingle();
+    if (error) {
+      throw new Error(error.message || `Supabase get${category}Columns failed`);
+    }
+    if (data?.data) {
+      const parsed = typeof data.data === 'string' ? JSON.parse(data.data) : data.data;
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+    return cfg.defaultColumns;
+  }
+
+  const local = readLocalFile();
+  const cols = local[cfg.localColumnsField];
+  return Array.isArray(cols) && cols.length > 0 ? cols : cfg.defaultColumns;
+}
+
+export async function saveComponentColumnsWithStatus(
+  category: FactoryComponentCategoryId,
+  columns: BatteryColumn[]
+): Promise<{ columns: BatteryColumn[]; persistedToRemote: boolean; remoteError?: string }> {
+  const cfg = COMPONENT_META_KEYS[category];
+  mirrorToLocalFile((local) => {
+    local[cfg.localColumnsField] = columns;
+  });
+  const res = await writeMetadataValue(cfg.columnsKey, columns, `saveComponentColumns:${category}`);
+  return { columns, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+}
+
+export async function getAllComponentLedgers(
+  category: FactoryComponentCategoryId
+): Promise<Record<string, DayRecord>> {
+  const cfg = COMPONENT_META_KEYS[category];
+  const remoteMap = await readMetadataMap<DayRecord>(cfg.ledgersKey);
+  if (remoteMap !== null) {
+    const normalized: Record<string, DayRecord> = {};
+    mergeNormalizedRecordMap(normalized, remoteMap);
+    return normalized;
+  }
+  const local = readLocalFile();
+  const normalized: Record<string, DayRecord> = {};
+  mergeNormalizedRecordMap(normalized, local[cfg.localLedgersField] || {});
+  return normalized;
+}
+
+export async function getComponentLedger(
+  category: FactoryComponentCategoryId,
+  dateKey: string
+): Promise<DayRecord | null> {
+  if (typeof dateKey !== 'string' || !dateKey.trim()) return null;
+  const all = await getAllComponentLedgers(category);
+  return all[dateKey] || null;
+}
+
+export async function saveComponentLedgerWithStatus(
+  category: FactoryComponentCategoryId,
+  record: DayRecord,
+  actorLoginId?: string
+): Promise<SaveRecordResult> {
+  if (!record || typeof record.date !== 'string' || !record.date.trim()) {
+    throw new Error('Valid record date is required');
+  }
+  const cfg = COMPONENT_META_KEYS[category];
+  const branchId = FACTORY_BRANCH_ID;
+  const storageKey = getBatteryRecordKey(branchId, record.date);
+  const nowIso = new Date().toISOString();
+  const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
+
+  const [allLedgers, columns] = await Promise.all([
+    getAllComponentLedgers(category),
+    getComponentColumns(category).catch(() => cfg.defaultColumns),
+  ]);
+  const prevRecord = allLedgers[storageKey] || null;
+
+  const prevTxIds = new Set((prevRecord?.transactions || []).map((t) => t.id));
+  const incomingTx = Array.isArray(record.transactions) ? record.transactions : [];
+  const stampedIncomingTx: StockTransactionEntry[] = incomingTx.map((tx) =>
+    prevTxIds.has(tx.id)
+      ? tx
+      : {
+          ...tx,
+          category,
+          branchId,
+          performedBy: cleanActor || tx.performedBy || 'system',
+        }
+  );
+  const mergedTx = mergeServerTransactions(prevRecord?.transactions || [], stampedIncomingTx);
+  const newlyAddedTx = stampedIncomingTx.filter((tx) => !prevTxIds.has(tx.id));
+
+  const trackedModels: Array<{ id: string; name: string }> = [
+    ...(columns.length > 0 ? columns : cfg.defaultColumns).map((c) => ({ id: c.id, name: c.name })),
+    { id: 'repair', name: getSpecialModelLabel('repair', category) },
+    { id: 'service', name: getSpecialModelLabel('service', category, 'short') },
+  ];
+
+  const hasNewTxFor = (modelId: string, isOut: boolean) =>
+    newlyAddedTx.some(
+      (t) =>
+        t.modelId === modelId &&
+        (isOut ? t.quantity < 0 || t.action === 'out' || t.action === 'repair_out' : t.quantity > 0)
+    );
+
+  const syntheticTx: StockTransactionEntry[] = [];
+  const effectiveActor = cleanActor || record.lastModifiedBy || prevRecord?.lastModifiedBy || '';
+
+  if (effectiveActor) {
+    trackedModels.forEach((m) => {
+      const prevIn = Number(prevRecord?.inStock?.[m.id] || 0);
+      const nextIn = Number(record.inStock?.[m.id] || 0);
+      const deltaIn = nextIn - prevIn;
+      const inCause =
+        (m.id === 'repair' ? record.repairInCause : record.inCause?.[m.id]) ||
+        record.totalInCause ||
+        '';
+
+      if (deltaIn !== 0 && !hasNewTxFor(m.id, false)) {
+        syntheticTx.push({
+          id: `tx_${category}_srv_${Date.now()}_${m.id}_in_${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: nowIso,
+          date: record.date,
+          branchId,
+          category,
+          action: m.id === 'repair' ? 'repair_in' : m.id === 'service' ? 'service' : 'in',
+          modelId: m.id,
+          modelName: m.name,
+          quantity: deltaIn,
+          cause: inCause || undefined,
+          performedBy: effectiveActor,
+        });
+      }
+
+      const prevOut = Number(prevRecord?.outStock?.[m.id] || 0);
+      const nextOut = Number(record.outStock?.[m.id] || 0);
+      const deltaOut = nextOut - prevOut;
+      const outCause =
+        (m.id === 'repair' ? record.repairOutCause : record.outCause?.[m.id]) ||
+        record.totalOutCause ||
+        '';
+
+      if (deltaOut !== 0 && !hasNewTxFor(m.id, true)) {
+        syntheticTx.push({
+          id: `tx_${category}_srv_${Date.now()}_${m.id}_out_${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: nowIso,
+          date: record.date,
+          branchId,
+          category,
+          action: m.id === 'repair' ? 'repair_out' : m.id === 'service' ? 'service' : 'out',
+          modelId: m.id,
+          modelName: m.name,
+          quantity: deltaOut,
+          cause: outCause || undefined,
+          performedBy: effectiveActor,
+        });
+      }
+    });
+  }
+
+  const finalTransactions = mergeServerTransactions(mergedTx, syntheticTx).slice(-500);
+  const hasMovementOrRemarks =
+    finalTransactions.length > 0 ||
+    Object.values(record.inStock || {}).some((v) => Number(v || 0) !== 0) ||
+    Object.values(record.outStock || {}).some((v) => Number(v || 0) !== 0) ||
+    Object.values(record.inCause || {}).some((v) => typeof v === 'string' && v.trim() !== '') ||
+    Object.values(record.outCause || {}).some((v) => typeof v === 'string' && v.trim() !== '') ||
+    Boolean(record.totalInCause?.trim()) ||
+    Boolean(record.totalOutCause?.trim()) ||
+    Boolean(record.repairInCause?.trim()) ||
+    Boolean(record.repairOutCause?.trim()) ||
+    Boolean(record.hasManualOpeningOverride);
+  const preserveAuto = Boolean(record.isAutoGenerated && !hasMovementOrRemarks);
+
+  const updatedRecord: DayRecord = {
+    ...record,
+    branchId,
+    isAutoGenerated: preserveAuto,
+    lastModified: preserveAuto
+      ? record.lastModified || prevRecord?.lastModified || nowIso
+      : nowIso,
+    lastModifiedBy: cleanActor || record.lastModifiedBy || prevRecord?.lastModifiedBy,
+    transactions: finalTransactions,
+  };
+
+  const mergedLedgers: Record<string, DayRecord> = {
+    ...allLedgers,
+    [storageKey]: updatedRecord,
+  };
+
+  mirrorToLocalFile((local) => {
+    local[cfg.localLedgersField] = mergedLedgers;
+  });
+
+  await logAudit(`SAVE_${category.toUpperCase()}_LEDGER`, {
+    key: storageKey,
+    date: record.date,
+    branchId,
+    performedBy: updatedRecord.lastModifiedBy || 'system',
+  });
+
+  const writeRes = await writeMetadataValue(
+    cfg.ledgersKey,
+    mergedLedgers,
+    `saveComponentLedger:${category}:${storageKey}`
+  );
+
+  return {
+    record: updatedRecord,
+    persistedToRemote: writeRes.persistedToRemote,
+    remoteError: writeRes.remoteError,
+  };
+}
+
+export async function deleteComponentLedger(
+  category: FactoryComponentCategoryId,
+  dateKey: string
+): Promise<boolean> {
+  if (typeof dateKey !== 'string' || !dateKey.trim()) return false;
+  const cfg = COMPONENT_META_KEYS[category];
+  const all = await getAllComponentLedgers(category);
+  if (all[dateKey]) {
+    delete all[dateKey];
+  }
+  mirrorToLocalFile((local) => {
+    const map = local[cfg.localLedgersField];
+    if (map && map[dateKey]) delete map[dateKey];
+  });
+  const writeRes = await writeMetadataValue(
+    cfg.ledgersKey,
+    all,
+    `deleteComponentLedger:${category}:${dateKey}`
+  );
+  return isRemoteDbConfigured() ? writeRes.persistedToRemote : true;
+}
+
+export async function getAllComponentSerials(
+  category: FactoryComponentCategoryId
+): Promise<Record<string, BatterySerialItem>> {
+  const cfg = COMPONENT_META_KEYS[category];
+  const remoteMap = await readMetadataMap<BatterySerialItem>(cfg.serialsKey);
+  if (remoteMap !== null) {
+    const cleanRemote: Record<string, BatterySerialItem> = {};
+    Object.entries(remoteMap).forEach(([k, item]) => {
+      if (item && item.serialNo) cleanRemote[k] = item;
+    });
+    return cleanRemote;
+  }
+  const local = readLocalFile();
+  return local[cfg.localSerialsField] || {};
+}
+
+export async function getComponentSerial(
+  category: FactoryComponentCategoryId,
+  serialNo: string
+): Promise<BatterySerialItem | null> {
+  if (typeof serialNo !== 'string' || !serialNo.trim()) return null;
+  const all = await getAllComponentSerials(category);
+  return all[serialNo.trim().toUpperCase()] || all[serialNo] || null;
+}
+
+export async function saveComponentSerialWithStatus(
+  category: FactoryComponentCategoryId,
+  item: BatterySerialItem,
+  actorLoginId?: string
+): Promise<{ item: BatterySerialItem; persistedToRemote: boolean; remoteError?: string }> {
+  if (!item || typeof item.serialNo !== 'string' || !item.serialNo.trim()) {
+    throw new Error('Valid serialNo is required');
+  }
+  const cfg = COMPONENT_META_KEYS[category];
+  const normalizedSerial = item.serialNo.trim().toUpperCase();
+  const normalizedItem: BatterySerialItem = {
+    ...item,
+    serialNo: normalizedSerial,
+    branchId: FACTORY_BRANCH_ID,
+  };
+  const existingAll = await getAllComponentSerials(category);
+  const prevItem = existingAll[normalizedSerial];
+  const attributedItem = applySerialActorAttribution(normalizedItem, prevItem, actorLoginId);
+
+  const merged = {
+    ...existingAll,
+    [attributedItem.serialNo]: attributedItem,
+  };
+
+  mirrorToLocalFile((local) => {
+    local[cfg.localSerialsField] = merged;
+  });
+
+  const res = await writeMetadataValue(
+    cfg.serialsKey,
+    merged,
+    `saveComponentSerial:${category}:${attributedItem.serialNo}`
+  );
+  return { item: attributedItem, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+}
+
+export async function bulkSaveComponentSerialsWithStatus(
+  category: FactoryComponentCategoryId,
+  items: BatterySerialItem[],
+  actorLoginId?: string
+): Promise<{ items: BatterySerialItem[]; persistedToRemote: boolean; remoteError?: string }> {
+  const cfg = COMPONENT_META_KEYS[category];
+  const validItems = items
+    .filter((item) => item && typeof item.serialNo === 'string' && item.serialNo.trim())
+    .map((item) => ({
+      ...item,
+      serialNo: item.serialNo.trim().toUpperCase(),
+      branchId: FACTORY_BRANCH_ID,
+    }));
+  if (validItems.length === 0) return { items: [], persistedToRemote: true };
+
+  const existingAll = await getAllComponentSerials(category);
+  const attributedItems = validItems.map((item) =>
+    applySerialActorAttribution(item, existingAll[item.serialNo], actorLoginId)
+  );
+  const merged = { ...existingAll };
+  attributedItems.forEach((item) => {
+    merged[item.serialNo] = item;
+  });
+
+  mirrorToLocalFile((local) => {
+    local[cfg.localSerialsField] = merged;
+  });
+
+  const res = await writeMetadataValue(
+    cfg.serialsKey,
+    merged,
+    `bulkSaveComponentSerials:${category}:${attributedItems.length}`
+  );
+  return { items: attributedItems, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+}
+
+export async function deleteComponentSerial(
+  category: FactoryComponentCategoryId,
+  serialNo: string
+): Promise<boolean> {
+  if (typeof serialNo !== 'string' || !serialNo.trim()) return false;
+  const cfg = COMPONENT_META_KEYS[category];
+  const existingAll = await getAllComponentSerials(category);
+  const norm = serialNo.trim().toUpperCase();
+  if (existingAll[norm]) delete existingAll[norm];
+  if (existingAll[serialNo]) delete existingAll[serialNo];
+
+  mirrorToLocalFile((local) => {
+    const map = local[cfg.localSerialsField];
+    if (map) {
+      delete map[norm];
+      delete map[serialNo];
+    }
+  });
+  const res = await writeMetadataValue(
+    cfg.serialsKey,
+    existingAll,
+    `deleteComponentSerial:${category}:${norm}`
+  );
+  return isRemoteDbConfigured() ? res.persistedToRemote : true;
+}
+
+export async function getAllManufacturingLogs(): Promise<Record<string, ManufacturingRecord>> {
+  const remoteMap = await readMetadataMap<ManufacturingRecord>('manufacturing_logs');
+  if (remoteMap !== null) {
+    return remoteMap;
+  }
+  const local = readLocalFile();
+  return local.manufacturingLogs || {};
+}
+
+function resolveMatchingColumnForFactory(
+  columns: BatteryColumn[],
+  requestedModelId: string,
+  requestedModelName: string
+): { id: string; name: string } {
+  const cleanId = String(requestedModelId || '').trim();
+  const cleanName = String(requestedModelName || '').trim();
+  const byId = columns.find((c) => c.id === cleanId);
+  if (byId) return { id: byId.id, name: byId.name };
+  const lowerId = cleanId.toLowerCase();
+  const lowerName = cleanName.toLowerCase();
+  const byLower = columns.find(
+    (c) =>
+      c.id.toLowerCase() === lowerId ||
+      c.name.toLowerCase() === lowerName ||
+      c.name.toLowerCase() === lowerId
+  );
+  if (byLower) return { id: byLower.id, name: byLower.name };
+  return { id: cleanId || 'vista', name: cleanName || cleanId || 'Vista' };
+}
+
+function getOrSeedFactoryLedgerForDate(
+  ledgersMap: Record<string, DayRecord>,
+  date: string,
+  columns: BatteryColumn[],
+  nowIso: string
+): DayRecord {
+  const targetKey = getBatteryRecordKey(FACTORY_BRANCH_ID, date);
+  const existing = ledgersMap[targetKey];
+  if (existing) {
+    return {
+      ...existing,
+      branchId: FACTORY_BRANCH_ID,
+      stock: { ...(existing.stock || {}) },
+      inStock: { ...(existing.inStock || {}) },
+      inCause: { ...(existing.inCause || {}) },
+      outStock: { ...(existing.outStock || {}) },
+      outCause: { ...(existing.outCause || {}) },
+      transactions: Array.isArray(existing.transactions) ? [...existing.transactions] : [],
+      colourLedger: existing.colourLedger
+        ? JSON.parse(JSON.stringify(existing.colourLedger))
+        : undefined,
+    };
+  }
+
+  const targetIso = toIsoDateServer(date);
+  const factoryRecs = Object.entries(ledgersMap)
+    .filter(([k, r]) => {
+      const bId = r?.branchId || parseBatteryRecordKey(k).branchId;
+      return bId === FACTORY_BRANCH_ID && r?.date && toIsoDateServer(r.date) < targetIso;
+    })
+    .map(([, r]) => r)
+    .sort((a, b) => toIsoDateServer(b.date).localeCompare(toIsoDateServer(a.date)));
+
+  const prev = factoryRecs[0];
+  const base = buildEmptyServerDayRecord(date, FACTORY_BRANCH_ID, columns, nowIso, false);
+  if (!prev) return base;
+
+  const nextStock: Record<string, number> = { ...base.stock };
+  columns.forEach((c) => {
+    nextStock[c.id] =
+      Number(prev.stock?.[c.id] || 0) +
+      Number(prev.inStock?.[c.id] || 0) +
+      Number(prev.outStock?.[c.id] || 0);
+  });
+  nextStock['repair'] =
+    Number(prev.stock?.['repair'] || 0) +
+    Number(prev.inStock?.['repair'] || 0) +
+    Number(prev.outStock?.['repair'] || 0);
+  nextStock['service'] =
+    Number(prev.stock?.['service'] || 0) +
+    Number(prev.inStock?.['service'] || 0) +
+    Number(prev.outStock?.['service'] || 0);
+
+  let nextColourLedger: DayRecord['colourLedger'] | undefined;
+  if (prev.colourLedger) {
+    nextColourLedger = {};
+    Object.entries(prev.colourLedger).forEach(([mId, colourMap]) => {
+      if (!colourMap) return;
+      nextColourLedger![mId] = {};
+      Object.entries(colourMap).forEach(([cKey, vals]) => {
+        const closing =
+          Number(vals?.opening || 0) + Number(vals?.in || 0) + Number(vals?.out || 0);
+        nextColourLedger![mId][cKey] = { opening: closing, in: 0, out: 0 };
+      });
+    });
+  }
+
+  return {
+    ...base,
+    stock: nextStock,
+    colourLedger: nextColourLedger,
+  };
+}
+
+function cascadeFactoryLedgerForward(
+  ledgersMap: Record<string, DayRecord>,
+  fromDate: string,
+  columns: BatteryColumn[],
+  carryColourLedger = false
+): DayRecord[] {
+  const fromIso = toIsoDateServer(fromDate);
+  const allCols = [
+    ...columns.map((c) => c.id),
+    'repair',
+    'service',
+  ];
+
+  const factoryEntries = Object.entries(ledgersMap)
+    .filter(([k, rec]) => {
+      const bId = rec?.branchId || parseBatteryRecordKey(k).branchId;
+      return bId === FACTORY_BRANCH_ID && rec?.date;
+    })
+    .sort(([, a], [, b]) => toIsoDateServer(a.date).localeCompare(toIsoDateServer(b.date)));
+
+  const startIdx = factoryEntries.findIndex(([, r]) => toIsoDateServer(r.date) === fromIso);
+  if (startIdx === -1) return [];
+
+  const updatedList: DayRecord[] = [];
+  for (let i = startIdx + 1; i < factoryEntries.length; i++) {
+    const [key, curr] = factoryEntries[i];
+    if (curr.hasManualOpeningOverride) break;
+    const prev = factoryEntries[i - 1][1];
+    const nextStock = { ...(curr.stock || {}) };
+    allCols.forEach((colId) => {
+      nextStock[colId] =
+        Number(prev.stock?.[colId] || 0) +
+        Number(prev.inStock?.[colId] || 0) +
+        Number(prev.outStock?.[colId] || 0);
+    });
+
+    let nextColourLedger = curr.colourLedger;
+    if (carryColourLedger && prev.colourLedger) {
+      nextColourLedger = curr.colourLedger ? JSON.parse(JSON.stringify(curr.colourLedger)) : {};
+      Object.entries(prev.colourLedger).forEach(([mId, prevColours]) => {
+        if (!prevColours) return;
+        if (!nextColourLedger![mId]) nextColourLedger![mId] = {};
+        Object.entries(prevColours).forEach(([cKey, pVals]) => {
+          const prevClosing =
+            Number(pVals?.opening || 0) + Number(pVals?.in || 0) + Number(pVals?.out || 0);
+          const curMatchKey =
+            Object.keys(nextColourLedger![mId]).find(
+              (k) => normalizeVehicleColourName(k) === normalizeVehicleColourName(cKey)
+            ) || cKey;
+          const existingCell = nextColourLedger![mId][curMatchKey] || { opening: 0, in: 0, out: 0 };
+          nextColourLedger![mId][curMatchKey] = {
+            opening: prevClosing,
+            in: Number(existingCell.in || 0),
+            out: Number(existingCell.out || 0),
+          };
+        });
+      });
+    }
+
+    const cascaded: DayRecord = {
+      ...curr,
+      branchId: FACTORY_BRANCH_ID,
+      stock: nextStock,
+      ...(nextColourLedger ? { colourLedger: nextColourLedger } : {}),
+    };
+    ledgersMap[key] = cascaded;
+    factoryEntries[i] = [key, cascaded];
+    updatedList.push(cascaded);
+  }
+  return updatedList;
+}
+
+export async function executeVehicleManufacturing(
+  input: {
+    date?: string;
+    modelId: string;
+    modelName?: string;
+    colour: string;
+    chassisNo: string;
+    motorNo: string;
+    controllerNo: string;
+    notes?: string;
+  },
+  actorLoginId?: string
+): Promise<{
+  manufacturingRecord: ManufacturingRecord;
+  vehicleRecord: DayRecord;
+  vehicleCascadedRecords: DayRecord[];
+  vehicleSerial: BatterySerialItem;
+  chassisRecord: DayRecord;
+  chassisCascadedRecords: DayRecord[];
+  chassisSerial: BatterySerialItem;
+  motorRecord: DayRecord;
+  motorCascadedRecords: DayRecord[];
+  motorSerial: BatterySerialItem;
+  controllerRecord: DayRecord;
+  controllerCascadedRecords: DayRecord[];
+  controllerSerial: BatterySerialItem;
+  persistedToRemote: boolean;
+  remoteError?: string;
+}> {
+  const todayIST = getIndianTodayDateServer();
+  const date = String(input.date || todayIST).trim();
+  if (!/^\d{2}-\d{2}-\d{4}$/.test(date)) {
+    throw new Error('Valid manufacturing date in DD-MM-YYYY format is required');
+  }
+  if (toIsoDateServer(date) > toIsoDateServer(todayIST)) {
+    throw new Error(`Cannot record manufacturing for future date ${date}`);
+  }
+
+  const chassisNo = String(input.chassisNo || '').trim().toUpperCase();
+  const motorNo = String(input.motorNo || '').trim().toUpperCase();
+  const controllerNo = String(input.controllerNo || '').trim().toUpperCase();
+  const colour = String(input.colour || '').trim();
+  const cleanNotes = String(input.notes || '').trim();
+  const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : 'v';
+
+  if (!chassisNo || chassisNo.length < 3) {
+    throw new Error('Valid Chassis No. is required');
+  }
+  if (!motorNo || motorNo.length < 3) {
+    throw new Error('Valid Motor No. is required');
+  }
+  if (!controllerNo || controllerNo.length < 3) {
+    throw new Error('Valid Controller No. is required');
+  }
+  if (!input.modelId || !String(input.modelId).trim()) {
+    throw new Error('Vehicle Model Name is required');
+  }
+  if (!colour) {
+    throw new Error('Vehicle Colour is required');
+  }
+
+  const [
+    vehicleColumns,
+    chassisColumns,
+    motorColumns,
+    controllerColumns,
+    vehicleLedgers,
+    chassisLedgers,
+    motorLedgers,
+    controllerLedgers,
+    vehicleSerials,
+    chassisSerials,
+    motorSerials,
+    controllerSerials,
+    manufacturingLogs,
+  ] = await Promise.all([
+    getVehicleColumns().catch(() => DEFAULT_VEHICLE_COLUMNS),
+    getComponentColumns('chassis').catch(() => DEFAULT_CHASSIS_COLUMNS),
+    getComponentColumns('motor').catch(() => DEFAULT_MOTOR_COLUMNS),
+    getComponentColumns('controller').catch(() => DEFAULT_CONTROLLER_COLUMNS),
+    getAllVehicleLedgers(),
+    getAllComponentLedgers('chassis'),
+    getAllComponentLedgers('motor'),
+    getAllComponentLedgers('controller'),
+    getAllVehicleSerials(),
+    getAllComponentSerials('chassis'),
+    getAllComponentSerials('motor'),
+    getAllComponentSerials('controller'),
+    getAllManufacturingLogs(),
+  ]);
+
+  // Reject duplicates across already-manufactured vehicles & assembly logs
+  const existingLogMatch = Object.values(manufacturingLogs).find(
+    (log) =>
+      log.chassisNo?.toUpperCase() === chassisNo ||
+      log.motorNo?.toUpperCase() === motorNo ||
+      log.controllerNo?.toUpperCase() === controllerNo
+  );
+  if (existingLogMatch) {
+    if (existingLogMatch.chassisNo?.toUpperCase() === chassisNo) {
+      throw new Error(`Chassis No. ${chassisNo} is already assembled into vehicle ${existingLogMatch.modelName} (${existingLogMatch.date})`);
+    }
+    if (existingLogMatch.motorNo?.toUpperCase() === motorNo) {
+      throw new Error(`Motor No. ${motorNo} is already fitted into vehicle ${existingLogMatch.chassisNo}`);
+    }
+    throw new Error(`Controller No. ${controllerNo} is already fitted into vehicle ${existingLogMatch.chassisNo}`);
+  }
+
+  const existingVehConflict = Object.values(vehicleSerials).find(
+    (v) =>
+      v.serialNo?.toUpperCase() === chassisNo ||
+      v.chassisNo?.toUpperCase() === chassisNo ||
+      v.motorNo?.toUpperCase() === motorNo ||
+      v.controllerNo?.toUpperCase() === controllerNo
+  );
+  if (existingVehConflict) {
+    throw new Error(
+      `One of Chassis (${chassisNo}), Motor (${motorNo}), or Controller (${controllerNo}) is already registered on vehicle ${existingVehConflict.serialNo}`
+    );
+  }
+
+  if (chassisSerials[chassisNo]?.status === 'dispatched') {
+    throw new Error(`Chassis No. ${chassisNo} is already marked dispatched / fitted`);
+  }
+  if (motorSerials[motorNo]?.status === 'dispatched') {
+    throw new Error(`Motor No. ${motorNo} is already marked dispatched / fitted`);
+  }
+  if (controllerSerials[controllerNo]?.status === 'dispatched') {
+    throw new Error(`Controller No. ${controllerNo} is already marked dispatched / fitted`);
+  }
+
+  const nowIso = new Date().toISOString();
+  const requestedModelName = String(input.modelName || input.modelId).trim();
+  const vehCol = resolveMatchingColumnForFactory(
+    vehicleColumns.length > 0 ? vehicleColumns : DEFAULT_VEHICLE_COLUMNS,
+    input.modelId,
+    requestedModelName
+  );
+  const chsCol = resolveMatchingColumnForFactory(
+    chassisColumns.length > 0 ? chassisColumns : DEFAULT_CHASSIS_COLUMNS,
+    vehCol.id,
+    vehCol.name
+  );
+  const mtrCol = resolveMatchingColumnForFactory(
+    motorColumns.length > 0 ? motorColumns : DEFAULT_MOTOR_COLUMNS,
+    vehCol.id,
+    vehCol.name
+  );
+  const ctlCol = resolveMatchingColumnForFactory(
+    controllerColumns.length > 0 ? controllerColumns : DEFAULT_CONTROLLER_COLUMNS,
+    vehCol.id,
+    vehCol.name
+  );
+
+  // 1. Inward +1 Vehicle into vehicle_factory ledger
+  const nextVehicleLedgers = { ...vehicleLedgers };
+  const vehRec = getOrSeedFactoryLedgerForDate(
+    nextVehicleLedgers,
+    date,
+    vehicleColumns.length > 0 ? vehicleColumns : DEFAULT_VEHICLE_COLUMNS,
+    nowIso
+  );
+  vehRec.inStock[vehCol.id] = Number(vehRec.inStock[vehCol.id] || 0) + 1;
+  const vehRemark = `Manufactured ${vehCol.name} (${colour}) · Chs:${chassisNo} · Mtr:${motorNo} · Ctl:${controllerNo}`;
+  vehRec.inCause[vehCol.id] = vehRec.inCause[vehCol.id]
+    ? `${vehRec.inCause[vehCol.id]}\n${vehRemark}`
+    : vehRemark;
+
+  // Update vehicle colourLedger (+1 IN)
+  const nextColourLedger = vehRec.colourLedger ? { ...vehRec.colourLedger } : {};
+  const modelColourMap = { ...(nextColourLedger[vehCol.id] || {}) };
+  const matchedColourKey =
+    Object.keys(modelColourMap).find(
+      (k) => normalizeVehicleColourName(k) === normalizeVehicleColourName(colour)
+    ) || colour;
+  const prevColourEntry = modelColourMap[matchedColourKey] || { opening: 0, in: 0, out: 0 };
+  modelColourMap[matchedColourKey] = {
+    opening: Number(prevColourEntry.opening || 0),
+    in: Number(prevColourEntry.in || 0) + 1,
+    out: Number(prevColourEntry.out || 0),
+  };
+  nextColourLedger[vehCol.id] = modelColourMap;
+  vehRec.colourLedger = nextColourLedger;
+
+  vehRec.transactions = [
+    ...(vehRec.transactions || []),
+    {
+      id: `tx_mfg_veh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: nowIso,
+      date,
+      branchId: FACTORY_BRANCH_ID,
+      category: 'vehicle',
+      action: 'in',
+      modelId: vehCol.id,
+      modelName: vehCol.name,
+      quantity: 1,
+      cause: vehRemark,
+      partner: 'Vehicle Manufacturing Line',
+      serialNos: [chassisNo],
+      chassisNo,
+      motorNo,
+      controllerNo,
+      colour: matchedColourKey,
+      performedBy: cleanActor,
+    },
+  ].slice(-500);
+  vehRec.lastModified = nowIso;
+  vehRec.lastModifiedBy = cleanActor;
+  vehRec.isAutoGenerated = false;
+  const vehKey = getBatteryRecordKey(FACTORY_BRANCH_ID, date);
+  nextVehicleLedgers[vehKey] = vehRec;
+  const vehicleCascadedRecords = cascadeFactoryLedgerForward(
+    nextVehicleLedgers,
+    date,
+    vehicleColumns.length > 0 ? vehicleColumns : DEFAULT_VEHICLE_COLUMNS,
+    true
+  );
+
+  // 2. Unified Vehicle Serial Identity (serialNo = chassisNo, containing chassisNo, motorNo, controllerNo)
+  const vehicleSerial: BatterySerialItem = {
+    serialNo: chassisNo,
+    chassisNo,
+    motorNo,
+    controllerNo,
+    batchNo: matchedColourKey,
+    modelId: vehCol.id,
+    modelName: vehCol.name,
+    branchId: FACTORY_BRANCH_ID,
+    status: 'in_stock',
+    inwardDate: date,
+    inwardCause: vehRemark + (cleanNotes ? ` | ${cleanNotes}` : ''),
+    inwardPartner: 'Vehicle Manufacturing Factory',
+    inwardBy: cleanActor,
+    lastUpdatedBy: cleanActor,
+    history: [
+      {
+        id: `evt_mfg_veh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: nowIso,
+        date,
+        type: 'in',
+        cause: vehRemark,
+        partner: 'Vehicle Manufacturing Assembly',
+        vehicleOrLocation: 'Vehicle Manufacturing Factory',
+        branchId: FACTORY_BRANCH_ID,
+        notes: cleanNotes || undefined,
+        performedBy: cleanActor,
+      },
+    ],
+  };
+  const nextVehicleSerials = { ...vehicleSerials, [chassisNo]: vehicleSerial };
+
+  // 3. Deduct -1 each from Chassis, Motor, Controller ledgers + mark component serials dispatched
+  const deductComponent = (
+    cat: FactoryComponentCategoryId,
+    ledgersMap: Record<string, DayRecord>,
+    serialsMap: Record<string, BatterySerialItem>,
+    cols: BatteryColumn[],
+    targetCol: { id: string; name: string },
+    compSerialNo: string
+  ) => {
+    const nextLedgers = { ...ledgersMap };
+    const rec = getOrSeedFactoryLedgerForDate(nextLedgers, date, cols, nowIso);
+    rec.outStock[targetCol.id] = Number(rec.outStock[targetCol.id] || 0) - 1;
+    const outRemark = `Fitted into manufactured ${vehCol.name} (${matchedColourKey}) · Veh/Chs: ${chassisNo} [${compSerialNo}]`;
+    rec.outCause[targetCol.id] = rec.outCause[targetCol.id]
+      ? `${rec.outCause[targetCol.id]}\n${outRemark}`
+      : outRemark;
+    rec.transactions = [
+      ...(rec.transactions || []),
+      {
+        id: `tx_mfg_${cat}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: nowIso,
+        date,
+        branchId: FACTORY_BRANCH_ID,
+        category: cat,
+        action: 'out',
+        modelId: targetCol.id,
+        modelName: targetCol.name,
+        quantity: -1,
+        cause: outRemark,
+        partner: `${vehCol.name} (${matchedColourKey}) · ${chassisNo}`,
+        serialNos: [compSerialNo],
+        chassisNo,
+        motorNo,
+        controllerNo,
+        colour: matchedColourKey,
+        performedBy: cleanActor,
+      },
+    ].slice(-500);
+    rec.lastModified = nowIso;
+    rec.lastModifiedBy = cleanActor;
+    rec.isAutoGenerated = false;
+    nextLedgers[getBatteryRecordKey(FACTORY_BRANCH_ID, date)] = rec;
+    const cascaded = cascadeFactoryLedgerForward(nextLedgers, date, cols, false);
+
+    const prevSerial = serialsMap[compSerialNo];
+    const fitEvent: BatteryMovementEvent = {
+      id: `evt_mfg_fit_${cat}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: nowIso,
+      date,
+      type: 'out',
+      cause: outRemark,
+      partner: `${vehCol.name} (${matchedColourKey}) · ${chassisNo}`,
+      vehicleOrLocation: `Vehicle: ${chassisNo}`,
+      branchId: FACTORY_BRANCH_ID,
+      notes: cleanNotes || undefined,
+      performedBy: cleanActor,
+    };
+
+    const nextSerial: BatterySerialItem = prevSerial
+      ? {
+          ...prevSerial,
+          branchId: FACTORY_BRANCH_ID,
+          status: 'dispatched',
+          outwardDate: date,
+          outwardPartner: `${vehCol.name} (${matchedColourKey}) · ${chassisNo}`,
+          outwardCause: outRemark,
+          outwardBy: cleanActor,
+          lastUpdatedBy: cleanActor,
+          chassisNo,
+          motorNo,
+          controllerNo,
+          history: [...(prevSerial.history || []), fitEvent],
+        }
+      : {
+          serialNo: compSerialNo,
+          batchNo: matchedColourKey,
+          modelId: targetCol.id,
+          modelName: targetCol.name,
+          branchId: FACTORY_BRANCH_ID,
+          status: 'dispatched',
+          inwardDate: date,
+          inwardPartner: 'Factory Assembly Stock',
+          inwardCause: `Registered & fitted into manufactured ${vehCol.name}`,
+          inwardBy: cleanActor,
+          outwardDate: date,
+          outwardPartner: `${vehCol.name} (${matchedColourKey}) · ${chassisNo}`,
+          outwardCause: outRemark,
+          outwardBy: cleanActor,
+          lastUpdatedBy: cleanActor,
+          chassisNo,
+          motorNo,
+          controllerNo,
+          history: [
+            {
+              id: `evt_mfg_in_${cat}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              timestamp: nowIso,
+              date,
+              type: 'in',
+              cause: `Registered at factory for ${vehCol.name} assembly`,
+              partner: 'Factory Component Stock',
+              branchId: FACTORY_BRANCH_ID,
+              performedBy: cleanActor,
+            },
+            fitEvent,
+          ],
+        };
+
+    const nextSerials = { ...serialsMap, [compSerialNo]: nextSerial };
+    return { nextLedgers, rec, cascaded, nextSerials, nextSerial };
+  };
+
+  const chsRes = deductComponent(
+    'chassis',
+    chassisLedgers,
+    chassisSerials,
+    chassisColumns.length > 0 ? chassisColumns : DEFAULT_CHASSIS_COLUMNS,
+    chsCol,
+    chassisNo
+  );
+  const mtrRes = deductComponent(
+    'motor',
+    motorLedgers,
+    motorSerials,
+    motorColumns.length > 0 ? motorColumns : DEFAULT_MOTOR_COLUMNS,
+    mtrCol,
+    motorNo
+  );
+  const ctlRes = deductComponent(
+    'controller',
+    controllerLedgers,
+    controllerSerials,
+    controllerColumns.length > 0 ? controllerColumns : DEFAULT_CONTROLLER_COLUMNS,
+    ctlCol,
+    controllerNo
+  );
+
+  const manufacturingRecord: ManufacturingRecord = {
+    id: `mfg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    date,
+    timestamp: nowIso,
+    branchId: FACTORY_BRANCH_ID,
+    modelId: vehCol.id,
+    modelName: vehCol.name,
+    colour: matchedColourKey,
+    vehicleSerialNo: chassisNo,
+    chassisNo,
+    motorNo,
+    controllerNo,
+    performedBy: cleanActor,
+    notes: cleanNotes || undefined,
+  };
+  const nextMfgLogs: Record<string, ManufacturingRecord> = {
+    ...manufacturingLogs,
+    [manufacturingRecord.id]: manufacturingRecord,
+  };
+
+  mirrorToLocalFile((local) => {
+    local.vehicleLedgers = nextVehicleLedgers;
+    local.vehicleSerials = nextVehicleSerials;
+    local.chassisLedgers = chsRes.nextLedgers;
+    local.chassisSerials = chsRes.nextSerials;
+    local.motorLedgers = mtrRes.nextLedgers;
+    local.motorSerials = mtrRes.nextSerials;
+    local.controllerLedgers = ctlRes.nextLedgers;
+    local.controllerSerials = ctlRes.nextSerials;
+    local.manufacturingLogs = nextMfgLogs;
+    local.logs.unshift({
+      action: 'MANUFACTURE_VEHICLE',
+      date,
+      performedBy: cleanActor,
+      details: `${vehCol.name} (${matchedColourKey}) Chs:${chassisNo} Mtr:${motorNo} Ctl:${controllerNo}`,
+      timestamp: nowIso,
+    });
+    if (local.logs.length > 200) local.logs = local.logs.slice(0, 200);
+  });
+
+  const writes = await Promise.all([
+    writeMetadataValue('vehicle_ledgers', nextVehicleLedgers, `mfg:veh_ledger:${chassisNo}`),
+    writeMetadataValue('vehicle_serials', nextVehicleSerials, `mfg:veh_serial:${chassisNo}`),
+    writeMetadataValue('chassis_ledgers', chsRes.nextLedgers, `mfg:chs_ledger:${chassisNo}`),
+    writeMetadataValue('chassis_serials', chsRes.nextSerials, `mfg:chs_serial:${chassisNo}`),
+    writeMetadataValue('motor_ledgers', mtrRes.nextLedgers, `mfg:mtr_ledger:${motorNo}`),
+    writeMetadataValue('motor_serials', mtrRes.nextSerials, `mfg:mtr_serial:${motorNo}`),
+    writeMetadataValue('controller_ledgers', ctlRes.nextLedgers, `mfg:ctl_ledger:${controllerNo}`),
+    writeMetadataValue('controller_serials', ctlRes.nextSerials, `mfg:ctl_serial:${controllerNo}`),
+    writeMetadataValue('manufacturing_logs', nextMfgLogs, `mfg:log:${manufacturingRecord.id}`),
+  ]);
+
+  const failedWrite = writes.find((w) => !w.persistedToRemote);
+  const persistedToRemote = isRemoteDbConfigured() ? !failedWrite : true;
+
+  await logAudit('MANUFACTURE_VEHICLE', {
+    id: manufacturingRecord.id,
+    date,
+    modelId: vehCol.id,
+    modelName: vehCol.name,
+    colour: matchedColourKey,
+    chassisNo,
+    motorNo,
+    controllerNo,
+    performedBy: cleanActor,
+  });
+
+  return {
+    manufacturingRecord,
+    vehicleRecord: vehRec,
+    vehicleCascadedRecords,
+    vehicleSerial,
+    chassisRecord: chsRes.rec,
+    chassisCascadedRecords: chsRes.cascaded,
+    chassisSerial: chsRes.nextSerial,
+    motorRecord: mtrRes.rec,
+    motorCascadedRecords: mtrRes.cascaded,
+    motorSerial: mtrRes.nextSerial,
+    controllerRecord: ctlRes.rec,
+    controllerCascadedRecords: ctlRes.cascaded,
+    controllerSerial: ctlRes.nextSerial,
+    persistedToRemote,
+    remoteError: failedWrite?.remoteError,
+  };
+}
+
 export async function getChargerRecords(): Promise<Record<string, any>> {
   const remoteMap = await readMetadataMap<any>('charger_records');
   if (remoteMap !== null) {
@@ -3073,6 +4251,16 @@ export async function exportFullDatabaseSnapshot(reason = 'manual') {
     chargerRecords,
     vehicleRecords,
     branchTransfers,
+    chassisLedgers,
+    chassisColumns,
+    chassisSerials,
+    motorLedgers,
+    motorColumns,
+    motorSerials,
+    controllerLedgers,
+    controllerColumns,
+    controllerSerials,
+    manufacturingLogs,
   ] = await Promise.all([
     getAllRecords(),
     getColumns(),
@@ -3087,6 +4275,16 @@ export async function exportFullDatabaseSnapshot(reason = 'manual') {
     getChargerRecords(),
     getVehicleRecords(),
     getBranchTransfers(),
+    getAllComponentLedgers('chassis'),
+    getComponentColumns('chassis'),
+    getAllComponentSerials('chassis'),
+    getAllComponentLedgers('motor'),
+    getComponentColumns('motor'),
+    getAllComponentSerials('motor'),
+    getAllComponentLedgers('controller'),
+    getComponentColumns('controller'),
+    getAllComponentSerials('controller'),
+    getAllManufacturingLogs(),
   ]);
 
   return {
@@ -3101,6 +4299,10 @@ export async function exportFullDatabaseSnapshot(reason = 'manual') {
       chargerSerials: Object.keys(chargerSerials).length,
       vehicleLedgers: Object.keys(vehicleLedgers).length,
       vehicleSerials: Object.keys(vehicleSerials).length,
+      chassisLedgers: Object.keys(chassisLedgers).length,
+      motorLedgers: Object.keys(motorLedgers).length,
+      controllerLedgers: Object.keys(controllerLedgers).length,
+      manufacturingLogs: Object.keys(manufacturingLogs).length,
       chargers: Object.keys(chargerRecords).length,
       vehicles: Object.keys(vehicleRecords).length,
       transfers: branchTransfers.length,
@@ -3116,6 +4318,16 @@ export async function exportFullDatabaseSnapshot(reason = 'manual') {
       vehicleLedgers,
       vehicleColumns,
       vehicleSerials,
+      chassisLedgers,
+      chassisColumns,
+      chassisSerials,
+      motorLedgers,
+      motorColumns,
+      motorSerials,
+      controllerLedgers,
+      controllerColumns,
+      controllerSerials,
+      manufacturingLogs,
       chargerRecords,
       vehicleRecords,
       branchTransfers,
@@ -3303,6 +4515,43 @@ export async function restoreFullDatabaseSnapshot(
   }
   if (incomingTransfers) {
     await saveBranchTransfersList(incomingTransfers);
+  }
+  const restoreComponent = async (
+    cat: FactoryComponentCategoryId,
+    ledgers: any,
+    cols: any,
+    serialsMap: any
+  ) => {
+    const cfg = COMPONENT_META_KEYS[cat];
+    if (Array.isArray(cols) && cols.length > 0) {
+      await saveComponentColumnsWithStatus(cat, cols);
+    }
+    if (ledgers && typeof ledgers === 'object') {
+      const merged = { ...(await getAllComponentLedgers(cat)), ...ledgers };
+      mirrorToLocalFile((local) => {
+        local[cfg.localLedgersField] = merged;
+      });
+      await writeMetadataValue(cfg.ledgersKey, merged, `restore:${cfg.ledgersKey}`);
+    }
+    if (serialsMap && typeof serialsMap === 'object') {
+      const merged = { ...(await getAllComponentSerials(cat)), ...serialsMap };
+      mirrorToLocalFile((local) => {
+        local[cfg.localSerialsField] = merged;
+      });
+      await writeMetadataValue(cfg.serialsKey, merged, `restore:${cfg.serialsKey}`);
+    }
+  };
+  await Promise.all([
+    restoreComponent('chassis', state.chassisLedgers, state.chassisColumns, state.chassisSerials),
+    restoreComponent('motor', state.motorLedgers, state.motorColumns, state.motorSerials),
+    restoreComponent('controller', state.controllerLedgers, state.controllerColumns, state.controllerSerials),
+  ]);
+  if (state.manufacturingLogs && typeof state.manufacturingLogs === 'object') {
+    const mergedMfg = { ...(await getAllManufacturingLogs()), ...state.manufacturingLogs };
+    mirrorToLocalFile((local) => {
+      local.manufacturingLogs = mergedMfg;
+    });
+    await writeMetadataValue('manufacturing_logs', mergedMfg, 'restore:manufacturing_logs');
   }
 
   return {
@@ -3534,7 +4783,9 @@ export async function createBranchTransfer(
     toBranchId,
     toBranchName: toBranch?.name || toBranchId,
     date,
-    category: input.category === 'charger' ? 'charger' : input.category === 'vehicle' ? 'vehicle' : 'battery',
+    category: ALL_FACTORY_CATEGORIES.includes(input.category as StockCategoryId)
+      ? (input.category as StockCategoryId)
+      : 'battery',
     items: normalizedItems,
     partner: input.partner ? String(input.partner).trim() : undefined,
     notes: input.notes ? String(input.notes).trim() : undefined,
@@ -3703,6 +4954,40 @@ export async function factoryResetAllData(): Promise<{
     vehicleLedgers: freshVehicleLedgers,
     vehicleColumns: DEFAULT_VEHICLE_COLUMNS,
     vehicleSerials: {},
+    chassisLedgers: {
+      [getBatteryRecordKey(FACTORY_BRANCH_ID, todayIST)]: buildEmptyServerDayRecord(
+        todayIST,
+        FACTORY_BRANCH_ID,
+        DEFAULT_CHASSIS_COLUMNS,
+        resetEpoch,
+        true
+      ),
+    },
+    chassisColumns: DEFAULT_CHASSIS_COLUMNS,
+    chassisSerials: {},
+    motorLedgers: {
+      [getBatteryRecordKey(FACTORY_BRANCH_ID, todayIST)]: buildEmptyServerDayRecord(
+        todayIST,
+        FACTORY_BRANCH_ID,
+        DEFAULT_MOTOR_COLUMNS,
+        resetEpoch,
+        true
+      ),
+    },
+    motorColumns: DEFAULT_MOTOR_COLUMNS,
+    motorSerials: {},
+    controllerLedgers: {
+      [getBatteryRecordKey(FACTORY_BRANCH_ID, todayIST)]: buildEmptyServerDayRecord(
+        todayIST,
+        FACTORY_BRANCH_ID,
+        DEFAULT_CONTROLLER_COLUMNS,
+        resetEpoch,
+        true
+      ),
+    },
+    controllerColumns: DEFAULT_CONTROLLER_COLUMNS,
+    controllerSerials: {},
+    manufacturingLogs: {},
     chargerRecords: {},
     vehicleRecords: {},
     branchTransfers: [],
@@ -3743,6 +5028,16 @@ export async function factoryResetAllData(): Promise<{
         ['vehicle_ledgers', freshVehicleLedgers],
         ['vehicle_columns', DEFAULT_VEHICLE_COLUMNS],
         ['vehicle_serials', {}],
+        ['chassis_ledgers', freshState.chassisLedgers],
+        ['chassis_columns', DEFAULT_CHASSIS_COLUMNS],
+        ['chassis_serials', {}],
+        ['motor_ledgers', freshState.motorLedgers],
+        ['motor_columns', DEFAULT_MOTOR_COLUMNS],
+        ['motor_serials', {}],
+        ['controller_ledgers', freshState.controllerLedgers],
+        ['controller_columns', DEFAULT_CONTROLLER_COLUMNS],
+        ['controller_serials', {}],
+        ['manufacturing_logs', {}],
         ['charger_records', {}],
         ['vehicle_records', {}],
         ['branch_transfers', []],
@@ -3811,6 +5106,16 @@ export async function factoryResetAllData(): Promise<{
         { key: 'vehicle_ledgers', data: freshVehicleLedgers, updated_at: resetEpoch },
         { key: 'vehicle_columns', data: DEFAULT_VEHICLE_COLUMNS, updated_at: resetEpoch },
         { key: 'vehicle_serials', data: {}, updated_at: resetEpoch },
+        { key: 'chassis_ledgers', data: freshState.chassisLedgers, updated_at: resetEpoch },
+        { key: 'chassis_columns', data: DEFAULT_CHASSIS_COLUMNS, updated_at: resetEpoch },
+        { key: 'chassis_serials', data: {}, updated_at: resetEpoch },
+        { key: 'motor_ledgers', data: freshState.motorLedgers, updated_at: resetEpoch },
+        { key: 'motor_columns', data: DEFAULT_MOTOR_COLUMNS, updated_at: resetEpoch },
+        { key: 'motor_serials', data: {}, updated_at: resetEpoch },
+        { key: 'controller_ledgers', data: freshState.controllerLedgers, updated_at: resetEpoch },
+        { key: 'controller_columns', data: DEFAULT_CONTROLLER_COLUMNS, updated_at: resetEpoch },
+        { key: 'controller_serials', data: {}, updated_at: resetEpoch },
+        { key: 'manufacturing_logs', data: {}, updated_at: resetEpoch },
         { key: 'charger_records', data: {}, updated_at: resetEpoch },
         { key: 'vehicle_records', data: {}, updated_at: resetEpoch },
         { key: 'branch_transfers', data: [], updated_at: resetEpoch },
@@ -4170,20 +5475,33 @@ function writeBranchCredentialsDiskFile(credsMap: Record<string, BranchCredentia
 
 function sanitizeAllowedCategories(
   raw?: unknown,
-  fallbackAll = true
+  fallbackAll = true,
+  branchId?: string | null
 ): StockCategoryId[] {
+  const isFactory = branchId === FACTORY_BRANCH_ID;
+  const pool = isFactory ? ALL_FACTORY_CATEGORIES : ALL_STOCK_CATEGORIES;
   if (!Array.isArray(raw)) {
-    return fallbackAll ? [...ALL_STOCK_CATEGORIES] : [];
+    return fallbackAll ? [...pool] : [];
   }
   const valid = new Set<StockCategoryId>();
   for (const item of raw) {
-    if (item === 'battery' || item === 'charger' || item === 'vehicle') {
+    if (
+      item === 'battery' ||
+      item === 'charger' ||
+      item === 'vehicle' ||
+      (isFactory && (item === 'chassis' || item === 'motor' || item === 'controller'))
+    ) {
       valid.add(item);
     }
   }
-  const list = ALL_STOCK_CATEGORIES.filter((cat) => valid.has(cat));
+  if (isFactory && valid.has('vehicle')) {
+    valid.add('chassis');
+    valid.add('motor');
+    valid.add('controller');
+  }
+  const list = pool.filter((cat) => valid.has(cat));
   if (list.length === 0 && fallbackAll) {
-    return [...ALL_STOCK_CATEGORIES];
+    return [...pool];
   }
   return list;
 }
@@ -4197,8 +5515,8 @@ function resolveAccountMetaFromRecord(
   if (builtIn) {
     const allowedCategories =
       builtIn.role === 'master'
-        ? [...ALL_STOCK_CATEGORIES]
-        : sanitizeAllowedCategories(rec?.allowedCategories, true);
+        ? [...ALL_FACTORY_CATEGORIES]
+        : sanitizeAllowedCategories(rec?.allowedCategories, true, builtIn.branchId);
     return {
       ...builtIn,
       allowedCategories,
@@ -4210,7 +5528,7 @@ function resolveAccountMetaFromRecord(
   if (!rec || !rec.branchId) return null;
   const branch = BRANCHES.find((b) => b.id === rec.branchId);
   if (!branch) return null;
-  const allowedCategories = sanitizeAllowedCategories(rec.allowedCategories, true);
+  const allowedCategories = sanitizeAllowedCategories(rec.allowedCategories, true, branch.id);
   return {
     loginId,
     role: 'branch',
