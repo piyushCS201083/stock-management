@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { BatteryColumn, BatterySerialItem, BatteryMovementEvent } from '../types/stock';
+import { BatteryColumn, BatterySerialItem, BatteryMovementEvent, StockCategoryId, getVehicleColoursForModel } from '../types/stock';
 import {
   X,
   Barcode,
@@ -27,7 +27,7 @@ interface AssignSerialModalProps {
   initialTab?: 'assign_missing' | 'manage_existing';
   onSaveSerials: (items: BatterySerialItem[]) => void;
   onUpdateSerial: (item: BatterySerialItem, previousSerialNo?: string) => void;
-  category?: 'battery' | 'charger';
+  category?: StockCategoryId;
 }
 
 export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
@@ -44,10 +44,13 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
   category = 'battery',
 }) => {
   const isCharger = category === 'charger';
-  const serialPrefix = isCharger ? 'CHG' : 'BAT';
-  const entityCap = isCharger ? 'Charger' : 'Battery';
-  const entityLower = isCharger ? 'charger' : 'battery';
-  const entityPluralCap = isCharger ? 'Chargers' : 'Batteries';
+  const isVehicle = category === 'vehicle';
+  const serialPrefix = isCharger ? 'CHG' : isVehicle ? 'VEH' : 'BAT';
+  const entityCap = isCharger ? 'Charger' : isVehicle ? 'Vehicle' : 'Battery';
+  const entityLower = entityCap.toLowerCase();
+  const entityPluralCap = isCharger ? 'Chargers' : isVehicle ? 'Vehicles' : 'Batteries';
+  const modelColours = getVehicleColoursForModel(modelId, modelName);
+  const defaultVehicleColour = modelColours[0] || modelName;
   // In-stock serials for this model
   const inStockSerials = existingSerials.filter((s) => s.status === 'in_stock');
   const missingCount = Math.max(0, currentStock - inStockSerials.length);
@@ -56,6 +59,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
   const [newSerials, setNewSerials] = useState<
     Array<{
       serialNo: string;
+      batchNo: string;
       inwardPartner: string;
       inwardCause: string;
     }>
@@ -65,6 +69,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
   const [editingSerial, setEditingSerial] = useState<BatterySerialItem | null>(null);
   const [editForm, setEditForm] = useState<{
     newSerialNo: string;
+    batchNo: string;
     status: BatterySerialItem['status'];
     inwardDate: string;
     inwardPartner: string;
@@ -74,6 +79,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
     outwardCause: string;
   }>({
     newSerialNo: '',
+    batchNo: '',
     status: 'in_stock',
     inwardDate: '',
     inwardPartner: '',
@@ -102,6 +108,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
         ...prev,
         {
           serialNo: trimmed,
+          batchNo: isVehicle ? defaultVehicleColour : modelName,
           inwardPartner: '',
           inwardCause: `Barcode scanned on ${activeDate}`,
         },
@@ -121,6 +128,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
 
         const initialRows = Array.from({ length: Math.min(missingCount, 10) }, (_, i) => ({
           serialNo: `${serialPrefix}-${cleanPrefix}-${String(existingSerials.length + i + 1).padStart(3, '0')}`,
+          batchNo: isVehicle ? defaultVehicleColour : modelName,
           inwardPartner: '',
           inwardCause: 'Current stock inventory baseline',
         }));
@@ -132,7 +140,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
       }
       setEditingSerial(null);
     }
-  }, [isOpen, missingCount, modelId, modelName, initialTab, serialPrefix]);
+  }, [isOpen, missingCount, modelId, modelName, initialTab, serialPrefix, isVehicle, defaultVehicleColour]);
 
   const handleAddRow = () => {
     const cleanPrefix = modelName
@@ -144,6 +152,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
       ...prev,
       {
         serialNo: `${serialPrefix}-${cleanPrefix}-${String(existingSerials.length + prev.length + 1).padStart(3, '0')}`,
+        batchNo: isVehicle ? defaultVehicleColour : modelName,
         inwardPartner: '',
         inwardCause: '',
       },
@@ -180,7 +189,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
 
       return {
         serialNo: r.serialNo.trim().toUpperCase(),
-        batchNo: modelName,
+        batchNo: r.batchNo.trim() || (isVehicle ? defaultVehicleColour : modelName),
         modelId,
         modelName,
         status: 'in_stock',
@@ -199,6 +208,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
     setEditingSerial(item);
     setEditForm({
       newSerialNo: item.serialNo,
+      batchNo: item.batchNo || (isVehicle ? defaultVehicleColour : modelName),
       status: item.status,
       inwardDate: item.inwardDate,
       inwardPartner: item.inwardPartner || '',
@@ -235,6 +245,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
     const updatedItem: BatterySerialItem = {
       ...editingSerial,
       serialNo: finalSerialNo,
+      batchNo: editForm.batchNo.trim() || editingSerial.batchNo,
       status: editForm.status,
       inwardDate: editForm.inwardDate || editingSerial.inwardDate,
       inwardPartner: editForm.inwardPartner.trim() || undefined,
@@ -271,7 +282,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
                 </span>
               </div>
               <p className="text-xs text-slate-400">
-                Batch: <strong className="text-white">{modelName}</strong> · Today's Stock:{' '}
+                {isVehicle ? 'Model' : 'Batch'}: <strong className="text-white">{modelName}</strong> · Today's Stock:{' '}
                 <strong className="text-white">{currentStock} units</strong>
               </p>
             </div>
@@ -428,10 +439,35 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
                           required
                           value={row.serialNo}
                           onChange={(e) => handleRowChange(idx, 'serialNo', e.target.value)}
-                          placeholder={isCharger ? 'e.g. CHG-48V3AH-001' : 'e.g. BAT-6024-001'}
+                          placeholder={
+                            isCharger
+                              ? 'e.g. CHG-48V3AH-001'
+                              : isVehicle
+                              ? 'e.g. VEH-VISTA-001'
+                              : 'e.g. BAT-6024-001'
+                          }
                           className="w-full px-2.5 py-1.5 text-xs font-mono font-bold text-blue-800 bg-white border border-slate-300 rounded focus:border-blue-500 focus:outline-none"
                         />
                       </div>
+
+                      {isVehicle && (
+                        <div className="w-full sm:w-28">
+                          <label className="text-[10px] font-semibold text-slate-500 uppercase block mb-0.5">
+                            Colour
+                          </label>
+                          <select
+                            value={row.batchNo}
+                            onChange={(e) => handleRowChange(idx, 'batchNo', e.target.value)}
+                            className="w-full px-2 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded focus:border-blue-500 focus:outline-none"
+                          >
+                            {modelColours.map((colName) => (
+                              <option key={colName} value={colName}>
+                                {colName}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
 
                       {/* Inward / Dealer / Brought By */}
                       <div className="flex-1">
@@ -580,7 +616,9 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
                   <span className="font-bold text-blue-900 block">
                     Editing {entityCap}: {editingSerial.serialNo}
                   </span>
-                  <span className="text-[11px] text-blue-700">Batch / Model: {modelName}</span>
+                  <span className="text-[11px] text-blue-700">
+                    {isVehicle ? 'Model' : 'Batch / Model'}: {modelName}
+                  </span>
                 </div>
                 <button
                   type="button"
@@ -604,6 +642,32 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
                     className="w-full px-3 py-1.5 font-mono font-bold text-slate-900 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-500"
                   />
                 </div>
+
+                {isVehicle && (
+                  <div>
+                    <label className="text-[11px] font-semibold text-slate-600 block mb-1">
+                      Colour
+                    </label>
+                    <select
+                      value={
+                        modelColours.some((c) => c.toLowerCase() === editForm.batchNo.toLowerCase())
+                          ? modelColours.find((c) => c.toLowerCase() === editForm.batchNo.toLowerCase()) || editForm.batchNo
+                          : editForm.batchNo
+                      }
+                      onChange={(e) => setEditForm({ ...editForm, batchNo: e.target.value })}
+                      className="w-full px-3 py-1.5 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-500 font-semibold"
+                    >
+                      {modelColours.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                      {!modelColours.some((c) => c.toLowerCase() === editForm.batchNo.toLowerCase()) && editForm.batchNo && (
+                        <option value={editForm.batchNo}>{editForm.batchNo}</option>
+                      )}
+                    </select>
+                  </div>
+                )}
 
                 <div>
                   <label className="text-[11px] font-semibold text-slate-600 block mb-1">

@@ -8,7 +8,10 @@ import {
   DEFAULT_CHARGER_COLUMNS,
   DEFAULT_VEHICLE_COLUMNS,
   DayRecord,
+  StockCategoryId,
   StockTransactionEntry,
+  VEHICLE_COLOUR_TABLE_SECTIONS,
+  normalizeVehicleColourName,
   parseBatteryRecordKey,
 } from '../types/stock';
 import { calculateRecordTotals } from './storage';
@@ -19,19 +22,23 @@ function getBranchLabel(branchId?: string): string {
   return BRANCHES.find((b) => b.id === id)?.name || id;
 }
 
+function getCategoryNoun(category: StockCategoryId = 'battery'): string {
+  return category === 'charger' ? 'Charger' : category === 'vehicle' ? 'Vehicle' : 'Battery';
+}
+
 function buildFallbackDailyTransactions(
   record: DayRecord,
   columns: BatteryColumn[],
-  category: 'battery' | 'charger' = 'battery'
+  category: StockCategoryId = 'battery'
 ): StockTransactionEntry[] {
   const branchId = record.branchId || DEFAULT_BRANCH_ID;
   const ts = record.lastModified || '';
   const actor = record.lastModifiedBy || '';
-  const isCharger = category === 'charger';
+  const upperCat = getCategoryNoun(category).toUpperCase();
   const tracked = [
     ...columns.map((c) => ({ id: c.id, name: c.name })),
-    { id: 'repair', name: isCharger ? 'OLD CHARGER FOR REPAIR' : 'OLD BATTERY FOR REPAIR' },
-    { id: 'service', name: isCharger ? 'SERVICE CHARGER' : 'SERVICE BATTERY' },
+    { id: 'repair', name: `OLD ${upperCat} FOR REPAIR` },
+    { id: 'service', name: `SERVICE ${upperCat}` },
   ];
   const entries: StockTransactionEntry[] = [];
   tracked.forEach((col) => {
@@ -106,12 +113,13 @@ function formatTransactionAction(tx: StockTransactionEntry): string {
 export function exportRecordToExcel(
   record: DayRecord,
   columns: BatteryColumn[],
-  category: 'battery' | 'charger' = 'battery'
+  category: StockCategoryId = 'battery'
 ) {
   const totals = calculateRecordTotals(record, columns);
-  const isCharger = category === 'charger';
-  const repairHeader = isCharger ? 'OLD CHARGER FOR REPAIR' : 'OLD BATTERY FOR REPAIR';
-  const serviceHeader = isCharger ? 'SERVICE CHARGER TOTAL' : 'SERVICE BATTERY TOTAL';
+  const noun = getCategoryNoun(category);
+  const upperCat = noun.toUpperCase();
+  const repairHeader = `OLD ${upperCat} FOR REPAIR`;
+  const serviceHeader = `SERVICE ${upperCat} TOTAL`;
 
   const headerRow = [
     'Date',
@@ -260,7 +268,27 @@ export function exportRecordToExcel(
   ];
   XLSX.utils.book_append_sheet(wb, wsTx, 'Transaction_Log');
 
-  const filePrefix = isCharger ? 'Charger' : 'Battery';
+  if (category === 'vehicle') {
+    const matrixRows: any[][] = [['model', 'colour', record.date]];
+    VEHICLE_COLOUR_TABLE_SECTIONS.forEach((sec) => {
+      sec.colours.forEach((colour, cIdx) => {
+        const map = record.colourLedger?.[sec.modelId] || {};
+        const matchKey = Object.keys(map).find(
+          (k) => normalizeVehicleColourName(k) === normalizeVehicleColourName(colour)
+        );
+        const c = matchKey ? map[matchKey] : undefined;
+        const closing = c ? Number(c.opening || 0) + Number(c.in || 0) + Number(c.out || 0) : 0;
+        matrixRows.push([cIdx === 0 ? sec.label : '', colour.toLowerCase(), closing]);
+      });
+      if (sec.showTotal) {
+        matrixRows.push(['', 'TOTAL', Number(totals.closingStock[sec.modelId] || 0)]);
+      }
+    });
+    const wsMatrix = XLSX.utils.aoa_to_sheet(matrixRows);
+    XLSX.utils.book_append_sheet(wb, wsMatrix, 'Model_Colour_Stock');
+  }
+
+  const filePrefix = noun;
   XLSX.writeFile(wb, `${filePrefix}_Quantity_Stock_${record.date}.xlsx`);
 }
 
@@ -270,12 +298,13 @@ export function exportRecordToExcel(
 export function exportAllRecordsToExcel(
   records: Record<string, DayRecord>,
   columns: BatteryColumn[],
-  category: 'battery' | 'charger' = 'battery'
+  category: StockCategoryId = 'battery'
 ) {
   const wb = XLSX.utils.book_new();
-  const isCharger = category === 'charger';
-  const repairHeader = isCharger ? 'OLD CHARGER FOR REPAIR' : 'OLD BATTERY FOR REPAIR';
-  const serviceHeader = isCharger ? 'SERVICE CHARGER TOTAL' : 'SERVICE BATTERY TOTAL';
+  const noun = getCategoryNoun(category);
+  const upperCat = noun.toUpperCase();
+  const repairHeader = `OLD ${upperCat} FOR REPAIR`;
+  const serviceHeader = `SERVICE ${upperCat} TOTAL`;
   const sortedDates = Object.keys(records).sort((a, b) =>
     toISODateString(parseBatteryRecordKey(a).date).localeCompare(
       toISODateString(parseBatteryRecordKey(b).date)
@@ -355,20 +384,62 @@ export function exportAllRecordsToExcel(
   ];
   XLSX.utils.book_append_sheet(wb, wsAllTx, 'All_Transactions_By_LoginID');
 
-  XLSX.writeFile(wb, `${isCharger ? 'Charger' : 'Battery'}_Quantity_Stock_Complete.xlsx`);
+  if (category === 'vehicle' && sortedDates.length > 0) {
+    const uniqueDates = Array.from(
+      new Set(sortedDates.map((k) => records[k]?.date || parseBatteryRecordKey(k).date).filter(Boolean))
+    );
+    const matrixRows: any[][] = [['model', 'colour', ...uniqueDates]];
+    VEHICLE_COLOUR_TABLE_SECTIONS.forEach((sec) => {
+      sec.colours.forEach((colour, cIdx) => {
+        const vals = uniqueDates.map((d) => {
+          let sum = 0;
+          Object.values(records).forEach((rec) => {
+            if (!rec || rec.date !== d) return;
+            const map = rec.colourLedger?.[sec.modelId] || {};
+            const matchKey = Object.keys(map).find(
+              (k) => normalizeVehicleColourName(k) === normalizeVehicleColourName(colour)
+            );
+            if (matchKey) {
+              const c = map[matchKey];
+              sum += Number(c?.opening || 0) + Number(c?.in || 0) + Number(c?.out || 0);
+            }
+          });
+          return sum;
+        });
+        matrixRows.push([cIdx === 0 ? sec.label : '', colour.toLowerCase(), ...vals]);
+      });
+      if (sec.showTotal) {
+        const totalsByDate = uniqueDates.map((d) => {
+          let sum = 0;
+          Object.values(records).forEach((rec) => {
+            if (!rec || rec.date !== d) return;
+            const t = calculateRecordTotals(rec, columns);
+            sum += Number(t.closingStock[sec.modelId] || 0);
+          });
+          return sum;
+        });
+        matrixRows.push(['', 'TOTAL', ...totalsByDate]);
+      }
+    });
+    const wsMatrix = XLSX.utils.aoa_to_sheet(matrixRows);
+    XLSX.utils.book_append_sheet(wb, wsMatrix, 'Model_Colour_Stock');
+  }
+
+  XLSX.writeFile(wb, `${noun}_Quantity_Stock_Complete.xlsx`);
 }
 
 function getModelLabel(
   item: BatterySerialItem,
   columns: BatteryColumn[],
-  category: 'battery' | 'charger' = 'battery'
+  category: StockCategoryId = 'battery'
 ): string {
   if (item.modelName) return item.modelName;
+  const upperCat = getCategoryNoun(category).toUpperCase();
   if (item.modelId === 'repair') {
-    return category === 'charger' ? 'OLD CHARGER FOR REPAIR' : 'OLD BATTERY FOR REPAIR';
+    return `OLD ${upperCat} FOR REPAIR`;
   }
   if (item.modelId === 'service') {
-    return category === 'charger' ? 'SERVICE CHARGER' : 'SERVICE BATTERY';
+    return `SERVICE ${upperCat}`;
   }
   return columns.find((c) => c.id === item.modelId)?.name || item.modelId;
 }
@@ -388,14 +459,17 @@ export function exportSerialHistoryToExcel(
   transfers?: BranchTransfer[],
   chargerRecords?: Record<string, any>,
   vehicleRecords?: Record<string, any>,
-  category: 'battery' | 'charger' = 'battery'
+  category: StockCategoryId = 'battery'
 ) {
-  const isCharger = category === 'charger';
-  const modelColHeader = isCharger ? 'Charger Model' : 'Battery Model';
-  const serialCatLabel = isCharger ? 'CHARGER SERIAL' : 'BATTERY SERIAL';
-  const ledgerCatLabel = isCharger ? 'CHARGER LEDGER' : 'BATTERY LEDGER';
-  const repairHeader = isCharger ? 'OLD CHARGER FOR REPAIR' : 'OLD BATTERY FOR REPAIR';
-  const serviceHeader = isCharger ? 'SERVICE CHARGER TOTAL' : 'SERVICE BATTERY TOTAL';
+  const noun = getCategoryNoun(category);
+  const upperCat = noun.toUpperCase();
+  const isVehicle = category === 'vehicle';
+  const modelColHeader = `${noun} Model`;
+  const batchOrColourHeader = isVehicle ? 'Colour' : 'Batch';
+  const serialCatLabel = `${upperCat} SERIAL`;
+  const ledgerCatLabel = `${upperCat} LEDGER`;
+  const repairHeader = `OLD ${upperCat} FOR REPAIR`;
+  const serviceHeader = `SERVICE ${upperCat} TOTAL`;
   const allList = Object.values(serials || {}).sort((a, b) => {
     const aBranch = a.branchId || DEFAULT_BRANCH_ID;
     const bBranch = b.branchId || DEFAULT_BRANCH_ID;
@@ -428,7 +502,7 @@ export function exportSerialHistoryToExcel(
     [
       'Serial No.',
       modelColHeader,
-      'Batch',
+      batchOrColourHeader,
       'Branch',
       'Status',
       'Inward Date',
@@ -467,7 +541,7 @@ export function exportSerialHistoryToExcel(
     [
       'Serial No.',
       modelColHeader,
-      'Batch',
+      batchOrColourHeader,
       'Branch',
       'Current Status',
       'Inward Date',
@@ -515,7 +589,7 @@ export function exportSerialHistoryToExcel(
     [
       'Serial No.',
       modelColHeader,
-      'Batch',
+      batchOrColourHeader,
       'Branch',
       'Status',
       'Inward Date',
@@ -576,7 +650,7 @@ export function exportSerialHistoryToExcel(
     { wch: 16 },
     { wch: 16 },
   ];
-  XLSX.utils.book_append_sheet(wb, wsMaster, isCharger ? 'All_Charger_Serials' : 'All_Battery_Serials');
+  XLSX.utils.book_append_sheet(wb, wsMaster, `All_${noun}_Serials`);
 
   // Sheet 4: Complete Chronological Movement & Transaction History (ALL Categories + Login ID)
   interface MovementLogEntry {
@@ -667,7 +741,7 @@ export function exportSerialHistoryToExcel(
   const trackedModels: Array<{ id: string; name: string }> = [
     ...columns.map((c) => ({ id: c.id, name: c.name })),
     { id: 'repair', name: repairHeader },
-    { id: 'service', name: isCharger ? 'SERVICE CHARGER' : 'SERVICE BATTERY' },
+    { id: 'service', name: `SERVICE ${upperCat}` },
   ];
 
   // Include every daily battery ledger transaction (preferring per-transaction entries with loginId)
@@ -1052,7 +1126,7 @@ export function exportSerialHistoryToExcel(
 
   const todaySlug = getIndianTodayDate();
   const suffix = branchId ? `_${branchId}` : '_All_Branches';
-  const filePrefix = isCharger ? 'Charger' : 'Battery';
+  const filePrefix = noun;
   XLSX.writeFile(wb, `${filePrefix}_Serials_And_History${suffix}_${todaySlug}.xlsx`);
 }
 

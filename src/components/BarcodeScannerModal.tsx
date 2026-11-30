@@ -25,13 +25,14 @@ import {
 } from 'lucide-react';
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import { getApiBaseUrl } from '../services/api';
+import { StockCategoryId } from '../types/stock';
 
 interface BarcodeScannerModalProps {
   isOpen: boolean;
   onClose: () => void;
   onScanComplete: (serialNo: string, batchOrModel?: string) => void;
   initialModelName?: string;
-  category?: 'battery' | 'charger';
+  category?: StockCategoryId;
 }
 
 // Crisp audio feedback on successful barcode recognition
@@ -66,8 +67,9 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   category = 'battery',
 }) => {
   const isCharger = category === 'charger';
-  const entityCap = isCharger ? 'Charger' : 'Battery';
-  const entityLower = isCharger ? 'charger' : 'battery';
+  const isVehicle = category === 'vehicle';
+  const entityCap = isCharger ? 'Charger' : isVehicle ? 'Vehicle' : 'Battery';
+  const entityLower = entityCap.toLowerCase();
   const scannerRef = useRef<Html5Qrcode | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const containerId = 'html5-barcode-scanner-viewfinder';
@@ -920,6 +922,8 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
               placeholder={
                 isCharger
                   ? 'Or type/paste barcode serial (e.g. CHG-48V3AH-001)...'
+                  : isVehicle
+                  ? 'Or type/paste barcode serial (e.g. VEH-VISTA-001)...'
                   : 'Or type/paste barcode serial (e.g. BAT-6024-001)...'
               }
               className="flex-1 px-3 py-1.5 text-xs font-mono bg-slate-900 border border-slate-700 rounded-lg text-white placeholder-slate-500 focus:border-blue-500 focus:outline-none"

@@ -395,7 +395,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                   <Car className="w-8 h-8" />
                 </div>
                 <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
-                  EV & Chassis Stock
+                  Full Register Active
                 </span>
               </div>
 
@@ -405,15 +405,17 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                   <ArrowRight className="w-4 h-4 text-emerald-600 group-hover:translate-x-1 transition-transform" />
                 </h3>
                 <p className="text-xs text-slate-600 mt-1 font-medium leading-relaxed">
-                  Track EV vehicles (E-Rickshaw Passenger, Loader/Cargo, E-Scooter, E-Auto L5, Chassis), daily manufacturing inward, branch transfers, and customer deliveries.
+                  Daily vehicle spreadsheet with automatic carryover, colour-wise stock breakdown, live inward/outward causes, individual serial tracker, barcode scanner, and WhatsApp dispatch.
                 </p>
 
                 <div className="mt-4 flex flex-wrap gap-1.5 text-[11px] font-mono text-slate-600">
-                  <span className="px-2 py-0.5 bg-slate-100 rounded border border-slate-200">E-Rickshaw Passenger</span>
-                  <span className="px-2 py-0.5 bg-slate-100 rounded border border-slate-200">Loader / Cargo</span>
-                  <span className="px-2 py-0.5 bg-slate-100 rounded border border-slate-200">E-Scooter</span>
-                  <span className="px-2 py-0.5 bg-slate-100 rounded border border-slate-200">E-Auto L5</span>
-                  <span className="px-2 py-0.5 bg-slate-100 rounded border border-slate-200">Chassis</span>
+                  <span className="px-2 py-0.5 bg-slate-100 rounded border border-slate-200">Vista</span>
+                  <span className="px-2 py-0.5 bg-slate-100 rounded border border-slate-200">Glider</span>
+                  <span className="px-2 py-0.5 bg-slate-100 rounded border border-slate-200">Classic</span>
+                  <span className="px-2 py-0.5 bg-slate-100 rounded border border-slate-200">Phantom</span>
+                  <span className="px-2 py-0.5 bg-slate-100 rounded border border-slate-200">Pulse</span>
+                  <span className="px-2 py-0.5 bg-slate-100 rounded border border-slate-200">Old for Repair</span>
+                  <span className="px-2 py-0.5 bg-slate-100 rounded border border-slate-200">Service Stock</span>
                 </div>
               </div>
 

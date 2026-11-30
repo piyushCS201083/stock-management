@@ -46,6 +46,20 @@ import {
   bulkSaveChargerSerials,
   bulkSaveChargerSerialsWithStatus,
   deleteChargerSerial,
+  getAllVehicleLedgers,
+  getVehicleLedger,
+  saveVehicleLedgerWithStatus,
+  deleteVehicleLedger,
+  getVehicleColumns,
+  saveVehicleColumns,
+  saveVehicleColumnsWithStatus,
+  getAllVehicleSerials,
+  getVehicleSerial,
+  saveVehicleSerial,
+  saveVehicleSerialWithStatus,
+  bulkSaveVehicleSerials,
+  bulkSaveVehicleSerialsWithStatus,
+  deleteVehicleSerial,
   getChargerRecords,
   saveChargerRecord,
   getVehicleRecords,
@@ -392,7 +406,17 @@ function getEventCategory(event: string): StockCategoryId | null {
   ) {
     return 'charger';
   }
-  if (event === 'VEHICLE_UPDATED') return 'vehicle';
+  if (
+    event === 'VEHICLE_UPDATED' ||
+    event === 'VEHICLE_RECORD_UPDATED' ||
+    event === 'VEHICLE_RECORD_DELETED' ||
+    event === 'VEHICLE_COLUMNS_UPDATED' ||
+    event === 'VEHICLE_SERIAL_UPDATED' ||
+    event === 'VEHICLE_SERIALS_BULK_UPDATED' ||
+    event === 'VEHICLE_SERIAL_DELETED'
+  ) {
+    return 'vehicle';
+  }
   return null;
 }
 
@@ -423,7 +447,9 @@ function broadcastRealtime(event: string, payload: any, targetBranchIds?: string
           )
       );
     } else if (
-      (event === 'SERIALS_BULK_UPDATED' || event === 'CHARGER_SERIALS_BULK_UPDATED') &&
+      (event === 'SERIALS_BULK_UPDATED' ||
+        event === 'CHARGER_SERIALS_BULK_UPDATED' ||
+        event === 'VEHICLE_SERIALS_BULK_UPDATED') &&
       Array.isArray(payload)
     ) {
       scopedPayload = payload.filter((s: any) =>
@@ -1517,6 +1543,273 @@ app.delete('/api/charger-serials/:serialNo', requireBranchAccess, requireBranchC
   }
 });
 
+// =========================================================================
+// Vehicle Stock Register Parity Routes (Exact Mirror of Battery/Charger Stock)
+// =========================================================================
+
+app.get('/api/vehicle-records', requireBranchAccess, requireBranchCategory('vehicle'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+  try {
+    const records = await getAllVehicleLedgers();
+    const scoped: Record<string, any> = {};
+    Object.entries(records).forEach(([key, rec]) => {
+      const bId = rec?.branchId || parseBatteryRecordKey(key).branchId || DEFAULT_BRANCH_ID;
+      if (isBranchAllowed(req.branchAccess, bId)) {
+        scoped[key] = rec;
+      }
+    });
+    res.json({
+      success: true,
+      data: scoped,
+      storage: getActiveStorageTarget(),
+      resetEpoch: getResetEpoch(),
+      resetDateIST: getResetDateIST(),
+    });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/vehicle-records/:date', requireBranchAccess, requireBranchCategory('vehicle'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+  try {
+    const requestedBranch = parseBatteryRecordKey(req.params.date).branchId;
+    if (!isBranchAllowed(req.branchAccess, requestedBranch)) {
+      return res.status(403).json({ success: false, error: 'Access denied for this branch' });
+    }
+    const record = await getVehicleLedger(req.params.date);
+    if (!record) {
+      return res.status(404).json({ success: false, error: 'Vehicle record not found' });
+    }
+    res.json({ success: true, data: record, storage: getActiveStorageTarget() });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/vehicle-records', requireBranchAccess, requireBranchCategory('vehicle'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+  try {
+    const record = req.body;
+    if (!record || !record.date) {
+      return res.status(400).json({ success: false, error: 'Date is required' });
+    }
+    const targetBranch = record.branchId || DEFAULT_BRANCH_ID;
+    if (!isBranchAllowed(req.branchAccess, targetBranch)) {
+      return res.status(403).json({ success: false, error: 'Access denied for this branch' });
+    }
+    const result = await saveVehicleLedgerWithStatus(record, req.branchAccess?.loginId);
+    const storage = getActiveStorageTarget();
+    const remoteRequired = hasRemoteDbEnvConfigured();
+    if (remoteRequired && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        data: result.record,
+        storage,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database write failed; queued for retry',
+      });
+    }
+    broadcastRealtime('VEHICLE_RECORD_UPDATED', result.record, [targetBranch]);
+    res.json({
+      success: true,
+      data: result.record,
+      storage,
+      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      remoteError: result.remoteError,
+    });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+  }
+});
+
+app.delete('/api/vehicle-records/:date', requireBranchAccess, requireBranchCategory('vehicle'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+  try {
+    const targetBranch = parseBatteryRecordKey(req.params.date).branchId;
+    if (!isBranchAllowed(req.branchAccess, targetBranch)) {
+      return res.status(403).json({ success: false, error: 'Access denied for this branch' });
+    }
+    const success = await deleteVehicleLedger(req.params.date);
+    if (!success && hasRemoteDbEnvConfigured()) {
+      return res.status(503).json({ success: false, error: 'Remote database delete failed' });
+    }
+    if (success) {
+      broadcastRealtime('VEHICLE_RECORD_DELETED', { date: req.params.date }, [targetBranch]);
+    }
+    res.json({ success });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/vehicle-columns', requireBranchAccess, async (req, res) => {
+  try {
+    const columns = await getVehicleColumns();
+    res.json({ success: true, data: columns, storage: getActiveStorageTarget() });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/vehicle-columns', requireBranchAccess, requireBranchCategory('vehicle'), async (req, res) => {
+  try {
+    const columns = req.body;
+    if (!Array.isArray(columns)) {
+      return res.status(400).json({ success: false, error: 'Columns must be an array' });
+    }
+    const result = await saveVehicleColumnsWithStatus(columns);
+    const storage = getActiveStorageTarget();
+    const remoteRequired = hasRemoteDbEnvConfigured();
+    if (remoteRequired && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        data: result.columns,
+        storage,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database write failed; queued for retry',
+      });
+    }
+    broadcastRealtime('VEHICLE_COLUMNS_UPDATED', result.columns);
+    res.json({
+      success: true,
+      data: result.columns,
+      storage,
+      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      remoteError: result.remoteError,
+    });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/vehicle-serials', requireBranchAccess, requireBranchCategory('vehicle'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+  try {
+    const serials = await getAllVehicleSerials();
+    const scoped: Record<string, any> = {};
+    Object.entries(serials).forEach(([k, item]) => {
+      const bId = item?.branchId || DEFAULT_BRANCH_ID;
+      if (isBranchAllowed(req.branchAccess, bId)) {
+        scoped[k] = item;
+      }
+    });
+    res.json({
+      success: true,
+      data: scoped,
+      storage: getActiveStorageTarget(),
+      resetEpoch: getResetEpoch(),
+      resetDateIST: getResetDateIST(),
+    });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/vehicle-serials/:serialNo', requireBranchAccess, requireBranchCategory('vehicle'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+  try {
+    const item = await getVehicleSerial(req.params.serialNo);
+    if (!item) {
+      return res.status(404).json({ success: false, error: 'Vehicle serial not found' });
+    }
+    if (!isBranchAllowed(req.branchAccess, item.branchId || DEFAULT_BRANCH_ID)) {
+      return res.status(403).json({ success: false, error: 'Access denied for this branch serial' });
+    }
+    res.json({ success: true, data: item, storage: getActiveStorageTarget() });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/vehicle-serials', requireBranchAccess, requireBranchCategory('vehicle'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+  try {
+    const item = req.body;
+    if (!item || !item.serialNo) {
+      return res.status(400).json({ success: false, error: 'serialNo is required' });
+    }
+    const targetBranch = item.branchId || DEFAULT_BRANCH_ID;
+    if (!isBranchAllowed(req.branchAccess, targetBranch)) {
+      return res.status(403).json({ success: false, error: 'Access denied for this branch' });
+    }
+    const result = await saveVehicleSerialWithStatus(item, req.branchAccess?.loginId);
+    const storage = getActiveStorageTarget();
+    const remoteRequired = hasRemoteDbEnvConfigured();
+    if (remoteRequired && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        data: result.item,
+        storage,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database write failed; queued for retry',
+      });
+    }
+    broadcastRealtime('VEHICLE_SERIAL_UPDATED', result.item, [targetBranch]);
+    res.json({
+      success: true,
+      data: result.item,
+      storage,
+      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      remoteError: result.remoteError,
+    });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/vehicle-serials/bulk', requireBranchAccess, requireBranchCategory('vehicle'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+  try {
+    const items = req.body;
+    if (!Array.isArray(items)) {
+      return res.status(400).json({ success: false, error: 'Items must be an array' });
+    }
+    const targetBranches = new Set<string>();
+    for (const item of items) {
+      const bId = item?.branchId || DEFAULT_BRANCH_ID;
+      if (!isBranchAllowed(req.branchAccess, bId)) {
+        return res.status(403).json({ success: false, error: `Access denied for branch ${bId}` });
+      }
+      targetBranches.add(bId);
+    }
+    const result = await bulkSaveVehicleSerialsWithStatus(items, req.branchAccess?.loginId);
+    const storage = getActiveStorageTarget();
+    const remoteRequired = hasRemoteDbEnvConfigured();
+    if (remoteRequired && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        data: result.items,
+        storage,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database write failed; queued for retry',
+      });
+    }
+    broadcastRealtime('VEHICLE_SERIALS_BULK_UPDATED', result.items, Array.from(targetBranches));
+    res.json({
+      success: true,
+      data: result.items,
+      storage,
+      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      remoteError: result.remoteError,
+    });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+  }
+});
+
+app.delete('/api/vehicle-serials/:serialNo', requireBranchAccess, requireBranchCategory('vehicle'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+  try {
+    const existing = await getVehicleSerial(req.params.serialNo);
+    const bId = existing?.branchId || DEFAULT_BRANCH_ID;
+    if (existing && !isBranchAllowed(req.branchAccess, bId)) {
+      return res.status(403).json({ success: false, error: 'Access denied for this branch serial' });
+    }
+    const success = await deleteVehicleSerial(req.params.serialNo);
+    if (!success && hasRemoteDbEnvConfigured()) {
+      return res.status(503).json({ success: false, error: 'Remote database delete failed' });
+    }
+    if (success) {
+      broadcastRealtime('VEHICLE_SERIAL_DELETED', { serialNo: req.params.serialNo }, [bId]);
+    }
+    res.json({ success });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+  }
+});
+
 // Charger Stock Register Routes (Branch-Scoped & Category-Scoped)
 app.get('/api/chargers', requireBranchAccess, requireBranchCategory('charger'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
@@ -1924,7 +2217,8 @@ app.get('/api/cloud/excel/serials/export', requireAdmin, async (req, res) => {
 app.post('/api/whatsapp/dispatch', requireBranchAccess, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
     const { date, recipients, message, imageDataUrl, category } = req.body;
-    const requestedCategory: StockCategoryId = category === 'charger' ? 'charger' : 'battery';
+    const requestedCategory: StockCategoryId =
+      category === 'charger' ? 'charger' : category === 'vehicle' ? 'vehicle' : 'battery';
     if (!isCategoryAllowed(req.branchAccess, requestedCategory)) {
       return res.status(403).json({
         success: false,
@@ -1956,11 +2250,12 @@ app.post('/api/whatsapp/dispatch', requireBranchAccess, async (req: express.Requ
   }
 });
 
-// Battery & Charger Barcode & Serial OCR via Gemini Vision
+// Battery, Charger & Vehicle Barcode & Serial OCR via Gemini Vision
 app.post('/api/scan-barcode-ocr', requireBranchAccess, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
     const { imageBase64, mimeType = 'image/jpeg', category, modelHint } = req.body || {};
-    const scanCategory: 'battery' | 'charger' = category === 'charger' ? 'charger' : 'battery';
+    const scanCategory: StockCategoryId =
+      category === 'charger' ? 'charger' : category === 'vehicle' ? 'vehicle' : 'battery';
     if (!isCategoryAllowed(req.branchAccess, scanCategory)) {
       return res.status(403).json({
         success: false,
@@ -2014,6 +2309,17 @@ Extract:
 2. "serialNo": The extracted serial numbers joined by ", " (or empty string if none is readable).
 3. "model": Detected charger specification/model if visible (e.g. "48V 3AH", "48V 6AH", "60V 3AH", "67V 6AH", "69V 6AH", "72V 3AH"), else empty string.
 4. "batchNo": Any batch or MFD date code if visible, else empty string.
+5. "confidence": "high", "medium", or "low".
+6. "rawText": Brief verbatim text read from the label.`
+        : scanCategory === 'vehicle'
+        ? `You are an expert EV vehicle inventory scanner reading chassis numbers, VINs, motor numbers, and serial numbers from photos.
+${modelHintLine}
+Carefully inspect every chassis plate, VIN sticker, barcode, QR code, stamped frame code, or printed label in this EV vehicle photo.
+Extract:
+1. "serialNos": Array of every unique Vehicle Serial / Chassis / VIN Number visible in the image (e.g. strings labeled VIN, Chassis No, Frame No, S/N, SN, Serial No, codes printed beneath barcodes/QR codes like VEH-VISTA-001, MD9EV123456, or numeric barcode strings). Do NOT treat bare model/colour words alone (such as "Vista", "Glider", "Classic", "Phantom", "Pulse", "Red", "Black") as serial numbers unless they are part of an actual serial code.
+2. "serialNo": The extracted serial numbers joined by ", " (or empty string if none is readable).
+3. "model": Detected vehicle model if visible (e.g. "Vista", "Glider", "Classic", "Phantom", "Pulse"), else empty string.
+4. "batchNo": Detected vehicle colour if visible (e.g. "Red", "Black", "Grey", "White", "Green", "Blue", "Purple", "Cream"), else empty string.
 5. "confidence": "high", "medium", or "low".
 6. "rawText": Brief verbatim text read from the label.`
         : `You are an expert industrial EV/automotive battery inventory scanner reading serial numbers from photos.
@@ -2192,7 +2498,7 @@ Extract:
       }
     } else if (rawTextResponse) {
       const regexMatches = rawTextResponse.match(
-        /\b(?:(?:BAT|CHG)-[A-Z0-9-]+|[A-Z0-9]{2,8}[-/][A-Z0-9]{2,8}(?:[-/][A-Z0-9]+)*|[A-Z]{1,4}\d{5,14}|\d{7,18})\b/gi
+        /\b(?:(?:BAT|CHG|VEH)-[A-Z0-9-]+|[A-Z0-9]{2,8}[-/][A-Z0-9]{2,8}(?:[-/][A-Z0-9]+)*|[A-Z]{1,4}\d{5,14}|\d{7,18})\b/gi
       );
       regexMatches?.forEach(pushSerial);
     }

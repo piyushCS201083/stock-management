@@ -4,6 +4,8 @@ import {
   BranchInfo,
   BranchTransfer,
   BranchTransferItem,
+  StockCategoryId,
+  getVehicleColoursForModel,
 } from '../types/stock';
 import {
   Barcode,
@@ -68,7 +70,7 @@ interface ReceiveTransferModalProps {
   defaultReceivingDate: string;
   isSubmitting?: boolean;
   onConfirmSave: (payload: ReceiveTransferConfirmPayload) => Promise<void>;
-  category?: 'battery' | 'charger';
+  category?: StockCategoryId;
 }
 
 const parseSerials = (raw: string): string[] =>
@@ -93,9 +95,11 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
   category = 'battery',
 }) => {
   const isCharger = category === 'charger';
-  const serialPrefix = isCharger ? 'CHG' : 'BAT';
-  const entityCap = isCharger ? 'Charger' : 'Battery';
-  const entityLower = isCharger ? 'charger' : 'battery';
+  const isVehicle = category === 'vehicle';
+  const serialPrefix = isCharger ? 'CHG' : isVehicle ? 'VEH' : 'BAT';
+  const entityCap = isCharger ? 'Charger' : isVehicle ? 'Vehicle' : 'Battery';
+  const entityUpper = entityCap.toUpperCase();
+  const entityLower = entityCap.toLowerCase();
   const todayIST = getIndianTodayDate();
   const todayISO = getIndianTodayISODate();
 
@@ -134,7 +138,9 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
         modelId: item.modelId,
         modelName: item.modelName,
         quantity: item.quantity || 1,
-        batchNo: item.modelName,
+        batchNo: isVehicle
+          ? getVehicleColoursForModel(item.modelId, item.modelName)[0] || item.modelName
+          : item.modelName,
         serialInput: (item.serialNos || []).join(', '),
         notes:
           item.notes && !item.notes.startsWith('Sent to ')
@@ -142,7 +148,7 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
             : `Received from ${transfer.fromBranchName}`,
       }))
     );
-  }, [isOpen, pendingItems, defaultReceivingDate, todayIST]);
+  }, [isOpen, pendingItems, defaultReceivingDate, todayIST, isVehicle]);
 
   if (!isOpen || pendingItems.length === 0) return null;
 
@@ -152,9 +158,9 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
   const handleModelChange = (index: number, newModelId: string) => {
     let resolvedName = newModelId;
     if (newModelId === 'repair') {
-      resolvedName = isCharger ? 'OLD CHARGER FOR REPAIR' : 'OLD BATTERY FOR REPAIR';
+      resolvedName = `OLD ${entityUpper} FOR REPAIR`;
     } else if (newModelId === 'service') {
-      resolvedName = isCharger ? 'SERVICE CHARGER' : 'SERVICE BATTERY';
+      resolvedName = `SERVICE ${entityUpper}`;
     } else {
       const found = columns.find((c) => c.id === newModelId);
       if (found) resolvedName = found.name;
@@ -167,8 +173,11 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
               ...it,
               modelId: newModelId,
               modelName: resolvedName,
-              batchNo:
-                !it.batchNo || it.batchNo === it.modelName ? resolvedName : it.batchNo,
+              batchNo: isVehicle
+                ? getVehicleColoursForModel(newModelId, resolvedName)[0] || resolvedName
+                : !it.batchNo || it.batchNo === it.modelName
+                ? resolvedName
+                : it.batchNo,
             }
           : it
       )
@@ -390,8 +399,8 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
                           {col.name}
                         </option>
                       ))}
-                      <option value="repair">{isCharger ? 'OLD CHARGER FOR REPAIR' : 'OLD BATTERY FOR REPAIR'}</option>
-                      <option value="service">{isCharger ? 'SERVICE CHARGER' : 'SERVICE BATTERY'}</option>
+                      <option value="repair">{`OLD ${entityUpper} FOR REPAIR`}</option>
+                      <option value="service">{`SERVICE ${entityUpper}`}</option>
                     </select>
                   </div>
 
@@ -418,19 +427,72 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Batch Name (Optional):
+                      {isVehicle ? 'Colour (Optional):' : 'Batch Name (Optional):'}
                     </label>
-                    <input
-                      type="text"
-                      value={item.batchNo}
-                      onChange={(e) =>
-                        setItems((prev) =>
-                          prev.map((it, i) => (i === idx ? { ...it, batchNo: e.target.value } : it))
-                        )
-                      }
-                      placeholder={item.modelName}
-                      className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
-                    />
+                    {isVehicle ? (
+                      <div className="space-y-1.5">
+                        {(() => {
+                          const modelColours = getVehicleColoursForModel(item.modelId, item.modelName);
+                          const isCustomColour =
+                            Boolean(item.batchNo) &&
+                            !modelColours.some(
+                              (c) => c.toLowerCase() === item.batchNo.trim().toLowerCase()
+                            );
+                          return (
+                            <>
+                              <select
+                                value={isCustomColour ? '__custom__' : item.batchNo || modelColours[0] || ''}
+                                onChange={(e) => {
+                                  const v = e.target.value;
+                                  setItems((prev) =>
+                                    prev.map((it, i) =>
+                                      i === idx
+                                        ? { ...it, batchNo: v === '__custom__' ? '' : v }
+                                        : it
+                                    )
+                                  );
+                                }}
+                                className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white font-semibold text-slate-900"
+                              >
+                                {modelColours.map((colName) => (
+                                  <option key={colName} value={colName}>
+                                    {colName}
+                                  </option>
+                                ))}
+                                <option value="__custom__">Other / Custom Colour...</option>
+                              </select>
+                              {isCustomColour && (
+                                <input
+                                  type="text"
+                                  value={item.batchNo}
+                                  onChange={(e) =>
+                                    setItems((prev) =>
+                                      prev.map((it, i) =>
+                                        i === idx ? { ...it, batchNo: e.target.value } : it
+                                      )
+                                    )
+                                  }
+                                  placeholder="Enter colour name"
+                                  className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                                />
+                              )}
+                            </>
+                          );
+                        })()}
+                      </div>
+                    ) : (
+                      <input
+                        type="text"
+                        value={item.batchNo}
+                        onChange={(e) =>
+                          setItems((prev) =>
+                            prev.map((it, i) => (i === idx ? { ...it, batchNo: e.target.value } : it))
+                          )
+                        }
+                        placeholder={item.modelName}
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                      />
+                    )}
                   </div>
 
                   <div>

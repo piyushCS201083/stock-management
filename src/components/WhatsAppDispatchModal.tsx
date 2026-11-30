@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { toPng, toJpeg } from 'html-to-image';
-import { BatteryColumn, DayRecord, TeamMember } from '../types/stock';
+import { BatteryColumn, DayRecord, StockCategoryId, TeamMember } from '../types/stock';
 import { formatWhatsAppMessage, getWhatsAppUrl, getWhatsAppWebUrl, formatPhoneNumber, DispatchResult } from '../utils/whatsapp';
 import {
   MessageSquare,
@@ -28,7 +28,7 @@ interface WhatsAppDispatchModalProps {
   columns: BatteryColumn[];
   teamMembers: TeamMember[];
   tableElementId?: string;
-  category?: 'battery' | 'charger';
+  category?: StockCategoryId;
 }
 
 export const WhatsAppDispatchModal: React.FC<WhatsAppDispatchModalProps> = ({
@@ -41,9 +41,16 @@ export const WhatsAppDispatchModal: React.FC<WhatsAppDispatchModalProps> = ({
   category = 'battery',
 }) => {
   const isCharger = category === 'charger';
-  const entityCap = isCharger ? 'Charger' : 'Battery';
+  const isVehicle = category === 'vehicle';
+  const entityCap = isCharger ? 'Charger' : isVehicle ? 'Vehicle' : 'Battery';
+  const entityUpper = entityCap.toUpperCase();
   const resolvedTableId =
-    tableElementId || (isCharger ? 'charger-stock-sheet-table' : 'battery-stock-sheet-table');
+    tableElementId ||
+    (isCharger
+      ? 'charger-stock-sheet-table'
+      : isVehicle
+      ? 'vehicle-stock-sheet-table'
+      : 'battery-stock-sheet-table');
   const [messageText, setMessageText] = useState('');
   const [copiedText, setCopiedText] = useState(false);
   const [copiedImage, setCopiedImage] = useState(false);
@@ -93,6 +100,7 @@ export const WhatsAppDispatchModal: React.FC<WhatsAppDispatchModalProps> = ({
       const dataUrl = await toPng(node, {
         cacheBust: true,
         pixelRatio: 2.5, // 2.5x crisp retina capture
+        skipFonts: true,
         width: fullWidth,
         height: fullHeight,
         style: {
@@ -411,7 +419,7 @@ export const WhatsAppDispatchModal: React.FC<WhatsAppDispatchModalProps> = ({
                 )}
               </div>
               <p className="text-[11px] text-slate-500">
-                💡 <span className="font-semibold text-slate-700">Full Width Captured:</span> Contains all columns from <span className="font-mono text-slate-800">Date</span> through <span className="font-mono text-slate-800">SERVICE {isCharger ? 'CHARGER' : 'BATTERY'} TOTAL</span>. Copy or download below to share.
+                💡 <span className="font-semibold text-slate-700">Full Width Captured:</span> Contains all columns from <span className="font-mono text-slate-800">Date</span> through <span className="font-mono text-slate-800">SERVICE {entityUpper} TOTAL</span>. Copy or download below to share.
               </p>
             </div>
 

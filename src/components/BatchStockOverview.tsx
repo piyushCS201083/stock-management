@@ -1,5 +1,13 @@
 import React, { useState, useMemo } from 'react';
-import { BatteryColumn, BatterySerialItem, DayRecord } from '../types/stock';
+import {
+  BatteryColumn,
+  BatterySerialItem,
+  DayRecord,
+  DEFAULT_BRANCH_ID,
+  StockCategoryId,
+  getVehicleColoursForModel,
+} from '../types/stock';
+import { VehicleColourClosingTable, getColourClosingForRecord } from './VehicleColourClosingTable';
 import {
   Search,
   Barcode,
@@ -24,6 +32,7 @@ import {
   LayoutGrid,
   FileSpreadsheet,
   Lock,
+  Palette,
 } from 'lucide-react';
 
 interface BatchStockOverviewProps {
@@ -45,7 +54,9 @@ interface BatchStockOverviewProps {
   isAdminAuthenticated?: boolean;
   onUpdateSerial: (item: BatterySerialItem) => void;
   onSelectSerialHistory: (item: BatterySerialItem) => void;
-  category?: 'battery' | 'charger';
+  category?: StockCategoryId;
+  recordsMap?: Record<string, DayRecord>;
+  onUpdateRecord?: (updated: DayRecord) => void;
 }
 
 export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
@@ -53,7 +64,7 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
   columns,
   serials,
   closingStock,
-  activeBranchId = 'chandravadni_naka',
+  activeBranchId = DEFAULT_BRANCH_ID,
   onOpenAssignModal,
   onOpenSerialTrackerModal,
   onDownloadSerialExcel,
@@ -61,12 +72,16 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
   onUpdateSerial,
   onSelectSerialHistory,
   category = 'battery',
+  recordsMap,
+  onUpdateRecord,
 }) => {
   const isCharger = category === 'charger';
-  const entityCap = isCharger ? 'Charger' : 'Battery';
-  const entityLower = isCharger ? 'charger' : 'battery';
-  const entityPluralCap = isCharger ? 'Chargers' : 'Batteries';
-  const entityPluralLower = isCharger ? 'chargers' : 'batteries';
+  const isVehicle = category === 'vehicle';
+  const entityCap = isCharger ? 'Charger' : isVehicle ? 'Vehicle' : 'Battery';
+  const entityLower = isCharger ? 'charger' : isVehicle ? 'vehicle' : 'battery';
+  const entityPluralCap = isCharger ? 'Chargers' : isVehicle ? 'Vehicles' : 'Batteries';
+  const entityPluralLower = isCharger ? 'chargers' : isVehicle ? 'vehicles' : 'batteries';
+  const batchOrColourLabel = isVehicle ? 'Colour' : 'Batch';
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedQuickFilter, setSelectedQuickFilter] = useState<
     'all' | 'in_stock' | 'dispatched' | 'missing' | 'repair'
@@ -82,20 +97,36 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
     [serialList, activeBranchId]
   );
 
-  // Combine standard columns and special columns (Repair & Service) into the complete Batches list
+  // Combine standard columns and special columns (Repair & Service) into the complete Batches / Models list
   const allBatches = useMemo(() => {
     const list: Array<{ id: string; name: string; isSpecial?: boolean }> = [
       ...columns.map((c) => ({ id: c.id, name: c.name, isSpecial: false })),
-      { id: 'repair', name: isCharger ? 'OLD CHARGER FOR REPAIR' : 'OLD BATTERY FOR REPAIR', isSpecial: true },
-      { id: 'service', name: isCharger ? 'SERVICE CHARGER TOTAL' : 'SERVICE BATTERY TOTAL', isSpecial: true },
+      {
+        id: 'repair',
+        name: isCharger
+          ? 'OLD CHARGER FOR REPAIR'
+          : isVehicle
+          ? 'OLD VEHICLE FOR REPAIR'
+          : 'OLD BATTERY FOR REPAIR',
+        isSpecial: true,
+      },
+      {
+        id: 'service',
+        name: isCharger
+          ? 'SERVICE CHARGER TOTAL'
+          : isVehicle
+          ? 'SERVICE VEHICLE TOTAL'
+          : 'SERVICE BATTERY TOTAL',
+        isSpecial: true,
+      },
     ];
     return list;
-  }, [columns, isCharger]);
+  }, [columns, isCharger, isVehicle]);
 
   // Calculate batch-wise statistics (Stock count vs assigned in-stock serials)
   const batchStats = useMemo(() => {
     const branchSerials = serialList.filter(
-      (s) => (s.branchId || 'chandravadni_naka') === activeBranchId
+      (s) => (s.branchId || DEFAULT_BRANCH_ID) === activeBranchId
     );
     return allBatches.map((batch) => {
       const stock = closingStock[batch.id] || 0;
@@ -237,6 +268,8 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
               placeholder={
                 isCharger
                   ? 'Search Charger Serial No. (e.g. CHG-48V3AH-101), Customer Vehicle, Dealer (e.g. Sonu Bhaiya, Morar, Luvkush)...'
+                  : isVehicle
+                  ? 'Search Vehicle Serial No. (e.g. VEH-VISTA-101), Colour, Customer, Dealer (e.g. Sonu Bhaiya, Morar, Luvkush)...'
                   : 'Search Battery Serial No. (e.g. BAT-6024F-101), Customer Vehicle, Dealer (e.g. Sonu Bhaiya, Morar, Luvkush)...'
               }
               className="w-full pl-10 pr-9 py-2.5 text-xs sm:text-sm bg-slate-800/90 hover:bg-slate-800 focus:bg-slate-950 text-white placeholder-slate-400 border border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-400 font-mono tracking-wide"
@@ -348,7 +381,7 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                   No {entityLower} found with serial or keyword "{searchQuery}"
                 </div>
                 <p className="text-[11px] text-slate-500 max-w-md mx-auto">
-                  If this {entityLower} is physically in stock or newly arrived, you can register and assign its serial number below under its {entityCap} Model batch.
+                  If this {entityLower} is physically in stock or newly arrived, you can register and assign its serial number below under its {entityCap} Model {batchOrColourLabel.toLowerCase()}.
                 </p>
               </div>
             ) : (
@@ -380,8 +413,13 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                         </div>
 
                         <span className="text-xs font-bold text-slate-800 px-2.5 py-0.5 rounded bg-slate-100 border border-slate-200">
-                          Batch: {item.modelName}
+                          {isVehicle ? `Model: ${item.modelName}` : `Batch: ${item.modelName}`}
                         </span>
+                        {isVehicle && item.batchNo && item.batchNo !== item.modelName && (
+                          <span className="text-xs font-bold text-emerald-800 px-2.5 py-0.5 rounded bg-emerald-50 border border-emerald-200">
+                            Colour: {item.batchNo}
+                          </span>
+                        )}
                       </div>
 
                       {/* Status badge */}
@@ -518,6 +556,40 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
       </div>
 
       {/* =========================================================================
+          SECTION 1.5 (VEHICLE ONLY): MODEL × COLOUR MULTI-DATE STOCK TABLE
+         ========================================================================= */}
+      {isVehicle && (
+        <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
+          <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Palette className="w-4 h-4 text-emerald-700 shrink-0" />
+              <div>
+                <h2 className="text-xs sm:text-sm font-bold text-slate-900 uppercase tracking-wide">
+                  Vehicle Model &times; Colour Stock Table
+                </h2>
+                <p className="text-[11px] text-slate-500">
+                  Live colour-wise closing stock by model and date.{' '}
+                  {onUpdateRecord ? 'Click any cell to adjust closing stock directly.' : ''}
+                </p>
+              </div>
+            </div>
+            <span className="text-[11px] px-2.5 py-0.5 rounded font-mono font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 self-start sm:self-auto">
+              Active Date: {currentRecord.date}
+            </span>
+          </div>
+
+          <VehicleColourClosingTable
+            currentRecord={currentRecord}
+            columns={columns}
+            activeBranchId={activeBranchId}
+            recordsMap={recordsMap}
+            onUpdateRecord={onUpdateRecord}
+            variant="standalone"
+          />
+        </div>
+      )}
+
+      {/* =========================================================================
           SECTION 2: DETAILED STOCK (MINIMISED BY DEFAULT — MODEL & SERIAL-WISE)
          ========================================================================= */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
@@ -595,7 +667,7 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                   }`}
                 >
                   <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">Model / Batch-wise</span>
+                  <span className="truncate">Model / {batchOrColourLabel}-wise</span>
                 </button>
                 <button
                   type="button"
@@ -706,6 +778,30 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                             <span>Serials In Stock:</span>
                             <strong className="font-mono text-slate-800">{batch.inStockCount}</strong>
                           </div>
+
+                          {isVehicle && (
+                            <div className="flex flex-wrap gap-1 pt-0.5">
+                              {getVehicleColoursForModel(batch.id, batch.name).map((colName) => {
+                                const { closing: colClosing } = getColourClosingForRecord(
+                                  currentRecord,
+                                  batch.id,
+                                  colName
+                                );
+                                return (
+                                  <span
+                                    key={colName}
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
+                                      colClosing > 0
+                                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                        : 'bg-slate-50 text-slate-500 border-slate-200'
+                                    }`}
+                                  >
+                                    {colName}: {colClosing}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          )}
 
                           {batch.inStockSerials.length > 0 && (
                             <div className="flex flex-wrap gap-1 pt-1">
@@ -823,7 +919,7 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                       <thead>
                         <tr className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
                           <th className="py-2.5 px-3">Serial Number</th>
-                          <th className="py-2.5 px-3">Model / Batch</th>
+                          <th className="py-2.5 px-3">Model / {batchOrColourLabel}</th>
                           <th className="py-2.5 px-3">Status</th>
                           <th className="py-2.5 px-3">Inward Date & Source</th>
                           <th className="py-2.5 px-3">Outward / Remarks</th>
@@ -851,7 +947,12 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                               </div>
                             </td>
                             <td className="py-2.5 px-3 font-bold text-slate-900 whitespace-nowrap">
-                              {item.modelName}
+                              <div>{item.modelName}</div>
+                              {isVehicle && item.batchNo && item.batchNo !== item.modelName && (
+                                <div className="text-[10px] font-semibold text-emerald-700">
+                                  Colour: {item.batchNo}
+                                </div>
+                              )}
                             </td>
                             <td className="py-2.5 px-3 whitespace-nowrap">
                               {item.status === 'in_stock' ? (

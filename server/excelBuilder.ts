@@ -8,6 +8,8 @@ import {
   DEFAULT_BRANCH_ID,
   DEFAULT_CHARGER_COLUMNS,
   DEFAULT_VEHICLE_COLUMNS,
+  VEHICLE_COLOUR_TABLE_SECTIONS,
+  normalizeVehicleColourName,
   type DayRecord,
   type StockTransactionEntry,
   parseBatteryRecordKey,
@@ -94,6 +96,9 @@ export interface FullExcelInputState {
   chargerLedgers?: Record<string, DayRecord>;
   chargerColumns?: BatteryColumn[];
   chargerSerials?: Record<string, BatterySerialItem>;
+  vehicleLedgers?: Record<string, DayRecord>;
+  vehicleColumns?: BatteryColumn[];
+  vehicleSerials?: Record<string, BatterySerialItem>;
   chargerRecords?: Record<string, any>;
   vehicleRecords?: Record<string, any>;
   branchTransfers?: BranchTransfer[];
@@ -551,8 +556,189 @@ function collectUnifiedMovementRows(state: FullExcelInputState, columns: Battery
     });
   });
 
+  // Vehicle Stock Ledgers & Vehicle Serials in consolidated movement feed
+  const vehCols =
+    Array.isArray(state.vehicleColumns) && state.vehicleColumns.length > 0
+      ? state.vehicleColumns
+      : DEFAULT_VEHICLE_COLUMNS;
+  const vehModelLabel = (item: BatterySerialItem) =>
+    item.modelName ||
+    (item.modelId === 'repair'
+      ? 'OLD VEHICLE FOR REPAIR'
+      : item.modelId === 'service'
+      ? 'SERVICE VEHICLE'
+      : vehCols.find((c) => c.id === item.modelId)?.name || item.modelId);
+
+  Object.values(state.vehicleSerials || {}).forEach((s) => {
+    const events = Array.isArray(s.history) ? s.history : [];
+    const statusText = formatStatus(s.status);
+    if (events.length === 0) {
+      if (s.inwardDate) {
+        movementEntries.push({
+          isoDate: toIsoDate(s.inwardDate),
+          timestamp: '',
+          row: [
+            s.inwardDate,
+            'VEHICLE SERIAL',
+            branchLabel(s.branchId),
+            'IN',
+            vehModelLabel(s),
+            1,
+            s.serialNo,
+            s.inwardPartner || '',
+            s.inwardCause || '',
+            statusText,
+            s.inwardBy || s.lastUpdatedBy || '',
+            '',
+          ],
+        });
+      }
+      if (s.outwardDate) {
+        movementEntries.push({
+          isoDate: toIsoDate(s.outwardDate),
+          timestamp: '',
+          row: [
+            s.outwardDate,
+            'VEHICLE SERIAL',
+            branchLabel(s.branchId),
+            'OUT (DISPATCHED)',
+            vehModelLabel(s),
+            -1,
+            s.serialNo,
+            s.outwardPartner || '',
+            s.outwardCause || '',
+            statusText,
+            s.outwardBy || s.lastUpdatedBy || '',
+            '',
+          ],
+        });
+      }
+    } else {
+      events.forEach((evt) => {
+        const isOut = evt.type === 'out' || evt.type === 'repair_out';
+        const actor =
+          evt.performedBy || (isOut ? s.outwardBy : s.inwardBy) || s.lastUpdatedBy || '';
+        movementEntries.push({
+          isoDate: toIsoDate(evt.date || s.inwardDate || ''),
+          timestamp: evt.timestamp || '',
+          row: [
+            evt.date || '',
+            'VEHICLE SERIAL',
+            branchLabel(evt.branchId || s.branchId),
+            String(evt.type || '').toUpperCase().replace(/_/g, ' '),
+            vehModelLabel(s),
+            isOut ? -1 : 1,
+            s.serialNo,
+            evt.partner || evt.vehicleOrLocation || '',
+            evt.cause || evt.notes || '',
+            statusText,
+            actor,
+            evt.timestamp || '',
+          ],
+        });
+      });
+    }
+  });
+
+  const vehTrackedModels: Array<{ id: string; name: string }> = [
+    ...vehCols.map((c) => ({ id: c.id, name: c.name })),
+    { id: 'repair', name: 'OLD VEHICLE FOR REPAIR' },
+    { id: 'service', name: 'SERVICE VEHICLE' },
+  ];
+
+  Object.entries(state.vehicleLedgers || {}).forEach(([key, rec]) => {
+    if (!rec) return;
+    const parsed = parseBatteryRecordKey(key);
+    const recBranch = rec.branchId || parsed.branchId || DEFAULT_BRANCH_ID;
+    const recDate = rec.date || parsed.date;
+    if (!recDate) return;
+    const branchName = branchLabel(recBranch);
+    const isoDate = toIsoDate(recDate);
+    const ts = rec.lastModified || '';
+    const txList = Array.isArray(rec.transactions) ? rec.transactions : [];
+
+    if (txList.length > 0) {
+      txList.forEach((tx) => {
+        movementEntries.push({
+          isoDate: toIsoDate(tx.date || recDate),
+          timestamp: tx.timestamp || ts,
+          row: [
+            tx.date || recDate,
+            'VEHICLE LEDGER',
+            branchLabel(tx.branchId || recBranch),
+            formatTxAction(tx),
+            tx.modelName || tx.modelId,
+            tx.quantity,
+            (tx.serialNos || []).join(', '),
+            tx.partner || '',
+            tx.cause || '',
+            'RECORDED',
+            tx.performedBy || rec.lastModifiedBy || '',
+            tx.timestamp || ts,
+          ],
+        });
+      });
+      return;
+    }
+
+    vehTrackedModels.forEach((col) => {
+      const inQty = Number(rec.inStock?.[col.id] || 0);
+      const outQty = Number(rec.outStock?.[col.id] || 0);
+      if (inQty !== 0) {
+        const causeStr =
+          (col.id === 'repair' ? rec.repairInCause : rec.inCause?.[col.id]) ||
+          rec.totalInCause ||
+          rec.notes ||
+          '';
+        movementEntries.push({
+          isoDate,
+          timestamp: ts,
+          row: [
+            recDate,
+            'VEHICLE LEDGER',
+            branchName,
+            col.id === 'repair' ? 'REPAIR IN (+)' : col.id === 'service' ? 'SERVICE IN (+)' : 'IN STOCK (+)',
+            col.name,
+            inQty,
+            '',
+            '',
+            causeStr,
+            'RECORDED',
+            rec.lastModifiedBy || '',
+            ts,
+          ],
+        });
+      }
+      if (outQty !== 0) {
+        const causeStr =
+          (col.id === 'repair' ? rec.repairOutCause : rec.outCause?.[col.id]) ||
+          rec.totalOutCause ||
+          rec.notes ||
+          '';
+        movementEntries.push({
+          isoDate,
+          timestamp: ts,
+          row: [
+            recDate,
+            'VEHICLE LEDGER',
+            branchName,
+            col.id === 'repair' ? 'REPAIR OUT (-)' : col.id === 'service' ? 'SERVICE OUT (-)' : 'OUT STOCK (-)',
+            col.name,
+            outQty > 0 ? -outQty : outQty,
+            '',
+            '',
+            causeStr,
+            'RECORDED',
+            rec.lastModifiedBy || '',
+            ts,
+          ],
+        });
+      }
+    });
+  });
+
   appendSecondary(state.chargerRecords, 'CHARGER STOCK', chgCols);
-  appendSecondary(state.vehicleRecords, 'VEHICLE STOCK', DEFAULT_VEHICLE_COLUMNS);
+  appendSecondary(state.vehicleRecords, 'VEHICLE STOCK', vehCols);
 
   (state.branchTransfers || []).forEach((trf) => {
     const isoDate = toIsoDate(trf.date || '');
@@ -1141,8 +1327,218 @@ export function buildStockDatabaseExcelBuffer(state: FullExcelInputState): Buffe
   );
   XLSX.utils.book_append_sheet(wb, chargerSheet, 'Charger_Stock');
 
+  // Vehicle Stock Ledger, Model x Colour Matrix, & Vehicle Serials
+  const vehColumns =
+    Array.isArray(state.vehicleColumns) && state.vehicleColumns.length > 0
+      ? state.vehicleColumns
+      : DEFAULT_VEHICLE_COLUMNS;
+
+  const vehicleLedgerEntries: Array<{
+    branchId: string;
+    branchName: string;
+    date: string;
+    iso: string;
+    record: DayRecord;
+  }> = [];
+  Object.entries(state.vehicleLedgers || {}).forEach(([key, rec]) => {
+    if (!rec) return;
+    const parsed = parseBatteryRecordKey(key);
+    const branchId = rec.branchId || parsed.branchId || DEFAULT_BRANCH_ID;
+    const date = rec.date || parsed.date;
+    if (!date) return;
+    const branch = BRANCHES.find((b) => b.id === branchId);
+    vehicleLedgerEntries.push({
+      branchId,
+      branchName: branch?.name || branchId,
+      date,
+      iso: toIsoDate(date),
+      record: { ...rec, branchId, date },
+    });
+  });
+  vehicleLedgerEntries.sort((a, b) => {
+    if (a.branchId !== b.branchId) return a.branchId.localeCompare(b.branchId);
+    return a.iso.localeCompare(b.iso);
+  });
+
+  const vehLedgerRows: any[][] = [
+    [
+      'Branch',
+      'Date',
+      'Particulars',
+      ...vehColumns.map((c) => c.name),
+      'Total',
+      'OLD VEHICLE FOR REPAIR',
+      'SERVICE VEHICLE TOTAL',
+      'Updated By (Login ID)',
+      'Last Modified',
+      'Notes',
+    ],
+  ];
+  vehicleLedgerEntries.forEach(({ branchName, date, record }) => {
+    const t = computeTotals(record, vehColumns);
+    vehLedgerRows.push([
+      branchName,
+      date,
+      'Stock',
+      ...vehColumns.map((c) => record.stock?.[c.id] || 0),
+      t.openingStockTotal,
+      record.stock?.['repair'] || 0,
+      record.stock?.['service'] || 0,
+      record.lastModifiedBy || '',
+      record.lastModified || '',
+      record.notes || '',
+    ]);
+    vehLedgerRows.push([
+      branchName,
+      date,
+      'In Stock',
+      ...vehColumns.map((c) => record.inStock?.[c.id] || 0),
+      t.inStockTotal,
+      record.inStock?.['repair'] || 0,
+      record.inStock?.['service'] || 0,
+      '',
+      '',
+      '',
+    ]);
+    vehLedgerRows.push([
+      branchName,
+      date,
+      'CAUSE (In)',
+      ...vehColumns.map((c) => record.inCause?.[c.id] || ''),
+      record.totalInCause || '',
+      record.repairInCause || '',
+      record.inCause?.['service'] || '',
+      '',
+      '',
+      '',
+    ]);
+    vehLedgerRows.push([
+      branchName,
+      date,
+      'Out Stock',
+      ...vehColumns.map((c) => record.outStock?.[c.id] || 0),
+      t.outStockTotal,
+      record.outStock?.['repair'] || 0,
+      record.outStock?.['service'] || 0,
+      '',
+      '',
+      '',
+    ]);
+    vehLedgerRows.push([
+      branchName,
+      date,
+      'CAUSE (Out)',
+      ...vehColumns.map((c) => record.outCause?.[c.id] || ''),
+      record.totalOutCause || '',
+      record.repairOutCause || '',
+      record.outCause?.['service'] || '',
+      '',
+      '',
+      '',
+    ]);
+    vehLedgerRows.push([
+      branchName,
+      date,
+      "Today's Stock",
+      ...vehColumns.map((c) => t.closingStock[c.id] || 0),
+      t.closingStockTotal,
+      t.repairClosing,
+      t.serviceClosing,
+      '',
+      '',
+      '',
+    ]);
+    vehLedgerRows.push([]);
+  });
+  const vehLedgerSheet = XLSX.utils.aoa_to_sheet(vehLedgerRows);
+  XLSX.utils.book_append_sheet(wb, vehLedgerSheet, 'Vehicle_Stock_Ledger');
+
+  // Vehicle Model x Colour Matrix Sheet (Multi-date closing stock by model & colour)
+  const uniqueDates = Array.from(new Set(vehicleLedgerEntries.map((e) => e.date))).sort((a, b) =>
+    toIsoDate(a).localeCompare(toIsoDate(b))
+  );
+  if (uniqueDates.length > 0) {
+    const matrixRows: any[][] = [['model', 'colour', ...uniqueDates]];
+    VEHICLE_COLOUR_TABLE_SECTIONS.forEach((sec) => {
+      sec.colours.forEach((colour, cIdx) => {
+        const vals = uniqueDates.map((d) => {
+          let sum = 0;
+          vehicleLedgerEntries
+            .filter((e) => e.date === d)
+            .forEach(({ record }) => {
+              const map = record.colourLedger?.[sec.modelId] || {};
+              const matchKey = Object.keys(map).find(
+                (k) => normalizeVehicleColourName(k) === normalizeVehicleColourName(colour)
+              );
+              if (matchKey) {
+                const c = map[matchKey];
+                sum += Number(c?.opening || 0) + Number(c?.in || 0) + Number(c?.out || 0);
+              }
+            });
+          return sum;
+        });
+        matrixRows.push([cIdx === 0 ? sec.label : '', colour.toLowerCase(), ...vals]);
+      });
+      if (sec.showTotal) {
+        const totalsByDate = uniqueDates.map((d) => {
+          let sum = 0;
+          vehicleLedgerEntries
+            .filter((e) => e.date === d)
+            .forEach(({ record }) => {
+              const t = computeTotals(record, vehColumns);
+              sum += Number(t.closingStock[sec.modelId] || 0);
+            });
+          return sum;
+        });
+        matrixRows.push(['', 'TOTAL', ...totalsByDate]);
+      }
+    });
+    const vehMatrixSheet = XLSX.utils.aoa_to_sheet(matrixRows);
+    XLSX.utils.book_append_sheet(wb, vehMatrixSheet, 'Vehicle_Model_Colour');
+  }
+
+  const vehSerialItems = Object.values(state.vehicleSerials || {});
+  const vehSerialRows: any[][] = [
+    [
+      'Serial No',
+      'Branch',
+      'Model',
+      'Colour',
+      'Status',
+      'Inward Date',
+      'Inward Partner',
+      'Inward Cause',
+      'Inward By (Login ID)',
+      'Outward Date',
+      'Outward Partner',
+      'Outward Cause',
+      'Outward By (Login ID)',
+      'Last Updated By (Login ID)',
+    ],
+  ];
+  vehSerialItems.forEach((s) => {
+    vehSerialRows.push([
+      s.serialNo,
+      branchLabel(s.branchId),
+      s.modelName || s.modelId,
+      s.batchNo || '',
+      s.status,
+      s.inwardDate || '',
+      s.inwardPartner || '',
+      s.inwardCause || '',
+      s.inwardBy || '',
+      s.outwardDate || '',
+      s.outwardPartner || '',
+      s.outwardCause || '',
+      s.outwardBy || '',
+      s.lastUpdatedBy || '',
+    ]);
+  });
+  const vehSerialSheet = XLSX.utils.aoa_to_sheet(vehSerialRows);
+  XLSX.utils.book_append_sheet(wb, vehSerialSheet, 'Vehicle_Serials');
+
   const vehicleSheet = XLSX.utils.aoa_to_sheet(
-    buildSecondarySheetRows(state.vehicleRecords, DEFAULT_VEHICLE_COLUMNS)
+    buildSecondarySheetRows(state.vehicleRecords, vehColumns)
   );
   XLSX.utils.book_append_sheet(wb, vehicleSheet, 'Vehicle_Stock');
 

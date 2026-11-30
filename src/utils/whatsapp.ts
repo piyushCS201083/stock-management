@@ -1,15 +1,23 @@
-import { BatteryColumn, DayRecord, TeamMember } from '../types/stock';
+import {
+  BatteryColumn,
+  DayRecord,
+  StockCategoryId,
+  TeamMember,
+  VEHICLE_COLOUR_TABLE_SECTIONS,
+  normalizeVehicleColourName,
+} from '../types/stock';
 import { calculateRecordTotals } from './storage';
 import { getIndianCurrentTime } from './date';
 
 export function formatWhatsAppMessage(
   record: DayRecord,
   columns: BatteryColumn[],
-  category: 'battery' | 'charger' = 'battery'
+  category: StockCategoryId = 'battery'
 ): string {
   const totals = calculateRecordTotals(record, columns);
-  const isCharger = category === 'charger';
-  const upperItem = isCharger ? 'CHARGER' : 'BATTERY';
+  const isVehicle = category === 'vehicle';
+  const upperItem =
+    category === 'charger' ? 'CHARGER' : isVehicle ? 'VEHICLE' : 'BATTERY';
 
   // Collect inward items
   const inItems: string[] = [];
@@ -51,6 +59,49 @@ export function formatWhatsAppMessage(
     }
   });
 
+  // Vehicle colour-wise closing breakdown
+  const vehicleColourLines: string[] = [];
+  if (isVehicle) {
+    VEHICLE_COLOUR_TABLE_SECTIONS.forEach((sec) => {
+      const modelLedger = record.colourLedger?.[sec.modelId];
+      const colourParts: string[] = [];
+      let totalFromColours = 0;
+
+      if (modelLedger) {
+        const seen = new Set<string>();
+        const orderedColours = [...sec.colours];
+        Object.keys(modelLedger).forEach((k) => {
+          const norm = normalizeVehicleColourName(k);
+          if (!orderedColours.some((c) => normalizeVehicleColourName(c) === norm)) {
+            orderedColours.push(k);
+          }
+        });
+        orderedColours.forEach((c) => {
+          const norm = normalizeVehicleColourName(c);
+          if (seen.has(norm)) return;
+          seen.add(norm);
+          const entry = Object.entries(modelLedger).find(
+            ([k]) => normalizeVehicleColourName(k) === norm
+          )?.[1];
+          if (entry) {
+            const closing = Number(entry.opening || 0) + Number(entry.in || 0) + Number(entry.out || 0);
+            totalFromColours += closing;
+            if (closing > 0) {
+              colourParts.push(`${c}: *${closing}*`);
+            }
+          }
+        });
+      }
+
+      const fallbackTotal = totals.closingStock[sec.modelId] ?? 0;
+      const effectiveTotal = colourParts.length > 0 ? totalFromColours : fallbackTotal;
+      if (effectiveTotal > 0 || colourParts.length > 0) {
+        const details = colourParts.length > 0 ? ` (${colourParts.join(', ')})` : '';
+        vehicleColourLines.push(`  • *${sec.label.toUpperCase()}:* *${effectiveTotal}*${details}`);
+      }
+    });
+  }
+
   const lines = [
     `📊 *DAILY ${upperItem} STOCK REGISTER*`,
     `📅 *Date:* ${record.date}`,
@@ -66,12 +117,20 @@ export function formatWhatsAppMessage(
     record.totalOutCause ? `  _Summary Causes:_ ${record.totalOutCause.replace(/\n/g, ' | ')}` : '',
     ``,
     `⚡ *TODAY'S CLOSING STOCK:* ${totals.closingStockTotal} units`,
-    stockBreakdown.length > 0 ? `  ${stockBreakdown.join(' | ')}` : '  • 0 units',
+    isVehicle && vehicleColourLines.length > 0
+      ? vehicleColourLines.join('\n')
+      : stockBreakdown.length > 0
+      ? `  ${stockBreakdown.join(' | ')}`
+      : '  • 0 units',
     ``,
-    `🔧 *OLD ${upperItem} FOR REPAIR:* Closing: *${totals.repair.closing}* units`,
+    isVehicle
+      ? `🔧 *OLD VEHICLE:* Closing: *${totals.repair.closing}* units`
+      : `🔧 *OLD ${upperItem} FOR REPAIR:* Closing: *${totals.repair.closing}* units`,
     repairInfo.length > 0 ? repairInfo.join('\n') : '',
     ``,
-    `🛠 *SERVICE ${upperItem} TOTAL:* *${totals.service.closing}* units`,
+    isVehicle
+      ? `🛠 *OWN VEHICLE:* *${totals.service.closing}* units`
+      : `🛠 *SERVICE ${upperItem} TOTAL:* *${totals.service.closing}* units`,
     `━━━━━━━━━━━━━━━━━━━━━━━━━`,
     `📷 *Excel sheet snapshot photo updated & verified.*`,
     `⏱ _Updated at: ${getIndianCurrentTime()}_`,

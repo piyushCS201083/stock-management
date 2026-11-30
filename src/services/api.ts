@@ -19,6 +19,10 @@ import {
   saveChargerRecords as saveLocalChargerLedgers,
   loadChargerColumns as loadLocalChargerColumns,
   saveChargerColumns as saveLocalChargerColumns,
+  loadVehicleRecords as loadLocalVehicleLedgers,
+  saveVehicleRecords as saveLocalVehicleLedgers,
+  loadVehicleColumns as loadLocalVehicleColumns,
+  saveVehicleColumns as saveLocalVehicleColumns,
   loadTeamMembers as loadLocalTeamMembers,
   saveTeamMembers as saveLocalTeamMembers,
   mergeRecordsByTimestamp,
@@ -590,7 +594,7 @@ export async function apiLogWhatsAppDispatch(payload: {
   recipients: string[];
   message: string;
   imageDataUrl?: string;
-  category?: 'battery' | 'charger';
+  category?: StockCategoryId;
 }) {
   const base = getApiBaseUrl();
   try {
@@ -2255,6 +2259,533 @@ export async function apiDeleteChargerSerial(serialNo: string): Promise<boolean>
   return false;
 }
 
+// =========================================================================
+// Full Vehicle Stock Ledger, Columns & Serials APIs (Parity with Battery Stock)
+// =========================================================================
+
+const STORAGE_KEY_PENDING_VEHICLE_LEDGER_SYNC = 'vehicle_ledger_pending_sync_keys_v1';
+
+export function getPendingVehicleLedgerSyncKeys(): string[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_PENDING_VEHICLE_LEDGER_SYNC);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    }
+  } catch {}
+  return [];
+}
+
+function setPendingVehicleLedgerSyncKeys(keys: string[]) {
+  try {
+    localStorage.setItem(
+      STORAGE_KEY_PENDING_VEHICLE_LEDGER_SYNC,
+      JSON.stringify(Array.from(new Set(keys)))
+    );
+  } catch {}
+}
+
+export function addPendingVehicleLedgerSyncKey(key: string) {
+  const current = getPendingVehicleLedgerSyncKeys();
+  if (!current.includes(key)) {
+    setPendingVehicleLedgerSyncKeys([...current, key]);
+  }
+}
+
+export function removePendingVehicleLedgerSyncKey(key: string) {
+  const current = getPendingVehicleLedgerSyncKeys();
+  if (current.includes(key)) {
+    setPendingVehicleLedgerSyncKeys(current.filter((k) => k !== key));
+  }
+}
+
+export async function apiFetchVehicleLedgersWithMeta(
+  protectedKeys?: Set<string>
+): Promise<FetchRecordsWithMetaResult> {
+  const base = getApiBaseUrl();
+  const localEpoch = getLocalResetEpoch();
+  const localResetDate = getLocalResetDateIST();
+  const local = prunePreResetRecords(loadLocalVehicleLedgers(), localEpoch, localResetDate);
+
+  try {
+    const res = await fetch(`${base}/api/vehicle-records`, {
+      cache: 'no-store',
+      headers: buildBranchHeaders(),
+    });
+    handleMaybeUnauthorized(res);
+    if (res.status === 403) {
+      return {
+        records: {},
+        resetEpoch: localEpoch || undefined,
+        resetDateIST: localResetDate || undefined,
+        epochResetTriggered: false,
+        fromRemote: true,
+      };
+    }
+    if (res.ok) {
+      const json = await res.json();
+      if (json.success && json.data) {
+        const remoteEpoch: string | undefined = json.resetEpoch;
+        const remoteResetDate: string | undefined = json.resetDateIST;
+
+        if (localEpoch && remoteEpoch && localEpoch !== remoteEpoch) {
+          clearAllLocalStockStorage(remoteEpoch, remoteResetDate);
+          saveLocalVehicleLedgers(json.data);
+          return {
+            records: json.data,
+            resetEpoch: remoteEpoch,
+            resetDateIST: remoteResetDate,
+            epochResetTriggered: true,
+            fromRemote: true,
+          };
+        }
+        if (!localEpoch && remoteEpoch) {
+          setLocalResetEpoch(remoteEpoch);
+          if (remoteResetDate) setLocalResetDateIST(remoteResetDate);
+        }
+
+        const effectiveEpoch = remoteEpoch || localEpoch;
+        const effectiveDateIST = remoteResetDate || localResetDate;
+        const prunedLocal = prunePreResetRecords(local, effectiveEpoch, effectiveDateIST);
+        const combinedProtected = new Set([
+          ...getPendingVehicleLedgerSyncKeys(),
+          ...(protectedKeys ? Array.from(protectedKeys) : []),
+        ]);
+        const { merged } = mergeRecordsByTimestamp(prunedLocal, json.data, combinedProtected, {
+          authoritativeRemote: true,
+        });
+        saveLocalVehicleLedgers(merged);
+        return {
+          records: merged,
+          resetEpoch: remoteEpoch,
+          resetDateIST: remoteResetDate,
+          epochResetTriggered: false,
+          fromRemote: true,
+        };
+      }
+    }
+  } catch (err) {
+    console.warn('[API] Could not fetch remote vehicle ledgers, using local cache:', err);
+  }
+  return {
+    records: local,
+    resetEpoch: localEpoch || undefined,
+    resetDateIST: localResetDate || undefined,
+    epochResetTriggered: false,
+    fromRemote: false,
+  };
+}
+
+export async function apiSaveVehicleLedgerWithMeta(record: DayRecord): Promise<SaveRecordResponse> {
+  const key = getBatteryRecordKey(record.branchId, record.date);
+  const recordWithBranch: DayRecord = {
+    ...record,
+    branchId: record.branchId || DEFAULT_BRANCH_ID,
+    lastModified: record.lastModified || new Date().toISOString(),
+  };
+
+  const local = loadLocalVehicleLedgers();
+  local[key] = recordWithBranch;
+  saveLocalVehicleLedgers(local);
+  addPendingVehicleLedgerSyncKey(key);
+
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/vehicle-records`, {
+      method: 'POST',
+      headers: buildBranchHeaders(true),
+      body: JSON.stringify(recordWithBranch),
+    });
+    handleMaybeUnauthorized(res);
+    if (res.ok) {
+      const json = await res.json();
+      if (json.success && json.data) {
+        const persistedToRemote = Boolean(json.persistedToRemote);
+        const isIntentionalLocalMode = json.storage === 'local_file';
+        if (persistedToRemote || isIntentionalLocalMode) {
+          removePendingVehicleLedgerSyncKey(key);
+          const refreshedLocal = loadLocalVehicleLedgers();
+          refreshedLocal[key] = json.data;
+          saveLocalVehicleLedgers(refreshedLocal);
+        }
+        return {
+          record: json.data,
+          persistedToServer: true,
+          persistedToRemote,
+          storage: json.storage,
+          error: json.remoteError,
+        };
+      }
+      return {
+        record: recordWithBranch,
+        persistedToServer: false,
+        persistedToRemote: false,
+        error: json?.error || 'Server rejected save',
+      };
+    }
+    return {
+      record: recordWithBranch,
+      persistedToServer: false,
+      persistedToRemote: false,
+      error: `HTTP ${res.status}`,
+    };
+  } catch (err: any) {
+    console.warn('[API] Cloud vehicle save deferred, record queued locally:', err);
+    return {
+      record: recordWithBranch,
+      persistedToServer: false,
+      persistedToRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
+  }
+}
+
+export async function flushPendingVehicleLedgersToServer(
+  recordsSource?: Record<string, DayRecord>,
+  extraKeysToPush?: string[]
+): Promise<{ flushed: number; remaining: number }> {
+  const local = recordsSource || loadLocalVehicleLedgers();
+  const keysToPush = Array.from(
+    new Set([...getPendingVehicleLedgerSyncKeys(), ...(extraKeysToPush || [])])
+  );
+  if (keysToPush.length === 0) {
+    return { flushed: 0, remaining: 0 };
+  }
+
+  let flushed = 0;
+  for (const key of keysToPush) {
+    const rec = local[key];
+    if (!rec) {
+      removePendingVehicleLedgerSyncKey(key);
+      continue;
+    }
+    const res = await apiSaveVehicleLedgerWithMeta(rec);
+    if (res.persistedToServer && (res.persistedToRemote || res.storage === 'local_file')) {
+      flushed++;
+    }
+  }
+
+  return {
+    flushed,
+    remaining: getPendingVehicleLedgerSyncKeys().length,
+  };
+}
+
+export async function apiDeleteVehicleLedger(recordKey: string): Promise<boolean> {
+  const local = loadLocalVehicleLedgers();
+  delete local[recordKey];
+  saveLocalVehicleLedgers(local);
+
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/vehicle-records/${encodeURIComponent(recordKey)}`, {
+      method: 'DELETE',
+      headers: buildBranchHeaders(),
+    });
+    handleMaybeUnauthorized(res);
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function apiFetchVehicleColumns(): Promise<BatteryColumn[]> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/vehicle-columns`, {
+      cache: 'no-store',
+      headers: buildBranchHeaders(),
+    });
+    handleMaybeUnauthorized(res);
+    if (res.ok) {
+      const json = await res.json();
+      if (json.success && json.data) {
+        saveLocalVehicleColumns(json.data);
+        return json.data;
+      }
+    }
+  } catch (err) {
+    console.warn('[API] Vehicle columns fetch failed, using local fallback:', err);
+  }
+  return loadLocalVehicleColumns();
+}
+
+export async function apiSaveVehicleColumns(columns: BatteryColumn[]): Promise<BatteryColumn[]> {
+  saveLocalVehicleColumns(columns);
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/vehicle-columns`, {
+      method: 'POST',
+      headers: buildBranchHeaders(true),
+      body: JSON.stringify(columns),
+    });
+    handleMaybeUnauthorized(res);
+    if (res.ok) {
+      const json = await res.json();
+      if (json.success && json.data) return json.data;
+    }
+  } catch (err) {
+    console.warn('[API] Cloud vehicle columns save deferred:', err);
+  }
+  return columns;
+}
+
+const STORAGE_KEY_VEHICLE_SERIALS = 'vehicle_serials_v1';
+const STORAGE_KEY_PENDING_VEHICLE_SERIAL_SYNC = 'vehicle_pending_serial_sync_keys_v1';
+
+export function getPendingVehicleSerialSyncKeys(): string[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_PENDING_VEHICLE_SERIAL_SYNC);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    }
+  } catch {}
+  return [];
+}
+
+function setPendingVehicleSerialSyncKeys(keys: string[]) {
+  try {
+    localStorage.setItem(
+      STORAGE_KEY_PENDING_VEHICLE_SERIAL_SYNC,
+      JSON.stringify(Array.from(new Set(keys)))
+    );
+  } catch {}
+}
+
+export function addPendingVehicleSerialSyncKey(serialNo: string) {
+  const clean = serialNo.trim().toUpperCase();
+  if (!clean) return;
+  const current = getPendingVehicleSerialSyncKeys();
+  if (!current.includes(clean)) {
+    setPendingVehicleSerialSyncKeys([...current, clean]);
+  }
+}
+
+export function removePendingVehicleSerialSyncKey(serialNo: string) {
+  const clean = serialNo.trim().toUpperCase();
+  const current = getPendingVehicleSerialSyncKeys();
+  if (current.includes(clean)) {
+    setPendingVehicleSerialSyncKeys(current.filter((k) => k !== clean));
+  }
+}
+
+export function loadLocalVehicleSerials(): Record<string, BatterySerialItem> {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_VEHICLE_SERIALS);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        return parsed;
+      }
+    }
+  } catch (e) {
+    console.error('Failed to load local vehicle serials', e);
+  }
+  return {};
+}
+
+export function saveLocalVehicleSerials(serials: Record<string, BatterySerialItem>) {
+  try {
+    localStorage.setItem(STORAGE_KEY_VEHICLE_SERIALS, JSON.stringify(serials));
+  } catch (e) {
+    console.error('Failed to save local vehicle serials', e);
+  }
+}
+
+export async function apiFetchVehicleSerials(
+  protectedKeys?: Set<string>
+): Promise<Record<string, BatterySerialItem>> {
+  const base = getApiBaseUrl();
+  const localEpoch = getLocalResetEpoch();
+  const localResetDate = getLocalResetDateIST();
+  const local = prunePreResetSerials(loadLocalVehicleSerials(), localEpoch, localResetDate);
+
+  try {
+    const res = await fetch(`${base}/api/vehicle-serials`, {
+      cache: 'no-store',
+      headers: buildBranchHeaders(),
+    });
+    handleMaybeUnauthorized(res);
+    if (res.status === 403) {
+      return {};
+    }
+    if (res.ok) {
+      const json = await res.json();
+      if (json.success && json.data) {
+        const remoteEpoch: string | undefined = json.resetEpoch;
+        const remoteResetDate: string | undefined = json.resetDateIST;
+        if (localEpoch && remoteEpoch && localEpoch !== remoteEpoch) {
+          saveLocalVehicleSerials(json.data);
+          return json.data;
+        }
+        const prunedLocal = prunePreResetSerials(
+          local,
+          remoteEpoch || localEpoch,
+          remoteResetDate || localResetDate
+        );
+        const combinedProtected = new Set([
+          ...getPendingVehicleSerialSyncKeys(),
+          ...(protectedKeys ? Array.from(protectedKeys) : []),
+        ]);
+        const { merged } = mergeSerialsByHistory(prunedLocal, json.data, combinedProtected, {
+          authoritativeRemote: true,
+        });
+        saveLocalVehicleSerials(merged);
+        return merged;
+      }
+    }
+  } catch (err) {
+    console.warn('[API] Vehicle serials fetch failed, using local cache:', err);
+  }
+  return local;
+}
+
+export async function apiSaveVehicleSerial(item: BatterySerialItem): Promise<BatterySerialItem> {
+  const normalized: BatterySerialItem = {
+    ...item,
+    serialNo: item.serialNo.trim().toUpperCase(),
+  };
+  const local = loadLocalVehicleSerials();
+  local[normalized.serialNo] = normalized;
+  saveLocalVehicleSerials(local);
+  addPendingVehicleSerialSyncKey(normalized.serialNo);
+
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/vehicle-serials`, {
+      method: 'POST',
+      headers: buildBranchHeaders(true),
+      body: JSON.stringify(normalized),
+    });
+    handleMaybeUnauthorized(res);
+    if (res.ok) {
+      const json = await res.json();
+      if (json.success && json.data) {
+        if (Boolean(json.persistedToRemote) || json.storage === 'local_file') {
+          removePendingVehicleSerialSyncKey(normalized.serialNo);
+          const refreshed = loadLocalVehicleSerials();
+          refreshed[normalized.serialNo] = json.data;
+          saveLocalVehicleSerials(refreshed);
+        }
+        return json.data;
+      }
+    }
+  } catch (err) {
+    console.warn('[API] Cloud save vehicle serial deferred:', err);
+  }
+  return normalized;
+}
+
+export async function apiBulkSaveVehicleSerials(
+  items: BatterySerialItem[]
+): Promise<BatterySerialItem[]> {
+  const normalizedItems = items.map((item) => ({
+    ...item,
+    serialNo: item.serialNo.trim().toUpperCase(),
+  }));
+  const local = loadLocalVehicleSerials();
+  normalizedItems.forEach((item) => {
+    local[item.serialNo] = item;
+    addPendingVehicleSerialSyncKey(item.serialNo);
+  });
+  saveLocalVehicleSerials(local);
+
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/vehicle-serials/bulk`, {
+      method: 'POST',
+      headers: buildBranchHeaders(true),
+      body: JSON.stringify(normalizedItems),
+    });
+    handleMaybeUnauthorized(res);
+    if (res.ok) {
+      const json = await res.json();
+      if (json.success && json.data) {
+        if (Boolean(json.persistedToRemote) || json.storage === 'local_file') {
+          normalizedItems.forEach((it) => removePendingVehicleSerialSyncKey(it.serialNo));
+          if (Array.isArray(json.data)) {
+            const refreshed = loadLocalVehicleSerials();
+            json.data.forEach((savedItem: BatterySerialItem) => {
+              if (savedItem?.serialNo) {
+                refreshed[savedItem.serialNo.trim().toUpperCase()] = savedItem;
+              }
+            });
+            saveLocalVehicleSerials(refreshed);
+          }
+        }
+        return json.data;
+      }
+    }
+  } catch (err) {
+    console.warn('[API] Cloud bulk save vehicle serials deferred:', err);
+  }
+  return normalizedItems;
+}
+
+export async function flushPendingVehicleSerialsToServer(
+  serialsMap: Record<string, BatterySerialItem>,
+  explicitKeys?: string[]
+): Promise<number> {
+  const keysToFlush = Array.from(
+    new Set([...(explicitKeys || []), ...getPendingVehicleSerialSyncKeys()])
+  );
+  const items = keysToFlush
+    .map((k) => serialsMap[k])
+    .filter((item): item is BatterySerialItem => Boolean(item && item.serialNo));
+
+  if (items.length === 0) return 0;
+
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/vehicle-serials/bulk`, {
+      method: 'POST',
+      headers: buildBranchHeaders(true),
+      body: JSON.stringify(items),
+    });
+    handleMaybeUnauthorized(res);
+    if (res.ok) {
+      const json = await res.json();
+      if (json.success && (Boolean(json.persistedToRemote) || json.storage === 'local_file')) {
+        items.forEach((it) => removePendingVehicleSerialSyncKey(it.serialNo));
+        return items.length;
+      }
+    }
+  } catch (err) {
+    console.warn('[API] Pending vehicle serial flush deferred:', err);
+  }
+  return 0;
+}
+
+export async function apiDeleteVehicleSerial(serialNo: string): Promise<boolean> {
+  const clean = serialNo.trim().toUpperCase();
+  if (!clean) return false;
+
+  const local = loadLocalVehicleSerials();
+  if (local[clean] || local[serialNo]) {
+    delete local[clean];
+    delete local[serialNo];
+    saveLocalVehicleSerials(local);
+  }
+  removePendingVehicleSerialSyncKey(clean);
+
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/vehicle-serials/${encodeURIComponent(clean)}`, {
+      method: 'DELETE',
+      headers: buildBranchHeaders(),
+    });
+    handleMaybeUnauthorized(res);
+    if (res.ok) {
+      const json = await res.json();
+      return Boolean(json.success);
+    }
+  } catch (err) {
+    console.warn('[API] Cloud delete vehicle serial failed:', err);
+  }
+  return false;
+}
+
 const STORAGE_KEY_VEHICLES = 'vehicle_stock_records_v1';
 const STORAGE_KEY_PENDING_VEHICLE_SYNC = 'vehicle_pending_sync_keys_v1';
 
@@ -2471,7 +3002,7 @@ export async function apiCreateTransfer(payload: {
   fromBranchId: string;
   toBranchId: string;
   date: string;
-  category?: 'battery' | 'charger';
+  category?: StockCategoryId;
   items: Array<{
     modelId: string;
     modelName: string;
@@ -2543,6 +3074,12 @@ export interface RealtimeSyncCallbacks {
   onChargerSerialUpdated?: (serial: BatterySerialItem) => void;
   onChargerSerialsBulkUpdated?: (serials: BatterySerialItem[]) => void;
   onChargerSerialDeleted?: (serialNo: string) => void;
+  onVehicleLedgerUpdated?: (record: DayRecord) => void;
+  onVehicleLedgerDeleted?: (key: string) => void;
+  onVehicleColumnsUpdated?: (columns: BatteryColumn[]) => void;
+  onVehicleSerialUpdated?: (serial: BatterySerialItem) => void;
+  onVehicleSerialsBulkUpdated?: (serials: BatterySerialItem[]) => void;
+  onVehicleSerialDeleted?: (serialNo: string) => void;
   onTeamUpdated?: (team: TeamMember[]) => void;
   onChargerUpdated?: (payload: { key: string; branchId: string; date: string; record: Record<string, any>; updatedBy?: string; transactions?: any[]; updatedAt: string }) => void;
   onVehicleUpdated?: (payload: { key: string; branchId: string; date: string; record: Record<string, any>; updatedBy?: string; transactions?: any[]; updatedAt: string }) => void;
@@ -2719,6 +3256,77 @@ export function subscribeRealtimeSync(callbacks: RealtimeSyncCallbacks): () => v
           callbacks.onChargerSerialDeleted?.(clean);
         }
         break;
+      case 'VEHICLE_RECORD_UPDATED':
+        if (payload?.date) {
+          const key = getBatteryRecordKey(payload.branchId, payload.date);
+          if (getPendingVehicleLedgerSyncKeys().includes(key)) {
+            break;
+          }
+          const local = loadLocalVehicleLedgers();
+          local[key] = payload;
+          saveLocalVehicleLedgers(local);
+          callbacks.onVehicleLedgerUpdated?.(payload);
+        }
+        break;
+      case 'VEHICLE_RECORD_DELETED':
+        if (payload?.date) {
+          const local = loadLocalVehicleLedgers();
+          delete local[payload.date];
+          saveLocalVehicleLedgers(local);
+          callbacks.onVehicleLedgerDeleted?.(payload.date);
+        }
+        break;
+      case 'VEHICLE_COLUMNS_UPDATED':
+        if (Array.isArray(payload)) {
+          saveLocalVehicleColumns(payload);
+          callbacks.onVehicleColumnsUpdated?.(payload);
+        }
+        break;
+      case 'VEHICLE_SERIAL_UPDATED':
+        if (payload?.serialNo) {
+          const clean = String(payload.serialNo).trim().toUpperCase();
+          if (getPendingVehicleSerialSyncKeys().includes(clean)) {
+            break;
+          }
+          const local = loadLocalVehicleSerials();
+          local[clean] = { ...payload, serialNo: clean };
+          saveLocalVehicleSerials(local);
+          callbacks.onVehicleSerialUpdated?.({ ...payload, serialNo: clean });
+        }
+        break;
+      case 'VEHICLE_SERIALS_BULK_UPDATED':
+        if (Array.isArray(payload)) {
+          const pending = new Set(getPendingVehicleSerialSyncKeys());
+          const local = loadLocalVehicleSerials();
+          const accepted: BatterySerialItem[] = [];
+          payload.forEach((s: BatterySerialItem) => {
+            if (!s?.serialNo) return;
+            const clean = String(s.serialNo).trim().toUpperCase();
+            if (!pending.has(clean)) {
+              const normalized = { ...s, serialNo: clean };
+              local[clean] = normalized;
+              accepted.push(normalized);
+            }
+          });
+          saveLocalVehicleSerials(local);
+          if (accepted.length > 0) {
+            callbacks.onVehicleSerialsBulkUpdated?.(accepted);
+          }
+        }
+        break;
+      case 'VEHICLE_SERIAL_DELETED':
+        if (payload?.serialNo) {
+          const clean = String(payload.serialNo).trim().toUpperCase();
+          if (getPendingVehicleSerialSyncKeys().includes(clean)) {
+            break;
+          }
+          const local = loadLocalVehicleSerials();
+          delete local[payload.serialNo];
+          delete local[clean];
+          saveLocalVehicleSerials(local);
+          callbacks.onVehicleSerialDeleted?.(clean);
+        }
+        break;
       case 'TEAM_UPDATED':
         if (Array.isArray(payload)) {
           saveLocalTeamMembers(payload);
@@ -2852,7 +3460,7 @@ export interface AiSerialScanResult {
 export async function apiScanSerialFromPhoto(params: {
   imageBase64: string;
   mimeType?: string;
-  category?: 'battery' | 'charger';
+  category?: StockCategoryId;
   modelHint?: string;
 }): Promise<AiSerialScanResult> {
   const baseUrl = getApiBaseUrl();

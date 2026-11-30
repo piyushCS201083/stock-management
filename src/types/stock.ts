@@ -95,13 +95,57 @@ export const DEFAULT_CHARGER_COLUMNS: BatteryColumn[] = [
 ];
 
 export const DEFAULT_VEHICLE_COLUMNS: BatteryColumn[] = [
-  { id: 'e_rickshaw_passenger', name: 'E-Rickshaw Passenger' },
-  { id: 'e_rickshaw_loader', name: 'E-Rickshaw Loader / Cargo' },
-  { id: 'e_scooter_low_speed', name: 'E-Scooter (Low Speed)' },
-  { id: 'e_scooter_high_speed', name: 'E-Scooter (High Speed)' },
-  { id: 'e_auto_l5', name: 'E-Auto / L5 Electric' },
-  { id: 'chassis_under_assembly', name: 'Chassis / Under Assembly' },
+  { id: 'vista', name: 'Vista' },
+  { id: 'glider', name: 'Glider' },
+  { id: 'classic', name: 'Classic' },
+  { id: 'phantom', name: 'Phantom' },
+  { id: 'pulse', name: 'Pulse' },
 ];
+
+export interface VehicleColourSection {
+  modelId: string; // Ledger column ID ('classic', 'pulse', 'phantom', 'vista', 'glider', 'repair', 'service')
+  label: string;   // Display name in Model x Colour table ('classic', 'pulse', 'phantom', 'vista', 'glider', 'old', 'own')
+  colours: string[];
+  showTotal?: boolean;
+}
+
+export const VEHICLE_MODEL_COLOURS: Record<string, string[]> = {
+  classic: ['Red', 'Black', 'Grey', 'White'],
+  pulse: ['Purple', 'Black', 'Cream', 'Grey'],
+  phantom: ['Cream', 'Blue', 'Green', 'Black'],
+  vista: ['Black', 'White', 'Red', 'Grey', 'Green'],
+  glider: ['Red', 'Green', 'Blue', 'Black', 'White', 'Grey'],
+  repair: ['Magnus', 'Zeal', 'Reo'],
+  service: ['MAGNUS'],
+};
+
+export const VEHICLE_COLOUR_TABLE_SECTIONS: VehicleColourSection[] = [
+  { modelId: 'classic', label: 'classic', colours: ['Red', 'Black', 'Grey', 'White'], showTotal: true },
+  { modelId: 'pulse', label: 'pulse', colours: ['Purple', 'Black', 'Cream', 'Grey'], showTotal: true },
+  { modelId: 'phantom', label: 'phantom', colours: ['Cream', 'Blue', 'Green', 'Black'], showTotal: true },
+  { modelId: 'vista', label: 'vista', colours: ['Black', 'White', 'Red', 'Grey', 'Green'], showTotal: true },
+  { modelId: 'glider', label: 'glider', colours: ['Red', 'Green', 'Blue', 'Black', 'White', 'Grey'], showTotal: true },
+  { modelId: 'repair', label: 'old', colours: ['Magnus', 'Zeal', 'Reo'], showTotal: false },
+  { modelId: 'service', label: 'own', colours: ['MAGNUS'], showTotal: false },
+];
+
+export function getVehicleColoursForModel(modelId: string, modelName?: string): string[] {
+  const normalizedId = String(modelId || '').trim().toLowerCase();
+  if (VEHICLE_MODEL_COLOURS[normalizedId]) {
+    return VEHICLE_MODEL_COLOURS[normalizedId];
+  }
+  const normalizedName = String(modelName || '').trim().toLowerCase();
+  for (const key of Object.keys(VEHICLE_MODEL_COLOURS)) {
+    if (normalizedName.includes(key)) {
+      return VEHICLE_MODEL_COLOURS[key];
+    }
+  }
+  return ['Black', 'White', 'Red', 'Grey', 'Green', 'Blue', 'Purple', 'Cream'];
+}
+
+export function normalizeVehicleColourName(colour?: string): string {
+  return String(colour || '').trim().toLowerCase();
+}
 
 export const DEFAULT_BRANCH_ID = 'chandravadni_naka';
 
@@ -268,6 +312,8 @@ export interface DayRecord {
   // Repair battery causes
   repairInCause?: string;
   repairOutCause?: string;
+  // Optional per-model per-colour breakdown (used by Vehicle Stock Model × Colour table)
+  colourLedger?: Record<string, Record<string, { opening: number; in: number; out: number }>>;
   // Metadata
   lastModified?: string;
   lastModifiedBy?: string;
@@ -336,7 +382,7 @@ export interface BranchTransfer {
   toBranchId: string;
   toBranchName: string;
   date: string; // DD-MM-YYYY
-  category: 'battery' | 'charger';
+  category: StockCategoryId;
   items: BranchTransferItem[];
   partner?: string;
   notes?: string;

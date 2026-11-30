@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { BatteryColumn, BatterySerialItem, BatteryMovementEvent, DEFAULT_BRANCH_ID } from '../types/stock';
+import { BatteryColumn, BatterySerialItem, BatteryMovementEvent, DEFAULT_BRANCH_ID, StockCategoryId, getVehicleColoursForModel } from '../types/stock';
 import { getIndianTodayDate } from '../utils/date';
 import {
   Search,
@@ -33,7 +33,7 @@ interface SerialTrackerModalProps {
   initialStatusFilter?: 'all' | 'in_stock' | 'dispatched' | 'in_repair' | 'service_standby';
   onDownloadSerialExcel?: () => void;
   isAdminAuthenticated?: boolean;
-  category?: 'battery' | 'charger';
+  category?: StockCategoryId;
 }
 
 export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
@@ -49,9 +49,13 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
   category = 'battery',
 }) => {
   const isCharger = category === 'charger';
-  const entityCap = isCharger ? 'Charger' : 'Battery';
-  const entityLower = isCharger ? 'charger' : 'battery';
-  const entityPluralCap = isCharger ? 'Chargers' : 'Batteries';
+  const isVehicle = category === 'vehicle';
+  const entityCap = isCharger ? 'Charger' : isVehicle ? 'Vehicle' : 'Battery';
+  const entityUpper = entityCap.toUpperCase();
+  const entityLower = entityCap.toLowerCase();
+  const entityPluralCap = isCharger ? 'Chargers' : isVehicle ? 'Vehicles' : 'Batteries';
+  const batchOrColourLabel = isVehicle ? 'Colour' : 'Batch';
+  const batchOrColourPlural = isVehicle ? 'Colours' : 'Batches';
 
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'in_stock' | 'dispatched' | 'in_repair' | 'service_standby'>(initialStatusFilter);
@@ -63,7 +67,9 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
   // New Serial Quick Add Form
   const [showAddModal, setShowAddModal] = useState(false);
   const [newSerialNo, setNewSerialNo] = useState('');
-  const [newModelId, setNewModelId] = useState(columns[0]?.id || (isCharger ? '48v3ah' : '60x24_flat'));
+  const [newModelId, setNewModelId] = useState(
+    columns[0]?.id || (isCharger ? '48v3ah' : isVehicle ? 'vista' : '60x24_flat')
+  );
   const [newBatchNo, setNewBatchNo] = useState('');
   const [newStatus, setNewStatus] = useState<'in_stock' | 'dispatched' | 'in_repair' | 'service_standby'>('in_stock');
 
@@ -75,10 +81,14 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
         newModelId !== 'service' &&
         !columns.some((c) => c.id === newModelId)
       ) {
-        setNewModelId(columns[0]?.id || (isCharger ? '48v3ah' : '60x24_flat'));
+        const nextId = columns[0]?.id || (isCharger ? '48v3ah' : isVehicle ? 'vista' : '60x24_flat');
+        setNewModelId(nextId);
+        if (isVehicle) {
+          setNewBatchNo(getVehicleColoursForModel(nextId)[0] || '');
+        }
       }
     }
-  }, [isOpen, initialStatusFilter, columns, isCharger, newModelId]);
+  }, [isOpen, initialStatusFilter, columns, isCharger, isVehicle, newModelId]);
   const [newPartner, setNewPartner] = useState('');
   const [newCause, setNewCause] = useState('');
 
@@ -109,15 +119,15 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
 
   const serialList = useMemo(() => Object.values(serials), [serials]);
 
-  // Unique batches (Battery Models)
+  // Unique batches / colours
   const availableBatches = useMemo(() => {
     const set = new Set<string>();
     serialList.forEach((s) => {
-      const b = s.modelName || s.batchNo;
+      const b = isVehicle ? (s.batchNo || s.modelName) : (s.modelName || s.batchNo);
       if (b) set.add(b);
     });
     return Array.from(set);
-  }, [serialList]);
+  }, [serialList, isVehicle]);
 
   // Filtered Serials
   const filteredSerials = useMemo(() => {
@@ -181,9 +191,9 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
 
     const col =
       newModelId === 'repair'
-        ? { id: 'repair', name: isCharger ? 'OLD CHARGER FOR REPAIR' : 'OLD BATTERY FOR REPAIR' }
+        ? { id: 'repair', name: `OLD ${entityUpper} FOR REPAIR` }
         : newModelId === 'service'
-        ? { id: 'service', name: isCharger ? 'SERVICE CHARGER' : 'SERVICE BATTERY' }
+        ? { id: 'service', name: `SERVICE ${entityUpper}` }
         : columns.find((c) => c.id === newModelId) || { id: newModelId, name: newModelId };
     const nowIso = new Date().toISOString();
     const today = getIndianTodayDate();
@@ -248,7 +258,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h2 className="text-base font-bold">{entityCap} Serial & Batch Inventory Tracker</h2>
+                <h2 className="text-base font-bold">{entityCap} Serial & {batchOrColourLabel} Inventory Tracker</h2>
                 <span className="text-[11px] px-2 py-0.5 rounded bg-blue-500/20 text-blue-300 font-mono">
                   In-App Private Details
                 </span>
@@ -297,7 +307,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
           <div className="flex items-center justify-between mb-2">
             <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wider flex items-center gap-1.5">
               <Tag className="w-3.5 h-3.5 text-blue-600" />
-              Batch-wise Stock Breakdown (Batch = {entityCap} Model)
+              {batchOrColourLabel}-wise Stock Breakdown ({batchOrColourLabel} = {isVehicle ? 'Model / Colour' : `${entityCap} Model`})
             </span>
             <span className="text-xs text-slate-500">
               Total Tracked {entityPluralCap}: <strong className="text-slate-900">{serialList.length}</strong>
@@ -343,7 +353,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5 pointer-events-none" />
               <input
                 type="text"
-                placeholder="Search Serial No, Batch, Model, Dealer..."
+                placeholder={`Search Serial No, ${batchOrColourLabel}, Model, Dealer...`}
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
                 className="w-full pl-9 pr-20 py-1.5 text-xs border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-500 font-mono"
@@ -374,7 +384,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
               </div>
             </div>
 
-            {/* Model & Batch Dropdowns */}
+            {/* Model & Batch/Colour Dropdowns */}
             <div className="flex items-center gap-2">
               <select
                 value={modelFilter}
@@ -395,7 +405,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                   onChange={(e) => setBatchFilter(e.target.value)}
                   className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white text-slate-700 font-medium"
                 >
-                  <option value="all">All Batches</option>
+                  <option value="all">All {batchOrColourPlural}</option>
                   {availableBatches.map((b) => (
                     <option key={b} value={b}>
                       {b}
@@ -455,7 +465,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                   <tr className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
                     <th className="py-2.5 px-3">Serial No.</th>
                     <th className="py-2.5 px-3">Model</th>
-                    <th className="py-2.5 px-3">Batch</th>
+                    <th className="py-2.5 px-3">{batchOrColourLabel}</th>
                     <th className="py-2.5 px-3">Status</th>
                     <th className="py-2.5 px-3">Inward (Received)</th>
                     <th className="py-2.5 px-3">Outward (Dispatched)</th>
@@ -643,7 +653,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                 </div>
                 {selectedSerial.batchNo && (
                   <div className="text-right">
-                    <span className="text-slate-500 block text-[11px]">Batch:</span>
+                    <span className="text-slate-500 block text-[11px]">{batchOrColourLabel}:</span>
                     <span className="font-mono font-bold text-slate-900">
                       {selectedSerial.batchNo}
                     </span>
@@ -802,7 +812,13 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                   <input
                     type="text"
                     required
-                    placeholder={isCharger ? 'e.g. CHG-48V3AH-0091' : 'e.g. 6024-FLAT-0091'}
+                    placeholder={
+                      isCharger
+                        ? 'e.g. CHG-48V3AH-0091'
+                        : isVehicle
+                        ? 'e.g. VEH-VISTA-0091'
+                        : 'e.g. 6024-FLAT-0091'
+                    }
                     value={newSerialNo}
                     onChange={(e) => setNewSerialNo(e.target.value)}
                     className="w-full pl-2.5 pr-18 py-1.5 border border-slate-300 rounded font-mono uppercase bg-slate-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-500"
@@ -827,7 +843,17 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                   </label>
                   <select
                     value={newModelId}
-                    onChange={(e) => setNewModelId(e.target.value)}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setNewModelId(nextId);
+                      if (isVehicle) {
+                        const cols = getVehicleColoursForModel(
+                          nextId,
+                          columns.find((c) => c.id === nextId)?.name
+                        );
+                        setNewBatchNo(cols[0] || '');
+                      }
+                    }}
                     className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
                   >
                     {columns.map((c) => (
@@ -835,22 +861,42 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                         {c.name}
                       </option>
                     ))}
-                    <option value="repair">{isCharger ? 'OLD CHARGER FOR REPAIR' : 'OLD BATTERY FOR REPAIR'}</option>
-                    <option value="service">{isCharger ? 'SERVICE CHARGER' : 'SERVICE BATTERY'}</option>
+                    <option value="repair">{`OLD ${entityUpper} FOR REPAIR`}</option>
+                    <option value="service">{`SERVICE ${entityUpper}`}</option>
                   </select>
                 </div>
 
                 <div>
                   <label className="block font-medium text-slate-700 mb-1">
-                    Batch No.
+                    {isVehicle ? 'Colour *' : 'Batch No.'}
                   </label>
-                  <input
-                    type="text"
-                    placeholder="e.g. BATCH-OCT26"
-                    value={newBatchNo}
-                    onChange={(e) => setNewBatchNo(e.target.value)}
-                    className="w-full px-2.5 py-1.5 border border-slate-300 rounded font-mono bg-white"
-                  />
+                  {isVehicle ? (
+                    (() => {
+                      const colName = columns.find((c) => c.id === newModelId)?.name;
+                      const modelColours = getVehicleColoursForModel(newModelId, colName);
+                      return (
+                        <select
+                          value={newBatchNo || modelColours[0] || ''}
+                          onChange={(e) => setNewBatchNo(e.target.value)}
+                          className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white font-semibold"
+                        >
+                          {modelColours.map((clr) => (
+                            <option key={clr} value={clr}>
+                              {clr}
+                            </option>
+                          ))}
+                        </select>
+                      );
+                    })()
+                  ) : (
+                    <input
+                      type="text"
+                      placeholder="e.g. BATCH-OCT26"
+                      value={newBatchNo}
+                      onChange={(e) => setNewBatchNo(e.target.value)}
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded font-mono bg-white"
+                    />
+                  )}
                 </div>
               </div>
 

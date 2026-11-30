@@ -91,7 +91,7 @@ interface AdminPortalModalProps {
   chargerRecords?: Record<string, any>;
   vehicleRecords?: Record<string, any>;
   activeBranchId: string;
-  activeCategory?: 'battery' | 'charger';
+  activeCategory?: StockCategoryId;
   onShowToast: (msg: string) => void;
 }
 
@@ -1702,7 +1702,13 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                             onClick={() => {
                               exportRecordToExcel(currentRecord, columns, activeCategory);
                               onShowToast(
-                                `Downloaded ${activeCategory === 'charger' ? 'Charger' : 'Battery'} Quantity Stock Excel (${currentRecord.date})`
+                                `Downloaded ${
+                                  activeCategory === 'charger'
+                                    ? 'Charger'
+                                    : activeCategory === 'vehicle'
+                                    ? 'Vehicle'
+                                    : 'Battery'
+                                } Quantity Stock Excel (${currentRecord.date})`
                               );
                             }}
                             className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg cursor-pointer"
@@ -1724,7 +1730,13 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                 activeCategory
                               );
                               onShowToast(
-                                `Downloaded ${activeCategory === 'charger' ? 'Charger' : 'Battery'} Serials & Movement History Excel (.xlsx)`
+                                `Downloaded ${
+                                  activeCategory === 'charger'
+                                    ? 'Charger'
+                                    : activeCategory === 'vehicle'
+                                    ? 'Vehicle'
+                                    : 'Battery'
+                                } Serials & Movement History Excel (.xlsx)`
                               );
                             }}
                             className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg cursor-pointer"

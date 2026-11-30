@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { BatteryColumn, BatterySerialItem, DayRecord, DEFAULT_BRANCH_ID } from '../types/stock';
+import { BatteryColumn, BatterySerialItem, DayRecord, DEFAULT_BRANCH_ID, StockCategoryId } from '../types/stock';
 import { calculateRecordTotals } from '../utils/storage';
 import { Edit3, Check, RotateCcw, Plus, Trash2, ArrowUpDown } from 'lucide-react';
+import { VehicleColourClosingTable } from './VehicleColourClosingTable';
 
 interface ExcelGridProps {
   record: DayRecord;
@@ -14,7 +15,8 @@ interface ExcelGridProps {
   serials?: Record<string, BatterySerialItem>;
   activeBranchId?: string;
   onInspectModelSerials?: (modelId: string, modelName: string, currentStock: number) => void;
-  category?: 'battery' | 'charger';
+  category?: StockCategoryId;
+  recordsMap?: Record<string, DayRecord>;
 }
 
 export const ExcelGrid: React.FC<ExcelGridProps> = ({
@@ -29,9 +31,13 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
   activeBranchId = DEFAULT_BRANCH_ID,
   onInspectModelSerials,
   category = 'battery',
+  recordsMap,
 }) => {
   const isCharger = category === 'charger';
-  const entityCap = isCharger ? 'Charger' : 'Battery';
+  const isVehicle = category === 'vehicle';
+  const entityCap = isCharger ? 'Charger' : isVehicle ? 'Vehicle' : 'Battery';
+  const entityUpper = entityCap.toUpperCase();
+  const entityPluralLower = isCharger ? 'chargers' : isVehicle ? 'vehicles' : 'batteries';
   const totals = calculateRecordTotals(record, columns);
   const [editingCell, setEditingCell] = useState<{ row: string; colId: string } | null>(null);
   const [tempValue, setTempValue] = useState<string>('');
@@ -163,7 +169,9 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                   <form onSubmit={handleAddColumnSubmit} className="flex items-center gap-1.5">
                     <input
                       type="text"
-                      placeholder={isCharger ? 'e.g. 48V 5AH' : 'e.g. 72×30 OLD'}
+                      placeholder={
+                        isCharger ? 'e.g. 48V 5AH' : isVehicle ? 'e.g. Vista EV' : 'e.g. 72×30 OLD'
+                      }
                       value={newColName}
                       onChange={(e) => setNewColName(e.target.value)}
                       className="px-2 py-1 text-xs border border-blue-400 rounded bg-white text-slate-800 focus:outline-none"
@@ -194,7 +202,13 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
       <div className="w-full overflow-x-auto border border-slate-300 shadow-sm bg-white rounded-none">
         <div
           ref={tableRef}
-          id={isCharger ? 'charger-stock-sheet-table' : 'battery-stock-sheet-table'}
+          id={
+            isCharger
+              ? 'charger-stock-sheet-table'
+              : isVehicle
+              ? 'vehicle-stock-sheet-table'
+              : 'battery-stock-sheet-table'
+          }
           className="w-max min-w-[1430px] select-text bg-white"
           style={{ fontFamily: "'Plus Jakarta Sans', system-ui, sans-serif" }}
         >
@@ -259,22 +273,22 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                   </div>
                 </th>
 
-                {/* OLD BATTERY/CHARGER FOR REPAIR - 2 lines, centered, no filter */}
+                {/* OLD BATTERY/CHARGER/VEHICLE FOR REPAIR - 2 lines, centered, no filter */}
                 <th className="w-[126px] min-w-[120px] p-0 border border-[#20498b] text-center font-bold">
                   <div className="flex flex-col items-center justify-center min-h-[56px] py-1.5 px-1 leading-snug">
                     <span className="text-[11.5px] font-bold text-white text-center">
-                      {isCharger ? 'OLD CHARGER' : 'OLD BATTERY'}
+                      {`OLD ${entityUpper}`}
                     </span>
                     <span className="text-[11.5px] font-bold text-white text-center">FOR REPAIR</span>
                   </div>
                 </th>
 
-                {/* SERVICE BATTERY/CHARGER TOTAL - 3 lines, centered, no filter */}
+                {/* SERVICE BATTERY/CHARGER/VEHICLE TOTAL - 3 lines, centered, no filter */}
                 <th className="w-[110px] min-w-[105px] p-0 border border-[#20498b] text-center font-bold">
                   <div className="flex flex-col items-center justify-center min-h-[56px] py-1.5 px-1 leading-tight">
                     <span className="text-[11px] font-bold text-white text-center">SERVICE</span>
                     <span className="text-[11px] font-bold text-white text-center">
-                      {isCharger ? 'CHARGER' : 'BATTERY'}
+                      {entityUpper}
                     </span>
                     <span className="text-[11px] font-bold text-white text-center">TOTAL</span>
                   </div>
@@ -823,13 +837,13 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                         isInteractive &&
                         onInspectModelSerials?.(
                           'repair',
-                          isCharger ? 'OLD CHARGER FOR REPAIR' : 'OLD BATTERY FOR REPAIR',
+                          `OLD ${entityUpper} FOR REPAIR`,
                           totals.repair.closing
                         )
                       }
                       title={
                         isInteractive
-                          ? `Click to view serial numbers for repair ${isCharger ? 'chargers' : 'batteries'}`
+                          ? `Click to view serial numbers for repair ${entityPluralLower}`
                           : undefined
                       }
                       className={`border border-slate-400 text-center font-extrabold text-slate-900 py-2 px-1 tabular-nums text-[13px] ${
@@ -863,13 +877,13 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                         isInteractive &&
                         onInspectModelSerials?.(
                           'service',
-                          isCharger ? 'SERVICE CHARGER TOTAL' : 'SERVICE BATTERY TOTAL',
+                          `SERVICE ${entityUpper} TOTAL`,
                           totals.service.closing
                         )
                       }
                       title={
                         isInteractive
-                          ? `Click to view serial numbers for service ${isCharger ? 'chargers' : 'batteries'}`
+                          ? `Click to view serial numbers for service ${entityPluralLower}`
                           : undefined
                       }
                       className={`border border-slate-400 text-center font-extrabold text-slate-900 py-2 px-1 tabular-nums text-[13px] ${
@@ -888,6 +902,28 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
               </tr>
             </tbody>
           </table>
+
+          {isVehicle && (
+            <div className="mt-4 pt-3 border-t-2 border-slate-300 bg-white">
+              <div className="px-3 py-2 bg-[#3066be] text-white flex items-center justify-between border border-[#20498b] border-b-0">
+                <span className="text-[13px] font-bold tracking-tight uppercase">
+                  Closing Stock Table (Model &times; Colour)
+                </span>
+                <span className="text-xs font-mono font-bold text-amber-200">
+                  Daily Closing Stock: {record.date}
+                </span>
+              </div>
+              <VehicleColourClosingTable
+                currentRecord={record}
+                columns={columns}
+                activeBranchId={activeBranchId}
+                recordsMap={recordsMap}
+                onUpdateRecord={onUpdateRecord}
+                isCapturing={isCapturing}
+                variant="sheet"
+              />
+            </div>
+          )}
         </div>
       </div>
     </div>

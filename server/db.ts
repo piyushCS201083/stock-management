@@ -84,6 +84,9 @@ interface DatabaseState {
   chargerLedgers?: Record<string, DayRecord>;
   chargerColumns?: BatteryColumn[];
   chargerSerials?: Record<string, BatterySerialItem>;
+  vehicleLedgers?: Record<string, DayRecord>;
+  vehicleColumns?: BatteryColumn[];
+  vehicleSerials?: Record<string, BatterySerialItem>;
   chargerRecords?: Record<string, any>;
   vehicleRecords?: Record<string, any>;
   branchTransfers?: BranchTransfer[];
@@ -341,6 +344,25 @@ function readLocalFile(): DatabaseState {
             ? parsed.chargerColumns
             : DEFAULT_CHARGER_COLUMNS;
         parsed.chargerSerials = parsed.chargerSerials || {};
+        if (!parsed.vehicleLedgers || typeof parsed.vehicleLedgers !== 'object') {
+          const todayIST = getIndianTodayDateServer();
+          const freshVehicleLedgers: Record<string, DayRecord> = {};
+          for (const branch of BRANCHES) {
+            freshVehicleLedgers[getBatteryRecordKey(branch.id, todayIST)] = buildEmptyServerDayRecord(
+              todayIST,
+              branch.id,
+              DEFAULT_VEHICLE_COLUMNS,
+              '1970-01-01T00:00:00.000Z',
+              true
+            );
+          }
+          parsed.vehicleLedgers = freshVehicleLedgers;
+        }
+        parsed.vehicleColumns =
+          Array.isArray(parsed.vehicleColumns) && parsed.vehicleColumns.length > 0
+            ? parsed.vehicleColumns
+            : DEFAULT_VEHICLE_COLUMNS;
+        parsed.vehicleSerials = parsed.vehicleSerials || {};
         if (parsed.resetEpoch && !currentResetEpoch) {
           currentResetEpoch = parsed.resetEpoch;
         }
@@ -378,6 +400,7 @@ function readLocalFile(): DatabaseState {
   const now = new Date().toISOString();
   const freshRecords: Record<string, DayRecord> = {};
   const freshChargerLedgers: Record<string, DayRecord> = {};
+  const freshVehicleLedgers: Record<string, DayRecord> = {};
   for (const branch of BRANCHES) {
     freshRecords[getBatteryRecordKey(branch.id, todayIST)] = buildEmptyServerDayRecord(
       todayIST,
@@ -393,6 +416,13 @@ function readLocalFile(): DatabaseState {
       '1970-01-01T00:00:00.000Z',
       true
     );
+    freshVehicleLedgers[getBatteryRecordKey(branch.id, todayIST)] = buildEmptyServerDayRecord(
+      todayIST,
+      branch.id,
+      DEFAULT_VEHICLE_COLUMNS,
+      '1970-01-01T00:00:00.000Z',
+      true
+    );
   }
   currentResetEpoch = currentResetEpoch || now;
   currentResetDateIST = currentResetDateIST || todayIST;
@@ -405,6 +435,9 @@ function readLocalFile(): DatabaseState {
     chargerLedgers: freshChargerLedgers,
     chargerColumns: DEFAULT_CHARGER_COLUMNS,
     chargerSerials: {},
+    vehicleLedgers: freshVehicleLedgers,
+    vehicleColumns: DEFAULT_VEHICLE_COLUMNS,
+    vehicleSerials: {},
     chargerRecords: {},
     vehicleRecords: {},
     branchTransfers: [],
@@ -515,6 +548,11 @@ async function seedSupabaseBaseline(client: SupabaseClient): Promise<void> {
     {
       key: 'charger_columns',
       data: DEFAULT_CHARGER_COLUMNS,
+      updated_at: now,
+    },
+    {
+      key: 'vehicle_columns',
+      data: DEFAULT_VEHICLE_COLUMNS,
       updated_at: now,
     },
   ];
@@ -2357,6 +2395,400 @@ export async function deleteChargerSerial(serialNo: string): Promise<boolean> {
   return isRemoteDbConfigured() ? res.persistedToRemote : true;
 }
 
+export async function getVehicleColumns(): Promise<BatteryColumn[]> {
+  await assertRemoteDbReadyIfConfigured();
+
+  if (isPostgresConnected && pgPool) {
+    const res = await pgQueryWithRetry("SELECT data FROM battery_metadata WHERE key = 'vehicle_columns'");
+    if (res.rows.length > 0 && res.rows[0].data) {
+      const parsed = typeof res.rows[0].data === 'string' ? JSON.parse(res.rows[0].data) : res.rows[0].data;
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+    return DEFAULT_VEHICLE_COLUMNS;
+  }
+
+  if (isSupabaseReady && supabaseClient) {
+    const { data, error } = await supabaseClient
+      .from('battery_metadata')
+      .select('data')
+      .eq('key', 'vehicle_columns')
+      .maybeSingle();
+    if (error) {
+      console.error('[DBMS] Supabase getVehicleColumns error:', error.message);
+      throw new Error(error.message || 'Supabase getVehicleColumns failed');
+    }
+    if (data?.data) {
+      const parsed = typeof data.data === 'string' ? JSON.parse(data.data) : data.data;
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+    return DEFAULT_VEHICLE_COLUMNS;
+  }
+
+  const local = readLocalFile();
+  return Array.isArray(local.vehicleColumns) && local.vehicleColumns.length > 0
+    ? local.vehicleColumns
+    : DEFAULT_VEHICLE_COLUMNS;
+}
+
+export async function saveVehicleColumnsWithStatus(
+  columns: BatteryColumn[]
+): Promise<{ columns: BatteryColumn[]; persistedToRemote: boolean; remoteError?: string }> {
+  mirrorToLocalFile((local) => {
+    local.vehicleColumns = columns;
+  });
+  const res = await writeMetadataValue('vehicle_columns', columns, 'saveVehicleColumns');
+  return { columns, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+}
+
+export async function saveVehicleColumns(columns: BatteryColumn[]): Promise<BatteryColumn[]> {
+  const res = await saveVehicleColumnsWithStatus(columns);
+  return res.columns;
+}
+
+export async function getAllVehicleLedgers(): Promise<Record<string, DayRecord>> {
+  const remoteMap = await readMetadataMap<DayRecord>('vehicle_ledgers');
+  if (remoteMap !== null) {
+    const normalized: Record<string, DayRecord> = {};
+    mergeNormalizedRecordMap(normalized, remoteMap);
+    return normalized;
+  }
+
+  const local = readLocalFile();
+  const normalized: Record<string, DayRecord> = {};
+  mergeNormalizedRecordMap(normalized, local.vehicleLedgers || {});
+  return normalized;
+}
+
+export async function getVehicleLedger(date: string): Promise<DayRecord | null> {
+  if (typeof date !== 'string' || !date.trim()) return null;
+  const all = await getAllVehicleLedgers();
+  return all[date] || null;
+}
+
+export async function saveVehicleLedgerWithStatus(
+  record: DayRecord,
+  actorLoginId?: string
+): Promise<SaveRecordResult> {
+  if (!record || typeof record.date !== 'string' || !record.date.trim()) {
+    throw new Error('Valid record date is required');
+  }
+
+  const branchId =
+    typeof record.branchId === 'string' && record.branchId.trim()
+      ? record.branchId.trim()
+      : DEFAULT_BRANCH_ID;
+  const storageKey = getBatteryRecordKey(branchId, record.date);
+  const nowIso = new Date().toISOString();
+  const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
+
+  const [allLedgers, columns] = await Promise.all([
+    getAllVehicleLedgers(),
+    getVehicleColumns().catch(() => DEFAULT_VEHICLE_COLUMNS),
+  ]);
+  const prevRecord = allLedgers[storageKey] || null;
+
+  const prevTxIds = new Set((prevRecord?.transactions || []).map((t) => t.id));
+  const incomingTx = Array.isArray(record.transactions) ? record.transactions : [];
+  const stampedIncomingTx: StockTransactionEntry[] = incomingTx.map((tx) =>
+    prevTxIds.has(tx.id)
+      ? tx
+      : {
+          ...tx,
+          category: 'vehicle',
+          branchId: tx.branchId || branchId,
+          performedBy: cleanActor || tx.performedBy || 'system',
+        }
+  );
+  const mergedTx = mergeServerTransactions(prevRecord?.transactions || [], stampedIncomingTx);
+  const newlyAddedTx = stampedIncomingTx.filter((tx) => !prevTxIds.has(tx.id));
+
+  const trackedModels: Array<{ id: string; name: string }> = [
+    ...(columns.length > 0 ? columns : DEFAULT_VEHICLE_COLUMNS).map((c) => ({ id: c.id, name: c.name })),
+    { id: 'repair', name: 'OLD VEHICLE FOR REPAIR' },
+    { id: 'service', name: 'SERVICE VEHICLE' },
+  ];
+
+  const hasNewTxFor = (modelId: string, isOut: boolean) =>
+    newlyAddedTx.some(
+      (t) =>
+        t.modelId === modelId &&
+        (isOut ? t.quantity < 0 || t.action === 'out' || t.action === 'repair_out' : t.quantity > 0)
+    );
+
+  const syntheticTx: StockTransactionEntry[] = [];
+  const effectiveActor = cleanActor || record.lastModifiedBy || prevRecord?.lastModifiedBy || '';
+
+  if (effectiveActor) {
+    trackedModels.forEach((m) => {
+      const prevIn = Number(prevRecord?.inStock?.[m.id] || 0);
+      const nextIn = Number(record.inStock?.[m.id] || 0);
+      const deltaIn = nextIn - prevIn;
+      const inCause =
+        (m.id === 'repair' ? record.repairInCause : record.inCause?.[m.id]) ||
+        record.totalInCause ||
+        '';
+
+      if (deltaIn !== 0 && !hasNewTxFor(m.id, false)) {
+        syntheticTx.push({
+          id: `tx_veh_srv_${Date.now()}_${m.id}_in_${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: nowIso,
+          date: record.date,
+          branchId,
+          category: 'vehicle',
+          action: m.id === 'repair' ? 'repair_in' : m.id === 'service' ? 'service' : 'in',
+          modelId: m.id,
+          modelName: m.name,
+          quantity: deltaIn,
+          cause: inCause || undefined,
+          performedBy: effectiveActor,
+        });
+      } else if (deltaIn === 0 && nextIn > 0 && inCause) {
+        const latestIdx = [...mergedTx]
+          .reverse()
+          .findIndex(
+            (t) =>
+              t.category === 'vehicle' &&
+              t.modelId === m.id &&
+              t.quantity > 0 &&
+              t.performedBy === effectiveActor
+          );
+        if (latestIdx !== -1) {
+          const actualIdx = mergedTx.length - 1 - latestIdx;
+          mergedTx[actualIdx] = { ...mergedTx[actualIdx], cause: inCause };
+        }
+      }
+
+      const prevOut = Number(prevRecord?.outStock?.[m.id] || 0);
+      const nextOut = Number(record.outStock?.[m.id] || 0);
+      const deltaOut = nextOut - prevOut;
+      const outCause =
+        (m.id === 'repair' ? record.repairOutCause : record.outCause?.[m.id]) ||
+        record.totalOutCause ||
+        '';
+
+      if (deltaOut !== 0 && !hasNewTxFor(m.id, true)) {
+        syntheticTx.push({
+          id: `tx_veh_srv_${Date.now()}_${m.id}_out_${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: nowIso,
+          date: record.date,
+          branchId,
+          category: 'vehicle',
+          action: m.id === 'repair' ? 'repair_out' : m.id === 'service' ? 'service' : 'out',
+          modelId: m.id,
+          modelName: m.name,
+          quantity: deltaOut,
+          cause: outCause || undefined,
+          performedBy: effectiveActor,
+        });
+      } else if (deltaOut === 0 && nextOut !== 0 && outCause) {
+        const latestIdx = [...mergedTx]
+          .reverse()
+          .findIndex(
+            (t) =>
+              t.category === 'vehicle' &&
+              t.modelId === m.id &&
+              t.quantity < 0 &&
+              t.performedBy === effectiveActor
+          );
+        if (latestIdx !== -1) {
+          const actualIdx = mergedTx.length - 1 - latestIdx;
+          mergedTx[actualIdx] = { ...mergedTx[actualIdx], cause: outCause };
+        }
+      }
+    });
+  }
+
+  const finalTransactions = mergeServerTransactions(mergedTx, syntheticTx).slice(-500);
+
+  const hasColourMovements = Object.values(record.colourLedger || {}).some((colourMap) =>
+    Object.values(colourMap || {}).some((c) => Number(c?.in || 0) !== 0 || Number(c?.out || 0) !== 0)
+  );
+
+  const hasMovementOrRemarks =
+    finalTransactions.length > 0 ||
+    hasColourMovements ||
+    Object.values(record.inStock || {}).some((v) => Number(v || 0) !== 0) ||
+    Object.values(record.outStock || {}).some((v) => Number(v || 0) !== 0) ||
+    Object.values(record.inCause || {}).some((v) => typeof v === 'string' && v.trim() !== '') ||
+    Object.values(record.outCause || {}).some((v) => typeof v === 'string' && v.trim() !== '') ||
+    Boolean(record.totalInCause?.trim()) ||
+    Boolean(record.totalOutCause?.trim()) ||
+    Boolean(record.repairInCause?.trim()) ||
+    Boolean(record.repairOutCause?.trim()) ||
+    Boolean(record.hasManualOpeningOverride);
+  const preserveAuto = Boolean(record.isAutoGenerated && !hasMovementOrRemarks);
+
+  const updatedRecord: DayRecord = {
+    ...record,
+    branchId,
+    isAutoGenerated: preserveAuto,
+    lastModified: preserveAuto
+      ? record.lastModified || prevRecord?.lastModified || nowIso
+      : nowIso,
+    lastModifiedBy: cleanActor || record.lastModifiedBy || prevRecord?.lastModifiedBy,
+    transactions: finalTransactions,
+  };
+
+  const mergedLedgers: Record<string, DayRecord> = {
+    ...allLedgers,
+    [storageKey]: updatedRecord,
+  };
+
+  mirrorToLocalFile((local) => {
+    local.vehicleLedgers = mergedLedgers;
+    local.logs.unshift({
+      action: 'SAVE_VEHICLE_LEDGER',
+      date: storageKey,
+      performedBy: updatedRecord.lastModifiedBy || 'system',
+      timestamp: updatedRecord.lastModified,
+    });
+    if (local.logs.length > 200) local.logs = local.logs.slice(0, 200);
+  });
+
+  await logAudit('SAVE_VEHICLE_LEDGER', {
+    key: storageKey,
+    date: record.date,
+    branchId,
+    performedBy: updatedRecord.lastModifiedBy || 'system',
+  });
+
+  const writeRes = await writeMetadataValue(
+    'vehicle_ledgers',
+    mergedLedgers,
+    `saveVehicleLedger:${storageKey}`
+  );
+
+  return {
+    record: updatedRecord,
+    persistedToRemote: writeRes.persistedToRemote,
+    remoteError: writeRes.remoteError,
+  };
+}
+
+export async function deleteVehicleLedger(date: string): Promise<boolean> {
+  if (typeof date !== 'string' || !date.trim()) return false;
+  const all = await getAllVehicleLedgers();
+  if (all[date]) {
+    delete all[date];
+  }
+  mirrorToLocalFile((local) => {
+    if (local.vehicleLedgers && local.vehicleLedgers[date]) {
+      delete local.vehicleLedgers[date];
+    }
+  });
+  const writeRes = await writeMetadataValue('vehicle_ledgers', all, `deleteVehicleLedger:${date}`);
+  return isRemoteDbConfigured() ? writeRes.persistedToRemote : true;
+}
+
+export async function getAllVehicleSerials(): Promise<Record<string, BatterySerialItem>> {
+  const remoteMap = await readMetadataMap<BatterySerialItem>('vehicle_serials');
+  if (remoteMap !== null) {
+    const cleanRemote: Record<string, BatterySerialItem> = {};
+    Object.entries(remoteMap).forEach(([k, item]) => {
+      if (item && item.serialNo) cleanRemote[k] = item;
+    });
+    return cleanRemote;
+  }
+
+  const local = readLocalFile();
+  return local.vehicleSerials || {};
+}
+
+export async function getVehicleSerial(serialNo: string): Promise<BatterySerialItem | null> {
+  if (typeof serialNo !== 'string' || !serialNo.trim()) return null;
+  const all = await getAllVehicleSerials();
+  return all[serialNo] || null;
+}
+
+export async function saveVehicleSerialWithStatus(
+  item: BatterySerialItem,
+  actorLoginId?: string
+): Promise<{ item: BatterySerialItem; persistedToRemote: boolean; remoteError?: string }> {
+  if (!item || typeof item.serialNo !== 'string' || !item.serialNo.trim()) {
+    throw new Error('Valid serialNo is required');
+  }
+  const existingAll = await getAllVehicleSerials();
+  const prevItem = existingAll[item.serialNo];
+  const attributedItem = applySerialActorAttribution(item, prevItem, actorLoginId);
+
+  const merged = {
+    ...existingAll,
+    [attributedItem.serialNo]: attributedItem,
+  };
+
+  mirrorToLocalFile((local) => {
+    local.vehicleSerials = merged;
+  });
+
+  const res = await writeMetadataValue(
+    'vehicle_serials',
+    merged,
+    `saveVehicleSerial:${attributedItem.serialNo}`
+  );
+  return { item: attributedItem, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+}
+
+export async function saveVehicleSerial(
+  item: BatterySerialItem,
+  actorLoginId?: string
+): Promise<BatterySerialItem> {
+  const res = await saveVehicleSerialWithStatus(item, actorLoginId);
+  return res.item;
+}
+
+export async function bulkSaveVehicleSerialsWithStatus(
+  items: BatterySerialItem[],
+  actorLoginId?: string
+): Promise<{ items: BatterySerialItem[]; persistedToRemote: boolean; remoteError?: string }> {
+  const validItems = items.filter(
+    (item) => item && typeof item.serialNo === 'string' && item.serialNo.trim()
+  );
+  if (validItems.length === 0) return { items: [], persistedToRemote: true };
+
+  const existingAll = await getAllVehicleSerials();
+  const attributedItems = validItems.map((item) =>
+    applySerialActorAttribution(item, existingAll[item.serialNo], actorLoginId)
+  );
+  const merged = { ...existingAll };
+  attributedItems.forEach((item) => {
+    merged[item.serialNo] = item;
+  });
+
+  mirrorToLocalFile((local) => {
+    local.vehicleSerials = merged;
+  });
+
+  const res = await writeMetadataValue(
+    'vehicle_serials',
+    merged,
+    `bulkSaveVehicleSerials:${attributedItems.length}`
+  );
+  return { items: attributedItems, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+}
+
+export async function bulkSaveVehicleSerials(
+  items: BatterySerialItem[],
+  actorLoginId?: string
+): Promise<BatterySerialItem[]> {
+  const res = await bulkSaveVehicleSerialsWithStatus(items, actorLoginId);
+  return res.items;
+}
+
+export async function deleteVehicleSerial(serialNo: string): Promise<boolean> {
+  if (typeof serialNo !== 'string' || !serialNo.trim()) return false;
+  const existingAll = await getAllVehicleSerials();
+  if (existingAll[serialNo]) {
+    delete existingAll[serialNo];
+  }
+  mirrorToLocalFile((local) => {
+    if (local.vehicleSerials && local.vehicleSerials[serialNo]) {
+      delete local.vehicleSerials[serialNo];
+    }
+  });
+  const res = await writeMetadataValue('vehicle_serials', existingAll, `deleteVehicleSerial:${serialNo}`);
+  return isRemoteDbConfigured() ? res.persistedToRemote : true;
+}
+
 export async function getChargerRecords(): Promise<Record<string, any>> {
   const remoteMap = await readMetadataMap<any>('charger_records');
   if (remoteMap !== null) {
@@ -2633,6 +3065,9 @@ export async function exportFullDatabaseSnapshot(reason = 'manual') {
     chargerLedgers,
     chargerColumns,
     chargerSerials,
+    vehicleLedgers,
+    vehicleColumns,
+    vehicleSerials,
     chargerRecords,
     vehicleRecords,
     branchTransfers,
@@ -2644,6 +3079,9 @@ export async function exportFullDatabaseSnapshot(reason = 'manual') {
     getAllChargerLedgers(),
     getChargerColumns(),
     getAllChargerSerials(),
+    getAllVehicleLedgers(),
+    getVehicleColumns(),
+    getAllVehicleSerials(),
     getChargerRecords(),
     getVehicleRecords(),
     getBranchTransfers(),
@@ -2659,6 +3097,8 @@ export async function exportFullDatabaseSnapshot(reason = 'manual') {
       serials: Object.keys(serials).length,
       chargerLedgers: Object.keys(chargerLedgers).length,
       chargerSerials: Object.keys(chargerSerials).length,
+      vehicleLedgers: Object.keys(vehicleLedgers).length,
+      vehicleSerials: Object.keys(vehicleSerials).length,
       chargers: Object.keys(chargerRecords).length,
       vehicles: Object.keys(vehicleRecords).length,
       transfers: branchTransfers.length,
@@ -2671,6 +3111,9 @@ export async function exportFullDatabaseSnapshot(reason = 'manual') {
       chargerLedgers,
       chargerColumns,
       chargerSerials,
+      vehicleLedgers,
+      vehicleColumns,
+      vehicleSerials,
       chargerRecords,
       vehicleRecords,
       branchTransfers,
@@ -2744,6 +3187,17 @@ export async function restoreFullDatabaseSnapshot(
     state.chargerSerials && typeof state.chargerSerials === 'object'
       ? (state.chargerSerials as Record<string, BatterySerialItem>)
       : undefined;
+  const incomingVehicleLedgers =
+    state.vehicleLedgers && typeof state.vehicleLedgers === 'object'
+      ? (state.vehicleLedgers as Record<string, DayRecord>)
+      : undefined;
+  const incomingVehicleColumns = Array.isArray(state.vehicleColumns)
+    ? (state.vehicleColumns as BatteryColumn[])
+    : undefined;
+  const incomingVehicleSerials =
+    state.vehicleSerials && typeof state.vehicleSerials === 'object'
+      ? (state.vehicleSerials as Record<string, BatterySerialItem>)
+      : undefined;
   const incomingChargers =
     state.chargerRecords && typeof state.chargerRecords === 'object' ? state.chargerRecords : undefined;
   const incomingVehicles =
@@ -2758,6 +3212,9 @@ export async function restoreFullDatabaseSnapshot(
   }
   if (incomingChargerColumns && incomingChargerColumns.length > 0) {
     await saveChargerColumns(incomingChargerColumns);
+  }
+  if (incomingVehicleColumns && incomingVehicleColumns.length > 0) {
+    await saveVehicleColumns(incomingVehicleColumns);
   }
   if (incomingTeam && incomingTeam.length > 0) {
     await saveTeamMembers(incomingTeam);
@@ -2777,6 +3234,22 @@ export async function restoreFullDatabaseSnapshot(
       local.chargerSerials = mergedChargerSerials;
     });
     await writeMetadataValue('charger_serials', mergedChargerSerials, 'restoreChargerSerials');
+  }
+  if (incomingVehicleLedgers) {
+    const currentVehicleLedgers = await getAllVehicleLedgers();
+    const mergedVehicleLedgers = { ...currentVehicleLedgers, ...incomingVehicleLedgers };
+    mirrorToLocalFile((local) => {
+      local.vehicleLedgers = mergedVehicleLedgers;
+    });
+    await writeMetadataValue('vehicle_ledgers', mergedVehicleLedgers, 'restoreVehicleLedgers');
+  }
+  if (incomingVehicleSerials) {
+    const currentVehicleSerials = await getAllVehicleSerials();
+    const mergedVehicleSerials = { ...currentVehicleSerials, ...incomingVehicleSerials };
+    mirrorToLocalFile((local) => {
+      local.vehicleSerials = mergedVehicleSerials;
+    });
+    await writeMetadataValue('vehicle_serials', mergedVehicleSerials, 'restoreVehicleSerials');
   }
   if (incomingChargers) {
     const currentChargers = await getChargerRecords();
@@ -3000,7 +3473,7 @@ export async function createBranchTransfer(
     fromBranchId: string;
     toBranchId: string;
     date: string;
-    category?: 'battery' | 'charger';
+    category?: StockCategoryId;
     items: Array<{
       modelId: string;
       modelName: string;
@@ -3057,7 +3530,7 @@ export async function createBranchTransfer(
     toBranchId,
     toBranchName: toBranch?.name || toBranchId,
     date,
-    category: input.category === 'charger' ? 'charger' : 'battery',
+    category: input.category === 'charger' ? 'charger' : input.category === 'vehicle' ? 'vehicle' : 'battery',
     items: normalizedItems,
     partner: input.partner ? String(input.partner).trim() : undefined,
     notes: input.notes ? String(input.notes).trim() : undefined,
@@ -3198,6 +3671,7 @@ export async function factoryResetAllData(): Promise<{
 
   const freshRecords: Record<string, DayRecord> = {};
   const freshChargerLedgers: Record<string, DayRecord> = {};
+  const freshVehicleLedgers: Record<string, DayRecord> = {};
   for (const branch of BRANCHES) {
     const rec = buildEmptyServerDayRecord(todayIST, branch.id, DEFAULT_BATTERY_COLUMNS, resetEpoch, true);
     rec.notes = `Fresh register started on ${todayIST} (Factory Reset)`;
@@ -3206,6 +3680,10 @@ export async function factoryResetAllData(): Promise<{
     const chgRec = buildEmptyServerDayRecord(todayIST, branch.id, DEFAULT_CHARGER_COLUMNS, resetEpoch, true);
     chgRec.notes = `Fresh register started on ${todayIST} (Factory Reset)`;
     freshChargerLedgers[getBatteryRecordKey(branch.id, todayIST)] = chgRec;
+
+    const vehRec = buildEmptyServerDayRecord(todayIST, branch.id, DEFAULT_VEHICLE_COLUMNS, resetEpoch, true);
+    vehRec.notes = `Fresh register started on ${todayIST} (Factory Reset)`;
+    freshVehicleLedgers[getBatteryRecordKey(branch.id, todayIST)] = vehRec;
   }
 
   const prevLocal = readLocalFile();
@@ -3218,6 +3696,9 @@ export async function factoryResetAllData(): Promise<{
     chargerLedgers: freshChargerLedgers,
     chargerColumns: DEFAULT_CHARGER_COLUMNS,
     chargerSerials: {},
+    vehicleLedgers: freshVehicleLedgers,
+    vehicleColumns: DEFAULT_VEHICLE_COLUMNS,
+    vehicleSerials: {},
     chargerRecords: {},
     vehicleRecords: {},
     branchTransfers: [],
@@ -3255,6 +3736,9 @@ export async function factoryResetAllData(): Promise<{
         ['charger_ledgers', freshChargerLedgers],
         ['charger_columns', DEFAULT_CHARGER_COLUMNS],
         ['charger_serials', {}],
+        ['vehicle_ledgers', freshVehicleLedgers],
+        ['vehicle_columns', DEFAULT_VEHICLE_COLUMNS],
+        ['vehicle_serials', {}],
         ['charger_records', {}],
         ['vehicle_records', {}],
         ['branch_transfers', []],
@@ -3320,6 +3804,9 @@ export async function factoryResetAllData(): Promise<{
         { key: 'charger_ledgers', data: freshChargerLedgers, updated_at: resetEpoch },
         { key: 'charger_columns', data: DEFAULT_CHARGER_COLUMNS, updated_at: resetEpoch },
         { key: 'charger_serials', data: {}, updated_at: resetEpoch },
+        { key: 'vehicle_ledgers', data: freshVehicleLedgers, updated_at: resetEpoch },
+        { key: 'vehicle_columns', data: DEFAULT_VEHICLE_COLUMNS, updated_at: resetEpoch },
+        { key: 'vehicle_serials', data: {}, updated_at: resetEpoch },
         { key: 'charger_records', data: {}, updated_at: resetEpoch },
         { key: 'vehicle_records', data: {}, updated_at: resetEpoch },
         { key: 'branch_transfers', data: [], updated_at: resetEpoch },
@@ -3347,6 +3834,8 @@ export async function factoryResetAllData(): Promise<{
       serials: 0,
       chargerLedgers: Object.keys(freshChargerLedgers).length,
       chargerSerials: 0,
+      vehicleLedgers: Object.keys(freshVehicleLedgers).length,
+      vehicleSerials: 0,
       chargers: 0,
       vehicles: 0,
       transfers: 0,
@@ -3359,6 +3848,9 @@ export async function factoryResetAllData(): Promise<{
       chargerLedgers: freshChargerLedgers,
       chargerColumns: DEFAULT_CHARGER_COLUMNS,
       chargerSerials: {},
+      vehicleLedgers: freshVehicleLedgers,
+      vehicleColumns: DEFAULT_VEHICLE_COLUMNS,
+      vehicleSerials: {},
       chargerRecords: {},
       vehicleRecords: {},
       branchTransfers: [],
@@ -4436,6 +4928,8 @@ export async function getBackendAnalyticsSnapshot() {
     serialsMap,
     chargerLedgers,
     chargerColumns,
+    vehicleLedgers,
+    vehicleColumns,
     chargerRecords,
     vehicleRecords,
     branchTransfers,
@@ -4448,6 +4942,8 @@ export async function getBackendAnalyticsSnapshot() {
     getAllSerials(),
     getAllChargerLedgers(),
     getChargerColumns(),
+    getAllVehicleLedgers(),
+    getVehicleColumns(),
     getChargerRecords(),
     getVehicleRecords(),
     getBranchTransfers(),
@@ -4462,6 +4958,7 @@ export async function getBackendAnalyticsSnapshot() {
   const serialList = Object.values(serialsMap);
   const allCols = columns.length > 0 ? columns : DEFAULT_BATTERY_COLUMNS;
   const allChargerCols = chargerColumns.length > 0 ? chargerColumns : DEFAULT_CHARGER_COLUMNS;
+  const allVehicleCols = vehicleColumns.length > 0 ? vehicleColumns : DEFAULT_VEHICLE_COLUMNS;
 
   let localDbBytes = 0;
   try {
@@ -4588,6 +5085,20 @@ export async function getBackendAnalyticsSnapshot() {
     }
   });
 
+  const vehicleLedgerLatestByBranch = new Map<string, { iso: string; totalClosing: number }>();
+  Object.entries(vehicleLedgers || {}).forEach(([key, rec]) => {
+    if (!rec || !rec.date) return;
+    const parsed = parseBatteryRecordKey(key);
+    const bId = rec.branchId || parsed.branchId || DEFAULT_BRANCH_ID;
+    const iso = toIsoDateServer(rec.date);
+    const t = computeTotals(rec, allVehicleCols);
+    const totalClosing = Math.max(0, t.close + t.repairClose + t.serviceClose);
+    const prev = vehicleLedgerLatestByBranch.get(bId);
+    if (!prev || iso >= prev.iso) {
+      vehicleLedgerLatestByBranch.set(bId, { iso, totalClosing });
+    }
+  });
+
   const chargerLatestByBranch = computeSecondaryLatest(chargerRecords);
   const vehicleLatestByBranch = computeSecondaryLatest(vehicleRecords);
 
@@ -4662,6 +5173,8 @@ export async function getBackendAnalyticsSnapshot() {
 
     const chargerLedgerTotal = chargerLedgerLatestByBranch.get(branch.id)?.totalClosing || 0;
     const chargerLegacyTotal = chargerLatestByBranch.get(branch.id)?.totalClosing || 0;
+    const vehicleLedgerTotal = vehicleLedgerLatestByBranch.get(branch.id)?.totalClosing || 0;
+    const vehicleLegacyTotal = vehicleLatestByBranch.get(branch.id)?.totalClosing || 0;
 
     return {
       branchId: branch.id,
@@ -4691,7 +5204,7 @@ export async function getBackendAnalyticsSnapshot() {
       incomingPendingUnits,
       outgoingTransfersCount,
       chargerClosingTotal: chargerLedgerTotal || chargerLegacyTotal,
-      vehicleClosingTotal: vehicleLatestByBranch.get(branch.id)?.totalClosing || 0,
+      vehicleClosingTotal: vehicleLedgerTotal || vehicleLegacyTotal,
     };
   });
 
@@ -4894,8 +5407,10 @@ export async function getBackendAnalyticsSnapshot() {
     totalChargerModelsLatest += ledgerTotal || legacyTotal;
   });
   let totalVehicleModelsLatest = 0;
-  vehicleLatestByBranch.forEach((v) => {
-    totalVehicleModelsLatest += v.totalClosing;
+  BRANCHES.forEach((b) => {
+    const ledgerTotal = vehicleLedgerLatestByBranch.get(b.id)?.totalClosing || 0;
+    const legacyTotal = vehicleLatestByBranch.get(b.id)?.totalClosing || 0;
+    totalVehicleModelsLatest += ledgerTotal || legacyTotal;
   });
 
   return {
