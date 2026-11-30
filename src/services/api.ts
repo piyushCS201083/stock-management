@@ -25,6 +25,8 @@ import {
   mergeSerialsByHistory,
   getLocalResetEpoch,
   getLocalResetDateIST,
+  setLocalResetEpoch,
+  setLocalResetDateIST,
   clearAllLocalStockStorage,
   prunePreResetRecords,
   prunePreResetSerials,
@@ -305,7 +307,7 @@ export async function apiFetchRecordsWithMeta(
         const remoteEpoch: string | undefined = json.resetEpoch;
         const remoteResetDate: string | undefined = json.resetDateIST;
 
-        if (remoteEpoch && localEpoch !== remoteEpoch) {
+        if (localEpoch && remoteEpoch && localEpoch !== remoteEpoch) {
           clearAllLocalStockStorage(remoteEpoch, remoteResetDate);
           saveLocalRecords(json.data);
           return {
@@ -316,6 +318,10 @@ export async function apiFetchRecordsWithMeta(
             fromRemote: true,
           };
         }
+        if (!localEpoch && remoteEpoch) {
+          setLocalResetEpoch(remoteEpoch);
+          if (remoteResetDate) setLocalResetDateIST(remoteResetDate);
+        }
 
         const effectiveEpoch = remoteEpoch || localEpoch;
         const effectiveDateIST = remoteResetDate || localResetDate;
@@ -324,7 +330,9 @@ export async function apiFetchRecordsWithMeta(
           ...getPendingSyncKeys(),
           ...(protectedKeys ? Array.from(protectedKeys) : []),
         ]);
-        const { merged } = mergeRecordsByTimestamp(prunedLocal, json.data, combinedProtected);
+        const { merged } = mergeRecordsByTimestamp(prunedLocal, json.data, combinedProtected, {
+          authoritativeRemote: true,
+        });
         saveLocalRecords(merged);
         return {
           records: merged,
@@ -391,6 +399,9 @@ export async function apiSaveRecordWithMeta(record: DayRecord): Promise<SaveReco
         const isIntentionalLocalMode = json.storage === 'local_file';
         if (persistedToRemote || isIntentionalLocalMode) {
           removePendingSyncKey(key);
+          const refreshedLocal = loadLocalRecords();
+          refreshedLocal[key] = json.data;
+          saveLocalRecords(refreshedLocal);
         }
         return {
           record: json.data,
@@ -670,7 +681,7 @@ export async function apiFetchSerials(
       if (json.success && json.data) {
         const remoteEpoch: string | undefined = json.resetEpoch;
         const remoteResetDate: string | undefined = json.resetDateIST;
-        if (remoteEpoch && localEpoch !== remoteEpoch) {
+        if (localEpoch && remoteEpoch && localEpoch !== remoteEpoch) {
           saveLocalSerials(json.data);
           return json.data;
         }
@@ -683,7 +694,9 @@ export async function apiFetchSerials(
           ...getPendingSerialSyncKeys(),
           ...(protectedKeys ? Array.from(protectedKeys) : []),
         ]);
-        const { merged } = mergeSerialsByHistory(prunedLocal, json.data, combinedProtected);
+        const { merged } = mergeSerialsByHistory(prunedLocal, json.data, combinedProtected, {
+          authoritativeRemote: true,
+        });
         saveLocalSerials(merged);
         return merged;
       }
@@ -716,7 +729,12 @@ export async function apiSaveSerial(item: BatterySerialItem): Promise<BatterySer
     if (res.ok) {
       const json = await res.json();
       if (json.success && json.data) {
-        removePendingSerialSyncKey(normalized.serialNo);
+        if (Boolean(json.persistedToRemote) || json.storage === 'local_file') {
+          removePendingSerialSyncKey(normalized.serialNo);
+          const refreshed = loadLocalSerials();
+          refreshed[normalized.serialNo] = json.data;
+          saveLocalSerials(refreshed);
+        }
         return json.data;
       }
     }
@@ -750,7 +768,18 @@ export async function apiBulkSaveSerials(items: BatterySerialItem[]): Promise<Ba
     if (res.ok) {
       const json = await res.json();
       if (json.success && json.data) {
-        normalizedItems.forEach((it) => removePendingSerialSyncKey(it.serialNo));
+        if (Boolean(json.persistedToRemote) || json.storage === 'local_file') {
+          normalizedItems.forEach((it) => removePendingSerialSyncKey(it.serialNo));
+          if (Array.isArray(json.data)) {
+            const refreshed = loadLocalSerials();
+            json.data.forEach((savedItem: BatterySerialItem) => {
+              if (savedItem?.serialNo) {
+                refreshed[savedItem.serialNo.trim().toUpperCase()] = savedItem;
+              }
+            });
+            saveLocalSerials(refreshed);
+          }
+        }
         return json.data;
       }
     }
@@ -781,7 +810,7 @@ export async function flushPendingSerialsToServer(
     handleMaybeUnauthorized(res);
     if (res.ok) {
       const json = await res.json();
-      if (json.success) {
+      if (json.success && (Boolean(json.persistedToRemote) || json.storage === 'local_file')) {
         items.forEach((it) => removePendingSerialSyncKey(it.serialNo));
         return items.length;
       }
@@ -1762,7 +1791,8 @@ export async function apiFetchChargerLedgersWithMeta(
         const remoteEpoch: string | undefined = json.resetEpoch;
         const remoteResetDate: string | undefined = json.resetDateIST;
 
-        if (remoteEpoch && localEpoch !== remoteEpoch) {
+        if (localEpoch && remoteEpoch && localEpoch !== remoteEpoch) {
+          clearAllLocalStockStorage(remoteEpoch, remoteResetDate);
           saveLocalChargerLedgers(json.data);
           return {
             records: json.data,
@@ -1772,6 +1802,10 @@ export async function apiFetchChargerLedgersWithMeta(
             fromRemote: true,
           };
         }
+        if (!localEpoch && remoteEpoch) {
+          setLocalResetEpoch(remoteEpoch);
+          if (remoteResetDate) setLocalResetDateIST(remoteResetDate);
+        }
 
         const effectiveEpoch = remoteEpoch || localEpoch;
         const effectiveDateIST = remoteResetDate || localResetDate;
@@ -1780,7 +1814,9 @@ export async function apiFetchChargerLedgersWithMeta(
           ...getPendingChargerSyncKeys(),
           ...(protectedKeys ? Array.from(protectedKeys) : []),
         ]);
-        const { merged } = mergeRecordsByTimestamp(prunedLocal, json.data, combinedProtected);
+        const { merged } = mergeRecordsByTimestamp(prunedLocal, json.data, combinedProtected, {
+          authoritativeRemote: true,
+        });
         saveLocalChargerLedgers(merged);
         return {
           records: merged,
@@ -1831,6 +1867,9 @@ export async function apiSaveChargerLedgerWithMeta(record: DayRecord): Promise<S
         const isIntentionalLocalMode = json.storage === 'local_file';
         if (persistedToRemote || isIntentionalLocalMode) {
           removePendingChargerSyncKey(key);
+          const refreshedLocal = loadLocalChargerLedgers();
+          refreshedLocal[key] = json.data;
+          saveLocalChargerLedgers(refreshedLocal);
         }
         return {
           record: json.data,
@@ -2037,7 +2076,7 @@ export async function apiFetchChargerSerials(
       if (json.success && json.data) {
         const remoteEpoch: string | undefined = json.resetEpoch;
         const remoteResetDate: string | undefined = json.resetDateIST;
-        if (remoteEpoch && localEpoch !== remoteEpoch) {
+        if (localEpoch && remoteEpoch && localEpoch !== remoteEpoch) {
           saveLocalChargerSerials(json.data);
           return json.data;
         }
@@ -2050,7 +2089,9 @@ export async function apiFetchChargerSerials(
           ...getPendingChargerSerialSyncKeys(),
           ...(protectedKeys ? Array.from(protectedKeys) : []),
         ]);
-        const { merged } = mergeSerialsByHistory(prunedLocal, json.data, combinedProtected);
+        const { merged } = mergeSerialsByHistory(prunedLocal, json.data, combinedProtected, {
+          authoritativeRemote: true,
+        });
         saveLocalChargerSerials(merged);
         return merged;
       }
@@ -2082,7 +2123,12 @@ export async function apiSaveChargerSerial(item: BatterySerialItem): Promise<Bat
     if (res.ok) {
       const json = await res.json();
       if (json.success && json.data) {
-        removePendingChargerSerialSyncKey(normalized.serialNo);
+        if (Boolean(json.persistedToRemote) || json.storage === 'local_file') {
+          removePendingChargerSerialSyncKey(normalized.serialNo);
+          const refreshed = loadLocalChargerSerials();
+          refreshed[normalized.serialNo] = json.data;
+          saveLocalChargerSerials(refreshed);
+        }
         return json.data;
       }
     }
@@ -2117,7 +2163,18 @@ export async function apiBulkSaveChargerSerials(
     if (res.ok) {
       const json = await res.json();
       if (json.success && json.data) {
-        normalizedItems.forEach((it) => removePendingChargerSerialSyncKey(it.serialNo));
+        if (Boolean(json.persistedToRemote) || json.storage === 'local_file') {
+          normalizedItems.forEach((it) => removePendingChargerSerialSyncKey(it.serialNo));
+          if (Array.isArray(json.data)) {
+            const refreshed = loadLocalChargerSerials();
+            json.data.forEach((savedItem: BatterySerialItem) => {
+              if (savedItem?.serialNo) {
+                refreshed[savedItem.serialNo.trim().toUpperCase()] = savedItem;
+              }
+            });
+            saveLocalChargerSerials(refreshed);
+          }
+        }
         return json.data;
       }
     }
@@ -2150,7 +2207,7 @@ export async function flushPendingChargerSerialsToServer(
     handleMaybeUnauthorized(res);
     if (res.ok) {
       const json = await res.json();
-      if (json.success) {
+      if (json.success && (Boolean(json.persistedToRemote) || json.storage === 'local_file')) {
         items.forEach((it) => removePendingChargerSerialSyncKey(it.serialNo));
         return items.length;
       }
@@ -2191,6 +2248,38 @@ export async function apiDeleteChargerSerial(serialNo: string): Promise<boolean>
 }
 
 const STORAGE_KEY_VEHICLES = 'vehicle_stock_records_v1';
+const STORAGE_KEY_PENDING_VEHICLE_SYNC = 'vehicle_pending_sync_keys_v1';
+
+export function getPendingVehicleSyncKeys(): string[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_PENDING_VEHICLE_SYNC);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    }
+  } catch {}
+  return [];
+}
+
+function setPendingVehicleSyncKeys(keys: string[]) {
+  try {
+    localStorage.setItem(STORAGE_KEY_PENDING_VEHICLE_SYNC, JSON.stringify(Array.from(new Set(keys))));
+  } catch {}
+}
+
+export function addPendingVehicleSyncKey(key: string) {
+  const current = getPendingVehicleSyncKeys();
+  if (!current.includes(key)) {
+    setPendingVehicleSyncKeys([...current, key]);
+  }
+}
+
+export function removePendingVehicleSyncKey(key: string) {
+  const current = getPendingVehicleSyncKeys();
+  if (current.includes(key)) {
+    setPendingVehicleSyncKeys(current.filter((k) => k !== key));
+  }
+}
 
 export function loadLocalVehicles(): Record<string, any> {
   try {
@@ -2208,6 +2297,8 @@ export function saveLocalVehicles(data: Record<string, any>) {
 
 export async function apiFetchVehicles(): Promise<Record<string, any>> {
   const base = getApiBaseUrl();
+  const local = loadLocalVehicles();
+  const pendingSet = new Set(getPendingVehicleSyncKeys());
   try {
     const res = await fetch(`${base}/api/vehicles`, {
       cache: 'no-store',
@@ -2220,14 +2311,20 @@ export async function apiFetchVehicles(): Promise<Record<string, any>> {
     if (res.ok) {
       const json = await res.json();
       if (json.success && json.data) {
-        saveLocalVehicles(json.data);
-        return json.data;
+        const merged = { ...json.data };
+        pendingSet.forEach((key) => {
+          if (local[key]) {
+            merged[key] = local[key];
+          }
+        });
+        saveLocalVehicles(merged);
+        return merged;
       }
     }
   } catch (err) {
     console.warn('[API] Vehicles fetch failed, using local cache:', err);
   }
-  return loadLocalVehicles();
+  return local;
 }
 
 export async function apiSaveVehicleRecord(
@@ -2245,6 +2342,7 @@ export async function apiSaveVehicleRecord(
   };
   local[compositeKey] = payload;
   saveLocalVehicles(local);
+  addPendingVehicleSyncKey(compositeKey);
 
   const base = getApiBaseUrl();
   try {
@@ -2256,12 +2354,65 @@ export async function apiSaveVehicleRecord(
     handleMaybeUnauthorized(res);
     if (res.ok) {
       const json = await res.json();
-      if (json.success && json.data) return json.data;
+      if (json.success && json.data) {
+        const persistedToRemote = Boolean(json.persistedToRemote);
+        const isIntentionalLocalMode = json.storage === 'local_file';
+        if (persistedToRemote || isIntentionalLocalMode) {
+          removePendingVehicleSyncKey(compositeKey);
+          const refreshed = loadLocalVehicles();
+          refreshed[json.data.key || compositeKey] = {
+            branchId: json.data.branchId || branchId,
+            date: json.data.date || date,
+            items: json.data.record || record,
+            updatedBy: json.data.updatedBy,
+            transactions: json.data.transactions,
+            updatedAt: json.data.updatedAt || new Date().toISOString(),
+          };
+          saveLocalVehicles(refreshed);
+        }
+        return {
+          ...json.data,
+          persistedToServer: true,
+          persistedToRemote,
+          storage: json.storage,
+        };
+      }
     }
   } catch (err) {
     console.warn('[API] Cloud vehicle save deferred:', err);
   }
-  return { key: compositeKey, ...payload };
+  return { key: compositeKey, ...payload, persistedToServer: false, persistedToRemote: false };
+}
+
+export async function flushPendingVehiclesToServer(
+  vehiclesSource?: Record<string, any>,
+  extraKeysToPush?: string[]
+): Promise<{ flushed: number; remaining: number }> {
+  const local = vehiclesSource || loadLocalVehicles();
+  const keysToPush = Array.from(
+    new Set([...getPendingVehicleSyncKeys(), ...(extraKeysToPush || [])])
+  );
+  if (keysToPush.length === 0) {
+    return { flushed: 0, remaining: 0 };
+  }
+
+  let flushed = 0;
+  for (const key of keysToPush) {
+    const entry = local[key];
+    if (!entry || !entry.branchId || !entry.date || !entry.items) {
+      removePendingVehicleSyncKey(key);
+      continue;
+    }
+    const res = await apiSaveVehicleRecord(entry.branchId, entry.date, entry.items);
+    if (res.persistedToServer && (res.persistedToRemote || res.storage === 'local_file')) {
+      flushed++;
+    }
+  }
+
+  return {
+    flushed,
+    remaining: getPendingVehicleSyncKeys().length,
+  };
 }
 
 // Inter-Branch Transfers API & Local Fallback
@@ -2425,14 +2576,9 @@ export function subscribeRealtimeSync(callbacks: RealtimeSyncCallbacks): () => v
             break;
           }
           const local = loadLocalRecords();
-          const existingLocal = local[key];
-          const localTs = existingLocal?.lastModified ? Date.parse(existingLocal.lastModified) : 0;
-          const incomingTs = payload.lastModified ? Date.parse(payload.lastModified) : 0;
-          if (!existingLocal || incomingTs >= localTs) {
-            local[key] = payload;
-            saveLocalRecords(local);
-            callbacks.onRecordUpdated?.(payload);
-          }
+          local[key] = payload;
+          saveLocalRecords(local);
+          callbacks.onRecordUpdated?.(payload);
         }
         break;
       case 'RECORD_DELETED':
@@ -2445,28 +2591,47 @@ export function subscribeRealtimeSync(callbacks: RealtimeSyncCallbacks): () => v
         break;
       case 'SERIAL_UPDATED':
         if (payload?.serialNo) {
+          const clean = String(payload.serialNo).trim().toUpperCase();
+          if (getPendingSerialSyncKeys().includes(clean)) {
+            break;
+          }
           const local = loadLocalSerials();
-          local[payload.serialNo] = payload;
+          local[clean] = { ...payload, serialNo: clean };
           saveLocalSerials(local);
-          callbacks.onSerialUpdated?.(payload);
+          callbacks.onSerialUpdated?.({ ...payload, serialNo: clean });
         }
         break;
       case 'SERIALS_BULK_UPDATED':
         if (Array.isArray(payload)) {
+          const pending = new Set(getPendingSerialSyncKeys());
           const local = loadLocalSerials();
+          const accepted: BatterySerialItem[] = [];
           payload.forEach((s: BatterySerialItem) => {
-            local[s.serialNo] = s;
+            if (!s?.serialNo) return;
+            const clean = String(s.serialNo).trim().toUpperCase();
+            if (!pending.has(clean)) {
+              const normalized = { ...s, serialNo: clean };
+              local[clean] = normalized;
+              accepted.push(normalized);
+            }
           });
           saveLocalSerials(local);
-          callbacks.onSerialsBulkUpdated?.(payload);
+          if (accepted.length > 0) {
+            callbacks.onSerialsBulkUpdated?.(accepted);
+          }
         }
         break;
       case 'SERIAL_DELETED':
         if (payload?.serialNo) {
+          const clean = String(payload.serialNo).trim().toUpperCase();
+          if (getPendingSerialSyncKeys().includes(clean)) {
+            break;
+          }
           const local = loadLocalSerials();
           delete local[payload.serialNo];
+          delete local[clean];
           saveLocalSerials(local);
-          callbacks.onSerialDeleted?.(payload.serialNo);
+          callbacks.onSerialDeleted?.(clean);
         }
         break;
       case 'COLUMNS_UPDATED':
@@ -2482,14 +2647,9 @@ export function subscribeRealtimeSync(callbacks: RealtimeSyncCallbacks): () => v
             break;
           }
           const local = loadLocalChargerLedgers();
-          const existingLocal = local[key];
-          const localTs = existingLocal?.lastModified ? Date.parse(existingLocal.lastModified) : 0;
-          const incomingTs = payload.lastModified ? Date.parse(payload.lastModified) : 0;
-          if (!existingLocal || incomingTs >= localTs) {
-            local[key] = payload;
-            saveLocalChargerLedgers(local);
-            callbacks.onChargerLedgerUpdated?.(payload);
-          }
+          local[key] = payload;
+          saveLocalChargerLedgers(local);
+          callbacks.onChargerLedgerUpdated?.(payload);
         }
         break;
       case 'CHARGER_RECORD_DELETED':
@@ -2508,28 +2668,47 @@ export function subscribeRealtimeSync(callbacks: RealtimeSyncCallbacks): () => v
         break;
       case 'CHARGER_SERIAL_UPDATED':
         if (payload?.serialNo) {
+          const clean = String(payload.serialNo).trim().toUpperCase();
+          if (getPendingChargerSerialSyncKeys().includes(clean)) {
+            break;
+          }
           const local = loadLocalChargerSerials();
-          local[payload.serialNo] = payload;
+          local[clean] = { ...payload, serialNo: clean };
           saveLocalChargerSerials(local);
-          callbacks.onChargerSerialUpdated?.(payload);
+          callbacks.onChargerSerialUpdated?.({ ...payload, serialNo: clean });
         }
         break;
       case 'CHARGER_SERIALS_BULK_UPDATED':
         if (Array.isArray(payload)) {
+          const pending = new Set(getPendingChargerSerialSyncKeys());
           const local = loadLocalChargerSerials();
+          const accepted: BatterySerialItem[] = [];
           payload.forEach((s: BatterySerialItem) => {
-            local[s.serialNo] = s;
+            if (!s?.serialNo) return;
+            const clean = String(s.serialNo).trim().toUpperCase();
+            if (!pending.has(clean)) {
+              const normalized = { ...s, serialNo: clean };
+              local[clean] = normalized;
+              accepted.push(normalized);
+            }
           });
           saveLocalChargerSerials(local);
-          callbacks.onChargerSerialsBulkUpdated?.(payload);
+          if (accepted.length > 0) {
+            callbacks.onChargerSerialsBulkUpdated?.(accepted);
+          }
         }
         break;
       case 'CHARGER_SERIAL_DELETED':
         if (payload?.serialNo) {
+          const clean = String(payload.serialNo).trim().toUpperCase();
+          if (getPendingChargerSerialSyncKeys().includes(clean)) {
+            break;
+          }
           const local = loadLocalChargerSerials();
           delete local[payload.serialNo];
+          delete local[clean];
           saveLocalChargerSerials(local);
-          callbacks.onChargerSerialDeleted?.(payload.serialNo);
+          callbacks.onChargerSerialDeleted?.(clean);
         }
         break;
       case 'TEAM_UPDATED':

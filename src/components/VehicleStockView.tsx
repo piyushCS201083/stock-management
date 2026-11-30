@@ -19,7 +19,7 @@ import {
   History,
   UserCheck,
 } from 'lucide-react';
-import { getIndianCurrentTime } from '../utils/date';
+import { getIndianCurrentTime, toISODateString } from '../utils/date';
 
 const buildEmptyVehicleRecord = (cols: BatteryColumn[]) => {
   const init: Record<
@@ -44,7 +44,11 @@ interface VehicleStockViewProps {
   onOpenBranchPortal: () => void;
   activeDate: string;
   remoteVehicleRecords?: Record<string, any>;
-  onSaveVehicleRecord?: (branchId: string, date: string, record: Record<string, any>) => void;
+  onSaveVehicleRecord?: (
+    branchId: string,
+    date: string,
+    record: Record<string, any>
+  ) => Promise<any> | void;
   isCloudDbConnected?: boolean;
   allowedCategories?: StockCategoryId[];
   canSwitchBranch?: boolean;
@@ -95,18 +99,29 @@ export const VehicleStockView: React.FC<VehicleStockViewProps> = ({
 
   const [toast, setToast] = useState<string | null>(null);
   const saveTimerRef = useRef<any>(null);
-  const lastLocalEditAtRef = useRef<number>(0);
+  const inFlightSaveRef = useRef<boolean>(false);
+  const editSeqRef = useRef<number>(0);
+  const columnsRef = useRef<BatteryColumn[]>(columns);
+  const pendingPayloadRef = useRef<{
+    branchId: string;
+    date: string;
+    record: Record<string, any>;
+    seq: number;
+  } | null>(null);
 
   useEffect(() => {
-    if (saveTimerRef.current) return;
-    if (Date.now() - lastLocalEditAtRef.current < 6000) return;
+    columnsRef.current = columns;
+  }, [columns]);
 
+  useEffect(() => {
+    if (saveTimerRef.current || inFlightSaveRef.current || pendingPayloadRef.current) return;
+
+    const currentCols = columnsRef.current;
     const remote = remoteVehicleRecords?.[compositeKey]?.items;
     if (remote) {
       setVehicleRecord(remote);
-      // Include any custom models present in remote record
       const extraCols = Object.keys(remote)
-        .filter((id) => !columns.some((c) => c.id === id))
+        .filter((id) => !currentCols.some((c) => c.id === id))
         .map((id) => ({
           id,
           name: id
@@ -120,19 +135,28 @@ export const VehicleStockView: React.FC<VehicleStockViewProps> = ({
       return;
     }
 
-    // Carry forward closing stock from latest prior record for this branch if available
+    // Carry forward closing stock from latest prior chronological record for this branch if available
     if (remoteVehicleRecords) {
       const prefix = `${branch.id}::`;
+      const targetIso = toISODateString(activeDate);
       const priorEntries = Object.entries(remoteVehicleRecords)
-        .filter(([k]) => k.startsWith(prefix) && k !== compositeKey)
-        .sort(([, a]: any, [, b]: any) =>
-          String(b?.updatedAt || '').localeCompare(String(a?.updatedAt || ''))
-        );
+        .filter(([k, val]: [string, any]) => {
+          if (!k.startsWith(prefix) || k === compositeKey) return false;
+          const entryDate = val?.date || k.slice(prefix.length);
+          const iso = toISODateString(entryDate);
+          return Boolean(iso && targetIso && iso < targetIso);
+        })
+        .sort(([kA, a]: [string, any], [kB, b]: [string, any]) => {
+          const isoA = toISODateString(a?.date || kA.slice(prefix.length));
+          const isoB = toISODateString(b?.date || kB.slice(prefix.length));
+          if (isoA !== isoB) return isoB.localeCompare(isoA);
+          return String(b?.updatedAt || '').localeCompare(String(a?.updatedAt || ''));
+        });
       if (priorEntries.length > 0 && priorEntries[0][1]?.items) {
         const prevItems = priorEntries[0][1].items;
         const carried: Record<string, any> = {};
         const knownIds = new Set([
-          ...columns.map((c) => c.id),
+          ...currentCols.map((c) => c.id),
           ...Object.keys(prevItems),
         ]);
         knownIds.forEach((id) => {
@@ -145,30 +169,77 @@ export const VehicleStockView: React.FC<VehicleStockViewProps> = ({
       }
     }
 
-    setVehicleRecord(buildEmptyVehicleRecord(columns));
-  }, [compositeKey, remoteVehicleRecords, branch.id, columns]);
+    setVehicleRecord(buildEmptyVehicleRecord(currentCols));
+  }, [compositeKey, remoteVehicleRecords, branch.id]);
 
   const showToast = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast(null), 3000);
   };
 
-  const persistRecord = (next: Record<string, any>) => {
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+  const flushVehicleSave = async (payloadToSave?: {
+    branchId: string;
+    date: string;
+    record: Record<string, any>;
+    seq: number;
+  }) => {
+    const target = payloadToSave || pendingPayloadRef.current;
+    if (!target) return;
+    if (pendingPayloadRef.current?.seq === target.seq) {
+      pendingPayloadRef.current = null;
+    }
+    inFlightSaveRef.current = true;
+    try {
+      let res: any;
+      if (onSaveVehicleRecord) {
+        res = await onSaveVehicleRecord(target.branchId, target.date, target.record);
+      } else {
+        res = await apiSaveVehicleRecord(target.branchId, target.date, target.record);
+      }
+      if (res && res.persistedToServer === false) {
+        showToast('⚠ Vehicle stock saved locally (DB retry queued)');
+      } else {
+        showToast(
+          isCloudDbConnected
+            ? '✓ Vehicle stock saved directly to Supabase & live synced'
+            : '✓ Vehicle stock saved directly to Database & live synced'
+        );
+      }
+    } catch {
+      showToast('⚠ Vehicle stock saved locally (DB retry queued)');
+    } finally {
+      inFlightSaveRef.current = false;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      if (pendingPayloadRef.current) {
+        void flushVehicleSave(pendingPayloadRef.current);
+      }
+    };
+  }, []);
+
+  const persistRecord = (next: Record<string, any>, immediate = false) => {
+    const seq = ++editSeqRef.current;
+    const payload = { branchId: branch.id, date: activeDate, record: next, seq };
+    pendingPayloadRef.current = payload;
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    if (immediate) {
+      void flushVehicleSave(payload);
+      return;
+    }
     saveTimerRef.current = setTimeout(() => {
       saveTimerRef.current = null;
-      lastLocalEditAtRef.current = Date.now();
-      if (onSaveVehicleRecord) {
-        onSaveVehicleRecord(branch.id, activeDate, next);
-      } else {
-        apiSaveVehicleRecord(branch.id, activeDate, next).catch(() => {});
-      }
-      showToast(
-        isCloudDbConnected
-          ? '✓ Vehicle stock synced to Supabase & Cloud Space'
-          : '✓ Vehicle stock saved & live synced'
-      );
-    }, 450);
+      void flushVehicleSave(payload);
+    }, 250);
   };
 
   const handleUpdateField = (
@@ -176,7 +247,6 @@ export const VehicleStockView: React.FC<VehicleStockViewProps> = ({
     field: 'opening' | 'inward' | 'inCause' | 'outward' | 'outCause',
     val: any
   ) => {
-    lastLocalEditAtRef.current = Date.now();
     setVehicleRecord((prev) => {
       const next = {
         ...prev,
@@ -185,7 +255,7 @@ export const VehicleStockView: React.FC<VehicleStockViewProps> = ({
           [field]: val,
         },
       };
-      persistRecord(next);
+      persistRecord(next, false);
       return next;
     });
   };
@@ -205,7 +275,7 @@ export const VehicleStockView: React.FC<VehicleStockViewProps> = ({
         ...prev,
         [id]: { opening: 0, inward: 0, inCause: '', outward: 0, outCause: '' },
       };
-      persistRecord(next);
+      persistRecord(next, true);
       return next;
     });
     setNewModelName('');

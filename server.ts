@@ -10,6 +10,7 @@ import {
   initDb,
   ensureDbReady,
   getActiveStorageTarget,
+  isRemoteDbConfigured,
   getDbStatus,
   getAllRecords,
   getRecord,
@@ -18,13 +19,17 @@ import {
   deleteRecord,
   getColumns,
   saveColumns,
+  saveColumnsWithStatus,
   getTeamMembers,
   saveTeamMembers,
+  saveTeamMembersWithStatus,
   logAudit,
   getAllSerials,
   getSerial,
   saveSerial,
+  saveSerialWithStatus,
   bulkSaveSerials,
+  bulkSaveSerialsWithStatus,
   deleteSerial,
   getAllChargerLedgers,
   getChargerLedger,
@@ -32,10 +37,13 @@ import {
   deleteChargerLedger,
   getChargerColumns,
   saveChargerColumns,
+  saveChargerColumnsWithStatus,
   getAllChargerSerials,
   getChargerSerial,
   saveChargerSerial,
+  saveChargerSerialWithStatus,
   bulkSaveChargerSerials,
+  bulkSaveChargerSerialsWithStatus,
   deleteChargerSerial,
   getChargerRecords,
   saveChargerRecord,
@@ -984,6 +992,16 @@ app.post('/api/records', requireBranchAccess, requireBranchCategory('battery'), 
     }
     const result = await saveRecordWithStatus(record, req.branchAccess?.loginId);
     const storage = getActiveStorageTarget();
+    const remoteRequired = isRemoteDbConfigured();
+    if (remoteRequired && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        data: result.record,
+        storage,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database write failed; queued for retry',
+      });
+    }
     broadcastRealtime('RECORD_UPDATED', result.record, [targetBranch]);
     res.json({
       success: true,
@@ -1029,14 +1047,25 @@ app.post('/api/columns', requireBranchAccess, requireBranchCategory('battery'), 
     if (!Array.isArray(columns)) {
       return res.status(400).json({ success: false, error: 'Columns must be an array' });
     }
-    const saved = await saveColumns(columns);
+    const result = await saveColumnsWithStatus(columns);
     const storage = getActiveStorageTarget();
-    broadcastRealtime('COLUMNS_UPDATED', saved);
+    const remoteRequired = isRemoteDbConfigured();
+    if (remoteRequired && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        data: result.columns,
+        storage,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database write failed; queued for retry',
+      });
+    }
+    broadcastRealtime('COLUMNS_UPDATED', result.columns);
     res.json({
       success: true,
-      data: saved,
+      data: result.columns,
       storage,
-      persistedToRemote: storage !== 'local_file',
+      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      remoteError: result.remoteError,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -1059,14 +1088,25 @@ app.post('/api/team', requireBranchAccess, async (req, res) => {
     if (!Array.isArray(team)) {
       return res.status(400).json({ success: false, error: 'Team members must be an array' });
     }
-    const saved = await saveTeamMembers(team);
+    const result = await saveTeamMembersWithStatus(team);
     const storage = getActiveStorageTarget();
-    broadcastRealtime('TEAM_UPDATED', saved);
+    const remoteRequired = isRemoteDbConfigured();
+    if (remoteRequired && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        data: result.team,
+        storage,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database write failed; queued for retry',
+      });
+    }
+    broadcastRealtime('TEAM_UPDATED', result.team);
     res.json({
       success: true,
-      data: saved,
+      data: result.team,
       storage,
-      persistedToRemote: storage !== 'local_file',
+      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      remoteError: result.remoteError,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -1120,14 +1160,25 @@ app.post('/api/serials', requireBranchAccess, requireBranchCategory('battery'), 
     if (!isBranchAllowed(req.branchAccess, targetBranch)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
-    const saved = await saveSerial(item, req.branchAccess?.loginId);
+    const result = await saveSerialWithStatus(item, req.branchAccess?.loginId);
     const storage = getActiveStorageTarget();
-    broadcastRealtime('SERIAL_UPDATED', saved, [targetBranch]);
+    const remoteRequired = isRemoteDbConfigured();
+    if (remoteRequired && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        data: result.item,
+        storage,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database write failed; queued for retry',
+      });
+    }
+    broadcastRealtime('SERIAL_UPDATED', result.item, [targetBranch]);
     res.json({
       success: true,
-      data: saved,
+      data: result.item,
       storage,
-      persistedToRemote: storage !== 'local_file',
+      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      remoteError: result.remoteError,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -1148,14 +1199,25 @@ app.post('/api/serials/bulk', requireBranchAccess, requireBranchCategory('batter
       }
       targetBranches.add(bId);
     }
-    const saved = await bulkSaveSerials(items, req.branchAccess?.loginId);
+    const result = await bulkSaveSerialsWithStatus(items, req.branchAccess?.loginId);
     const storage = getActiveStorageTarget();
-    broadcastRealtime('SERIALS_BULK_UPDATED', saved, Array.from(targetBranches));
+    const remoteRequired = isRemoteDbConfigured();
+    if (remoteRequired && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        data: result.items,
+        storage,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database write failed; queued for retry',
+      });
+    }
+    broadcastRealtime('SERIALS_BULK_UPDATED', result.items, Array.from(targetBranches));
     res.json({
       success: true,
-      data: saved,
+      data: result.items,
       storage,
-      persistedToRemote: storage !== 'local_file',
+      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      remoteError: result.remoteError,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -1232,6 +1294,16 @@ app.post('/api/charger-records', requireBranchAccess, requireBranchCategory('cha
     }
     const result = await saveChargerLedgerWithStatus(record, req.branchAccess?.loginId);
     const storage = getActiveStorageTarget();
+    const remoteRequired = isRemoteDbConfigured();
+    if (remoteRequired && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        data: result.record,
+        storage,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database write failed; queued for retry',
+      });
+    }
     broadcastRealtime('CHARGER_RECORD_UPDATED', result.record, [targetBranch]);
     res.json({
       success: true,
@@ -1276,14 +1348,25 @@ app.post('/api/charger-columns', requireBranchAccess, requireBranchCategory('cha
     if (!Array.isArray(columns)) {
       return res.status(400).json({ success: false, error: 'Columns must be an array' });
     }
-    const saved = await saveChargerColumns(columns);
+    const result = await saveChargerColumnsWithStatus(columns);
     const storage = getActiveStorageTarget();
-    broadcastRealtime('CHARGER_COLUMNS_UPDATED', saved);
+    const remoteRequired = isRemoteDbConfigured();
+    if (remoteRequired && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        data: result.columns,
+        storage,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database write failed; queued for retry',
+      });
+    }
+    broadcastRealtime('CHARGER_COLUMNS_UPDATED', result.columns);
     res.json({
       success: true,
-      data: saved,
+      data: result.columns,
       storage,
-      persistedToRemote: storage !== 'local_file',
+      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      remoteError: result.remoteError,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -1336,14 +1419,25 @@ app.post('/api/charger-serials', requireBranchAccess, requireBranchCategory('cha
     if (!isBranchAllowed(req.branchAccess, targetBranch)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
-    const saved = await saveChargerSerial(item, req.branchAccess?.loginId);
+    const result = await saveChargerSerialWithStatus(item, req.branchAccess?.loginId);
     const storage = getActiveStorageTarget();
-    broadcastRealtime('CHARGER_SERIAL_UPDATED', saved, [targetBranch]);
+    const remoteRequired = isRemoteDbConfigured();
+    if (remoteRequired && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        data: result.item,
+        storage,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database write failed; queued for retry',
+      });
+    }
+    broadcastRealtime('CHARGER_SERIAL_UPDATED', result.item, [targetBranch]);
     res.json({
       success: true,
-      data: saved,
+      data: result.item,
       storage,
-      persistedToRemote: storage !== 'local_file',
+      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      remoteError: result.remoteError,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -1364,14 +1458,25 @@ app.post('/api/charger-serials/bulk', requireBranchAccess, requireBranchCategory
       }
       targetBranches.add(bId);
     }
-    const saved = await bulkSaveChargerSerials(items, req.branchAccess?.loginId);
+    const result = await bulkSaveChargerSerialsWithStatus(items, req.branchAccess?.loginId);
     const storage = getActiveStorageTarget();
-    broadcastRealtime('CHARGER_SERIALS_BULK_UPDATED', saved, Array.from(targetBranches));
+    const remoteRequired = isRemoteDbConfigured();
+    if (remoteRequired && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        data: result.items,
+        storage,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database write failed; queued for retry',
+      });
+    }
+    broadcastRealtime('CHARGER_SERIALS_BULK_UPDATED', result.items, Array.from(targetBranches));
     res.json({
       success: true,
-      data: saved,
+      data: result.items,
       storage,
-      persistedToRemote: storage !== 'local_file',
+      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      remoteError: result.remoteError,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -1423,12 +1528,23 @@ app.post('/api/chargers', requireBranchAccess, requireBranchCategory('charger'),
     }
     const saved = await saveChargerRecord(branchId, date, record, req.branchAccess?.loginId);
     const storage = getActiveStorageTarget();
+    const remoteRequired = isRemoteDbConfigured();
+    if (remoteRequired && !saved.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        data: saved,
+        storage,
+        persistedToRemote: false,
+        error: saved.remoteError || 'Remote database write failed; queued for retry',
+      });
+    }
     broadcastRealtime('CHARGER_UPDATED', saved, [branchId]);
     res.json({
       success: true,
       data: saved,
       storage,
-      persistedToRemote: storage !== 'local_file',
+      persistedToRemote: storage === 'local_file' ? false : saved.persistedToRemote,
+      remoteError: saved.remoteError,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -1463,12 +1579,23 @@ app.post('/api/vehicles', requireBranchAccess, requireBranchCategory('vehicle'),
     }
     const saved = await saveVehicleRecord(branchId, date, record, req.branchAccess?.loginId);
     const storage = getActiveStorageTarget();
+    const remoteRequired = isRemoteDbConfigured();
+    if (remoteRequired && !saved.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        data: saved,
+        storage,
+        persistedToRemote: false,
+        error: saved.remoteError || 'Remote database write failed; queued for retry',
+      });
+    }
     broadcastRealtime('VEHICLE_UPDATED', saved, [branchId]);
     res.json({
       success: true,
       data: saved,
       storage,
-      persistedToRemote: storage !== 'local_file',
+      persistedToRemote: storage === 'local_file' ? false : saved.persistedToRemote,
+      remoteError: saved.remoteError,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -1509,18 +1636,31 @@ app.post('/api/transfers', requireBranchAccess, async (req: express.Request & { 
     }
     const result = await createBranchTransfer(body, req.branchAccess?.loginId);
     const storage = getActiveStorageTarget();
+    const remoteRequired = isRemoteDbConfigured();
+    const filteredTransfers = result.transfers.filter(
+      (t) =>
+        (isBranchAllowed(req.branchAccess, t.fromBranchId) ||
+          isBranchAllowed(req.branchAccess, t.toBranchId)) &&
+        isCategoryAllowed(req.branchAccess, t.category || 'battery')
+    );
+    if (remoteRequired && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        data: result.created,
+        transfers: filteredTransfers,
+        storage,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database write failed; queued for retry',
+      });
+    }
     broadcastRealtime('TRANSFERS_UPDATED', result.transfers, [body.fromBranchId, body.toBranchId]);
     res.json({
       success: true,
       data: result.created,
-      transfers: result.transfers.filter(
-        (t) =>
-          (isBranchAllowed(req.branchAccess, t.fromBranchId) ||
-            isBranchAllowed(req.branchAccess, t.toBranchId)) &&
-          isCategoryAllowed(req.branchAccess, t.category || 'battery')
-      ),
+      transfers: filteredTransfers,
       storage,
-      persistedToRemote: storage !== 'local_file',
+      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      remoteError: result.remoteError,
     });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
@@ -1545,6 +1685,23 @@ app.post('/api/transfers/receive', requireBranchAccess, async (req: express.Requ
     }
     const result = await receiveBranchTransfers(selections, receivedBy, req.branchAccess?.loginId);
     const storage = getActiveStorageTarget();
+    const remoteRequired = isRemoteDbConfigured();
+    const filteredTransfers = result.transfers.filter(
+      (t) =>
+        (isBranchAllowed(req.branchAccess, t.fromBranchId) ||
+          isBranchAllowed(req.branchAccess, t.toBranchId)) &&
+        isCategoryAllowed(req.branchAccess, t.category || 'battery')
+    );
+    if (remoteRequired && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        data: filteredTransfers,
+        newlyReceived: result.newlyReceived,
+        storage,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database write failed; queued for retry',
+      });
+    }
     const affectedBranches = Array.from(
       new Set(
         result.newlyReceived.flatMap((n) => [n.transfer.fromBranchId, n.transfer.toBranchId])
@@ -1553,15 +1710,11 @@ app.post('/api/transfers/receive', requireBranchAccess, async (req: express.Requ
     broadcastRealtime('TRANSFERS_UPDATED', result.transfers, affectedBranches);
     res.json({
       success: true,
-      data: result.transfers.filter(
-        (t) =>
-          (isBranchAllowed(req.branchAccess, t.fromBranchId) ||
-            isBranchAllowed(req.branchAccess, t.toBranchId)) &&
-          isCategoryAllowed(req.branchAccess, t.category || 'battery')
-      ),
+      data: filteredTransfers,
       newlyReceived: result.newlyReceived,
       storage,
-      persistedToRemote: storage !== 'local_file',
+      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      remoteError: result.remoteError,
     });
   } catch (err: any) {
     res.status(400).json({ success: false, error: err.message });
