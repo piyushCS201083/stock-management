@@ -18,6 +18,7 @@ export interface BranchInfo {
 }
 
 export type StockCategoryId = 'battery' | 'charger' | 'vehicle' | 'chassis' | 'motor' | 'controller';
+export type FactoryComponentCategoryId = 'chassis' | 'motor' | 'controller';
 
 export const FACTORY_BRANCH_ID = 'vehicle_factory';
 export const ALL_FACTORY_CATEGORIES: StockCategoryId[] = [
@@ -28,7 +29,11 @@ export const ALL_FACTORY_CATEGORIES: StockCategoryId[] = [
   'battery',
   'charger',
 ];
-export const FACTORY_COMPONENT_CATEGORIES: StockCategoryId[] = ['chassis', 'motor', 'controller'];
+export const FACTORY_COMPONENT_CATEGORIES: FactoryComponentCategoryId[] = [
+  'chassis',
+  'motor',
+  'controller',
+];
 
 export interface StockCategoryMeta {
   id: StockCategoryId;

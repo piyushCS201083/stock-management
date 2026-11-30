@@ -60,6 +60,19 @@ import {
   bulkSaveVehicleSerials,
   bulkSaveVehicleSerialsWithStatus,
   deleteVehicleSerial,
+  getComponentColumns,
+  saveComponentColumnsWithStatus,
+  getAllComponentLedgers,
+  getComponentLedger,
+  saveComponentLedgerWithStatus,
+  deleteComponentLedger,
+  getAllComponentSerials,
+  getComponentSerial,
+  saveComponentSerialWithStatus,
+  bulkSaveComponentSerialsWithStatus,
+  deleteComponentSerial,
+  getAllManufacturingLogs,
+  executeVehicleManufacturing,
   getChargerRecords,
   saveChargerRecord,
   getVehicleRecords,
@@ -92,9 +105,12 @@ import {
   deleteBranchLoginUser,
 } from './server/db.ts';
 import {
+  ALL_FACTORY_CATEGORIES,
   ALL_STOCK_CATEGORIES,
   BRANCHES,
   DEFAULT_BRANCH_ID,
+  FACTORY_BRANCH_ID,
+  FACTORY_COMPONENT_CATEGORIES,
   parseBatteryRecordKey,
   type StockCategoryId,
 } from './src/types/stock.ts';
@@ -319,7 +335,7 @@ async function resolveBranchAccessFromToken(token?: string): Promise<BranchAcces
       role: 'master',
       branchId: null,
       allowedBranchIds: BRANCHES.map((b) => b.id),
-      allowedCategories: [...ALL_STOCK_CATEGORIES],
+      allowedCategories: [...ALL_FACTORY_CATEGORIES],
       label: adminClaims.sub || 'Admin Master',
     };
   }
@@ -351,11 +367,16 @@ function isBranchAllowed(access: BranchAccessContext | undefined, branchId?: str
   return access.allowedBranchIds.includes(target);
 }
 
+function normalizeCategoryId(category?: StockCategoryId | string | null): StockCategoryId {
+  return ALL_FACTORY_CATEGORIES.includes(category as StockCategoryId)
+    ? (category as StockCategoryId)
+    : 'battery';
+}
+
 function isCategoryAllowed(access: BranchAccessContext | undefined, category?: StockCategoryId | string | null): boolean {
   if (!access) return false;
   if (access.role === 'master') return true;
-  const target: StockCategoryId =
-    category === 'charger' || category === 'vehicle' ? category : 'battery';
+  const target = normalizeCategoryId(category);
   return (access.allowedCategories || ALL_STOCK_CATEGORIES).includes(target);
 }
 
@@ -413,9 +434,19 @@ function getEventCategory(event: string): StockCategoryId | null {
     event === 'VEHICLE_COLUMNS_UPDATED' ||
     event === 'VEHICLE_SERIAL_UPDATED' ||
     event === 'VEHICLE_SERIALS_BULK_UPDATED' ||
-    event === 'VEHICLE_SERIAL_DELETED'
+    event === 'VEHICLE_SERIAL_DELETED' ||
+    event === 'VEHICLE_MANUFACTURED'
   ) {
     return 'vehicle';
+  }
+  if (event.startsWith('CHASSIS_')) {
+    return 'chassis';
+  }
+  if (event.startsWith('MOTOR_')) {
+    return 'motor';
+  }
+  if (event.startsWith('CONTROLLER_')) {
+    return 'controller';
   }
   return null;
 }
@@ -442,14 +473,15 @@ function broadcastRealtime(event: string, payload: any, targetBranchIds?: string
         (t: any) =>
           (client.allowedBranchIds.includes(t?.fromBranchId) ||
             client.allowedBranchIds.includes(t?.toBranchId)) &&
-          client.allowedCategories.includes(
-            t?.category === 'charger' || t?.category === 'vehicle' ? t.category : 'battery'
-          )
+          client.allowedCategories.includes(normalizeCategoryId(t?.category))
       );
     } else if (
       (event === 'SERIALS_BULK_UPDATED' ||
         event === 'CHARGER_SERIALS_BULK_UPDATED' ||
-        event === 'VEHICLE_SERIALS_BULK_UPDATED') &&
+        event === 'VEHICLE_SERIALS_BULK_UPDATED' ||
+        event === 'CHASSIS_SERIALS_BULK_UPDATED' ||
+        event === 'MOTOR_SERIALS_BULK_UPDATED' ||
+        event === 'CONTROLLER_SERIALS_BULK_UPDATED') &&
       Array.isArray(payload)
     ) {
       scopedPayload = payload.filter((s: any) =>
@@ -1912,6 +1944,441 @@ app.post('/api/vehicles', requireBranchAccess, requireBranchCategory('vehicle'),
   }
 });
 
+// =========================================================================
+// Vehicle Manufacturing Factory Routes (Chassis, Motor, Controller & Assembly)
+// Strictly scoped to Branch 5 (vehicle_factory)
+// =========================================================================
+
+for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
+  const upperPrefix = componentCategory.toUpperCase();
+
+  app.get(
+    `/api/${componentCategory}-records`,
+    requireBranchAccess,
+    requireBranchCategory(componentCategory),
+    async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+      try {
+        if (!isBranchAllowed(req.branchAccess, FACTORY_BRANCH_ID)) {
+          return res.status(403).json({
+            success: false,
+            error: 'Access denied: component stock is only available for Vehicle Manufacturing Factory.',
+          });
+        }
+        const records = await getAllComponentLedgers(componentCategory);
+        const scoped: Record<string, any> = {};
+        Object.entries(records).forEach(([key, rec]) => {
+          const bId = rec?.branchId || parseBatteryRecordKey(key).branchId || DEFAULT_BRANCH_ID;
+          if (bId === FACTORY_BRANCH_ID && isBranchAllowed(req.branchAccess, bId)) {
+            scoped[key] = rec;
+          }
+        });
+        res.json({
+          success: true,
+          data: scoped,
+          storage: getActiveStorageTarget(),
+          resetEpoch: getResetEpoch(),
+          resetDateIST: getResetDateIST(),
+        });
+      } catch (err: any) {
+        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+      }
+    }
+  );
+
+  app.get(
+    `/api/${componentCategory}-records/:date`,
+    requireBranchAccess,
+    requireBranchCategory(componentCategory),
+    async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+      try {
+        if (!isBranchAllowed(req.branchAccess, FACTORY_BRANCH_ID)) {
+          return res.status(403).json({ success: false, error: 'Access denied for this branch' });
+        }
+        const record = await getComponentLedger(componentCategory, req.params.date);
+        if (!record) {
+          return res.status(404).json({ success: false, error: `${componentCategory} record not found` });
+        }
+        res.json({ success: true, data: record, storage: getActiveStorageTarget() });
+      } catch (err: any) {
+        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+      }
+    }
+  );
+
+  app.post(
+    `/api/${componentCategory}-records`,
+    requireBranchAccess,
+    requireBranchCategory(componentCategory),
+    async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+      try {
+        if (!isBranchAllowed(req.branchAccess, FACTORY_BRANCH_ID)) {
+          return res.status(403).json({
+            success: false,
+            error: 'Component stock is restricted to Vehicle Manufacturing Factory.',
+          });
+        }
+        const record = req.body;
+        if (!record || !record.date) {
+          return res.status(400).json({ success: false, error: 'Date is required' });
+        }
+        const normalizedRecord = { ...record, branchId: FACTORY_BRANCH_ID };
+        const result = await saveComponentLedgerWithStatus(
+          componentCategory,
+          normalizedRecord,
+          req.branchAccess?.loginId
+        );
+        const storage = getActiveStorageTarget();
+        const remoteRequired = hasRemoteDbEnvConfigured();
+        if (remoteRequired && !result.persistedToRemote) {
+          return res.status(503).json({
+            success: false,
+            data: result.record,
+            storage,
+            persistedToRemote: false,
+            error: result.remoteError || 'Remote database write failed; queued for retry',
+          });
+        }
+        broadcastRealtime(`${upperPrefix}_RECORD_UPDATED`, result.record, [FACTORY_BRANCH_ID]);
+        res.json({
+          success: true,
+          data: result.record,
+          storage,
+          persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+          remoteError: result.remoteError,
+        });
+      } catch (err: any) {
+        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+      }
+    }
+  );
+
+  app.delete(
+    `/api/${componentCategory}-records/:date`,
+    requireBranchAccess,
+    requireBranchCategory(componentCategory),
+    async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+      try {
+        if (!isBranchAllowed(req.branchAccess, FACTORY_BRANCH_ID)) {
+          return res.status(403).json({ success: false, error: 'Access denied for this branch' });
+        }
+        const success = await deleteComponentLedger(componentCategory, req.params.date);
+        if (!success && hasRemoteDbEnvConfigured()) {
+          return res.status(503).json({ success: false, error: 'Remote database delete failed' });
+        }
+        if (success) {
+          broadcastRealtime(`${upperPrefix}_RECORD_DELETED`, { date: req.params.date }, [FACTORY_BRANCH_ID]);
+        }
+        res.json({ success });
+      } catch (err: any) {
+        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+      }
+    }
+  );
+
+  app.get(`/api/${componentCategory}-columns`, requireBranchAccess, async (req, res) => {
+    try {
+      const columns = await getComponentColumns(componentCategory);
+      res.json({ success: true, data: columns, storage: getActiveStorageTarget() });
+    } catch (err: any) {
+      res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post(
+    `/api/${componentCategory}-columns`,
+    requireBranchAccess,
+    requireBranchCategory(componentCategory),
+    async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+      try {
+        if (!isBranchAllowed(req.branchAccess, FACTORY_BRANCH_ID)) {
+          return res.status(403).json({ success: false, error: 'Access denied for this branch' });
+        }
+        const columns = req.body;
+        if (!Array.isArray(columns)) {
+          return res.status(400).json({ success: false, error: 'Columns must be an array' });
+        }
+        const result = await saveComponentColumnsWithStatus(componentCategory, columns);
+        const storage = getActiveStorageTarget();
+        const remoteRequired = hasRemoteDbEnvConfigured();
+        if (remoteRequired && !result.persistedToRemote) {
+          return res.status(503).json({
+            success: false,
+            data: result.columns,
+            storage,
+            persistedToRemote: false,
+            error: result.remoteError || 'Remote database write failed; queued for retry',
+          });
+        }
+        broadcastRealtime(`${upperPrefix}_COLUMNS_UPDATED`, result.columns, [FACTORY_BRANCH_ID]);
+        res.json({
+          success: true,
+          data: result.columns,
+          storage,
+          persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+          remoteError: result.remoteError,
+        });
+      } catch (err: any) {
+        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+      }
+    }
+  );
+
+  app.get(
+    `/api/${componentCategory}-serials`,
+    requireBranchAccess,
+    requireBranchCategory(componentCategory),
+    async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+      try {
+        if (!isBranchAllowed(req.branchAccess, FACTORY_BRANCH_ID)) {
+          return res.status(403).json({
+            success: false,
+            error: 'Component serials are restricted to Vehicle Manufacturing Factory.',
+          });
+        }
+        const serials = await getAllComponentSerials(componentCategory);
+        const scoped: Record<string, any> = {};
+        Object.entries(serials).forEach(([k, item]) => {
+          const bId = item?.branchId || FACTORY_BRANCH_ID;
+          if (bId === FACTORY_BRANCH_ID && isBranchAllowed(req.branchAccess, bId)) {
+            scoped[k] = item;
+          }
+        });
+        res.json({
+          success: true,
+          data: scoped,
+          storage: getActiveStorageTarget(),
+          resetEpoch: getResetEpoch(),
+          resetDateIST: getResetDateIST(),
+        });
+      } catch (err: any) {
+        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+      }
+    }
+  );
+
+  app.get(
+    `/api/${componentCategory}-serials/:serialNo`,
+    requireBranchAccess,
+    requireBranchCategory(componentCategory),
+    async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+      try {
+        if (!isBranchAllowed(req.branchAccess, FACTORY_BRANCH_ID)) {
+          return res.status(403).json({ success: false, error: 'Access denied' });
+        }
+        const item = await getComponentSerial(componentCategory, req.params.serialNo);
+        if (!item) {
+          return res.status(404).json({ success: false, error: `${componentCategory} serial not found` });
+        }
+        res.json({ success: true, data: item, storage: getActiveStorageTarget() });
+      } catch (err: any) {
+        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+      }
+    }
+  );
+
+  app.post(
+    `/api/${componentCategory}-serials`,
+    requireBranchAccess,
+    requireBranchCategory(componentCategory),
+    async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+      try {
+        if (!isBranchAllowed(req.branchAccess, FACTORY_BRANCH_ID)) {
+          return res.status(403).json({ success: false, error: 'Access denied for this branch' });
+        }
+        const item = req.body;
+        if (!item || !item.serialNo) {
+          return res.status(400).json({ success: false, error: 'serialNo is required' });
+        }
+        const result = await saveComponentSerialWithStatus(
+          componentCategory,
+          { ...item, branchId: FACTORY_BRANCH_ID },
+          req.branchAccess?.loginId
+        );
+        const storage = getActiveStorageTarget();
+        const remoteRequired = hasRemoteDbEnvConfigured();
+        if (remoteRequired && !result.persistedToRemote) {
+          return res.status(503).json({
+            success: false,
+            data: result.item,
+            storage,
+            persistedToRemote: false,
+            error: result.remoteError || 'Remote database write failed; queued for retry',
+          });
+        }
+        broadcastRealtime(`${upperPrefix}_SERIAL_UPDATED`, result.item, [FACTORY_BRANCH_ID]);
+        res.json({
+          success: true,
+          data: result.item,
+          storage,
+          persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+          remoteError: result.remoteError,
+        });
+      } catch (err: any) {
+        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+      }
+    }
+  );
+
+  app.post(
+    `/api/${componentCategory}-serials/bulk`,
+    requireBranchAccess,
+    requireBranchCategory(componentCategory),
+    async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+      try {
+        if (!isBranchAllowed(req.branchAccess, FACTORY_BRANCH_ID)) {
+          return res.status(403).json({ success: false, error: 'Access denied for this branch' });
+        }
+        const items = req.body;
+        if (!Array.isArray(items)) {
+          return res.status(400).json({ success: false, error: 'Items must be an array' });
+        }
+        const normalized = items.map((it) => ({ ...it, branchId: FACTORY_BRANCH_ID }));
+        const result = await bulkSaveComponentSerialsWithStatus(
+          componentCategory,
+          normalized,
+          req.branchAccess?.loginId
+        );
+        const storage = getActiveStorageTarget();
+        const remoteRequired = hasRemoteDbEnvConfigured();
+        if (remoteRequired && !result.persistedToRemote) {
+          return res.status(503).json({
+            success: false,
+            data: result.items,
+            storage,
+            persistedToRemote: false,
+            error: result.remoteError || 'Remote database write failed; queued for retry',
+          });
+        }
+        broadcastRealtime(`${upperPrefix}_SERIALS_BULK_UPDATED`, result.items, [FACTORY_BRANCH_ID]);
+        res.json({
+          success: true,
+          data: result.items,
+          storage,
+          persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+          remoteError: result.remoteError,
+        });
+      } catch (err: any) {
+        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+      }
+    }
+  );
+
+  app.delete(
+    `/api/${componentCategory}-serials/:serialNo`,
+    requireBranchAccess,
+    requireBranchCategory(componentCategory),
+    async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+      try {
+        if (!isBranchAllowed(req.branchAccess, FACTORY_BRANCH_ID)) {
+          return res.status(403).json({ success: false, error: 'Access denied' });
+        }
+        const success = await deleteComponentSerial(componentCategory, req.params.serialNo);
+        if (!success && hasRemoteDbEnvConfigured()) {
+          return res.status(503).json({ success: false, error: 'Remote database delete failed' });
+        }
+        if (success) {
+          broadcastRealtime(
+            `${upperPrefix}_SERIAL_DELETED`,
+            { serialNo: req.params.serialNo },
+            [FACTORY_BRANCH_ID]
+          );
+        }
+        res.json({ success });
+      } catch (err: any) {
+        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+      }
+    }
+  );
+}
+
+app.get(
+  '/api/factory/manufacturing',
+  requireBranchAccess,
+  async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+    try {
+      if (!isBranchAllowed(req.branchAccess, FACTORY_BRANCH_ID)) {
+        return res.status(403).json({
+          success: false,
+          error: 'Manufacturing logs are only accessible for Vehicle Manufacturing Factory.',
+        });
+      }
+      const logs = await getAllManufacturingLogs();
+      res.json({
+        success: true,
+        data: logs,
+        storage: getActiveStorageTarget(),
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    }
+  }
+);
+
+app.post(
+  '/api/factory/manufacture',
+  requireBranchAccess,
+  requireBranchCategory('vehicle'),
+  async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+    try {
+      if (!isBranchAllowed(req.branchAccess, FACTORY_BRANCH_ID)) {
+        return res.status(403).json({
+          success: false,
+          error: 'Vehicle manufacturing can only be performed inside Vehicle Manufacturing Factory.',
+        });
+      }
+      const result = await executeVehicleManufacturing(req.body || {}, req.branchAccess?.loginId);
+      const storage = getActiveStorageTarget();
+      const remoteRequired = hasRemoteDbEnvConfigured();
+      if (remoteRequired && !result.persistedToRemote) {
+        return res.status(503).json({
+          success: false,
+          data: result,
+          storage,
+          persistedToRemote: false,
+          error: result.remoteError || 'Remote database write failed during manufacturing',
+        });
+      }
+
+      broadcastRealtime('VEHICLE_RECORD_UPDATED', result.vehicleRecord, [FACTORY_BRANCH_ID]);
+      result.vehicleCascadedRecords.forEach((rec) =>
+        broadcastRealtime('VEHICLE_RECORD_UPDATED', rec, [FACTORY_BRANCH_ID])
+      );
+      broadcastRealtime('VEHICLE_SERIAL_UPDATED', result.vehicleSerial, [FACTORY_BRANCH_ID]);
+
+      broadcastRealtime('CHASSIS_RECORD_UPDATED', result.chassisRecord, [FACTORY_BRANCH_ID]);
+      result.chassisCascadedRecords.forEach((rec) =>
+        broadcastRealtime('CHASSIS_RECORD_UPDATED', rec, [FACTORY_BRANCH_ID])
+      );
+      broadcastRealtime('CHASSIS_SERIAL_UPDATED', result.chassisSerial, [FACTORY_BRANCH_ID]);
+
+      broadcastRealtime('MOTOR_RECORD_UPDATED', result.motorRecord, [FACTORY_BRANCH_ID]);
+      result.motorCascadedRecords.forEach((rec) =>
+        broadcastRealtime('MOTOR_RECORD_UPDATED', rec, [FACTORY_BRANCH_ID])
+      );
+      broadcastRealtime('MOTOR_SERIAL_UPDATED', result.motorSerial, [FACTORY_BRANCH_ID]);
+
+      broadcastRealtime('CONTROLLER_RECORD_UPDATED', result.controllerRecord, [FACTORY_BRANCH_ID]);
+      result.controllerCascadedRecords.forEach((rec) =>
+        broadcastRealtime('CONTROLLER_RECORD_UPDATED', rec, [FACTORY_BRANCH_ID])
+      );
+      broadcastRealtime('CONTROLLER_SERIAL_UPDATED', result.controllerSerial, [FACTORY_BRANCH_ID]);
+
+      broadcastRealtime('VEHICLE_MANUFACTURED', result.manufacturingRecord, [FACTORY_BRANCH_ID]);
+
+      res.json({
+        success: true,
+        data: result,
+        storage,
+        persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+        remoteError: result.remoteError,
+      });
+    } catch (err: any) {
+      const statusCode = err?.statusCode === 503 ? 503 : 400;
+      res.status(statusCode).json({ success: false, error: err?.message || 'Manufacturing failed' });
+    }
+  }
+);
+
 // Inter-Branch Stock Transfers & Receive Goods Notifications (Branch-Scoped & Category-Scoped)
 app.get('/api/transfers', requireBranchAccess, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
@@ -2217,8 +2684,7 @@ app.get('/api/cloud/excel/serials/export', requireAdmin, async (req, res) => {
 app.post('/api/whatsapp/dispatch', requireBranchAccess, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
     const { date, recipients, message, imageDataUrl, category } = req.body;
-    const requestedCategory: StockCategoryId =
-      category === 'charger' ? 'charger' : category === 'vehicle' ? 'vehicle' : 'battery';
+    const requestedCategory: StockCategoryId = normalizeCategoryId(category);
     if (!isCategoryAllowed(req.branchAccess, requestedCategory)) {
       return res.status(403).json({
         success: false,
@@ -2250,12 +2716,11 @@ app.post('/api/whatsapp/dispatch', requireBranchAccess, async (req: express.Requ
   }
 });
 
-// Battery, Charger & Vehicle Barcode & Serial OCR via Gemini Vision
+// Battery, Charger, Vehicle & Factory Component Barcode & Serial OCR via Gemini Vision
 app.post('/api/scan-barcode-ocr', requireBranchAccess, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
     const { imageBase64, mimeType = 'image/jpeg', category, modelHint } = req.body || {};
-    const scanCategory: StockCategoryId =
-      category === 'charger' ? 'charger' : category === 'vehicle' ? 'vehicle' : 'battery';
+    const scanCategory: StockCategoryId = normalizeCategoryId(category);
     if (!isCategoryAllowed(req.branchAccess, scanCategory)) {
       return res.status(403).json({
         success: false,
@@ -2311,15 +2776,15 @@ Extract:
 4. "batchNo": Any batch or MFD date code if visible, else empty string.
 5. "confidence": "high", "medium", or "low".
 6. "rawText": Brief verbatim text read from the label.`
-        : scanCategory === 'vehicle'
-        ? `You are an expert EV vehicle inventory scanner reading chassis numbers, VINs, motor numbers, and serial numbers from photos.
+        : scanCategory === 'vehicle' || scanCategory === 'chassis' || scanCategory === 'motor' || scanCategory === 'controller'
+        ? `You are an expert EV factory inventory scanner reading ${scanCategory === 'chassis' ? 'chassis / frame / VIN numbers' : scanCategory === 'motor' ? 'EV motor numbers' : scanCategory === 'controller' ? 'motor controller serial numbers' : 'chassis numbers, VINs, motor numbers, and vehicle serials'} from photos.
 ${modelHintLine}
-Carefully inspect every chassis plate, VIN sticker, barcode, QR code, stamped frame code, or printed label in this EV vehicle photo.
+Carefully inspect every metal plate, sticker, barcode, QR code, laser-etched text, stamped frame code, or printed label in this photo.
 Extract:
-1. "serialNos": Array of every unique Vehicle Serial / Chassis / VIN Number visible in the image (e.g. strings labeled VIN, Chassis No, Frame No, S/N, SN, Serial No, codes printed beneath barcodes/QR codes like VEH-VISTA-001, MD9EV123456, or numeric barcode strings). Do NOT treat bare model/colour words alone (such as "Vista", "Glider", "Classic", "Phantom", "Pulse", "Red", "Black") as serial numbers unless they are part of an actual serial code.
+1. "serialNos": Array of every unique ${scanCategory.toUpperCase()} Number / Serial visible in the image (e.g. strings labeled VIN, Chassis No, Frame No, Motor No, Controller No, S/N, SN, Serial No, codes printed beneath barcodes/QR codes). Do NOT treat bare model/colour words alone (such as "Vista", "Glider", "Classic", "Phantom", "Pulse", "Red", "Black") as serial numbers unless they are part of an actual serial code.
 2. "serialNo": The extracted serial numbers joined by ", " (or empty string if none is readable).
-3. "model": Detected vehicle model if visible (e.g. "Vista", "Glider", "Classic", "Phantom", "Pulse"), else empty string.
-4. "batchNo": Detected vehicle colour if visible (e.g. "Red", "Black", "Grey", "White", "Green", "Blue", "Purple", "Cream"), else empty string.
+3. "model": Detected EV model if visible (e.g. "Vista", "Glider", "Classic", "Phantom", "Pulse"), else empty string.
+4. "batchNo": Detected colour or batch code if visible (e.g. "Red", "Black", "Grey", "White", "Green", "Blue", "Purple", "Cream"), else empty string.
 5. "confidence": "high", "medium", or "low".
 6. "rawText": Brief verbatim text read from the label.`
         : `You are an expert industrial EV/automotive battery inventory scanner reading serial numbers from photos.
@@ -2498,7 +2963,7 @@ Extract:
       }
     } else if (rawTextResponse) {
       const regexMatches = rawTextResponse.match(
-        /\b(?:(?:BAT|CHG|VEH)-[A-Z0-9-]+|[A-Z0-9]{2,8}[-/][A-Z0-9]{2,8}(?:[-/][A-Z0-9]+)*|[A-Z]{1,4}\d{5,14}|\d{7,18})\b/gi
+        /\b(?:(?:BAT|CHG|VEH|CHS|MTR|CTL)-[A-Z0-9-]+|[A-Z0-9]{2,8}[-/][A-Z0-9]{2,8}(?:[-/][A-Z0-9]+)*|[A-Z]{1,4}\d{5,14}|\d{7,18})\b/gi
       );
       regexMatches?.forEach(pushSerial);
     }

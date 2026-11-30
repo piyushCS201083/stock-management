@@ -5,11 +5,14 @@ import {
   BatteryCharging,
   Zap,
   Car,
+  Shield,
+  Cog,
+  Cpu,
   ShieldCheck,
   Lock,
   LogOut,
 } from 'lucide-react';
-import { BranchInfo, StockCategoryId } from '../types/stock';
+import { BranchInfo, FACTORY_BRANCH_ID, StockCategoryId, getCategoryMeta } from '../types/stock';
 
 interface HeaderProps {
   onOpenQuickEntry: () => void;
@@ -46,6 +49,25 @@ export const Header: React.FC<HeaderProps> = ({
   canSwitchBranch = true,
   onBranchLogout,
 }) => {
+  const renderCategoryIcon = () => {
+    switch (activeCategory) {
+      case 'battery':
+        return <BatteryCharging className="w-3.5 h-3.5 text-blue-600 inline" />;
+      case 'charger':
+        return <Zap className="w-3.5 h-3.5 text-amber-600 inline" />;
+      case 'vehicle':
+        return <Car className="w-3.5 h-3.5 text-emerald-600 inline" />;
+      case 'chassis':
+        return <Shield className="w-3.5 h-3.5 text-cyan-600 inline" />;
+      case 'motor':
+        return <Cog className="w-3.5 h-3.5 text-purple-600 inline" />;
+      case 'controller':
+        return <Cpu className="w-3.5 h-3.5 text-orange-600 inline" />;
+      default:
+        return <BatteryCharging className="w-3.5 h-3.5 text-blue-600 inline" />;
+    }
+  };
+
   return (
     <header className="w-full bg-white border-b border-slate-200 sticky top-0 z-30 shadow-2xs">
       <div className="max-w-7xl w-full mx-auto px-3 sm:px-6 py-2 sm:py-2.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-3">
@@ -64,6 +86,8 @@ export const Header: React.FC<HeaderProps> = ({
             title={
               canSwitchBranch
                 ? 'Click to switch Branch (1-5) or stock category'
+                : activeBranch.id === FACTORY_BRANCH_ID
+                ? 'Click to switch Stock Category (Vehicle / Chassis / Motor / Controller / Battery / Charger)'
                 : 'Click to switch Stock Category (Battery / Charger / Vehicle) for this branch'
             }
           >
@@ -74,22 +98,8 @@ export const Header: React.FC<HeaderProps> = ({
               </span>
               <span className="text-slate-400 shrink-0">›</span>
               <span className="text-slate-700 capitalize flex items-center gap-1 shrink-0">
-                {activeCategory === 'battery' ? (
-                  <>
-                    <BatteryCharging className="w-3.5 h-3.5 text-blue-600 inline" />
-                    <span>Battery</span>
-                  </>
-                ) : activeCategory === 'charger' ? (
-                  <>
-                    <Zap className="w-3.5 h-3.5 text-amber-600 inline" />
-                    <span>Charger</span>
-                  </>
-                ) : (
-                  <>
-                    <Car className="w-3.5 h-3.5 text-emerald-600 inline" />
-                    <span>Vehicle</span>
-                  </>
-                )}
+                {renderCategoryIcon()}
+                <span>{getCategoryMeta(activeCategory).label}</span>
               </span>
             </span>
             <span className="inline-flex items-center gap-1 shrink-0">

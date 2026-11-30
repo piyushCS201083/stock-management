@@ -1,5 +1,12 @@
 import React, { useState } from 'react';
-import { BatteryColumn, BatterySerialItem, DayRecord, DEFAULT_BRANCH_ID, StockCategoryId } from '../types/stock';
+import {
+  BatteryColumn,
+  BatterySerialItem,
+  DayRecord,
+  DEFAULT_BRANCH_ID,
+  StockCategoryId,
+  getCategoryMeta,
+} from '../types/stock';
 import { calculateRecordTotals } from '../utils/storage';
 import { Edit3, Check, RotateCcw, Plus, Trash2, ArrowUpDown } from 'lucide-react';
 import { VehicleColourClosingTable } from './VehicleColourClosingTable';
@@ -33,11 +40,12 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
   category = 'battery',
   recordsMap,
 }) => {
+  const catMeta = getCategoryMeta(category);
   const isCharger = category === 'charger';
   const isVehicle = category === 'vehicle';
-  const entityCap = isCharger ? 'Charger' : isVehicle ? 'Vehicle' : 'Battery';
-  const entityUpper = entityCap.toUpperCase();
-  const entityPluralLower = isCharger ? 'chargers' : isVehicle ? 'vehicles' : 'batteries';
+  const entityCap = catMeta.label;
+  const entityUpper = catMeta.upper;
+  const entityPluralLower = catMeta.plural.toLowerCase();
   const totals = calculateRecordTotals(record, columns);
   const [editingCell, setEditingCell] = useState<{ row: string; colId: string } | null>(null);
   const [tempValue, setTempValue] = useState<string>('');
@@ -170,7 +178,11 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                     <input
                       type="text"
                       placeholder={
-                        isCharger ? 'e.g. 48V 5AH' : isVehicle ? 'e.g. Vista EV' : 'e.g. 72×30 OLD'
+                        isCharger
+                          ? 'e.g. 48V 5AH'
+                          : isVehicle || category === 'chassis' || category === 'motor' || category === 'controller'
+                          ? 'e.g. Vista EV'
+                          : 'e.g. 72×30 OLD'
                       }
                       value={newColName}
                       onChange={(e) => setNewColName(e.target.value)}
@@ -202,13 +214,7 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
       <div className="w-full overflow-x-auto border border-slate-300 shadow-sm bg-white rounded-none">
         <div
           ref={tableRef}
-          id={
-            isCharger
-              ? 'charger-stock-sheet-table'
-              : isVehicle
-              ? 'vehicle-stock-sheet-table'
-              : 'battery-stock-sheet-table'
-          }
+          id={catMeta.tableId}
           className="w-max min-w-[1430px] select-text bg-white"
           style={{ fontFamily: "'Plus Jakarta Sans', system-ui, sans-serif" }}
         >

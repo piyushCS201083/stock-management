@@ -1,6 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { toPng, toJpeg } from 'html-to-image';
-import { BatteryColumn, DayRecord, StockCategoryId, TeamMember } from '../types/stock';
+import {
+  BatteryColumn,
+  DayRecord,
+  StockCategoryId,
+  TeamMember,
+  getCategoryMeta,
+} from '../types/stock';
 import { formatWhatsAppMessage, getWhatsAppUrl, getWhatsAppWebUrl, formatPhoneNumber, DispatchResult } from '../utils/whatsapp';
 import {
   MessageSquare,
@@ -40,17 +46,10 @@ export const WhatsAppDispatchModal: React.FC<WhatsAppDispatchModalProps> = ({
   tableElementId,
   category = 'battery',
 }) => {
-  const isCharger = category === 'charger';
-  const isVehicle = category === 'vehicle';
-  const entityCap = isCharger ? 'Charger' : isVehicle ? 'Vehicle' : 'Battery';
-  const entityUpper = entityCap.toUpperCase();
-  const resolvedTableId =
-    tableElementId ||
-    (isCharger
-      ? 'charger-stock-sheet-table'
-      : isVehicle
-      ? 'vehicle-stock-sheet-table'
-      : 'battery-stock-sheet-table');
+  const catMeta = getCategoryMeta(category);
+  const entityCap = catMeta.label;
+  const entityUpper = catMeta.upper;
+  const resolvedTableId = tableElementId || catMeta.tableId;
   const [messageText, setMessageText] = useState('');
   const [copiedText, setCopiedText] = useState(false);
   const [copiedImage, setCopiedImage] = useState(false);

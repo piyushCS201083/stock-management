@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { Html5Qrcode } from 'html5-qrcode';
 import { apiScanSerialFromPhoto, AiSerialScanResult } from '../services/api';
-import { StockCategoryId } from '../types/stock';
+import { StockCategoryId, getCategoryMeta } from '../types/stock';
 
 interface AiSerialCameraModalProps {
   isOpen: boolean;
@@ -167,8 +167,9 @@ export const AiSerialCameraModal: React.FC<AiSerialCameraModalProps> = ({
   category = 'battery',
   modelHint,
 }) => {
-  const entityCap = category === 'charger' ? 'Charger' : category === 'vehicle' ? 'Vehicle' : 'Battery';
-  const entityLower = entityCap.toLowerCase();
+  const catMeta = getCategoryMeta(category);
+  const entityCap = catMeta.label;
+  const entityLower = catMeta.label.toLowerCase();
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);

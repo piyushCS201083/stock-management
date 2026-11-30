@@ -5,6 +5,7 @@ import {
   BranchTransfer,
   BranchTransferItem,
   StockCategoryId,
+  getCategoryMeta,
   getVehicleColoursForModel,
   getSpecialModelLabel,
 } from '../types/stock';
@@ -95,12 +96,12 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
   onConfirmSave,
   category = 'battery',
 }) => {
-  const isCharger = category === 'charger';
+  const catMeta = getCategoryMeta(category);
   const isVehicle = category === 'vehicle';
-  const serialPrefix = isCharger ? 'CHG' : isVehicle ? 'VEH' : 'BAT';
-  const entityCap = isCharger ? 'Charger' : isVehicle ? 'Vehicle' : 'Battery';
-  const entityUpper = entityCap.toUpperCase();
-  const entityLower = entityCap.toLowerCase();
+  const serialPrefix = catMeta.prefix;
+  const entityCap = catMeta.label;
+  const entityUpper = catMeta.upper;
+  const entityLower = catMeta.label.toLowerCase();
   const todayIST = getIndianTodayDate();
   const todayISO = getIndianTodayISODate();
 

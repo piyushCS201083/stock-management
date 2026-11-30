@@ -3,6 +3,7 @@ import {
   BatterySerialItem,
   BatteryMovementEvent,
   StockCategoryId,
+  getCategoryMeta,
   getSpecialModelLabel,
   getVehicleColoursForModel,
 } from '../types/stock';
@@ -51,12 +52,12 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
   onUpdateSerial,
   category = 'battery',
 }) => {
-  const isCharger = category === 'charger';
+  const catMeta = getCategoryMeta(category);
   const isVehicle = category === 'vehicle';
-  const serialPrefix = isCharger ? 'CHG' : isVehicle ? 'VEH' : 'BAT';
-  const entityCap = isCharger ? 'Charger' : isVehicle ? 'Vehicle' : 'Battery';
-  const entityLower = entityCap.toLowerCase();
-  const entityPluralCap = isCharger ? 'Chargers' : isVehicle ? 'Vehicles' : 'Batteries';
+  const serialPrefix = catMeta.prefix;
+  const entityCap = catMeta.label;
+  const entityLower = catMeta.label.toLowerCase();
+  const entityPluralCap = catMeta.plural;
   const modelColours = getVehicleColoursForModel(modelId, modelName);
   const defaultVehicleColour = modelColours[0] || modelName;
   // In-stock serials for this model (including repair / service pools for special models)
@@ -524,13 +525,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
                           required
                           value={row.serialNo}
                           onChange={(e) => handleRowChange(idx, 'serialNo', e.target.value)}
-                          placeholder={
-                            isCharger
-                              ? 'e.g. CHG-48V3AH-001'
-                              : isVehicle
-                              ? 'e.g. VEH-VISTA-001'
-                              : 'e.g. BAT-6024-001'
-                          }
+                          placeholder={`e.g. ${serialPrefix}-${modelName.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 6) || 'MODEL'}-001`}
                           className="w-full px-2.5 py-1.5 text-xs font-mono font-bold text-blue-800 bg-white border border-slate-300 rounded focus:border-blue-500 focus:outline-none"
                         />
                       </div>

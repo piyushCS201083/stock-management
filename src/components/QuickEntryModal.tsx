@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import * as XLSX from 'xlsx';
 import {
   BatteryColumn,
   BatterySerialItem,
@@ -7,9 +8,11 @@ import {
   DayRecord,
   DEFAULT_BRANCH_ID,
   StockCategoryId,
+  getCategoryMeta,
   getVehicleColoursForModel,
   normalizeVehicleColourName,
   getSpecialModelLabel,
+  isFactoryOnlyCategory,
 } from '../types/stock';
 import { calculateRecordTotals } from '../utils/storage';
 import {
@@ -32,6 +35,8 @@ import {
   Plus,
   Trash2,
   AlertCircle,
+  FileSpreadsheet,
+  Upload,
 } from 'lucide-react';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
 import { AiSerialCameraModal } from './AiSerialCameraModal';
@@ -106,14 +111,22 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   closingStock,
   category = 'battery',
 }) => {
+  const catMeta = getCategoryMeta(category);
   const isCharger = category === 'charger';
   const isVehicle = category === 'vehicle';
-  const serialPrefix = isCharger ? 'CHG' : isVehicle ? 'VEH' : 'BAT';
-  const entityCap = isCharger ? 'Charger' : isVehicle ? 'Vehicle' : 'Battery';
-  const entityUpper = isCharger ? 'CHARGER' : isVehicle ? 'VEHICLE' : 'BATTERY';
-  const entityLower = isCharger ? 'charger' : isVehicle ? 'vehicle' : 'battery';
+  const serialPrefix = catMeta.prefix;
+  const entityCap = catMeta.label;
+  const entityUpper = catMeta.upper;
+  const entityLower = catMeta.label.toLowerCase();
   const defaultFallbackColId =
-    columns[0]?.id || (isCharger ? '48v3ah' : isVehicle ? 'vista' : '60x24_old');
+    columns[0]?.id ||
+    (isCharger
+      ? '48v3ah'
+      : isVehicle
+      ? 'vista'
+      : isFactoryOnlyCategory(category)
+      ? `${category}_std`
+      : '60x24_old');
 
   const [entryType, setEntryType] = useState<'in' | 'out' | 'both' | 'repair_in' | 'repair_out' | 'service'>(
     initialEntryType === 'transfer' ? 'out' : initialEntryType
@@ -150,10 +163,15 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   const [isAiCameraOpen, setIsAiCameraOpen] = useState<boolean>(false);
   const [isAiTypingSerial, setIsAiTypingSerial] = useState<boolean>(false);
   const [lastScannedSerial, setLastScannedSerial] = useState<string | null>(null);
+  const [excelImportStatus, setExcelImportStatus] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
   const [validationAttempted, setValidationAttempted] = useState<boolean>(false);
   const serialInputRef = React.useRef<HTMLInputElement>(null);
   const inSerialInputRef = React.useRef<HTMLInputElement>(null);
   const batchInputRef = React.useRef<HTMLInputElement>(null);
+  const excelFileInputRef = React.useRef<HTMLInputElement>(null);
   const isBatchCustomRef = React.useRef<boolean>(false);
   const aiTypingTimerRef = React.useRef<number | null>(null);
   const aiTypingTargetRef = React.useRef<string | null>(null);
@@ -325,6 +343,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       setValidationAttempted(false);
+      setExcelImportStatus(null);
       isBatchCustomRef.current = false;
       setIsCustomColour(false);
       setIsCustomInColour(false);
@@ -550,6 +569,176 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         setTimeout(() => setLastScannedSerial(null), 5000);
       }
     }, 18);
+  };
+
+  const extractSerialsFromExcelRows = (rows: unknown[][], activeCat: StockCategoryId): string[] => {
+    if (!rows || rows.length === 0) return [];
+
+    const ignoredTokens = new Set([
+      'SERIAL',
+      'SERIAL NO',
+      'SERIAL NO.',
+      'SERIAL NUMBER',
+      'SERIAL NUMBERS',
+      'SR NO',
+      'SR NO.',
+      'SR. NO.',
+      'S NO',
+      'S.NO',
+      'S.NO.',
+      'SL NO',
+      'SL. NO.',
+      'CHASSIS NO',
+      'CHASSIS NO.',
+      'CHASSIS NUMBER',
+      'MOTOR NO',
+      'MOTOR NO.',
+      'MOTOR NUMBER',
+      'CONTROLLER NO',
+      'CONTROLLER NO.',
+      'CONTROLLER NUMBER',
+      'BARCODE',
+      'TOTAL',
+      'GRAND TOTAL',
+    ]);
+
+    const categoryPattern =
+      activeCat === 'chassis'
+        ? /chassis/i
+        : activeCat === 'motor'
+        ? /motor/i
+        : activeCat === 'controller'
+        ? /controller/i
+        : /serial/i;
+
+    const scoreHeaderCell = (rawHeader: string): number => {
+      const h = rawHeader.trim();
+      if (!h) return 0;
+      if (/^(sr|s\.?\s*no|sl\.?\s*no|sno|index|#)$/i.test(h)) return -100;
+      if (/qty|quantity|count|total|date|price|amount|model|colour|color|remark|note|status|branch/i.test(h)) {
+        return -100;
+      }
+      if (categoryPattern.test(h)) return 100;
+      if (/serial\s*(no|no\.|number|#)?|barcode|qr\s*code|unit\s*(id|no|code)/i.test(h)) return 80;
+      return 0;
+    };
+
+    let bestHeaderRow = -1;
+    let bestHeaderCol = -1;
+    let bestScore = 0;
+
+    const scanLimit = Math.min(rows.length, 10);
+    for (let r = 0; r < scanLimit; r += 1) {
+      const row = Array.isArray(rows[r]) ? rows[r] : [];
+      for (let c = 0; c < row.length; c += 1) {
+        const score = scoreHeaderCell(String(row[c] ?? ''));
+        if (score > bestScore) {
+          bestScore = score;
+          bestHeaderRow = r;
+          bestHeaderCol = c;
+        }
+      }
+    }
+
+    let targetCol = bestHeaderCol;
+    let startRow = bestHeaderRow >= 0 ? bestHeaderRow + 1 : 0;
+
+    if (targetCol < 0) {
+      // Fallback: inspect columns without explicit header row and skip sequential index columns (1, 2, 3...)
+      const maxCols = rows.reduce((m, r) => Math.max(m, Array.isArray(r) ? r.length : 0), 0);
+      let bestColScore = -1;
+      for (let c = 0; c < maxCols; c += 1) {
+        const colVals = rows
+          .map((r) => (Array.isArray(r) ? String(r[c] ?? '').trim() : ''))
+          .filter(Boolean);
+        if (colVals.length === 0) continue;
+
+        const isSequentialNumbers =
+          colVals.length > 1 &&
+          colVals.every((v, idx) => /^\d+$/.test(v) && (Number(v) === idx + 1 || Number(v) === idx));
+        if (isSequentialNumbers && maxCols > 1) continue;
+
+        const alphaNumericCount = colVals.filter((v) => /[A-Za-z]/.test(v) && /\d/.test(v)).length;
+        const colScore = alphaNumericCount * 3 + colVals.length;
+        if (colScore > bestColScore) {
+          bestColScore = colScore;
+          targetCol = c;
+        }
+      }
+      startRow = 0;
+    }
+
+    if (targetCol < 0) return [];
+
+    const collected: string[] = [];
+    const seen = new Set<string>();
+
+    for (let r = startRow; r < rows.length; r += 1) {
+      const row = Array.isArray(rows[r]) ? rows[r] : [];
+      const rawCell = String(row[targetCol] ?? '').trim();
+      if (!rawCell) continue;
+
+      const parts = rawCell
+        .split(/[\n,;]+/)
+        .map((p) => p.trim().toUpperCase())
+        .filter(Boolean);
+
+      for (const token of parts) {
+        if (ignoredTokens.has(token)) continue;
+        if (/^TOTAL\b/i.test(token)) continue;
+        if (!seen.has(token)) {
+          seen.add(token);
+          collected.push(token);
+        }
+      }
+    }
+
+    return collected;
+  };
+
+  const handleExcelSerialUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    try {
+      const buffer = await file.arrayBuffer();
+      const workbook = XLSX.read(buffer, { type: 'array' });
+
+      let extracted: string[] = [];
+      for (const sheetName of workbook.SheetNames) {
+        const sheet = workbook.Sheets[sheetName];
+        if (!sheet) continue;
+        const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
+        const found = extractSerialsFromExcelRows(rows, category);
+        if (found.length > 0) {
+          extracted = found;
+          break;
+        }
+      }
+
+      if (extracted.length === 0) {
+        setExcelImportStatus({
+          type: 'error',
+          message: `No ${entityLower} serial numbers found in "${file.name}". Please ensure the sheet has a column of serial numbers.`,
+        });
+        return;
+      }
+
+      cancelAiTyping(false);
+      setSerialInput(extracted.join(', '));
+      setQuantity(extracted.length);
+      setValidationAttempted(false);
+      setExcelImportStatus({
+        type: 'success',
+        message: `Fetched ${extracted.length} ${entityLower} serial number${extracted.length === 1 ? '' : 's'} from "${file.name}" — Quantity set to ${extracted.length}.`,
+      });
+    } catch (err) {
+      setExcelImportStatus({
+        type: 'error',
+        message: `Could not read "${file.name}": ${err instanceof Error ? err.message : 'Invalid Excel file'}`,
+      });
+    }
   };
 
   if (!isOpen) return null;
@@ -1225,6 +1414,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     setInBatchNo(getDefaultBatchName('in', inColId));
     setTargetBranchId('');
     setExtraOutItems([]);
+    setExcelImportStatus(null);
     setValidationAttempted(false);
   };
 
@@ -1836,7 +2026,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                     <input
                       type="number"
                       min="1"
-                      max="100"
+                      max="10000"
                       value={quantity}
                       onChange={(e) => setQuantity(Math.max(1, parseInt(e.target.value) || 1))}
                       className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-800 font-bold tabular-nums focus:ring-2 focus:ring-blue-500"
@@ -1854,7 +2044,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                   <input
                     type="number"
                     min="1"
-                    max="100"
+                    max="10000"
                     value={quantity}
                     onChange={(e) => setQuantity(Math.max(1, parseInt(e.target.value) || 1))}
                     className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-800 font-bold tabular-nums focus:ring-2 focus:ring-blue-500"
@@ -2136,6 +2326,27 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                     <span>{entityCap} Serial Numbers & {isVehicle ? 'Colour' : 'Batch'} Tracking (In-App Only)</span>
                   </div>
                   <div className="flex items-center flex-wrap gap-2">
+                    {isFactoryOnlyCategory(category) && isPrimaryInwardMode && (
+                      <>
+                        <input
+                          ref={excelFileInputRef}
+                          type="file"
+                          accept=".xlsx,.xls,.csv"
+                          onChange={handleExcelSerialUpload}
+                          className="hidden"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => excelFileInputRef.current?.click()}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white text-xs font-bold rounded-md shadow-xs transition-colors cursor-pointer"
+                          title={`Upload Excel (.xlsx, .xls, .csv) to bulk-fetch ${entityLower} quantity and serial numbers`}
+                        >
+                          <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" />
+                          <Upload className="w-3 h-3 shrink-0" />
+                          <span>Upload Excel</span>
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
@@ -2159,6 +2370,34 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {excelImportStatus && (
+                  <div
+                    role={excelImportStatus.type === 'error' ? 'alert' : 'status'}
+                    className={`p-2 rounded-md border text-xs font-semibold flex items-center justify-between gap-2 ${
+                      excelImportStatus.type === 'success'
+                        ? 'bg-emerald-100/90 border-emerald-300 text-emerald-950'
+                        : 'bg-rose-50 border-rose-300 text-rose-900'
+                    }`}
+                  >
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      {excelImportStatus.type === 'success' ? (
+                        <FileSpreadsheet className="w-4 h-4 text-emerald-700 shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                      )}
+                      <span>{excelImportStatus.message}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setExcelImportStatus(null)}
+                      className="p-0.5 rounded hover:bg-black/5 cursor-pointer shrink-0"
+                      aria-label="Dismiss Excel import message"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
 
                 {lastScannedSerial && (
                   <div className="p-2 bg-emerald-100/90 border border-emerald-300 rounded-md text-emerald-900 text-xs font-semibold flex items-center justify-between flex-wrap gap-1.5 animate-fade-in">
@@ -2226,10 +2465,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                             onClick={() => {
                               cancelAiTyping(false);
                               setSerialInput('');
+                              setExcelImportStatus(null);
                             }}
                             className="text-[10px] text-rose-600 hover:text-rose-800 underline cursor-pointer"
                           >
-                            Clear
+                            Clear ({buildSerialList(serialInput).length})
                           </button>
                         )
                       )}
@@ -2245,6 +2485,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                             ? 'Required: e.g. CHG-48V3AH-001 (or click AI Camera above)'
                             : isVehicle
                             ? 'Required: e.g. VEH-VISTA-001 (or click AI Camera above)'
+                            : isFactoryOnlyCategory(category)
+                            ? `Required: e.g. ${serialPrefix}-001 (or click AI Camera above)`
                             : 'Required: e.g. 6024-FLAT-001 (or click AI Camera above)'
                         }
                         value={serialInput}
@@ -2381,7 +2623,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                         type="text"
                         required
                         aria-required="true"
-                        placeholder={`Required: ${selectedCol?.name || (isCharger ? 'e.g. 48V 3AH' : 'e.g. 60×24 FLAT')}`}
+                        placeholder={`Required: ${selectedCol?.name || (isCharger ? 'e.g. 48V 3AH' : isVehicle ? 'e.g. Vista' : isFactoryOnlyCategory(category) ? `e.g. Standard ${entityCap}` : 'e.g. 60×24 FLAT')}`}
                         value={batchNo}
                         onChange={(e) => {
                           const val = e.target.value;

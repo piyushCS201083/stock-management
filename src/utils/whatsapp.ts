@@ -5,6 +5,7 @@ import {
   TeamMember,
   VEHICLE_COLOUR_TABLE_SECTIONS,
   normalizeVehicleColourName,
+  getCategoryMeta,
 } from '../types/stock';
 import { calculateRecordTotals } from './storage';
 import { getIndianCurrentTime } from './date';
@@ -16,8 +17,7 @@ export function formatWhatsAppMessage(
 ): string {
   const totals = calculateRecordTotals(record, columns);
   const isVehicle = category === 'vehicle';
-  const upperItem =
-    category === 'charger' ? 'CHARGER' : isVehicle ? 'VEHICLE' : 'BATTERY';
+  const upperItem = getCategoryMeta(category).upper;
 
   // Collect inward items
   const inItems: string[] = [];

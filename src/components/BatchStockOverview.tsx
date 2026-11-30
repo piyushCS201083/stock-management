@@ -5,8 +5,10 @@ import {
   DayRecord,
   DEFAULT_BRANCH_ID,
   StockCategoryId,
+  getCategoryMeta,
   getVehicleColoursForModel,
   getSpecialModelLabel,
+  isFactoryOnlyCategory,
 } from '../types/stock';
 import { VehicleColourClosingTable, getColourClosingForRecord } from './VehicleColourClosingTable';
 import {
@@ -76,12 +78,13 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
   recordsMap,
   onUpdateRecord,
 }) => {
+  const catMeta = getCategoryMeta(category);
   const isCharger = category === 'charger';
   const isVehicle = category === 'vehicle';
-  const entityCap = isCharger ? 'Charger' : isVehicle ? 'Vehicle' : 'Battery';
-  const entityLower = isCharger ? 'charger' : isVehicle ? 'vehicle' : 'battery';
-  const entityPluralCap = isCharger ? 'Chargers' : isVehicle ? 'Vehicles' : 'Batteries';
-  const entityPluralLower = isCharger ? 'chargers' : isVehicle ? 'vehicles' : 'batteries';
+  const entityCap = catMeta.label;
+  const entityLower = catMeta.label.toLowerCase();
+  const entityPluralCap = catMeta.plural;
+  const entityPluralLower = catMeta.plural.toLowerCase();
   const batchOrColourLabel = isVehicle ? 'Colour' : 'Batch';
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedQuickFilter, setSelectedQuickFilter] = useState<
@@ -193,6 +196,9 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
       const matchSerial = item.serialNo.toLowerCase().includes(q);
       const matchModel = item.modelName.toLowerCase().includes(q);
       const matchBatch = item.batchNo && item.batchNo.toLowerCase().includes(q);
+      const matchChassis = item.chassisNo && item.chassisNo.toLowerCase().includes(q);
+      const matchMotor = item.motorNo && item.motorNo.toLowerCase().includes(q);
+      const matchController = item.controllerNo && item.controllerNo.toLowerCase().includes(q);
       const matchInPartner = item.inwardPartner && item.inwardPartner.toLowerCase().includes(q);
       const matchOutPartner = item.outwardPartner && item.outwardPartner.toLowerCase().includes(q);
       const matchInCause = item.inwardCause && item.inwardCause.toLowerCase().includes(q);
@@ -206,6 +212,9 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
         matchSerial ||
         matchModel ||
         matchBatch ||
+        matchChassis ||
+        matchMotor ||
+        matchController ||
         matchInPartner ||
         matchOutPartner ||
         matchInCause ||
@@ -273,7 +282,9 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                 isCharger
                   ? 'Search Charger Serial No. (e.g. CHG-48V3AH-101), Customer Vehicle, Dealer (e.g. Sonu Bhaiya, Morar, Luvkush)...'
                   : isVehicle
-                  ? 'Search Vehicle Serial No. (e.g. VEH-VISTA-101), Colour, Customer, Dealer (e.g. Sonu Bhaiya, Morar, Luvkush)...'
+                  ? 'Search Vehicle / Chassis / Motor / Controller No., Colour, Customer, Dealer...'
+                  : isFactoryOnlyCategory(category)
+                  ? `Search ${entityCap} Serial No. (e.g. ${catMeta.prefix}-101), Supplier, Fitting Remarks...`
                   : 'Search Battery Serial No. (e.g. BAT-6024F-101), Customer Vehicle, Dealer (e.g. Sonu Bhaiya, Morar, Luvkush)...'
               }
               className="w-full pl-10 pr-9 py-2.5 text-xs sm:text-sm bg-slate-800/90 hover:bg-slate-800 focus:bg-slate-950 text-white placeholder-slate-400 border border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-400 font-mono tracking-wide"
@@ -422,6 +433,21 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                         {isVehicle && item.batchNo && item.batchNo !== item.modelName && (
                           <span className="text-xs font-bold text-emerald-800 px-2.5 py-0.5 rounded bg-emerald-50 border border-emerald-200">
                             Colour: {item.batchNo}
+                          </span>
+                        )}
+                        {item.chassisNo && (
+                          <span className="text-[11px] font-mono font-bold text-slate-700 px-2 py-0.5 rounded bg-slate-50 border border-slate-200">
+                            CHS: {item.chassisNo}
+                          </span>
+                        )}
+                        {item.motorNo && (
+                          <span className="text-[11px] font-mono font-bold text-cyan-800 px-2 py-0.5 rounded bg-cyan-50 border border-cyan-200">
+                            MOT: {item.motorNo}
+                          </span>
+                        )}
+                        {item.controllerNo && (
+                          <span className="text-[11px] font-mono font-bold text-violet-800 px-2 py-0.5 rounded bg-violet-50 border border-violet-200">
+                            CTRL: {item.controllerNo}
                           </span>
                         )}
                       </div>
@@ -955,6 +981,17 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                               {isVehicle && item.batchNo && item.batchNo !== item.modelName && (
                                 <div className="text-[10px] font-semibold text-emerald-700">
                                   Colour: {item.batchNo}
+                                </div>
+                              )}
+                              {(item.chassisNo || item.motorNo || item.controllerNo) && (
+                                <div className="text-[10px] font-mono font-semibold text-slate-600 mt-0.5">
+                                  {[
+                                    item.chassisNo ? `CHS:${item.chassisNo}` : '',
+                                    item.motorNo ? `MOT:${item.motorNo}` : '',
+                                    item.controllerNo ? `CTRL:${item.controllerNo}` : '',
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' · ')}
                                 </div>
                               )}
                             </td>

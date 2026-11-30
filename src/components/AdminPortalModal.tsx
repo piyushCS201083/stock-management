@@ -32,6 +32,9 @@ import {
   BatteryCharging,
   Zap,
   Car,
+  Shield,
+  Cog,
+  Cpu,
 } from 'lucide-react';
 import {
   AdminSessionInfo,
@@ -59,6 +62,7 @@ import {
   apiUpdateBranchUserPermissions,
 } from '../services/api';
 import {
+  ALL_FACTORY_CATEGORIES,
   ALL_STOCK_CATEGORIES,
   BatteryColumn,
   BatterySerialItem,
@@ -66,7 +70,9 @@ import {
   BranchTransfer,
   BRANCHES,
   DayRecord,
+  FACTORY_BRANCH_ID,
   StockCategoryId,
+  getCategoryMeta,
 } from '../types/stock';
 import { exportRecordToExcel, exportSerialHistoryToExcel } from '../utils/excelExport';
 
@@ -225,10 +231,13 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
         setBranchCreds(credsRes.credentials);
         const drafts: Record<string, StockCategoryId[]> = {};
         credsRes.credentials.forEach((c) => {
+          const fallbackCats = c.allowedBranchIds.includes(FACTORY_BRANCH_ID)
+            ? [...ALL_FACTORY_CATEGORIES]
+            : [...ALL_STOCK_CATEGORIES];
           drafts[c.loginId] =
             c.allowedCategories && c.allowedCategories.length > 0
               ? [...c.allowedCategories]
-              : [...ALL_STOCK_CATEGORIES];
+              : fallbackCats;
         });
         setPermDrafts(drafts);
         if (credsRes.githubStatus) {
@@ -620,7 +629,10 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     if (newUserCategories.length === 0) {
       setActionMessage({
         type: 'err',
-        text: 'Select at least one stock category (Battery, Charger, or Vehicle).',
+        text:
+          newUserBranchId === FACTORY_BRANCH_ID
+            ? 'Select at least one factory stock category.'
+            : 'Select at least one stock category (Battery, Charger, or Vehicle).',
       });
       return;
     }
@@ -653,7 +665,11 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
       setNewUserLoginId('');
       setNewUserLabel('');
       setNewUserPassword('');
-      setNewUserCategories([...ALL_STOCK_CATEGORIES]);
+      setNewUserCategories(
+        newUserBranchId === FACTORY_BRANCH_ID
+          ? [...ALL_FACTORY_CATEGORIES]
+          : [...ALL_STOCK_CATEGORIES]
+      );
       if (res.githubSync) {
         setLastGithubSync(res.githubSync);
       }
@@ -674,8 +690,12 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
   };
 
   const handleTogglePermCategory = (loginId: string, cat: StockCategoryId) => {
+    const targetCred = branchCreds.find((c) => c.loginId === loginId);
+    const validForCred = targetCred?.allowedBranchIds.includes(FACTORY_BRANCH_ID)
+      ? ALL_FACTORY_CATEGORIES
+      : ALL_STOCK_CATEGORIES;
     setPermDrafts((prev) => {
-      const existing = prev[loginId] || [...ALL_STOCK_CATEGORIES];
+      const existing = prev[loginId] || [...validForCred];
       if (existing.includes(cat)) {
         if (existing.length <= 1) {
           setActionMessage({
@@ -686,7 +706,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
         }
         return { ...prev, [loginId]: existing.filter((c) => c !== cat) };
       }
-      const ordered = ALL_STOCK_CATEGORIES.filter((c) => existing.includes(c) || c === cat);
+      const ordered = validForCred.filter((c) => existing.includes(c) || c === cat);
       return { ...prev, [loginId]: ordered };
     });
   };
@@ -1702,13 +1722,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                             onClick={() => {
                               exportRecordToExcel(currentRecord, columns, activeCategory);
                               onShowToast(
-                                `Downloaded ${
-                                  activeCategory === 'charger'
-                                    ? 'Charger'
-                                    : activeCategory === 'vehicle'
-                                    ? 'Vehicle'
-                                    : 'Battery'
-                                } Quantity Stock Excel (${currentRecord.date})`
+                                `Downloaded ${getCategoryMeta(activeCategory).label} Quantity Stock Excel (${currentRecord.date})`
                               );
                             }}
                             className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg cursor-pointer"
@@ -1730,13 +1744,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                 activeCategory
                               );
                               onShowToast(
-                                `Downloaded ${
-                                  activeCategory === 'charger'
-                                    ? 'Charger'
-                                    : activeCategory === 'vehicle'
-                                    ? 'Vehicle'
-                                    : 'Battery'
-                                } Serials & Movement History Excel (.xlsx)`
+                                `Downloaded ${getCategoryMeta(activeCategory).label} Serials & Movement History Excel (.xlsx)`
                               );
                             }}
                             className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg cursor-pointer"
@@ -2243,7 +2251,22 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                         </label>
                         <select
                           value={newUserBranchId}
-                          onChange={(e) => setNewUserBranchId(e.target.value)}
+                          onChange={(e) => {
+                            const nextBranchId = e.target.value;
+                            setNewUserBranchId(nextBranchId);
+                            if (nextBranchId === FACTORY_BRANCH_ID) {
+                              setNewUserCategories([...ALL_FACTORY_CATEGORIES]);
+                            } else {
+                              setNewUserCategories((prev) => {
+                                const filtered = prev.filter((c) =>
+                                  ALL_STOCK_CATEGORIES.includes(c)
+                                );
+                                return filtered.length > 0
+                                  ? filtered
+                                  : [...ALL_STOCK_CATEGORIES];
+                              });
+                            }
+                          }}
                           className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900 font-semibold focus:outline-none focus:ring-2 focus:ring-blue-600"
                         >
                           {BRANCHES.map((b) => (
@@ -2341,6 +2364,28 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                               icon: <Car className="w-3.5 h-3.5" />,
                               activeCls: 'bg-emerald-600 text-white border-emerald-600',
                             },
+                            ...(newUserBranchId === FACTORY_BRANCH_ID
+                              ? [
+                                  {
+                                    id: 'chassis' as StockCategoryId,
+                                    label: 'Chassis Stock',
+                                    icon: <Shield className="w-3.5 h-3.5" />,
+                                    activeCls: 'bg-slate-800 text-white border-slate-800',
+                                  },
+                                  {
+                                    id: 'motor' as StockCategoryId,
+                                    label: 'Motor Stock',
+                                    icon: <Cog className="w-3.5 h-3.5" />,
+                                    activeCls: 'bg-cyan-600 text-white border-cyan-600',
+                                  },
+                                  {
+                                    id: 'controller' as StockCategoryId,
+                                    label: 'Controller Stock',
+                                    icon: <Cpu className="w-3.5 h-3.5" />,
+                                    activeCls: 'bg-violet-600 text-white border-violet-600',
+                                  },
+                                ]
+                              : []),
                           ]
                         ).map((cat) => {
                           const selected = newUserCategories.includes(cat.id);
@@ -2456,13 +2501,18 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                               const isVis = Boolean(pwdVisibleMap[cred.loginId]);
                               const isSavingThis =
                                 savingLoginId === cred.loginId || savingLoginId === '__ALL__';
+                              const availableCatsForCred = cred.allowedBranchIds.includes(
+                                FACTORY_BRANCH_ID
+                              )
+                                ? ALL_FACTORY_CATEGORIES
+                                : ALL_STOCK_CATEGORIES;
                               const draftCats =
                                 permDrafts[cred.loginId] ||
-                                cred.allowedCategories || [...ALL_STOCK_CATEGORIES];
+                                cred.allowedCategories || [...availableCatsForCred];
                               const savedCats =
-                                cred.allowedCategories || [...ALL_STOCK_CATEGORIES];
+                                cred.allowedCategories || [...availableCatsForCred];
                               const isPermDirty =
-                                ALL_STOCK_CATEGORIES.some(
+                                availableCatsForCred.some(
                                   (c) => draftCats.includes(c) !== savedCats.includes(c)
                                 );
                               const isSavingPerms = savingPermsId === cred.loginId;
@@ -2504,7 +2554,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                   <td className="py-2.5 px-3">
                                     {cred.role === 'master' ? (
                                       <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-100 text-slate-700 font-bold text-[11px]">
-                                        All 3 Stock Registers
+                                        All Stock Registers (Branches 1-5)
                                       </span>
                                     ) : (
                                       <div className="flex items-center gap-1 flex-wrap">
@@ -2525,6 +2575,25 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                               label: 'Vehicle',
                                               activeCls: 'bg-emerald-600 text-white border-emerald-600',
                                             },
+                                            ...(cred.allowedBranchIds.includes(FACTORY_BRANCH_ID)
+                                              ? [
+                                                  {
+                                                    id: 'chassis' as StockCategoryId,
+                                                    label: 'Chassis',
+                                                    activeCls: 'bg-slate-800 text-white border-slate-800',
+                                                  },
+                                                  {
+                                                    id: 'motor' as StockCategoryId,
+                                                    label: 'Motor',
+                                                    activeCls: 'bg-cyan-600 text-white border-cyan-600',
+                                                  },
+                                                  {
+                                                    id: 'controller' as StockCategoryId,
+                                                    label: 'Controller',
+                                                    activeCls: 'bg-violet-600 text-white border-violet-600',
+                                                  },
+                                                ]
+                                              : []),
                                           ]
                                         ).map((cat) => {
                                           const enabled = draftCats.includes(cat.id);

@@ -12,6 +12,7 @@ import {
   StockTransactionEntry,
   VEHICLE_COLOUR_TABLE_SECTIONS,
   getSpecialModelLabel,
+  getCategoryMeta,
   normalizeVehicleColourName,
   parseBatteryRecordKey,
 } from '../types/stock';
@@ -24,7 +25,7 @@ function getBranchLabel(branchId?: string): string {
 }
 
 function getCategoryNoun(category: StockCategoryId = 'battery'): string {
-  return category === 'charger' ? 'Charger' : category === 'vehicle' ? 'Vehicle' : 'Battery';
+  return getCategoryMeta(category).label;
 }
 
 function buildFallbackDailyTransactions(

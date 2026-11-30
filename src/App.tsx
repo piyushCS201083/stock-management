@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
+  ALL_FACTORY_CATEGORIES,
   ALL_STOCK_CATEGORIES,
   BatteryColumn,
   BatterySerialItem,
@@ -9,12 +10,17 @@ import {
   DayRecord,
   DEFAULT_BRANCH_ID,
   BRANCHES,
+  FACTORY_BRANCH_ID,
+  FACTORY_COMPONENT_CATEGORIES,
+  ManufacturingRecord,
   StockCategoryId,
   StockTransactionEntry,
   TeamMember,
   getBatteryRecordKey,
+  getCategoryMeta,
   getSpecialModelLabel,
   getVehicleColoursForModel,
+  isFactoryOnlyCategory,
   normalizeVehicleColourName,
   parseBatteryRecordKey,
 } from './types/stock';
@@ -38,6 +44,18 @@ import {
   saveVehicleRecords,
   loadVehicleColumns,
   saveVehicleColumns,
+  loadChassisRecords,
+  saveChassisRecords,
+  loadChassisColumns,
+  saveChassisColumns,
+  loadMotorRecords,
+  saveMotorRecords,
+  loadMotorColumns,
+  saveMotorColumns,
+  loadControllerRecords,
+  saveControllerRecords,
+  loadControllerColumns,
+  saveControllerColumns,
   loadTeamMembers,
   saveTeamMembers,
   calculateRecordTotals,
@@ -104,6 +122,24 @@ import {
   flushPendingVehiclesToServer,
   getPendingVehicleSyncKeys,
   saveLocalVehicles,
+  FactoryComponentCategory,
+  apiFetchComponentLedgersWithMeta,
+  apiSaveComponentLedgerWithMeta,
+  flushPendingComponentLedgersToServer,
+  getPendingComponentLedgerSyncKeys,
+  apiFetchComponentColumns,
+  apiSaveComponentColumns,
+  apiFetchComponentSerials,
+  apiSaveComponentSerial,
+  apiBulkSaveComponentSerials,
+  apiDeleteComponentSerial,
+  flushPendingComponentSerialsToServer,
+  getPendingComponentSerialSyncKeys,
+  saveLocalComponentSerials,
+  loadLocalManufacturingLogs,
+  saveLocalManufacturingLogs,
+  apiFetchManufacturingLogs,
+  ExecuteManufacturingResult,
   apiFetchTransfers,
   apiCreateTransfer,
   apiReceiveTransfers,
@@ -138,6 +174,7 @@ import { ReferenceImageViewer } from './components/ReferenceImageViewer';
 import { BatchStockOverview } from './components/BatchStockOverview';
 import { AssignSerialModal } from './components/AssignSerialModal';
 import { BarcodeScannerModal } from './components/BarcodeScannerModal';
+import { VehicleManufacturingSection } from './components/VehicleManufacturingSection';
 import { formatPhoneNumber, getWhatsAppUrl } from './utils/whatsapp';
 import {
   Calendar,
@@ -166,6 +203,9 @@ import {
   Truck,
   Car,
   Lock,
+  Shield,
+  Cog,
+  Cpu,
 } from 'lucide-react';
 
 import {
@@ -290,26 +330,47 @@ export default function App() {
     setApiBranchToken(branchToken);
   }, [branchToken]);
 
+  const [activeBranchId, setActiveBranchId] = useState<string>(DEFAULT_BRANCH_ID);
+
   const isMasterSession = branchSession?.role === 'master';
   const allowedBranchIds = branchSession?.allowedBranchIds || [];
-  const allowedCategories = useMemo<StockCategoryId[]>(() => {
-    if (!branchSession || isMasterSession) return ALL_STOCK_CATEGORIES;
+  const sessionCategories = useMemo<StockCategoryId[]>(() => {
+    if (!branchSession || isMasterSession) return ALL_FACTORY_CATEGORIES;
     return branchSession.allowedCategories && branchSession.allowedCategories.length > 0
       ? branchSession.allowedCategories
       : ALL_STOCK_CATEGORIES;
   }, [branchSession, isMasterSession]);
+  const allowedCategories = useMemo<StockCategoryId[]>(() => {
+    const filtered = sessionCategories.filter(
+      (cat) => activeBranchId === FACTORY_BRANCH_ID || !isFactoryOnlyCategory(cat)
+    );
+    return filtered.length > 0 ? filtered : ALL_STOCK_CATEGORIES;
+  }, [sessionCategories, activeBranchId]);
 
   const [columns, setColumns] = useState<BatteryColumn[]>(() => loadColumns());
   const [chargerColumns, setChargerColumns] = useState<BatteryColumn[]>(() => loadChargerColumns());
   const [vehicleColumns, setVehicleColumns] = useState<BatteryColumn[]>(() => loadVehicleColumns());
-  const [activeBranchId, setActiveBranchId] = useState<string>(DEFAULT_BRANCH_ID);
+  const [chassisColumns, setChassisColumns] = useState<BatteryColumn[]>(() => loadChassisColumns());
+  const [motorColumns, setMotorColumns] = useState<BatteryColumn[]>(() => loadMotorColumns());
+  const [controllerColumns, setControllerColumns] = useState<BatteryColumn[]>(() =>
+    loadControllerColumns()
+  );
   const [records, setRecords] = useState<Record<string, DayRecord>>({});
   const [chargerLedgers, setChargerLedgers] = useState<Record<string, DayRecord>>({});
   const [vehicleLedgers, setVehicleLedgers] = useState<Record<string, DayRecord>>({});
+  const [chassisLedgers, setChassisLedgers] = useState<Record<string, DayRecord>>({});
+  const [motorLedgers, setMotorLedgers] = useState<Record<string, DayRecord>>({});
+  const [controllerLedgers, setControllerLedgers] = useState<Record<string, DayRecord>>({});
   const [teamMembers, setTeamMembers] = useState<TeamMember[]>(() => loadTeamMembers());
   const [serials, setSerials] = useState<Record<string, BatterySerialItem>>({});
   const [chargerSerials, setChargerSerials] = useState<Record<string, BatterySerialItem>>({});
   const [vehicleSerials, setVehicleSerials] = useState<Record<string, BatterySerialItem>>({});
+  const [chassisSerials, setChassisSerials] = useState<Record<string, BatterySerialItem>>({});
+  const [motorSerials, setMotorSerials] = useState<Record<string, BatterySerialItem>>({});
+  const [controllerSerials, setControllerSerials] = useState<Record<string, BatterySerialItem>>({});
+  const [manufacturingLogs, setManufacturingLogs] = useState<Record<string, ManufacturingRecord>>(
+    () => ({})
+  );
   const [chargerRecords, setChargerRecords] = useState<Record<string, any>>({});
   const [vehicleRecords, setVehicleRecords] = useState<Record<string, any>>({});
   const [transfers, setTransfers] = useState<BranchTransfer[]>([]);
@@ -354,9 +415,16 @@ export default function App() {
     inFlightChargerSerialKeysRef.current.clear();
     inFlightVehicleRecordKeysRef.current.clear();
     inFlightVehicleSerialKeysRef.current.clear();
+    inFlightComponentRecordKeysRef.current.chassis.clear();
+    inFlightComponentRecordKeysRef.current.motor.clear();
+    inFlightComponentRecordKeysRef.current.controller.clear();
+    inFlightComponentSerialKeysRef.current.chassis.clear();
+    inFlightComponentSerialKeysRef.current.motor.clear();
+    inFlightComponentSerialKeysRef.current.controller.clear();
     recordEditSeqRef.current = {};
     chargerRecordEditSeqRef.current = {};
     vehicleRecordEditSeqRef.current = {};
+    componentRecordEditSeqRef.current = { chassis: {}, motor: {}, controller: {} };
     hasCompletedInitialSyncRef.current = false;
 
     setApiBranchToken(token);
@@ -373,17 +441,26 @@ export default function App() {
         ? (localStorage.getItem('active_branch_id') as string)
         : DEFAULT_BRANCH_ID;
 
-    const sessionCats: StockCategoryId[] =
+    const rawSessionCats: StockCategoryId[] =
       session.role === 'master'
-        ? ALL_STOCK_CATEGORIES
+        ? ALL_FACTORY_CATEGORIES
         : session.allowedCategories && session.allowedCategories.length > 0
         ? session.allowedCategories
         : ALL_STOCK_CATEGORIES;
+    const branchCats = rawSessionCats.filter(
+      (cat) => targetBranch === FACTORY_BRANCH_ID || !isFactoryOnlyCategory(cat)
+    );
+    const effectiveCats = branchCats.length > 0 ? branchCats : ALL_STOCK_CATEGORIES;
+
     const savedCategory = localStorage.getItem('active_stock_category') as StockCategoryId | null;
+    const defaultCategoryForBranch: StockCategoryId =
+      targetBranch === FACTORY_BRANCH_ID && effectiveCats.includes('vehicle')
+        ? 'vehicle'
+        : effectiveCats[0] || 'battery';
     const targetCategory: StockCategoryId =
-      savedCategory && sessionCats.includes(savedCategory)
+      savedCategory && effectiveCats.includes(savedCategory)
         ? savedCategory
-        : sessionCats[0] || 'battery';
+        : defaultCategoryForBranch;
 
     setActiveBranchId(targetBranch);
     setActiveCategory(targetCategory);
@@ -392,16 +469,22 @@ export default function App() {
     const cols = loadColumns();
     const chCols = loadChargerColumns();
     const vehCols = loadVehicleColumns();
+    const chsCols = loadChassisColumns();
+    const mtrCols = loadMotorColumns();
+    const ctlCols = loadControllerColumns();
     setColumns(cols);
     setChargerColumns(chCols);
     setVehicleColumns(vehCols);
+    setChassisColumns(chsCols);
+    setMotorColumns(mtrCols);
+    setControllerColumns(ctlCols);
     setRecords(
-      sessionCats.includes('battery')
+      effectiveCats.includes('battery')
         ? ensureTodayLedger({}, cols, false, targetBranch, saveRecords, apiSaveRecordWithMeta)
         : {}
     );
     setChargerLedgers(
-      sessionCats.includes('charger')
+      effectiveCats.includes('charger')
         ? ensureTodayLedger(
             {},
             chCols,
@@ -413,7 +496,7 @@ export default function App() {
         : {}
     );
     setVehicleLedgers(
-      sessionCats.includes('vehicle')
+      effectiveCats.includes('vehicle')
         ? ensureTodayLedger(
             {},
             vehCols,
@@ -424,9 +507,49 @@ export default function App() {
           )
         : {}
     );
+    setChassisLedgers(
+      targetBranch === FACTORY_BRANCH_ID && effectiveCats.includes('chassis')
+        ? ensureTodayLedger(
+            {},
+            chsCols,
+            false,
+            FACTORY_BRANCH_ID,
+            saveChassisRecords,
+            (rec) => apiSaveComponentLedgerWithMeta('chassis', rec)
+          )
+        : {}
+    );
+    setMotorLedgers(
+      targetBranch === FACTORY_BRANCH_ID && effectiveCats.includes('motor')
+        ? ensureTodayLedger(
+            {},
+            mtrCols,
+            false,
+            FACTORY_BRANCH_ID,
+            saveMotorRecords,
+            (rec) => apiSaveComponentLedgerWithMeta('motor', rec)
+          )
+        : {}
+    );
+    setControllerLedgers(
+      targetBranch === FACTORY_BRANCH_ID && effectiveCats.includes('controller')
+        ? ensureTodayLedger(
+            {},
+            ctlCols,
+            false,
+            FACTORY_BRANCH_ID,
+            saveControllerRecords,
+            (rec) => apiSaveComponentLedgerWithMeta('controller', rec)
+          )
+        : {}
+    );
     setSerials({});
     setChargerSerials({});
     setVehicleSerials({});
+    setChassisSerials({});
+    setMotorSerials({});
+    setControllerSerials({});
+    setManufacturingLogs({});
     setChargerRecords({});
     setVehicleRecords({});
     setTransfers([]);
@@ -443,11 +566,14 @@ export default function App() {
   useEffect(() => {
     if (!branchSession) return;
     if (!allowedCategories.includes(activeCategory)) {
-      const fallback = allowedCategories[0] || 'battery';
+      const fallback =
+        activeBranchId === FACTORY_BRANCH_ID && allowedCategories.includes('vehicle')
+          ? 'vehicle'
+          : allowedCategories[0] || 'battery';
       setActiveCategory(fallback);
       localStorage.setItem('active_stock_category', fallback);
     }
-  }, [branchSession, allowedCategories, activeCategory]);
+  }, [branchSession, allowedCategories, activeCategory, activeBranchId]);
 
   const handleBranchLogout = (notice?: string) => {
     const tokenToRevoke = branchTokenRef.current;
@@ -464,9 +590,16 @@ export default function App() {
     inFlightChargerSerialKeysRef.current.clear();
     inFlightVehicleRecordKeysRef.current.clear();
     inFlightVehicleSerialKeysRef.current.clear();
+    inFlightComponentRecordKeysRef.current.chassis.clear();
+    inFlightComponentRecordKeysRef.current.motor.clear();
+    inFlightComponentRecordKeysRef.current.controller.clear();
+    inFlightComponentSerialKeysRef.current.chassis.clear();
+    inFlightComponentSerialKeysRef.current.motor.clear();
+    inFlightComponentSerialKeysRef.current.controller.clear();
     recordEditSeqRef.current = {};
     chargerRecordEditSeqRef.current = {};
     vehicleRecordEditSeqRef.current = {};
+    componentRecordEditSeqRef.current = { chassis: {}, motor: {}, controller: {} };
     hasCompletedInitialSyncRef.current = false;
 
     setBranchToken(null);
@@ -475,9 +608,16 @@ export default function App() {
     setRecords({});
     setChargerLedgers({});
     setVehicleLedgers({});
+    setChassisLedgers({});
+    setMotorLedgers({});
+    setControllerLedgers({});
     setSerials({});
     setChargerSerials({});
     setVehicleSerials({});
+    setChassisSerials({});
+    setMotorSerials({});
+    setControllerSerials({});
+    setManufacturingLogs({});
     setChargerRecords({});
     setVehicleRecords({});
     setTransfers([]);
@@ -497,9 +637,14 @@ export default function App() {
 
   const isChargerMode = activeCategory === 'charger';
   const isVehicleMode = activeCategory === 'vehicle';
+  const isChassisMode = activeCategory === 'chassis';
+  const isMotorMode = activeCategory === 'motor';
+  const isControllerMode = activeCategory === 'controller';
+  const isComponentMode = isChassisMode || isMotorMode || isControllerMode;
   const activeLedgerCategory: StockCategoryId = activeCategory;
-  const entityCap = isChargerMode ? 'Charger' : isVehicleMode ? 'Vehicle' : 'Battery';
-  const entityLower = isChargerMode ? 'charger' : isVehicleMode ? 'vehicle' : 'battery';
+  const activeCategoryMeta = getCategoryMeta(activeLedgerCategory);
+  const entityCap = activeCategoryMeta.label;
+  const entityLower = activeCategoryMeta.label.toLowerCase();
 
   const pendingTransfersByBranch = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -556,22 +701,15 @@ export default function App() {
     });
     const headline = Array.from(bySender.values())
       .map((s) => {
-        const unitWord = isChargerMode
-          ? s.totalUnits === 1
-            ? 'charger'
-            : 'chargers'
-          : isVehicleMode
-          ? s.totalUnits === 1
-            ? 'vehicle'
-            : 'vehicles'
-          : s.totalUnits === 1
-          ? 'battery'
-          : 'batteries';
+        const unitWord =
+          s.totalUnits === 1
+            ? activeCategoryMeta.label.toLowerCase()
+            : activeCategoryMeta.plural.toLowerCase();
         return `${s.senderName} sent you ${s.totalUnits} ${unitWord} (${s.labels.join(', ')})`;
       })
       .join(' · ');
     return { totalUnits, headline };
-  }, [pendingIncomingForActiveBranch, isChargerMode, isVehicleMode]);
+  }, [pendingIncomingForActiveBranch, activeCategoryMeta]);
 
   const pendingPopupSignature = useMemo(() => {
     if (pendingIncomingForActiveBranch.length === 0) return '';
@@ -590,13 +728,20 @@ export default function App() {
   });
 
   const handleSelectCategory = (categoryId: StockCategoryId) => {
+    if (isFactoryOnlyCategory(categoryId) && activeBranchRef.current !== FACTORY_BRANCH_ID) {
+      showToast('Chassis, Motor & Controller registers are available only in 5 - Vehicle Manufacturing Factory.');
+      return;
+    }
     const session = branchSessionRef.current;
-    const sessionCats: StockCategoryId[] =
+    const rawCats: StockCategoryId[] =
       !session || session.role === 'master'
-        ? ALL_STOCK_CATEGORIES
+        ? ALL_FACTORY_CATEGORIES
         : session.allowedCategories && session.allowedCategories.length > 0
         ? session.allowedCategories
         : ALL_STOCK_CATEGORIES;
+    const sessionCats = rawCats.filter(
+      (cat) => activeBranchRef.current === FACTORY_BRANCH_ID || !isFactoryOnlyCategory(cat)
+    );
     if (!sessionCats.includes(categoryId)) {
       showToast('Access restricted: your login ID does not have permission for that stock register.');
       return;
@@ -611,20 +756,28 @@ export default function App() {
       showToast('Access restricted: your login ID can only open your assigned branch.');
       return;
     }
-    const sessionCats: StockCategoryId[] =
+    const rawCats: StockCategoryId[] =
       !session || session.role === 'master'
-        ? ALL_STOCK_CATEGORIES
+        ? ALL_FACTORY_CATEGORIES
         : session.allowedCategories && session.allowedCategories.length > 0
         ? session.allowedCategories
         : ALL_STOCK_CATEGORIES;
-    if (!sessionCats.includes(categoryId)) {
+    const sessionCats = rawCats.filter(
+      (cat) => branchId === FACTORY_BRANCH_ID || !isFactoryOnlyCategory(cat)
+    );
+    const effectiveCategory: StockCategoryId = sessionCats.includes(categoryId)
+      ? categoryId
+      : branchId === FACTORY_BRANCH_ID && sessionCats.includes('vehicle')
+      ? 'vehicle'
+      : sessionCats[0] || 'battery';
+    if (!sessionCats.includes(effectiveCategory)) {
       showToast('Access restricted: your login ID does not have permission for that stock register.');
       return;
     }
     setActiveBranchId(branchId);
-    setActiveCategory(categoryId);
+    setActiveCategory(effectiveCategory);
     localStorage.setItem('active_branch_id', branchId);
-    localStorage.setItem('active_stock_category', categoryId);
+    localStorage.setItem('active_stock_category', effectiveCategory);
     sessionStorage.setItem('has_selected_branch_session', 'true');
     setIsBranchPortalOpen(false);
     setDismissedPopupSignature(null);
@@ -672,18 +825,66 @@ export default function App() {
         )
       );
     }
+    if (branchId === FACTORY_BRANCH_ID) {
+      if (sessionCats.includes('chassis')) {
+        const protectedChs = new Set([
+          ...getPendingComponentLedgerSyncKeys('chassis'),
+          ...Array.from(inFlightComponentRecordKeysRef.current.chassis),
+        ]);
+        setChassisLedgers((prev) =>
+          ensureTodayLedger(
+            prev,
+            chassisColumnsRef.current,
+            shouldPersist,
+            FACTORY_BRANCH_ID,
+            saveChassisRecords,
+            (rec) => apiSaveComponentLedgerWithMeta('chassis', rec),
+            protectedChs
+          )
+        );
+      }
+      if (sessionCats.includes('motor')) {
+        const protectedMtr = new Set([
+          ...getPendingComponentLedgerSyncKeys('motor'),
+          ...Array.from(inFlightComponentRecordKeysRef.current.motor),
+        ]);
+        setMotorLedgers((prev) =>
+          ensureTodayLedger(
+            prev,
+            motorColumnsRef.current,
+            shouldPersist,
+            FACTORY_BRANCH_ID,
+            saveMotorRecords,
+            (rec) => apiSaveComponentLedgerWithMeta('motor', rec),
+            protectedMtr
+          )
+        );
+      }
+      if (sessionCats.includes('controller')) {
+        const protectedCtl = new Set([
+          ...getPendingComponentLedgerSyncKeys('controller'),
+          ...Array.from(inFlightComponentRecordKeysRef.current.controller),
+        ]);
+        setControllerLedgers((prev) =>
+          ensureTodayLedger(
+            prev,
+            controllerColumnsRef.current,
+            shouldPersist,
+            FACTORY_BRANCH_ID,
+            saveControllerRecords,
+            (rec) => apiSaveComponentLedgerWithMeta('controller', rec),
+            protectedCtl
+          )
+        );
+      }
+    }
     const branchName = BRANCHES.find((b) => b.id === branchId)?.name || branchId;
     const pendingCount =
       sessionCats.length > 0 ? pendingTransfersByBranch[branchId] || 0 : 0;
     if (pendingCount > 0) {
       showToast(`Opened ${branchName} — ${pendingCount} incoming stock item(s) ready to receive!`);
     } else {
-      const catLabel =
-        categoryId === 'battery'
-          ? 'Battery Stock'
-          : categoryId === 'charger'
-          ? 'Charger Stock'
-          : 'Vehicle Stock';
+      const catLabel = `${getCategoryMeta(effectiveCategory).label} Stock`;
       showToast(`Opened ${branchName} · ${catLabel}`);
     }
   };
@@ -756,11 +957,18 @@ export default function App() {
       navigator.clipboard.writeText(trimmed);
     } catch {}
 
+    const catNow = activeCategoryRef.current;
     const activeSerialSource =
-      activeCategoryRef.current === 'charger'
+      catNow === 'charger'
         ? chargerSerialsRef.current
-        : activeCategoryRef.current === 'vehicle'
+        : catNow === 'vehicle'
         ? vehicleSerialsRef.current
+        : catNow === 'chassis'
+        ? chassisSerialsRef.current
+        : catNow === 'motor'
+        ? motorSerialsRef.current
+        : catNow === 'controller'
+        ? controllerSerialsRef.current
         : serialsRef.current;
     const found =
       activeSerialSource[trimmed] ||
@@ -768,12 +976,7 @@ export default function App() {
         (s) => s.serialNo.toLowerCase() === trimmed.toLowerCase()
       );
 
-    const entityLabel =
-      activeCategoryRef.current === 'charger'
-        ? 'Charger'
-        : activeCategoryRef.current === 'vehicle'
-        ? 'Vehicle'
-        : 'Battery';
+    const entityLabel = getCategoryMeta(catNow).label;
     if (found) {
       setSelectedSerialHistory(found);
       showToast(`✓ Found ${entityLabel}: ${found.serialNo} (${found.modelName}) — Copied to clipboard!`);
@@ -784,15 +987,18 @@ export default function App() {
 
   const tableRef = useRef<HTMLDivElement>(null);
 
+  const countAllPendingSyncKeys = () =>
+    getPendingSyncKeys().length +
+    getPendingChargerSyncKeys().length +
+    getPendingVehicleLedgerSyncKeys().length +
+    getPendingVehicleSyncKeys().length +
+    getPendingComponentLedgerSyncKeys('chassis').length +
+    getPendingComponentLedgerSyncKeys('motor').length +
+    getPendingComponentLedgerSyncKeys('controller').length;
+
   const [isRealtimeActive, setIsRealtimeActive] = useState<boolean>(true);
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'pending' | 'error'>('saved');
-  const [pendingSyncCount, setPendingSyncCount] = useState<number>(
-    () =>
-      getPendingSyncKeys().length +
-      getPendingChargerSyncKeys().length +
-      getPendingVehicleLedgerSyncKeys().length +
-      getPendingVehicleSyncKeys().length
-  );
+  const [pendingSyncCount, setPendingSyncCount] = useState<number>(() => countAllPendingSyncKeys());
   const [isCloudSpaceBackingUp, setIsCloudSpaceBackingUp] = useState<boolean>(false);
 
   const isSyncingRef = useRef(false);
@@ -820,6 +1026,36 @@ export default function App() {
   const vehicleLedgersRef = useRef(vehicleLedgers);
   const vehicleColumnsRef = useRef(vehicleColumns);
   const vehicleSerialsRef = useRef(vehicleSerials);
+
+  const inFlightComponentRecordKeysRef = useRef<Record<FactoryComponentCategory, Set<string>>>({
+    chassis: new Set(),
+    motor: new Set(),
+    controller: new Set(),
+  });
+  const inFlightComponentSerialKeysRef = useRef<Record<FactoryComponentCategory, Set<string>>>({
+    chassis: new Set(),
+    motor: new Set(),
+    controller: new Set(),
+  });
+  const componentRecordEditSeqRef = useRef<Record<FactoryComponentCategory, Record<string, number>>>({
+    chassis: {},
+    motor: {},
+    controller: {},
+  });
+  const lastComponentColumnMutationAtRef = useRef<Record<FactoryComponentCategory, number>>({
+    chassis: 0,
+    motor: 0,
+    controller: 0,
+  });
+  const chassisLedgersRef = useRef(chassisLedgers);
+  const chassisColumnsRef = useRef(chassisColumns);
+  const chassisSerialsRef = useRef(chassisSerials);
+  const motorLedgersRef = useRef(motorLedgers);
+  const motorColumnsRef = useRef(motorColumns);
+  const motorSerialsRef = useRef(motorSerials);
+  const controllerLedgersRef = useRef(controllerLedgers);
+  const controllerColumnsRef = useRef(controllerColumns);
+  const controllerSerialsRef = useRef(controllerSerials);
 
   const vehicleRecordsRef = useRef(vehicleRecords);
 
@@ -860,8 +1096,81 @@ export default function App() {
   }, [vehicleSerials]);
 
   useEffect(() => {
+    chassisLedgersRef.current = chassisLedgers;
+  }, [chassisLedgers]);
+
+  useEffect(() => {
+    chassisColumnsRef.current = chassisColumns;
+  }, [chassisColumns]);
+
+  useEffect(() => {
+    chassisSerialsRef.current = chassisSerials;
+  }, [chassisSerials]);
+
+  useEffect(() => {
+    motorLedgersRef.current = motorLedgers;
+  }, [motorLedgers]);
+
+  useEffect(() => {
+    motorColumnsRef.current = motorColumns;
+  }, [motorColumns]);
+
+  useEffect(() => {
+    motorSerialsRef.current = motorSerials;
+  }, [motorSerials]);
+
+  useEffect(() => {
+    controllerLedgersRef.current = controllerLedgers;
+  }, [controllerLedgers]);
+
+  useEffect(() => {
+    controllerColumnsRef.current = controllerColumns;
+  }, [controllerColumns]);
+
+  useEffect(() => {
+    controllerSerialsRef.current = controllerSerials;
+  }, [controllerSerials]);
+
+  useEffect(() => {
     vehicleRecordsRef.current = vehicleRecords;
   }, [vehicleRecords]);
+
+  const getComponentHooks = (cat: FactoryComponentCategory) => {
+    if (cat === 'chassis') {
+      return {
+        ledgersRef: chassisLedgersRef,
+        setLedgers: setChassisLedgers,
+        saveLedgersLocal: saveChassisRecords,
+        columnsRef: chassisColumnsRef,
+        setColumns: setChassisColumns,
+        saveColumnsLocal: saveChassisColumns,
+        serialsRef: chassisSerialsRef,
+        setSerials: setChassisSerials,
+      };
+    }
+    if (cat === 'motor') {
+      return {
+        ledgersRef: motorLedgersRef,
+        setLedgers: setMotorLedgers,
+        saveLedgersLocal: saveMotorRecords,
+        columnsRef: motorColumnsRef,
+        setColumns: setMotorColumns,
+        saveColumnsLocal: saveMotorColumns,
+        serialsRef: motorSerialsRef,
+        setSerials: setMotorSerials,
+      };
+    }
+    return {
+      ledgersRef: controllerLedgersRef,
+      setLedgers: setControllerLedgers,
+      saveLedgersLocal: saveControllerRecords,
+      columnsRef: controllerColumnsRef,
+      setColumns: setControllerColumns,
+      saveColumnsLocal: saveControllerColumns,
+      serialsRef: controllerSerialsRef,
+      setSerials: setControllerSerials,
+    };
+  };
 
   // Sync data from Cloud DBMS / backend safely without overwriting local/in-flight edits
   const syncWithCloudBackend = async (forceReplace = false) => {
@@ -892,9 +1201,16 @@ export default function App() {
         inFlightChargerSerialKeysRef.current.clear();
         inFlightVehicleRecordKeysRef.current.clear();
         inFlightVehicleSerialKeysRef.current.clear();
+        inFlightComponentRecordKeysRef.current.chassis.clear();
+        inFlightComponentRecordKeysRef.current.motor.clear();
+        inFlightComponentRecordKeysRef.current.controller.clear();
+        inFlightComponentSerialKeysRef.current.chassis.clear();
+        inFlightComponentSerialKeysRef.current.motor.clear();
+        inFlightComponentSerialKeysRef.current.controller.clear();
         recordEditSeqRef.current = {};
         chargerRecordEditSeqRef.current = {};
         vehicleRecordEditSeqRef.current = {};
+        componentRecordEditSeqRef.current = { chassis: {}, motor: {}, controller: {} };
       } else {
         if (health.resetEpoch && !initialEpochBeforeSync) {
           setLocalResetEpoch(health.resetEpoch);
@@ -935,6 +1251,21 @@ export default function App() {
           }
           if (getPendingVehicleSyncKeys().length > 0) {
             await flushPendingVehiclesToServer(vehicleRecordsRef.current);
+          }
+          for (const compCat of ['chassis', 'motor', 'controller'] as FactoryComponentCategory[]) {
+            const hooks = getComponentHooks(compCat);
+            if (getPendingComponentLedgerSyncKeys(compCat).length > 0) {
+              await flushPendingComponentLedgersToServer(
+                compCat,
+                prunePreResetRecords(hooks.ledgersRef.current, epochRef, dateRef)
+              );
+            }
+            if (getPendingComponentSerialSyncKeys(compCat).length > 0) {
+              await flushPendingComponentSerialsToServer(
+                compCat,
+                prunePreResetSerials(hooks.serialsRef.current, epochRef, dateRef)
+              );
+            }
           }
         }
       }
@@ -983,16 +1314,47 @@ export default function App() {
             ...Array.from(inFlightVehicleSerialKeysRef.current),
           ]);
 
+      const protectedCompKeys = (compCat: FactoryComponentCategory) =>
+        skipLocalProtection
+          ? new Set<string>()
+          : new Set<string>([
+              ...getPendingComponentLedgerSyncKeys(compCat),
+              ...Array.from(inFlightComponentRecordKeysRef.current[compCat]),
+            ]);
+
+      const protectedCompSerialKeys = (compCat: FactoryComponentCategory) =>
+        skipLocalProtection
+          ? new Set<string>()
+          : new Set<string>([
+              ...getPendingComponentSerialSyncKeys(compCat),
+              ...Array.from(inFlightComponentSerialKeysRef.current[compCat]),
+            ]);
+
       const sessionCats: StockCategoryId[] =
         !branchSessionRef.current || branchSessionRef.current.role === 'master'
-          ? ALL_STOCK_CATEGORIES
+          ? ALL_FACTORY_CATEGORIES
           : branchSessionRef.current.allowedCategories &&
             branchSessionRef.current.allowedCategories.length > 0
           ? branchSessionRef.current.allowedCategories
           : ALL_STOCK_CATEGORIES;
+      const canFactoryBranch =
+        !branchSessionRef.current ||
+        branchSessionRef.current.role === 'master' ||
+        (branchSessionRef.current.allowedBranchIds || []).includes(FACTORY_BRANCH_ID);
       const canBattery = sessionCats.includes('battery');
       const canCharger = sessionCats.includes('charger');
       const canVehicle = sessionCats.includes('vehicle');
+      const canChassis = canFactoryBranch && sessionCats.includes('chassis');
+      const canMotor = canFactoryBranch && sessionCats.includes('motor');
+      const canController = canFactoryBranch && sessionCats.includes('controller');
+
+      const emptyMeta = {
+        records: {},
+        resetEpoch: health.resetEpoch || initialEpochBeforeSync || undefined,
+        resetDateIST: health.resetDateIST || getLocalResetDateIST() || undefined,
+        epochResetTriggered: false,
+        fromRemote: true,
+      };
 
       const [
         recordsMeta,
@@ -1008,16 +1370,18 @@ export default function App() {
         vehicleLedgersMeta,
         remoteVehicleCols,
         remoteVehicleSerials,
+        chassisLedgersMeta,
+        remoteChassisCols,
+        remoteChassisSerials,
+        motorLedgersMeta,
+        remoteMotorCols,
+        remoteMotorSerials,
+        controllerLedgersMeta,
+        remoteControllerCols,
+        remoteControllerSerials,
+        remoteMfgLogs,
       ] = await Promise.all([
-        canBattery
-          ? apiFetchRecordsWithMeta(protectedKeys)
-          : Promise.resolve({
-              records: {},
-              resetEpoch: health.resetEpoch || initialEpochBeforeSync || undefined,
-              resetDateIST: health.resetDateIST || getLocalResetDateIST() || undefined,
-              epochResetTriggered: false,
-              fromRemote: true,
-            }),
+        canBattery ? apiFetchRecordsWithMeta(protectedKeys) : Promise.resolve(emptyMeta),
         apiFetchColumns(),
         apiFetchTeam(),
         canBattery ? apiFetchSerials(protectedSerialKeys) : Promise.resolve({}),
@@ -1026,26 +1390,36 @@ export default function App() {
         canBattery || canCharger || canVehicle ? apiFetchTransfers() : Promise.resolve([]),
         canCharger
           ? apiFetchChargerLedgersWithMeta(protectedChargerKeys)
-          : Promise.resolve({
-              records: {},
-              resetEpoch: health.resetEpoch || initialEpochBeforeSync || undefined,
-              resetDateIST: health.resetDateIST || getLocalResetDateIST() || undefined,
-              epochResetTriggered: false,
-              fromRemote: true,
-            }),
+          : Promise.resolve(emptyMeta),
         canCharger ? apiFetchChargerColumns() : Promise.resolve([]),
         canCharger ? apiFetchChargerSerials(protectedChargerSerialKeys) : Promise.resolve({}),
         canVehicle
           ? apiFetchVehicleLedgersWithMeta(protectedVehicleKeys)
-          : Promise.resolve({
-              records: {},
-              resetEpoch: health.resetEpoch || initialEpochBeforeSync || undefined,
-              resetDateIST: health.resetDateIST || getLocalResetDateIST() || undefined,
-              epochResetTriggered: false,
-              fromRemote: true,
-            }),
+          : Promise.resolve(emptyMeta),
         canVehicle ? apiFetchVehicleColumns() : Promise.resolve([]),
         canVehicle ? apiFetchVehicleSerials(protectedVehicleSerialKeys) : Promise.resolve({}),
+        canChassis
+          ? apiFetchComponentLedgersWithMeta('chassis', protectedCompKeys('chassis'))
+          : Promise.resolve(emptyMeta),
+        canChassis ? apiFetchComponentColumns('chassis') : Promise.resolve([]),
+        canChassis
+          ? apiFetchComponentSerials('chassis', protectedCompSerialKeys('chassis'))
+          : Promise.resolve({}),
+        canMotor
+          ? apiFetchComponentLedgersWithMeta('motor', protectedCompKeys('motor'))
+          : Promise.resolve(emptyMeta),
+        canMotor ? apiFetchComponentColumns('motor') : Promise.resolve([]),
+        canMotor
+          ? apiFetchComponentSerials('motor', protectedCompSerialKeys('motor'))
+          : Promise.resolve({}),
+        canController
+          ? apiFetchComponentLedgersWithMeta('controller', protectedCompKeys('controller'))
+          : Promise.resolve(emptyMeta),
+        canController ? apiFetchComponentColumns('controller') : Promise.resolve([]),
+        canController
+          ? apiFetchComponentSerials('controller', protectedCompSerialKeys('controller'))
+          : Promise.resolve({}),
+        canFactoryBranch ? apiFetchManufacturingLogs() : Promise.resolve({}),
       ]);
 
       const remoteRecords = recordsMeta.records;
@@ -1056,6 +1430,9 @@ export default function App() {
         recordsMeta.resetEpoch ||
         chargerLedgersMeta.resetEpoch ||
         vehicleLedgersMeta.resetEpoch ||
+        chassisLedgersMeta.resetEpoch ||
+        motorLedgersMeta.resetEpoch ||
+        controllerLedgersMeta.resetEpoch ||
         getLocalResetEpoch();
       const effectiveDateIST =
         health.resetDateIST ||
@@ -1110,9 +1487,16 @@ export default function App() {
         inFlightChargerSerialKeysRef.current.clear();
         inFlightVehicleRecordKeysRef.current.clear();
         inFlightVehicleSerialKeysRef.current.clear();
+        inFlightComponentRecordKeysRef.current.chassis.clear();
+        inFlightComponentRecordKeysRef.current.motor.clear();
+        inFlightComponentRecordKeysRef.current.controller.clear();
+        inFlightComponentSerialKeysRef.current.chassis.clear();
+        inFlightComponentSerialKeysRef.current.motor.clear();
+        inFlightComponentSerialKeysRef.current.controller.clear();
         recordEditSeqRef.current = {};
         chargerRecordEditSeqRef.current = {};
         vehicleRecordEditSeqRef.current = {};
+        componentRecordEditSeqRef.current = { chassis: {}, motor: {}, controller: {} };
 
         const cleanWithToday = canBattery
           ? ensureBranchesTodayLedgers(
@@ -1158,6 +1542,58 @@ export default function App() {
         vehicleLedgersRef.current = cleanVehicleWithToday;
         setVehicleLedgers(cleanVehicleWithToday);
         setVehicleColumns(activeVehicleCols);
+
+        const resetComponentConfigs: Array<{
+          cat: FactoryComponentCategory;
+          enabled: boolean;
+          meta: typeof chassisLedgersMeta;
+          remoteCols: BatteryColumn[];
+          remoteSers: Record<string, BatterySerialItem>;
+        }> = [
+          {
+            cat: 'chassis',
+            enabled: canChassis,
+            meta: chassisLedgersMeta,
+            remoteCols: remoteChassisCols,
+            remoteSers: remoteChassisSerials,
+          },
+          {
+            cat: 'motor',
+            enabled: canMotor,
+            meta: motorLedgersMeta,
+            remoteCols: remoteMotorCols,
+            remoteSers: remoteMotorSerials,
+          },
+          {
+            cat: 'controller',
+            enabled: canController,
+            meta: controllerLedgersMeta,
+            remoteCols: remoteControllerCols,
+            remoteSers: remoteControllerSerials,
+          },
+        ];
+        resetComponentConfigs.forEach(({ cat, enabled, meta, remoteCols, remoteSers }) => {
+          const hooks = getComponentHooks(cat);
+          const colsToUse = remoteCols && remoteCols.length > 0 ? remoteCols : hooks.columnsRef.current;
+          const cleanMap = enabled
+            ? ensureBranchesTodayLedgers(
+                meta.records || {},
+                colsToUse,
+                meta.fromRemote,
+                [FACTORY_BRANCH_ID],
+                hooks.saveLedgersLocal,
+                (rec) => apiSaveComponentLedgerWithMeta(cat, rec)
+              )
+            : {};
+          hooks.saveLedgersLocal(cleanMap);
+          hooks.ledgersRef.current = cleanMap;
+          hooks.setLedgers(cleanMap);
+          hooks.setColumns(colsToUse);
+          hooks.setSerials(remoteSers || {});
+          saveLocalComponentSerials(cat, remoteSers || {});
+        });
+        setManufacturingLogs(remoteMfgLogs || {});
+        saveLocalManufacturingLogs(remoteMfgLogs || {});
 
         setTeamMembers(remoteTeam && remoteTeam.length > 0 ? remoteTeam : loadTeamMembers());
         setSerials(remoteSerials || {});
@@ -1459,18 +1895,137 @@ export default function App() {
       if (Array.isArray(remoteTransfers)) {
         setTransfers(remoteTransfers);
       }
-      const remainingPending =
-        getPendingSyncKeys().length +
-        getPendingChargerSyncKeys().length +
-        getPendingVehicleLedgerSyncKeys().length +
-        getPendingVehicleSyncKeys().length;
+
+      const compSyncEntries: Array<{
+        cat: FactoryComponentCategory;
+        enabled: boolean;
+        meta: typeof chassisLedgersMeta;
+        remoteCols: BatteryColumn[];
+        remoteSers: Record<string, BatterySerialItem>;
+      }> = [
+        {
+          cat: 'chassis',
+          enabled: canChassis,
+          meta: chassisLedgersMeta,
+          remoteCols: remoteChassisCols,
+          remoteSers: remoteChassisSerials,
+        },
+        {
+          cat: 'motor',
+          enabled: canMotor,
+          meta: motorLedgersMeta,
+          remoteCols: remoteMotorCols,
+          remoteSers: remoteMotorSerials,
+        },
+        {
+          cat: 'controller',
+          enabled: canController,
+          meta: controllerLedgersMeta,
+          remoteCols: remoteControllerCols,
+          remoteSers: remoteControllerSerials,
+        },
+      ];
+      compSyncEntries.forEach(({ cat, enabled, meta, remoteCols, remoteSers }) => {
+        if (!enabled) return;
+        const hooks = getComponentHooks(cat);
+        const colsToUse = remoteCols && remoteCols.length > 0 ? remoteCols : hooks.columnsRef.current;
+        if (
+          remoteCols &&
+          remoteCols.length > 0 &&
+          Date.now() - lastComponentColumnMutationAtRef.current[cat] > 8000
+        ) {
+          hooks.setColumns(remoteCols);
+        }
+        if (
+          meta.fromRemote ||
+          Object.keys(meta.records || {}).length > 0 ||
+          Object.keys(hooks.ledgersRef.current).length > 0
+        ) {
+          const latestProtectedComp = isInitialUnsynced
+            ? new Set<string>()
+            : new Set<string>([
+                ...getPendingComponentLedgerSyncKeys(cat),
+                ...Array.from(inFlightComponentRecordKeysRef.current[cat]),
+              ]);
+          const prunedComp = isInitialUnsynced
+            ? {}
+            : prunePreResetRecords(hooks.ledgersRef.current, effectiveEpoch, effectiveDateIST);
+          const { merged: mergedComp, localNewerKeys: localNewerCompKeys } = mergeRecordsByTimestamp(
+            prunedComp,
+            meta.records || {},
+            latestProtectedComp,
+            { authoritativeRemote: meta.fromRemote }
+          );
+          const withTodayComp = ensureBranchesTodayLedgers(
+            mergedComp,
+            colsToUse,
+            meta.fromRemote,
+            [FACTORY_BRANCH_ID],
+            hooks.saveLedgersLocal,
+            (rec) => apiSaveComponentLedgerWithMeta(cat, rec),
+            latestProtectedComp
+          );
+          hooks.saveLedgersLocal(withTodayComp);
+          hooks.ledgersRef.current = withTodayComp;
+          hooks.setLedgers(withTodayComp);
+          if (localNewerCompKeys.length > 0 && health.online) {
+            flushPendingComponentLedgersToServer(cat, withTodayComp, localNewerCompKeys)
+              .then(() => setPendingSyncCount(countAllPendingSyncKeys()))
+              .catch(() => {});
+          }
+        }
+        if (
+          health.online ||
+          Object.keys(remoteSers || {}).length > 0 ||
+          Object.keys(hooks.serialsRef.current).length > 0
+        ) {
+          const latestProtectedCompSer = isInitialUnsynced
+            ? new Set<string>()
+            : new Set<string>([
+                ...getPendingComponentSerialSyncKeys(cat),
+                ...Array.from(inFlightComponentSerialKeysRef.current[cat]),
+              ]);
+          const prunedCompSer = isInitialUnsynced
+            ? {}
+            : prunePreResetSerials(hooks.serialsRef.current, effectiveEpoch, effectiveDateIST);
+          const { merged: mergedCompSer, localNewerSerials: localNewerCompSer } = mergeSerialsByHistory(
+            prunedCompSer,
+            remoteSers || {},
+            latestProtectedCompSer,
+            { authoritativeRemote: health.online || meta.fromRemote }
+          );
+          saveLocalComponentSerials(cat, mergedCompSer);
+          hooks.serialsRef.current = mergedCompSer;
+          hooks.setSerials(mergedCompSer);
+          if (localNewerCompSer.length > 0 && health.online) {
+            flushPendingComponentSerialsToServer(
+              cat,
+              mergedCompSer,
+              localNewerCompSer.map((s) => s.serialNo)
+            ).catch(() => {});
+          }
+        }
+      });
+
+      if (canFactoryBranch && remoteMfgLogs) {
+        setManufacturingLogs((prev) => {
+          const next = isActualFactoryReset ? remoteMfgLogs : { ...prev, ...remoteMfgLogs };
+          saveLocalManufacturingLogs(next);
+          return next;
+        });
+      }
+
+      const remainingPending = countAllPendingSyncKeys();
       setPendingSyncCount(remainingPending);
       if (remainingPending > 0) {
         setSaveState('pending');
       } else if (
         inFlightRecordKeysRef.current.size === 0 &&
         inFlightChargerRecordKeysRef.current.size === 0 &&
-        inFlightVehicleRecordKeysRef.current.size === 0
+        inFlightVehicleRecordKeysRef.current.size === 0 &&
+        inFlightComponentRecordKeysRef.current.chassis.size === 0 &&
+        inFlightComponentRecordKeysRef.current.motor.size === 0 &&
+        inFlightComponentRecordKeysRef.current.controller.size === 0
       ) {
         setSaveState('saved');
       }
@@ -1758,6 +2313,111 @@ export default function App() {
           return copy;
         });
       },
+      onComponentLedgerUpdated: (compCat, updatedRecord) => {
+        const recordKey = getBatteryRecordKey(FACTORY_BRANCH_ID, updatedRecord.date);
+        if (
+          inFlightComponentRecordKeysRef.current[compCat].has(recordKey) ||
+          getPendingComponentLedgerSyncKeys(compCat).includes(recordKey)
+        ) {
+          return;
+        }
+        const hooks = getComponentHooks(compCat);
+        hooks.setLedgers((prev) => {
+          const existing = prev[recordKey];
+          const prevTs = existing?.lastModified ? Date.parse(existing.lastModified) : 0;
+          const nextTs = updatedRecord.lastModified ? Date.parse(updatedRecord.lastModified) : 0;
+          if (existing && !existing.isAutoGenerated && !updatedRecord.isAutoGenerated && prevTs > nextTs) {
+            return prev;
+          }
+          const withRemote = { ...prev, [recordKey]: updatedRecord };
+          const { updatedRecordsMap } = cascadeBranchOpeningStock(
+            withRemote,
+            FACTORY_BRANCH_ID,
+            updatedRecord.date,
+            hooks.columnsRef.current
+          );
+          hooks.saveLedgersLocal(updatedRecordsMap);
+          return updatedRecordsMap;
+        });
+        showToast(
+          `⚡ Live DB Sync: Updated ${getCategoryMeta(compCat).label.toLowerCase()} ledger for ${updatedRecord.date}`
+        );
+      },
+      onComponentLedgerDeleted: (compCat, deletedKey) => {
+        const hooks = getComponentHooks(compCat);
+        hooks.setLedgers((prev) => {
+          const copy = { ...prev };
+          delete copy[deletedKey];
+          hooks.saveLedgersLocal(copy);
+          return copy;
+        });
+      },
+      onComponentColumnsUpdated: (compCat, updatedCols) => {
+        getComponentHooks(compCat).setColumns(updatedCols);
+      },
+      onComponentSerialUpdated: (compCat, updatedSerial) => {
+        const cleanKey = updatedSerial.serialNo.trim().toUpperCase();
+        if (
+          inFlightComponentSerialKeysRef.current[compCat].has(cleanKey) ||
+          getPendingComponentSerialSyncKeys(compCat).includes(cleanKey)
+        ) {
+          return;
+        }
+        const hooks = getComponentHooks(compCat);
+        hooks.setSerials((prev) => {
+          const next = { ...prev, [cleanKey]: { ...updatedSerial, serialNo: cleanKey } };
+          saveLocalComponentSerials(compCat, next);
+          return next;
+        });
+        showToast(
+          `⚡ Live DB Sync: Updated ${getCategoryMeta(compCat).label.toLowerCase()} serial ${updatedSerial.serialNo}`
+        );
+      },
+      onComponentSerialsBulkUpdated: (compCat, updatedList) => {
+        const protectedSet = new Set([
+          ...getPendingComponentSerialSyncKeys(compCat),
+          ...Array.from(inFlightComponentSerialKeysRef.current[compCat]),
+        ]);
+        const hooks = getComponentHooks(compCat);
+        hooks.setSerials((prev) => {
+          const next = { ...prev };
+          updatedList.forEach((s) => {
+            const cleanKey = s.serialNo.trim().toUpperCase();
+            if (!protectedSet.has(cleanKey)) {
+              next[cleanKey] = { ...s, serialNo: cleanKey };
+            }
+          });
+          saveLocalComponentSerials(compCat, next);
+          return next;
+        });
+      },
+      onComponentSerialDeleted: (compCat, deletedSerialNo) => {
+        const cleanKey = deletedSerialNo.trim().toUpperCase();
+        if (
+          inFlightComponentSerialKeysRef.current[compCat].has(cleanKey) ||
+          getPendingComponentSerialSyncKeys(compCat).includes(cleanKey)
+        ) {
+          return;
+        }
+        const hooks = getComponentHooks(compCat);
+        hooks.setSerials((prev) => {
+          const copy = { ...prev };
+          delete copy[deletedSerialNo];
+          delete copy[cleanKey];
+          saveLocalComponentSerials(compCat, copy);
+          return copy;
+        });
+      },
+      onVehicleManufactured: (mfgRecord) => {
+        setManufacturingLogs((prev) => {
+          const next = { ...prev, [mfgRecord.id]: mfgRecord };
+          saveLocalManufacturingLogs(next);
+          return next;
+        });
+        showToast(
+          `🏭 Manufactured ${mfgRecord.modelName} (${mfgRecord.colour}) — ${mfgRecord.vehicleSerialNo}`
+        );
+      },
       onTeamUpdated: (updatedTeam) => {
         setTeamMembers(updatedTeam);
       },
@@ -1806,6 +2466,12 @@ export default function App() {
         inFlightChargerSerialKeysRef.current.clear();
         inFlightVehicleRecordKeysRef.current.clear();
         inFlightVehicleSerialKeysRef.current.clear();
+        inFlightComponentRecordKeysRef.current.chassis.clear();
+        inFlightComponentRecordKeysRef.current.motor.clear();
+        inFlightComponentRecordKeysRef.current.controller.clear();
+        inFlightComponentSerialKeysRef.current.chassis.clear();
+        inFlightComponentSerialKeysRef.current.motor.clear();
+        inFlightComponentSerialKeysRef.current.controller.clear();
         setSelectedSerialHistory(null);
         setAssignModal((prev) => ({ ...prev, isOpen: false }));
         setReceiveModalState({ isOpen: false, items: [] });
@@ -1852,20 +2518,119 @@ export default function App() {
     };
   }, [branchToken]);
 
+  const getCategoryBundle = (targetCategory: StockCategoryId) => {
+    if (targetCategory === 'charger') {
+      return {
+        columnsRef: chargerColumnsRef,
+        recordsRef: chargerLedgersRef,
+        serialsRef: chargerSerialsRef,
+        inFlightRecSet: inFlightChargerRecordKeysRef.current,
+        inFlightSerSet: inFlightChargerSerialKeysRef.current,
+        editSeqMap: chargerRecordEditSeqRef.current,
+        setRecordsState: setChargerLedgers,
+        saveRecordsLocal: saveChargerRecords,
+        apiSaveRecord: apiSaveChargerLedgerWithMeta,
+        setSerialsState: setChargerSerials,
+        saveSerialsLocal: saveLocalChargerSerials,
+        apiSaveSerial: apiSaveChargerSerial,
+        apiBulkSaveSerials: apiBulkSaveChargerSerials,
+        apiDeleteSerial: apiDeleteChargerSerial,
+      };
+    }
+    if (targetCategory === 'vehicle') {
+      return {
+        columnsRef: vehicleColumnsRef,
+        recordsRef: vehicleLedgersRef,
+        serialsRef: vehicleSerialsRef,
+        inFlightRecSet: inFlightVehicleRecordKeysRef.current,
+        inFlightSerSet: inFlightVehicleSerialKeysRef.current,
+        editSeqMap: vehicleRecordEditSeqRef.current,
+        setRecordsState: setVehicleLedgers,
+        saveRecordsLocal: saveVehicleRecords,
+        apiSaveRecord: apiSaveVehicleLedgerWithMeta,
+        setSerialsState: setVehicleSerials,
+        saveSerialsLocal: saveLocalVehicleSerials,
+        apiSaveSerial: apiSaveVehicleSerial,
+        apiBulkSaveSerials: apiBulkSaveVehicleSerials,
+        apiDeleteSerial: apiDeleteVehicleSerial,
+      };
+    }
+    if (
+      targetCategory === 'chassis' ||
+      targetCategory === 'motor' ||
+      targetCategory === 'controller'
+    ) {
+      const compCat: FactoryComponentCategory = targetCategory;
+      const hooks = getComponentHooks(compCat);
+      return {
+        columnsRef: hooks.columnsRef,
+        recordsRef: hooks.ledgersRef,
+        serialsRef: hooks.serialsRef,
+        inFlightRecSet: inFlightComponentRecordKeysRef.current[compCat],
+        inFlightSerSet: inFlightComponentSerialKeysRef.current[compCat],
+        editSeqMap: componentRecordEditSeqRef.current[compCat],
+        setRecordsState: hooks.setLedgers,
+        saveRecordsLocal: hooks.saveLedgersLocal,
+        apiSaveRecord: (rec: DayRecord) => apiSaveComponentLedgerWithMeta(compCat, rec),
+        setSerialsState: hooks.setSerials,
+        saveSerialsLocal: (map: Record<string, BatterySerialItem>) =>
+          saveLocalComponentSerials(compCat, map),
+        apiSaveSerial: (item: BatterySerialItem) => apiSaveComponentSerial(compCat, item),
+        apiBulkSaveSerials: (items: BatterySerialItem[]) =>
+          apiBulkSaveComponentSerials(compCat, items),
+        apiDeleteSerial: (sn: string) => apiDeleteComponentSerial(compCat, sn),
+      };
+    }
+    return {
+      columnsRef,
+      recordsRef,
+      serialsRef,
+      inFlightRecSet: inFlightRecordKeysRef.current,
+      inFlightSerSet: inFlightSerialKeysRef.current,
+      editSeqMap: recordEditSeqRef.current,
+      setRecordsState: setRecords,
+      saveRecordsLocal: saveRecords,
+      apiSaveRecord: apiSaveRecordWithMeta,
+      setSerialsState: setSerials,
+      saveSerialsLocal: saveLocalSerials,
+      apiSaveSerial,
+      apiBulkSaveSerials,
+      apiDeleteSerial,
+    };
+  };
+
   const activeColumns = isChargerMode
     ? chargerColumns
     : isVehicleMode
     ? vehicleColumns
+    : isChassisMode
+    ? chassisColumns
+    : isMotorMode
+    ? motorColumns
+    : isControllerMode
+    ? controllerColumns
     : columns;
   const activeRecordsMap = isChargerMode
     ? chargerLedgers
     : isVehicleMode
     ? vehicleLedgers
+    : isChassisMode
+    ? chassisLedgers
+    : isMotorMode
+    ? motorLedgers
+    : isControllerMode
+    ? controllerLedgers
     : records;
   const activeSerialsMap = isChargerMode
     ? chargerSerials
     : isVehicleMode
     ? vehicleSerials
+    : isChassisMode
+    ? chassisSerials
+    : isMotorMode
+    ? motorSerials
+    : isControllerMode
+    ? controllerSerials
     : serials;
 
   // Branch-scoped records for the active branch & active category (Battery, Charger, or Vehicle)
@@ -1948,8 +2713,7 @@ export default function App() {
     newItems: BatterySerialItem[],
     targetCategory: StockCategoryId = activeLedgerCategory
   ) => {
-    const isChg = targetCategory === 'charger';
-    const isVeh = targetCategory === 'vehicle';
+    const bundle = getCategoryBundle(targetCategory);
     const actorLoginId = branchSessionRef.current?.loginId || '';
     const stamped = newItems.map((it) => ({
       ...it,
@@ -1962,47 +2726,21 @@ export default function App() {
         performedBy: evt.performedBy || actorLoginId || undefined,
       })),
     }));
-    const currentMap = isChg
-      ? chargerSerialsRef.current
-      : isVeh
-      ? vehicleSerialsRef.current
-      : serialsRef.current;
-    const updated = { ...currentMap };
-    const inFlightSet = isChg
-      ? inFlightChargerSerialKeysRef.current
-      : isVeh
-      ? inFlightVehicleSerialKeysRef.current
-      : inFlightSerialKeysRef.current;
+    const updated = { ...bundle.serialsRef.current };
     stamped.forEach((item) => {
-      inFlightSet.add(item.serialNo);
+      bundle.inFlightSerSet.add(item.serialNo);
       updated[item.serialNo] = item;
     });
-    if (isChg) {
-      setChargerSerials(updated);
-      saveLocalChargerSerials(updated);
-      try {
-        await apiBulkSaveChargerSerials(stamped);
-      } finally {
-        stamped.forEach((item) => inFlightSet.delete(item.serialNo));
-      }
-    } else if (isVeh) {
-      setVehicleSerials(updated);
-      saveLocalVehicleSerials(updated);
-      try {
-        await apiBulkSaveVehicleSerials(stamped);
-      } finally {
-        stamped.forEach((item) => inFlightSet.delete(item.serialNo));
-      }
-    } else {
-      setSerials(updated);
-      saveLocalSerials(updated);
-      try {
-        await apiBulkSaveSerials(stamped);
-      } finally {
-        stamped.forEach((item) => inFlightSet.delete(item.serialNo));
-      }
+    bundle.serialsRef.current = updated;
+    bundle.setSerialsState(updated);
+    bundle.saveSerialsLocal(updated);
+    try {
+      await bundle.apiBulkSaveSerials(stamped);
+    } finally {
+      stamped.forEach((item) => bundle.inFlightSerSet.delete(item.serialNo));
     }
-    const catTag = isChg ? 'charger ' : isVeh ? 'vehicle ' : '';
+    const catTag =
+      targetCategory === 'battery' ? '' : `${getCategoryMeta(targetCategory).label.toLowerCase()} `;
     showToast(
       isCloudDbConnected
         ? `✓ Assigned & saved ${stamped.length} ${catTag}serials to Supabase`
@@ -2016,14 +2754,9 @@ export default function App() {
     previousSerialNo?: string,
     targetCategory: StockCategoryId = activeLedgerCategory
   ) => {
-    const isChg = targetCategory === 'charger';
-    const isVeh = targetCategory === 'vehicle';
+    const bundle = getCategoryBundle(targetCategory);
     const actorLoginId = branchSessionRef.current?.loginId || '';
-    const currentMap = isChg
-      ? chargerSerialsRef.current
-      : isVeh
-      ? vehicleSerialsRef.current
-      : serialsRef.current;
+    const currentMap = bundle.serialsRef.current;
     const prevExisting =
       currentMap[updatedItem.serialNo.trim().toUpperCase()] ||
       (previousSerialNo ? currentMap[previousSerialNo.trim().toUpperCase()] : undefined);
@@ -2049,48 +2782,21 @@ export default function App() {
       delete updated[previousSerialNo];
       delete updated[previousSerialNo.trim().toUpperCase()];
     }
-    const inFlightSet = isChg
-      ? inFlightChargerSerialKeysRef.current
-      : isVeh
-      ? inFlightVehicleSerialKeysRef.current
-      : inFlightSerialKeysRef.current;
-    inFlightSet.add(stamped.serialNo);
+    bundle.inFlightSerSet.add(stamped.serialNo);
     updated[stamped.serialNo] = stamped;
-    if (isChg) {
-      setChargerSerials(updated);
-      saveLocalChargerSerials(updated);
-      try {
-        if (previousSerialNo && previousSerialNo.trim().toUpperCase() !== stamped.serialNo) {
-          await apiDeleteChargerSerial(previousSerialNo);
-        }
-        await apiSaveChargerSerial(stamped);
-      } finally {
-        inFlightSet.delete(stamped.serialNo);
+    bundle.serialsRef.current = updated;
+    bundle.setSerialsState(updated);
+    bundle.saveSerialsLocal(updated);
+    try {
+      if (previousSerialNo && previousSerialNo.trim().toUpperCase() !== stamped.serialNo) {
+        await bundle.apiDeleteSerial(previousSerialNo);
       }
-    } else if (isVeh) {
-      setVehicleSerials(updated);
-      saveLocalVehicleSerials(updated);
-      try {
-        if (previousSerialNo && previousSerialNo.trim().toUpperCase() !== stamped.serialNo) {
-          await apiDeleteVehicleSerial(previousSerialNo);
-        }
-        await apiSaveVehicleSerial(stamped);
-      } finally {
-        inFlightSet.delete(stamped.serialNo);
-      }
-    } else {
-      setSerials(updated);
-      saveLocalSerials(updated);
-      try {
-        if (previousSerialNo && previousSerialNo.trim().toUpperCase() !== stamped.serialNo) {
-          await apiDeleteSerial(previousSerialNo);
-        }
-        await apiSaveSerial(stamped);
-      } finally {
-        inFlightSet.delete(stamped.serialNo);
-      }
+      await bundle.apiSaveSerial(stamped);
+    } finally {
+      bundle.inFlightSerSet.delete(stamped.serialNo);
     }
-    const catTag = isChg ? 'charger ' : isVeh ? 'vehicle ' : '';
+    const catTag =
+      targetCategory === 'battery' ? '' : `${getCategoryMeta(targetCategory).label.toLowerCase()} `;
     showToast(
       isCloudDbConnected
         ? `✓ Updated ${catTag}serial ${stamped.serialNo} in Supabase`
@@ -2105,64 +2811,20 @@ export default function App() {
     serialEntries?: SerialEntryPayload[],
     targetCategory: StockCategoryId = activeLedgerCategory
   ) => {
-    const isChg = targetCategory === 'charger';
     const isVeh = targetCategory === 'vehicle';
-    const targetCols = isChg
-      ? chargerColumnsRef.current
-      : isVeh
-      ? vehicleColumnsRef.current
-      : columnsRef.current;
-    const currentRecsMap = isChg
-      ? chargerLedgersRef.current
-      : isVeh
-      ? vehicleLedgersRef.current
-      : recordsRef.current;
-    const currentSerialsMap = isChg
-      ? chargerSerialsRef.current
-      : isVeh
-      ? vehicleSerialsRef.current
-      : serialsRef.current;
-    const inFlightRecSet = isChg
-      ? inFlightChargerRecordKeysRef.current
-      : isVeh
-      ? inFlightVehicleRecordKeysRef.current
-      : inFlightRecordKeysRef.current;
-    const inFlightSerSet = isChg
-      ? inFlightChargerSerialKeysRef.current
-      : isVeh
-      ? inFlightVehicleSerialKeysRef.current
-      : inFlightSerialKeysRef.current;
-    const setRecsState = isChg
-      ? setChargerLedgers
-      : isVeh
-      ? setVehicleLedgers
-      : setRecords;
-    const saveRecsLocal = isChg
-      ? saveChargerRecords
-      : isVeh
-      ? saveVehicleRecords
-      : saveRecords;
-    const apiSaveRecFn = isChg
-      ? apiSaveChargerLedgerWithMeta
-      : isVeh
-      ? apiSaveVehicleLedgerWithMeta
-      : apiSaveRecordWithMeta;
-    const setSerialsState = isChg
-      ? setChargerSerials
-      : isVeh
-      ? setVehicleSerials
-      : setSerials;
-    const saveSerialsLocal = isChg
-      ? saveLocalChargerSerials
-      : isVeh
-      ? saveLocalVehicleSerials
-      : saveLocalSerials;
-    const apiBulkSaveSerialsFn = isChg
-      ? apiBulkSaveChargerSerials
-      : isVeh
-      ? apiBulkSaveVehicleSerials
-      : apiBulkSaveSerials;
-    const serialTagPrefix = isChg ? 'CHG' : isVeh ? 'VEH' : 'BAT';
+    const bundle = getCategoryBundle(targetCategory);
+    const targetCols = bundle.columnsRef.current;
+    const currentRecsMap = bundle.recordsRef.current;
+    const currentSerialsMap = bundle.serialsRef.current;
+    const inFlightRecSet = bundle.inFlightRecSet;
+    const inFlightSerSet = bundle.inFlightSerSet;
+    const setRecsState = bundle.setRecordsState;
+    const saveRecsLocal = bundle.saveRecordsLocal;
+    const apiSaveRecFn = bundle.apiSaveRecord;
+    const setSerialsState = bundle.setSerialsState;
+    const saveSerialsLocal = bundle.saveSerialsLocal;
+    const apiBulkSaveSerialsFn = bundle.apiBulkSaveSerials;
+    const serialTagPrefix = getCategoryMeta(targetCategory).prefix;
 
     const targetBranch = updatedInput.branchId || activeBranchId;
     const timestamp = new Date().toISOString();
@@ -2310,11 +2972,7 @@ export default function App() {
       transactions: [...existingTx, ...newTxEntries].slice(-500),
     };
 
-    const editSeqMap = isChg
-      ? chargerRecordEditSeqRef.current
-      : isVeh
-      ? vehicleRecordEditSeqRef.current
-      : recordEditSeqRef.current;
+    const editSeqMap = bundle.editSeqMap;
     const sentEditSeq = (editSeqMap[recordKey] || 0) + 1;
     editSeqMap[recordKey] = sentEditSeq;
     inFlightRecSet.add(recordKey);
@@ -2337,13 +2995,7 @@ export default function App() {
       inFlightRecSet.add(k);
     });
 
-    if (isChg) {
-      chargerLedgersRef.current = updatedRecordsMap;
-    } else if (isVeh) {
-      vehicleLedgersRef.current = updatedRecordsMap;
-    } else {
-      recordsRef.current = updatedRecordsMap;
-    }
+    bundle.recordsRef.current = updatedRecordsMap;
     saveRecsLocal(updatedRecordsMap);
     setRecsState(updatedRecordsMap);
 
@@ -2605,13 +3257,7 @@ export default function App() {
       if ((editSeqMap[savedKey] || 0) === sentEditSeq) {
         setRecsState((prev) => {
           const next = { ...prev, [savedKey]: saved };
-          if (isChg) {
-            chargerLedgersRef.current = next;
-          } else if (isVeh) {
-            vehicleLedgersRef.current = next;
-          } else {
-            recordsRef.current = next;
-          }
+          bundle.recordsRef.current = next;
           saveRecsLocal(next);
           return next;
         });
@@ -2630,13 +3276,7 @@ export default function App() {
           if ((editSeqMap[dKey] || 0) === cascadedEditSeqs[dKey]) {
             setRecsState((prev) => {
               const next = { ...prev, [dKey]: dSaved };
-              if (isChg) {
-                chargerLedgersRef.current = next;
-              } else if (isVeh) {
-                vehicleLedgersRef.current = next;
-              } else {
-                recordsRef.current = next;
-              }
+              bundle.recordsRef.current = next;
               saveRecsLocal(next);
               return next;
             });
@@ -2648,11 +3288,7 @@ export default function App() {
         }
       }
 
-      const remaining =
-        getPendingSyncKeys().length +
-        getPendingChargerSyncKeys().length +
-        getPendingVehicleLedgerSyncKeys().length +
-        getPendingVehicleSyncKeys().length;
+      const remaining = countAllPendingSyncKeys();
       setPendingSyncCount(remaining);
 
       if (
@@ -2663,8 +3299,14 @@ export default function App() {
         setSaveState(remaining > 0 ? 'pending' : 'saved');
         const cascadeMsg =
           cascadedChanged.length > 0 ? ` + synced ${cascadedChanged.length} next day(s)` : '';
-        const catSerialTag = isChg ? 'charger ' : isVeh ? 'vehicle ' : '';
-        const catStockTag = isChg ? 'Charger stock' : isVeh ? 'Vehicle stock' : 'Stock';
+        const catSerialTag =
+          targetCategory === 'battery'
+            ? ''
+            : `${getCategoryMeta(targetCategory).label.toLowerCase()} `;
+        const catStockTag =
+          targetCategory === 'battery'
+            ? 'Stock'
+            : `${getCategoryMeta(targetCategory).label} stock`;
         showToast(
           savedList.length > 0
             ? `✓ Saved ${savedList.length} ${catSerialTag}serials & stock directly to ${isCloudDbConnected ? 'Supabase' : 'Database'}${cascadeMsg}!`
@@ -2677,12 +3319,7 @@ export default function App() {
         );
       }
     } catch {
-      setPendingSyncCount(
-        getPendingSyncKeys().length +
-          getPendingChargerSyncKeys().length +
-          getPendingVehicleLedgerSyncKeys().length +
-          getPendingVehicleSyncKeys().length
-      );
+      setPendingSyncCount(countAllPendingSyncKeys());
       setSaveState('pending');
       showToast(`⚠ Saved locally (will sync when online)`);
     } finally {
@@ -2710,11 +3347,12 @@ export default function App() {
       await flushPendingVehicleLedgersToServer(vehicleLedgersRef.current);
       await flushPendingVehicleSerialsToServer(vehicleSerialsRef.current);
       await flushPendingVehiclesToServer(vehicleRecordsRef.current);
-      const remaining =
-        getPendingSyncKeys().length +
-        getPendingChargerSyncKeys().length +
-        getPendingVehicleLedgerSyncKeys().length +
-        getPendingVehicleSyncKeys().length;
+      for (const compCat of ['chassis', 'motor', 'controller'] as FactoryComponentCategory[]) {
+        const hooks = getComponentHooks(compCat);
+        await flushPendingComponentLedgersToServer(compCat, hooks.ledgersRef.current);
+        await flushPendingComponentSerialsToServer(compCat, hooks.serialsRef.current);
+      }
+      const remaining = countAllPendingSyncKeys();
       setPendingSyncCount(remaining);
       setSaveState(remaining > 0 ? 'pending' : 'saved');
       const refreshedHealth = await checkBackendHealth();
@@ -3035,10 +3673,28 @@ export default function App() {
     setTimeout(() => setNotificationToast(null), 3500);
   };
 
-  // Add battery, charger, or vehicle model column
+  // Add battery, charger, vehicle, chassis, motor, or controller model column
   const handleAddColumn = async (name: string) => {
     const id = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
     if (!id) return;
+    if (isComponentMode) {
+      const compCat = activeLedgerCategory as FactoryComponentCategory;
+      const hooks = getComponentHooks(compCat);
+      const currentCols = hooks.columnsRef.current;
+      if (currentCols.some((c) => c.id === id)) {
+        showToast('Column already exists!');
+        return;
+      }
+      lastComponentColumnMutationAtRef.current[compCat] = Date.now();
+      const newCol: BatteryColumn = { id, name };
+      const updated = [...currentCols, newCol];
+      hooks.columnsRef.current = updated;
+      hooks.setColumns(updated);
+      hooks.saveColumnsLocal(updated);
+      await apiSaveComponentColumns(compCat, updated);
+      showToast(`Added ${getCategoryMeta(compCat).label.toLowerCase()} model: ${name}`);
+      return;
+    }
     if (isChargerMode) {
       if (chargerColumns.some((c) => c.id === id)) {
         showToast('Column already exists!');
@@ -3090,21 +3746,10 @@ export default function App() {
       showToast(`Cannot create ledger beyond today in IST (${getIndianTodayDate()})`);
       return;
     }
-    const setRecsState = isChargerMode
-      ? setChargerLedgers
-      : isVehicleMode
-      ? setVehicleLedgers
-      : setRecords;
-    const saveRecsLocal = isChargerMode
-      ? saveChargerRecords
-      : isVehicleMode
-      ? saveVehicleRecords
-      : saveRecords;
-    const apiSaveRecFn = isChargerMode
-      ? apiSaveChargerLedgerWithMeta
-      : isVehicleMode
-      ? apiSaveVehicleLedgerWithMeta
-      : apiSaveRecordWithMeta;
+    const bundle = getCategoryBundle(activeLedgerCategory);
+    const setRecsState = bundle.setRecordsState;
+    const saveRecsLocal = bundle.saveRecordsLocal;
+    const apiSaveRecFn = bundle.apiSaveRecord;
 
     const existingNext = branchRecords[nextDate];
     if (existingNext) {
@@ -3135,20 +3780,9 @@ export default function App() {
         lastModified: new Date().toISOString(),
       };
       const key = getBatteryRecordKey(activeBranchId, nextDate);
-      const currentMap = isChargerMode
-        ? chargerLedgersRef.current
-        : isVehicleMode
-        ? vehicleLedgersRef.current
-        : recordsRef.current;
-      const nextMap = { ...currentMap, [key]: updatedNext };
+      const nextMap = { ...bundle.recordsRef.current, [key]: updatedNext };
       const res = cascadeBranchOpeningStock(nextMap, activeBranchId, nextDate, activeColumns);
-      if (isChargerMode) {
-        chargerLedgersRef.current = res.updatedRecordsMap;
-      } else if (isVehicleMode) {
-        vehicleLedgersRef.current = res.updatedRecordsMap;
-      } else {
-        recordsRef.current = res.updatedRecordsMap;
-      }
+      bundle.recordsRef.current = res.updatedRecordsMap;
       saveRecsLocal(res.updatedRecordsMap);
       setRecsState(res.updatedRecordsMap);
       setCurrentDate(nextDate);
@@ -3168,19 +3802,8 @@ export default function App() {
     nextDayRecord.date = nextDate;
     nextDayRecord.branchId = activeBranchId;
     const key = getBatteryRecordKey(activeBranchId, nextDayRecord.date);
-    const currentMap = isChargerMode
-      ? chargerLedgersRef.current
-      : isVehicleMode
-      ? vehicleLedgersRef.current
-      : recordsRef.current;
-    const nextMap = { ...currentMap, [key]: nextDayRecord };
-    if (isChargerMode) {
-      chargerLedgersRef.current = nextMap;
-    } else if (isVehicleMode) {
-      vehicleLedgersRef.current = nextMap;
-    } else {
-      recordsRef.current = nextMap;
-    }
+    const nextMap = { ...bundle.recordsRef.current, [key]: nextDayRecord };
+    bundle.recordsRef.current = nextMap;
     saveRecsLocal(nextMap);
     setRecsState(nextMap);
     setCurrentDate(nextDayRecord.date);
@@ -3201,21 +3824,10 @@ export default function App() {
       return;
     }
 
-    const setRecsState = isChargerMode
-      ? setChargerLedgers
-      : isVehicleMode
-      ? setVehicleLedgers
-      : setRecords;
-    const saveRecsLocal = isChargerMode
-      ? saveChargerRecords
-      : isVehicleMode
-      ? saveVehicleRecords
-      : saveRecords;
-    const apiSaveRecFn = isChargerMode
-      ? apiSaveChargerLedgerWithMeta
-      : isVehicleMode
-      ? apiSaveVehicleLedgerWithMeta
-      : apiSaveRecordWithMeta;
+    const bundle = getCategoryBundle(activeLedgerCategory);
+    const setRecsState = bundle.setRecordsState;
+    const saveRecsLocal = bundle.saveRecordsLocal;
+    const apiSaveRecFn = bundle.apiSaveRecord;
 
     const sortedDates = Object.keys(branchRecords).sort((a, b) => {
       return toISODateString(a).localeCompare(toISODateString(b));
@@ -3235,20 +3847,9 @@ export default function App() {
     newDayRecord.notes = `Created for ${targetDate} carrying forward closing balance from ${baseRecord.date}`;
 
     const key = getBatteryRecordKey(activeBranchId, targetDate);
-    const currentMap = isChargerMode
-      ? chargerLedgersRef.current
-      : isVehicleMode
-      ? vehicleLedgersRef.current
-      : recordsRef.current;
-    const nextMap = { ...currentMap, [key]: newDayRecord };
+    const nextMap = { ...bundle.recordsRef.current, [key]: newDayRecord };
     const res = cascadeBranchOpeningStock(nextMap, activeBranchId, targetDate, activeColumns);
-    if (isChargerMode) {
-      chargerLedgersRef.current = res.updatedRecordsMap;
-    } else if (isVehicleMode) {
-      vehicleLedgersRef.current = res.updatedRecordsMap;
-    } else {
-      recordsRef.current = res.updatedRecordsMap;
-    }
+    bundle.recordsRef.current = res.updatedRecordsMap;
     saveRecsLocal(res.updatedRecordsMap);
     setRecsState(res.updatedRecordsMap);
     setCurrentDate(targetDate);
@@ -3345,11 +3946,39 @@ export default function App() {
         }
         return prev;
       });
+      if (bId === FACTORY_BRANCH_ID) {
+        const factoryKey = getBatteryRecordKey(FACTORY_BRANCH_ID, liveToday);
+        (['chassis', 'motor', 'controller'] as FactoryComponentCategory[]).forEach((compCat) => {
+          const hooks = getComponentHooks(compCat);
+          const protectedCompKeys = new Set<string>([
+            ...getPendingComponentLedgerSyncKeys(compCat),
+            ...Array.from(inFlightComponentRecordKeysRef.current[compCat]),
+          ]);
+          hooks.setLedgers((prev) => {
+            if (!prev[factoryKey]) {
+              const withToday = ensureTodayLedger(
+                prev,
+                hooks.columnsRef.current,
+                true,
+                FACTORY_BRANCH_ID,
+                hooks.saveLedgersLocal,
+                (rec) => apiSaveComponentLedgerWithMeta(compCat, rec),
+                protectedCompKeys
+              );
+              if (activeCategoryRef.current === compCat) {
+                setCurrentDate(liveToday);
+              }
+              return withToday;
+            }
+            return prev;
+          });
+        });
+      }
     };
 
     const interval = setInterval(checkDayRollover, 30000);
     return () => clearInterval(interval);
-  }, [columns, chargerColumns, vehicleColumns]);
+  }, [columns, chargerColumns, vehicleColumns, chassisColumns, motorColumns, controllerColumns]);
 
   const handlePrevDate = () => {
     if (currentIndex > 0) {
@@ -3376,21 +4005,10 @@ export default function App() {
       setCurrentDate(todayIST);
       showToast(`Switched to today's date in India: ${todayIST}`);
     } else {
-      const setRecsState = isChargerMode
-        ? setChargerLedgers
-        : isVehicleMode
-        ? setVehicleLedgers
-        : setRecords;
-      const saveRecsLocal = isChargerMode
-        ? saveChargerRecords
-        : isVehicleMode
-        ? saveVehicleRecords
-        : saveRecords;
-      const apiSaveRecFn = isChargerMode
-        ? apiSaveChargerLedgerWithMeta
-        : isVehicleMode
-        ? apiSaveVehicleLedgerWithMeta
-        : apiSaveRecordWithMeta;
+      const bundle = getCategoryBundle(activeLedgerCategory);
+      const setRecsState = bundle.setRecordsState;
+      const saveRecsLocal = bundle.saveRecordsLocal;
+      const apiSaveRecFn = bundle.apiSaveRecord;
 
       const latestDate = recordedDates[recordedDates.length - 1];
       const baseRecord = latestDate ? branchRecords[latestDate] : currentRecord;
@@ -3405,13 +4023,7 @@ export default function App() {
 
       const key = getBatteryRecordKey(activeBranchId, todayIST);
       const newRecords = { ...activeRecordsMap, [key]: newDayRecord };
-      if (isChargerMode) {
-        chargerLedgersRef.current = newRecords;
-      } else if (isVehicleMode) {
-        vehicleLedgersRef.current = newRecords;
-      } else {
-        recordsRef.current = newRecords;
-      }
+      bundle.recordsRef.current = newRecords;
       setRecsState(newRecords);
       saveRecsLocal(newRecords);
       setCurrentDate(todayIST);
@@ -3419,6 +4031,103 @@ export default function App() {
       showToast(`Created today's ledger (${todayIST} IST) with closing balance carried over!`);
     }
   };
+
+  // Apply atomic Vehicle Manufacturing result (Vehicle IN +1, Chassis/Motor/Controller OUT -1, serial links, assembly log)
+  const handleManufactureSuccess = (result: ExecuteManufacturingResult) => {
+    const vehKey = getBatteryRecordKey(FACTORY_BRANCH_ID, result.vehicleRecord.date);
+    setVehicleLedgers((prev) => {
+      const next = { ...prev, [vehKey]: result.vehicleRecord };
+      result.vehicleCascadedRecords.forEach((r) => {
+        next[getBatteryRecordKey(FACTORY_BRANCH_ID, r.date)] = r;
+      });
+      vehicleLedgersRef.current = next;
+      saveVehicleRecords(next);
+      return next;
+    });
+    setVehicleSerials((prev) => {
+      const next = {
+        ...prev,
+        [result.vehicleSerial.serialNo]: result.vehicleSerial,
+      };
+      vehicleSerialsRef.current = next;
+      saveLocalVehicleSerials(next);
+      return next;
+    });
+
+    const applyCompResult = (
+      compCat: FactoryComponentCategory,
+      rec: DayRecord,
+      cascaded: DayRecord[],
+      ser: BatterySerialItem
+    ) => {
+      const hooks = getComponentHooks(compCat);
+      const recKey = getBatteryRecordKey(FACTORY_BRANCH_ID, rec.date);
+      hooks.setLedgers((prev) => {
+        const next = { ...prev, [recKey]: rec };
+        cascaded.forEach((r) => {
+          next[getBatteryRecordKey(FACTORY_BRANCH_ID, r.date)] = r;
+        });
+        hooks.ledgersRef.current = next;
+        hooks.saveLedgersLocal(next);
+        return next;
+      });
+      hooks.setSerials((prev) => {
+        const next = { ...prev, [ser.serialNo]: ser };
+        hooks.serialsRef.current = next;
+        saveLocalComponentSerials(compCat, next);
+        return next;
+      });
+    };
+
+    applyCompResult('chassis', result.chassisRecord, result.chassisCascadedRecords, result.chassisSerial);
+    applyCompResult('motor', result.motorRecord, result.motorCascadedRecords, result.motorSerial);
+    applyCompResult(
+      'controller',
+      result.controllerRecord,
+      result.controllerCascadedRecords,
+      result.controllerSerial
+    );
+
+    setManufacturingLogs((prev) => {
+      const next = { ...prev, [result.manufacturingRecord.id]: result.manufacturingRecord };
+      saveLocalManufacturingLogs(next);
+      return next;
+    });
+  };
+
+  const factoryAssemblyTotals = useMemo(() => {
+    const getBranchClosing = (
+      map: Record<string, DayRecord>,
+      cols: BatteryColumn[]
+    ): number => {
+      const factoryRecs = extractBranchRecords(map, FACTORY_BRANCH_ID);
+      const rec =
+        factoryRecs[currentDate] || createEmptyDayRecord(currentDate, cols, FACTORY_BRANCH_ID);
+      return calculateRecordTotals(rec, cols).closingStockTotal;
+    };
+    return {
+      vehicle: getBranchClosing(vehicleLedgers, vehicleColumns),
+      chassis: getBranchClosing(chassisLedgers, chassisColumns),
+      motor: getBranchClosing(motorLedgers, motorColumns),
+      controller: getBranchClosing(controllerLedgers, controllerColumns),
+    };
+  }, [
+    currentDate,
+    vehicleLedgers,
+    vehicleColumns,
+    chassisLedgers,
+    chassisColumns,
+    motorLedgers,
+    motorColumns,
+    controllerLedgers,
+    controllerColumns,
+  ]);
+
+  const sortedManufacturingLogs = useMemo(() => {
+    return Object.values(manufacturingLogs).sort((a, b) =>
+      (b.timestamp || '').localeCompare(a.timestamp || '')
+    );
+  }, [manufacturingLogs]);
 
   const adminPortalModal = (
     <AdminPortalModal
@@ -3549,6 +4258,58 @@ export default function App() {
 
           {/* Quick Category Switcher (Permitted Stock Registers Only) */}
           <div className="flex items-center gap-1 bg-slate-800 p-0.5 rounded-lg border border-slate-700 flex-wrap w-full sm:w-auto">
+            {allowedCategories.includes('vehicle') && (
+              <button
+                onClick={() => handleSelectCategory('vehicle')}
+                className={`flex-1 sm:flex-initial justify-center px-2.5 sm:px-3 py-1 rounded-md font-bold transition-all cursor-pointer flex items-center gap-1.5 text-[11px] sm:text-xs ${
+                  activeCategory === 'vehicle'
+                    ? 'bg-emerald-600 text-white shadow-2xs'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Car className="w-3.5 h-3.5 shrink-0" />
+                <span className="whitespace-nowrap">Vehicle Stock</span>
+              </button>
+            )}
+            {activeBranchId === FACTORY_BRANCH_ID && allowedCategories.includes('chassis') && (
+              <button
+                onClick={() => handleSelectCategory('chassis')}
+                className={`flex-1 sm:flex-initial justify-center px-2.5 sm:px-3 py-1 rounded-md font-bold transition-all cursor-pointer flex items-center gap-1.5 text-[11px] sm:text-xs ${
+                  activeCategory === 'chassis'
+                    ? 'bg-cyan-600 text-white shadow-2xs'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Shield className="w-3.5 h-3.5 shrink-0" />
+                <span className="whitespace-nowrap">Chassis Stock</span>
+              </button>
+            )}
+            {activeBranchId === FACTORY_BRANCH_ID && allowedCategories.includes('motor') && (
+              <button
+                onClick={() => handleSelectCategory('motor')}
+                className={`flex-1 sm:flex-initial justify-center px-2.5 sm:px-3 py-1 rounded-md font-bold transition-all cursor-pointer flex items-center gap-1.5 text-[11px] sm:text-xs ${
+                  activeCategory === 'motor'
+                    ? 'bg-purple-600 text-white shadow-2xs'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Cog className="w-3.5 h-3.5 shrink-0" />
+                <span className="whitespace-nowrap">Motor Stock</span>
+              </button>
+            )}
+            {activeBranchId === FACTORY_BRANCH_ID && allowedCategories.includes('controller') && (
+              <button
+                onClick={() => handleSelectCategory('controller')}
+                className={`flex-1 sm:flex-initial justify-center px-2.5 sm:px-3 py-1 rounded-md font-bold transition-all cursor-pointer flex items-center gap-1.5 text-[11px] sm:text-xs ${
+                  activeCategory === 'controller'
+                    ? 'bg-orange-600 text-white shadow-2xs'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Cpu className="w-3.5 h-3.5 shrink-0" />
+                <span className="whitespace-nowrap">Controller Stock</span>
+              </button>
+            )}
             {allowedCategories.includes('battery') && (
               <button
                 onClick={() => handleSelectCategory('battery')}
@@ -3573,19 +4334,6 @@ export default function App() {
               >
                 <Zap className="w-3.5 h-3.5 shrink-0" />
                 <span className="whitespace-nowrap">Charger Stock</span>
-              </button>
-            )}
-            {allowedCategories.includes('vehicle') && (
-              <button
-                onClick={() => handleSelectCategory('vehicle')}
-                className={`flex-1 sm:flex-initial justify-center px-2.5 sm:px-3 py-1 rounded-md font-bold transition-all cursor-pointer flex items-center gap-1.5 text-[11px] sm:text-xs ${
-                  activeCategory === 'vehicle'
-                    ? 'bg-emerald-600 text-white shadow-2xs'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <Car className="w-3.5 h-3.5 shrink-0" />
-                <span className="whitespace-nowrap">Vehicle Stock</span>
               </button>
             )}
           </div>
@@ -3672,7 +4420,7 @@ export default function App() {
             currentBranchId={activeBranchId}
             currentCategoryId={activeCategory}
             allowedBranchIds={allowedBranchIds}
-            allowedCategories={allowedCategories}
+            allowedCategories={sessionCategories}
             pendingTransfersByBranch={
               allowedCategories.length > 0 ? pendingTransfersByBranch : {}
             }
@@ -3691,6 +4439,32 @@ export default function App() {
             onReceiveSelected={openReceiveModalForSelections}
             category={activeLedgerCategory}
           />
+
+          {/* TOP (Branch 5 Only): Vehicle Manufacturing & Component Assembly Section */}
+          {activeBranchId === FACTORY_BRANCH_ID &&
+            (isMasterSession || sessionCategories.includes('vehicle')) && (
+              <VehicleManufacturingSection
+                activeBranchId={activeBranchId}
+                currentDate={currentDate}
+                vehicleColumns={vehicleColumns}
+                chassisSerials={chassisSerials}
+                motorSerials={motorSerials}
+                controllerSerials={controllerSerials}
+                manufacturingLogs={sortedManufacturingLogs}
+                vehicleClosingTotal={factoryAssemblyTotals.vehicle}
+                chassisClosingTotal={factoryAssemblyTotals.chassis}
+                motorClosingTotal={factoryAssemblyTotals.motor}
+                controllerClosingTotal={factoryAssemblyTotals.controller}
+                onManufactureSuccess={handleManufactureSuccess}
+                onSelectVehicleSerial={(sn) => {
+                  const key = sn.trim().toUpperCase();
+                  const found = vehicleSerials[key] || vehicleSerials[sn];
+                  if (found) setSelectedSerialHistory(found);
+                }}
+                onSelectCategory={handleSelectCategory}
+                showToast={showToast}
+              />
+            )}
 
           {/* TOP: Workspace Toolbar & Date Bar (Moved to top per user request) */}
           <div className="bg-white border border-slate-200 rounded-xl p-3 sm:p-5 shadow-2xs space-y-3.5 sm:space-y-4 min-w-0 w-full">
@@ -4200,6 +4974,111 @@ export default function App() {
           </div>
         </section>
 
+        {/* Branch 5 Factory Stock Register Quick Option Bar (Below Sheet) */}
+        {activeBranchId === FACTORY_BRANCH_ID && (
+          <section className="bg-slate-900 text-white border border-slate-800 rounded-xl p-3.5 sm:p-4 shadow-sm">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3">
+              <div>
+                <h3 className="text-xs sm:text-sm font-extrabold text-white">
+                  Factory Stock Registers
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  Switch between Vehicle, Chassis, Motor, Controller, Battery, and Charger stock ledgers.
+                </p>
+              </div>
+              <span className="text-[11px] font-mono text-amber-300 font-bold">
+                Active: {activeCategoryMeta.label} Stock
+              </span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
+              {allowedCategories.includes('vehicle') && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectCategory('vehicle')}
+                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg font-bold border transition-all cursor-pointer ${
+                    activeCategory === 'vehicle'
+                      ? 'bg-emerald-600 text-white border-emerald-400 shadow-sm'
+                      : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
+                  }`}
+                >
+                  <Car className="w-4 h-4 shrink-0" />
+                  <span>Vehicle Stock</span>
+                </button>
+              )}
+              {allowedCategories.includes('chassis') && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectCategory('chassis')}
+                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg font-bold border transition-all cursor-pointer ${
+                    activeCategory === 'chassis'
+                      ? 'bg-cyan-600 text-white border-cyan-400 shadow-sm'
+                      : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
+                  }`}
+                >
+                  <Shield className="w-4 h-4 shrink-0" />
+                  <span>Chassis Stock</span>
+                </button>
+              )}
+              {allowedCategories.includes('motor') && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectCategory('motor')}
+                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg font-bold border transition-all cursor-pointer ${
+                    activeCategory === 'motor'
+                      ? 'bg-purple-600 text-white border-purple-400 shadow-sm'
+                      : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
+                  }`}
+                >
+                  <Cog className="w-4 h-4 shrink-0" />
+                  <span>Motor Stock</span>
+                </button>
+              )}
+              {allowedCategories.includes('controller') && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectCategory('controller')}
+                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg font-bold border transition-all cursor-pointer ${
+                    activeCategory === 'controller'
+                      ? 'bg-orange-600 text-white border-orange-400 shadow-sm'
+                      : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
+                  }`}
+                >
+                  <Cpu className="w-4 h-4 shrink-0" />
+                  <span>Controller Stock</span>
+                </button>
+              )}
+              {allowedCategories.includes('battery') && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectCategory('battery')}
+                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg font-bold border transition-all cursor-pointer ${
+                    activeCategory === 'battery'
+                      ? 'bg-blue-600 text-white border-blue-400 shadow-sm'
+                      : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
+                  }`}
+                >
+                  <BatteryCharging className="w-4 h-4 shrink-0" />
+                  <span>Battery Stock</span>
+                </button>
+              )}
+              {allowedCategories.includes('charger') && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectCategory('charger')}
+                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg font-bold border transition-all cursor-pointer ${
+                    activeCategory === 'charger'
+                      ? 'bg-amber-600 text-white border-amber-400 shadow-sm'
+                      : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
+                  }`}
+                >
+                  <Zap className="w-4 h-4 shrink-0" />
+                  <span>Charger Stock</span>
+                </button>
+              )}
+            </div>
+          </section>
+        )}
+
         {/* Authorized Owner & Admin WhatsApp Dispatch Section */}
         <section className="bg-white border border-slate-200 rounded-xl p-3.5 sm:p-5 shadow-2xs min-w-0 w-full">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
@@ -4277,7 +5156,7 @@ export default function App() {
             currentBranchId={activeBranchId}
             currentCategoryId={activeCategory}
             allowedBranchIds={allowedBranchIds}
-            allowedCategories={allowedCategories}
+            allowedCategories={sessionCategories}
             pendingTransfersByBranch={
               allowedCategories.length > 0 ? pendingTransfersByBranch : {}
             }
@@ -4366,13 +5245,7 @@ export default function App() {
         record={currentRecord}
         columns={activeColumns}
         teamMembers={teamMembers}
-        tableElementId={
-          isChargerMode
-            ? 'charger-stock-sheet-table'
-            : isVehicleMode
-            ? 'vehicle-stock-sheet-table'
-            : 'battery-stock-sheet-table'
-        }
+        tableElementId={getCategoryMeta(activeLedgerCategory).tableId}
         category={activeLedgerCategory}
       />
 
@@ -4455,6 +5328,11 @@ export default function App() {
         const liveSelectedSerial = selectedSerialHistory
           ? activeSerialsMap[selectedSerialHistory.serialNo.trim().toUpperCase()] ||
             activeSerialsMap[selectedSerialHistory.serialNo] ||
+            vehicleSerials[selectedSerialHistory.serialNo.trim().toUpperCase()] ||
+            vehicleSerials[selectedSerialHistory.serialNo] ||
+            chassisSerials[selectedSerialHistory.serialNo.trim().toUpperCase()] ||
+            motorSerials[selectedSerialHistory.serialNo.trim().toUpperCase()] ||
+            controllerSerials[selectedSerialHistory.serialNo.trim().toUpperCase()] ||
             selectedSerialHistory
           : null;
         if (!liveSelectedSerial) return null;
@@ -4509,6 +5387,33 @@ export default function App() {
                   </span>
                 </div>
               </div>
+
+              {(liveSelectedSerial.chassisNo ||
+                liveSelectedSerial.motorNo ||
+                liveSelectedSerial.controllerNo) && (
+                <div className="p-3 bg-indigo-50/80 border border-indigo-200 rounded-lg space-y-1.5">
+                  <span className="text-[11px] font-bold text-indigo-950 uppercase tracking-wider block">
+                    Manufactured Assembly Components
+                  </span>
+                  <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
+                    {liveSelectedSerial.chassisNo && (
+                      <span className="px-2 py-0.5 rounded bg-cyan-100 text-cyan-900 border border-cyan-300 font-bold">
+                        Chassis: {liveSelectedSerial.chassisNo}
+                      </span>
+                    )}
+                    {liveSelectedSerial.motorNo && (
+                      <span className="px-2 py-0.5 rounded bg-purple-100 text-purple-900 border border-purple-300 font-bold">
+                        Motor: {liveSelectedSerial.motorNo}
+                      </span>
+                    )}
+                    {liveSelectedSerial.controllerNo && (
+                      <span className="px-2 py-0.5 rounded bg-orange-100 text-orange-900 border border-orange-300 font-bold">
+                        Controller: {liveSelectedSerial.controllerNo}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Inward Details */}
               <div className="p-3 bg-emerald-50/70 border border-emerald-200 rounded-lg space-y-1">

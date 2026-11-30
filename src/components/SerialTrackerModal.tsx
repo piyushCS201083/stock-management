@@ -5,8 +5,10 @@ import {
   BatteryMovementEvent,
   DEFAULT_BRANCH_ID,
   StockCategoryId,
+  getCategoryMeta,
   getSpecialModelLabel,
   getVehicleColoursForModel,
+  isFactoryOnlyCategory,
 } from '../types/stock';
 import { getIndianTodayDate } from '../utils/date';
 import {
@@ -57,14 +59,24 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
   isAdminAuthenticated = false,
   category = 'battery',
 }) => {
+  const catMeta = getCategoryMeta(category);
   const isCharger = category === 'charger';
   const isVehicle = category === 'vehicle';
-  const entityCap = isCharger ? 'Charger' : isVehicle ? 'Vehicle' : 'Battery';
-  const entityUpper = entityCap.toUpperCase();
-  const entityLower = entityCap.toLowerCase();
-  const entityPluralCap = isCharger ? 'Chargers' : isVehicle ? 'Vehicles' : 'Batteries';
+  const entityCap = catMeta.label;
+  const entityUpper = catMeta.upper;
+  const entityLower = catMeta.label.toLowerCase();
+  const entityPluralCap = catMeta.plural;
   const batchOrColourLabel = isVehicle ? 'Colour' : 'Batch';
   const batchOrColourPlural = isVehicle ? 'Colours' : 'Batches';
+  const defaultFallbackModelId =
+    columns[0]?.id ||
+    (isCharger
+      ? '48v3ah'
+      : isVehicle
+      ? 'vista'
+      : isFactoryOnlyCategory(category)
+      ? `${category}_std`
+      : '60x24_flat');
 
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'in_stock' | 'dispatched' | 'in_repair' | 'service_standby'>(initialStatusFilter);
@@ -77,9 +89,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
   const [showAddModal, setShowAddModal] = useState(false);
   const [addSerialError, setAddSerialError] = useState<string | null>(null);
   const [newSerialNo, setNewSerialNo] = useState('');
-  const [newModelId, setNewModelId] = useState(
-    columns[0]?.id || (isCharger ? '48v3ah' : isVehicle ? 'vista' : '60x24_flat')
-  );
+  const [newModelId, setNewModelId] = useState(defaultFallbackModelId);
   const [newBatchNo, setNewBatchNo] = useState('');
   const [newStatus, setNewStatus] = useState<'in_stock' | 'dispatched' | 'in_repair' | 'service_standby'>('in_stock');
 
@@ -92,7 +102,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
         newModelId !== 'service' &&
         !columns.some((c) => c.id === newModelId)
       ) {
-        const nextId = columns[0]?.id || (isCharger ? '48v3ah' : isVehicle ? 'vista' : '60x24_flat');
+        const nextId = defaultFallbackModelId;
         setNewModelId(nextId);
         if (isVehicle) {
           setNewBatchNo(getVehicleColoursForModel(nextId)[0] || '');
@@ -157,6 +167,9 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
         item.serialNo.toLowerCase().includes(search) ||
         (item.batchNo && item.batchNo.toLowerCase().includes(search)) ||
         item.modelName.toLowerCase().includes(search) ||
+        (item.chassisNo && item.chassisNo.toLowerCase().includes(search)) ||
+        (item.motorNo && item.motorNo.toLowerCase().includes(search)) ||
+        (item.controllerNo && item.controllerNo.toLowerCase().includes(search)) ||
         (item.inwardPartner && item.inwardPartner.toLowerCase().includes(search)) ||
         (item.outwardPartner && item.outwardPartner.toLowerCase().includes(search)) ||
         (item.inwardCause && item.inwardCause.toLowerCase().includes(search)) ||
@@ -542,7 +555,26 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
 
                       {/* Model */}
                       <td className="py-2.5 px-3 font-semibold text-slate-900">
-                        {item.modelName}
+                        <div>{item.modelName}</div>
+                        {(item.chassisNo || item.motorNo || item.controllerNo) && (
+                          <div className="mt-1 flex flex-wrap gap-1 font-mono text-[10px] font-bold">
+                            {item.chassisNo && (
+                              <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                                CHS: {item.chassisNo}
+                              </span>
+                            )}
+                            {item.motorNo && (
+                              <span className="px-1.5 py-0.5 rounded bg-cyan-50 text-cyan-800 border border-cyan-200">
+                                MOT: {item.motorNo}
+                              </span>
+                            )}
+                            {item.controllerNo && (
+                              <span className="px-1.5 py-0.5 rounded bg-violet-50 text-violet-800 border border-violet-200">
+                                CTRL: {item.controllerNo}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </td>
 
                       {/* Batch */}
@@ -705,6 +737,34 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                   </div>
                 )}
               </div>
+
+              {(selectedSerial.chassisNo || selectedSerial.motorNo || selectedSerial.controllerNo) && (
+                <div className="p-3 bg-emerald-50/70 border border-emerald-200 rounded-lg space-y-1.5">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-900 block">
+                    Assembled Component Identities
+                  </span>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 font-mono text-[11px]">
+                    {selectedSerial.chassisNo && (
+                      <div className="px-2 py-1.5 bg-white rounded border border-emerald-200">
+                        <span className="text-[10px] text-slate-500 block font-sans font-semibold">Chassis No.</span>
+                        <strong className="text-slate-900 break-all">{selectedSerial.chassisNo}</strong>
+                      </div>
+                    )}
+                    {selectedSerial.motorNo && (
+                      <div className="px-2 py-1.5 bg-white rounded border border-cyan-200">
+                        <span className="text-[10px] text-slate-500 block font-sans font-semibold">Motor No.</span>
+                        <strong className="text-cyan-900 break-all">{selectedSerial.motorNo}</strong>
+                      </div>
+                    )}
+                    {selectedSerial.controllerNo && (
+                      <div className="px-2 py-1.5 bg-white rounded border border-violet-200">
+                        <span className="text-[10px] text-slate-500 block font-sans font-semibold">Controller No.</span>
+                        <strong className="text-violet-900 break-all">{selectedSerial.controllerNo}</strong>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Lifecycle Events Timeline */}
               <div className="space-y-3">
@@ -869,6 +929,8 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                         ? 'e.g. CHG-48V3AH-0091'
                         : isVehicle
                         ? 'e.g. VEH-VISTA-0091'
+                        : isFactoryOnlyCategory(category)
+                        ? `e.g. ${catMeta.prefix}-0091`
                         : 'e.g. 6024-FLAT-0091'
                     }
                     value={newSerialNo}

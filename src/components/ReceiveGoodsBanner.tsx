@@ -1,5 +1,11 @@
 import React, { useMemo, useState, useEffect } from 'react';
-import { BranchInfo, BranchTransfer, BranchTransferItem, StockCategoryId } from '../types/stock';
+import {
+  BranchInfo,
+  BranchTransfer,
+  BranchTransferItem,
+  StockCategoryId,
+  getCategoryMeta,
+} from '../types/stock';
 import {
   BellRing,
   CheckCircle2,
@@ -34,17 +40,12 @@ export const ReceiveGoodsBanner: React.FC<ReceiveGoodsBannerProps> = ({
   onReceiveSelected,
   category = 'battery',
 }) => {
-  const isCharger = category === 'charger';
-  const isVehicle = category === 'vehicle';
-  const entityCap = isCharger ? 'Charger' : isVehicle ? 'Vehicle' : 'Battery';
-  const entityLower = entityCap.toLowerCase();
+  const catMeta = getCategoryMeta(category);
+  const entityCap = catMeta.label;
+  const entityLower = catMeta.label.toLowerCase();
   const formatUnitWord = (qty: number, capitalize = false) => {
-    const cap = isCharger
-      ? qty === 1 ? 'Charger' : 'Chargers'
-      : isVehicle
-      ? qty === 1 ? 'Vehicle' : 'Vehicles'
-      : `Batter${qty === 1 ? 'y' : 'ies'}`;
-    return capitalize ? cap : cap.toLowerCase();
+    const word = qty === 1 ? catMeta.label : catMeta.plural;
+    return capitalize ? word : word.toLowerCase();
   };
   const pendingRows = useMemo<PendingRow[]>(() => {
     const rows: PendingRow[] = [];
