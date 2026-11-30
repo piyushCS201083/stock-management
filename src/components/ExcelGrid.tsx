@@ -273,24 +273,42 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                   </div>
                 </th>
 
-                {/* OLD BATTERY/CHARGER/VEHICLE FOR REPAIR - 2 lines, centered, no filter */}
+                {/* OLD BATTERY/CHARGER FOR REPAIR or OLD VEHICLE */}
                 <th className="w-[126px] min-w-[120px] p-0 border border-[#20498b] text-center font-bold">
                   <div className="flex flex-col items-center justify-center min-h-[56px] py-1.5 px-1 leading-snug">
-                    <span className="text-[11.5px] font-bold text-white text-center">
-                      {`OLD ${entityUpper}`}
-                    </span>
-                    <span className="text-[11.5px] font-bold text-white text-center">FOR REPAIR</span>
+                    {isVehicle ? (
+                      <>
+                        <span className="text-[11.5px] font-bold text-white text-center">OLD</span>
+                        <span className="text-[11.5px] font-bold text-white text-center">VEHICLE</span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="text-[11.5px] font-bold text-white text-center">
+                          {`OLD ${entityUpper}`}
+                        </span>
+                        <span className="text-[11.5px] font-bold text-white text-center">FOR REPAIR</span>
+                      </>
+                    )}
                   </div>
                 </th>
 
-                {/* SERVICE BATTERY/CHARGER/VEHICLE TOTAL - 3 lines, centered, no filter */}
+                {/* SERVICE BATTERY/CHARGER TOTAL or OWN VEHICLE */}
                 <th className="w-[110px] min-w-[105px] p-0 border border-[#20498b] text-center font-bold">
                   <div className="flex flex-col items-center justify-center min-h-[56px] py-1.5 px-1 leading-tight">
-                    <span className="text-[11px] font-bold text-white text-center">SERVICE</span>
-                    <span className="text-[11px] font-bold text-white text-center">
-                      {entityUpper}
-                    </span>
-                    <span className="text-[11px] font-bold text-white text-center">TOTAL</span>
+                    {isVehicle ? (
+                      <>
+                        <span className="text-[11px] font-bold text-white text-center">OWN</span>
+                        <span className="text-[11px] font-bold text-white text-center">VEHICLE</span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="text-[11px] font-bold text-white text-center">SERVICE</span>
+                        <span className="text-[11px] font-bold text-white text-center">
+                          {entityUpper}
+                        </span>
+                        <span className="text-[11px] font-bold text-white text-center">TOTAL</span>
+                      </>
+                    )}
                   </div>
                 </th>
               </tr>
@@ -786,7 +804,9 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                         (s) =>
                           (s.branchId || DEFAULT_BRANCH_ID) === activeBranchId &&
                           s.status === 'in_stock' &&
-                          (s.modelId === col.id || s.modelName === col.name || s.batchNo === col.name)
+                          (s.modelId === col.id ||
+                            s.modelName === col.name ||
+                            (!isVehicle && s.batchNo === col.name))
                       ).length
                     : 0;
                   const isInteractive = !isCapturing && Boolean(onInspectModelSerials);
@@ -837,7 +857,7 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                         isInteractive &&
                         onInspectModelSerials?.(
                           'repair',
-                          `OLD ${entityUpper} FOR REPAIR`,
+                          isVehicle ? 'OLD VEHICLE' : `OLD ${entityUpper} FOR REPAIR`,
                           totals.repair.closing
                         )
                       }
@@ -877,7 +897,7 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                         isInteractive &&
                         onInspectModelSerials?.(
                           'service',
-                          `SERVICE ${entityUpper} TOTAL`,
+                          isVehicle ? 'OWN VEHICLE' : `SERVICE ${entityUpper} TOTAL`,
                           totals.service.closing
                         )
                       }

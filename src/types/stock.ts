@@ -147,6 +147,20 @@ export function normalizeVehicleColourName(colour?: string): string {
   return String(colour || '').trim().toLowerCase();
 }
 
+export function getSpecialModelLabel(
+  modelId: 'repair' | 'service',
+  category: StockCategoryId = 'battery',
+  variant: 'short' | 'full' = 'full'
+): string {
+  if (category === 'vehicle') {
+    if (modelId === 'repair') return 'OLD VEHICLE';
+    return 'OWN VEHICLE';
+  }
+  const upperCat = category === 'charger' ? 'CHARGER' : 'BATTERY';
+  if (modelId === 'repair') return `OLD ${upperCat} FOR REPAIR`;
+  return variant === 'short' ? `SERVICE ${upperCat}` : `SERVICE ${upperCat} TOTAL`;
+}
+
 export const DEFAULT_BRANCH_ID = 'chandravadni_naka';
 
 export const ALL_STOCK_CATEGORIES: StockCategoryId[] = ['battery', 'charger', 'vehicle'];
@@ -369,6 +383,7 @@ export interface BranchTransferItem {
   modelId: string;
   modelName: string;
   quantity: number;
+  batchNo?: string;
   serialNos?: string[];
   notes?: string;
   received?: boolean;

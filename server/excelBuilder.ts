@@ -1367,8 +1367,8 @@ export function buildStockDatabaseExcelBuffer(state: FullExcelInputState): Buffe
       'Particulars',
       ...vehColumns.map((c) => c.name),
       'Total',
-      'OLD VEHICLE FOR REPAIR',
-      'SERVICE VEHICLE TOTAL',
+      'OLD VEHICLE',
+      'OWN VEHICLE',
       'Updated By (Login ID)',
       'Last Modified',
       'Notes',
@@ -1460,7 +1460,26 @@ export function buildStockDatabaseExcelBuffer(state: FullExcelInputState): Buffe
   if (uniqueDates.length > 0) {
     const matrixRows: any[][] = [['model', 'colour', ...uniqueDates]];
     VEHICLE_COLOUR_TABLE_SECTIONS.forEach((sec) => {
-      sec.colours.forEach((colour, cIdx) => {
+      const seenNorm = new Set<string>();
+      const allColours: string[] = [];
+      sec.colours.forEach((c) => {
+        const n = normalizeVehicleColourName(c);
+        if (!seenNorm.has(n)) {
+          seenNorm.add(n);
+          allColours.push(c);
+        }
+      });
+      vehicleLedgerEntries.forEach(({ record }) => {
+        Object.keys(record.colourLedger?.[sec.modelId] || {}).forEach((k) => {
+          const n = normalizeVehicleColourName(k);
+          if (n && !seenNorm.has(n)) {
+            seenNorm.add(n);
+            allColours.push(k);
+          }
+        });
+      });
+
+      allColours.forEach((colour, cIdx) => {
         const vals = uniqueDates.map((d) => {
           let sum = 0;
           vehicleLedgerEntries

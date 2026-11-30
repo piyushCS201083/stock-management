@@ -1,5 +1,11 @@
 import React, { useState, useEffect } from 'react';
-import { BatteryColumn, BatterySerialItem, BatteryMovementEvent, StockCategoryId, getVehicleColoursForModel } from '../types/stock';
+import {
+  BatterySerialItem,
+  BatteryMovementEvent,
+  StockCategoryId,
+  getSpecialModelLabel,
+  getVehicleColoursForModel,
+} from '../types/stock';
 import {
   X,
   Barcode,
@@ -23,6 +29,7 @@ interface AssignSerialModalProps {
   modelName: string;
   currentStock: number;
   existingSerials: BatterySerialItem[];
+  allSerials?: Record<string, BatterySerialItem>;
   activeDate: string;
   initialTab?: 'assign_missing' | 'manage_existing';
   onSaveSerials: (items: BatterySerialItem[]) => void;
@@ -37,6 +44,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
   modelName,
   currentStock,
   existingSerials,
+  allSerials,
   activeDate,
   initialTab,
   onSaveSerials,
@@ -51,9 +59,14 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
   const entityPluralCap = isCharger ? 'Chargers' : isVehicle ? 'Vehicles' : 'Batteries';
   const modelColours = getVehicleColoursForModel(modelId, modelName);
   const defaultVehicleColour = modelColours[0] || modelName;
-  // In-stock serials for this model
-  const inStockSerials = existingSerials.filter((s) => s.status === 'in_stock');
+  // In-stock serials for this model (including repair / service pools for special models)
+  const inStockSerials = existingSerials.filter((s) => {
+    if (modelId === 'repair') return s.status === 'in_repair' || s.status === 'in_stock';
+    if (modelId === 'service') return s.status === 'service_standby' || s.status === 'in_stock';
+    return s.status === 'in_stock';
+  });
   const missingCount = Math.max(0, currentStock - inStockSerials.length);
+  const [formError, setFormError] = useState<string | null>(null);
 
   // New serials form inputs
   const [newSerials, setNewSerials] = useState<
@@ -139,10 +152,12 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
         setNewSerials([]);
       }
       setEditingSerial(null);
+      setFormError(null);
     }
   }, [isOpen, missingCount, modelId, modelName, initialTab, serialPrefix, isVehicle, defaultVehicleColour]);
 
   const handleAddRow = () => {
+    setFormError(null);
     const cleanPrefix = modelName
       .replace(/[×x\s]/g, '')
       .replace(/[^A-Za-z0-9]/g, '')
@@ -160,10 +175,12 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
   };
 
   const handleRemoveRow = (index: number) => {
+    setFormError(null);
     setNewSerials((prev) => prev.filter((_, i) => i !== index));
   };
 
   const handleRowChange = (index: number, field: string, value: string) => {
+    setFormError(null);
     setNewSerials((prev) => {
       const copy = [...prev];
       copy[index] = { ...copy[index], [field]: value };
@@ -171,18 +188,58 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
     });
   };
 
+  const isDuplicateSerialInInventory = (cleanSerial: string, ignoreSerial?: string): boolean => {
+    const cleanIgnore = ignoreSerial ? ignoreSerial.trim().toUpperCase() : '';
+    if (cleanSerial === cleanIgnore) return false;
+    if (allSerials) {
+      if (allSerials[cleanSerial]) return true;
+      if (
+        Object.keys(allSerials).some((k) => k.trim().toUpperCase() === cleanSerial)
+      ) {
+        return true;
+      }
+    }
+    return existingSerials.some((s) => s.serialNo.trim().toUpperCase() === cleanSerial);
+  };
+
   const handleSaveNewSerials = (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
     const validRows = newSerials.filter((r) => r.serialNo.trim().length > 0);
     if (validRows.length === 0) return;
 
+    const seenInBatch = new Set<string>();
+    for (const r of validRows) {
+      const cleanSn = r.serialNo.trim().toUpperCase();
+      if (seenInBatch.has(cleanSn)) {
+        setFormError(`Duplicate serial number "${cleanSn}" entered twice in this form.`);
+        return;
+      }
+      seenInBatch.add(cleanSn);
+      if (isDuplicateSerialInInventory(cleanSn)) {
+        setFormError(
+          `Serial No. "${cleanSn}" already exists in stock records! Each serial number acts as a primary key and cannot be duplicated.`
+        );
+        return;
+      }
+      if (isVehicle && (!r.batchNo.trim() || r.batchNo.trim() === '__custom__')) {
+        setFormError(`Please choose or enter a colour for serial "${cleanSn}".`);
+        return;
+      }
+    }
+
     const nowIso = new Date().toISOString();
+    const targetEventType: BatteryMovementEvent['type'] =
+      modelId === 'repair' ? 'repair_in' : modelId === 'service' ? 'service' : 'in';
+    const targetStatus: BatterySerialItem['status'] =
+      modelId === 'repair' ? 'in_repair' : modelId === 'service' ? 'service_standby' : 'in_stock';
+
     const itemsToSave: BatterySerialItem[] = validRows.map((r, i) => {
       const event: BatteryMovementEvent = {
         id: `evt_assign_${Date.now()}_${i}`,
         timestamp: nowIso,
         date: activeDate,
-        type: 'in',
+        type: targetEventType,
         cause: r.inwardCause.trim() || `Assigned to stock on ${activeDate}`,
         partner: r.inwardPartner.trim() || undefined,
       };
@@ -192,7 +249,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
         batchNo: r.batchNo.trim() || (isVehicle ? defaultVehicleColour : modelName),
         modelId,
         modelName,
-        status: 'in_stock',
+        status: targetStatus,
         inwardDate: activeDate,
         inwardPartner: r.inwardPartner.trim() || undefined,
         inwardCause: r.inwardCause.trim() || `Assigned to stock on ${activeDate}`,
@@ -205,6 +262,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
   };
 
   const startEdit = (item: BatterySerialItem) => {
+    setFormError(null);
     setEditingSerial(item);
     setEditForm({
       newSerialNo: item.serialNo,
@@ -222,6 +280,19 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
   const handleSaveEdit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingSerial) return;
+    setFormError(null);
+
+    const finalSerialNo = editForm.newSerialNo.trim().toUpperCase() || editingSerial.serialNo;
+    if (isDuplicateSerialInInventory(finalSerialNo, editingSerial.serialNo)) {
+      setFormError(
+        `Serial No. "${finalSerialNo}" already exists! Cannot rename to an already registered serial number.`
+      );
+      return;
+    }
+    if (isVehicle && editForm.batchNo.trim() === '__custom__') {
+      setFormError('Please enter a valid custom colour.');
+      return;
+    }
 
     const nowIso = new Date().toISOString();
     const updatedHistory = [...(editingSerial.history || [])];
@@ -231,14 +302,21 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
       id: `evt_upd_${Date.now()}`,
       timestamp: nowIso,
       date: activeDate,
-      type: editForm.status === 'dispatched' ? 'out' : editForm.status === 'in_repair' ? 'repair_in' : 'in',
-      cause: editForm.status === 'dispatched'
-        ? editForm.outwardCause || 'Dispatched / updated in app'
-        : 'Serial or movement details updated',
+      type:
+        editForm.status === 'dispatched'
+          ? 'out'
+          : editForm.status === 'in_repair'
+          ? 'repair_in'
+          : editForm.status === 'service_standby'
+          ? 'service'
+          : 'in',
+      cause:
+        editForm.status === 'dispatched'
+          ? editForm.outwardCause || 'Dispatched / updated in app'
+          : 'Serial or movement details updated',
       partner: editForm.status === 'dispatched' ? editForm.outwardPartner : editForm.inwardPartner,
     });
 
-    const finalSerialNo = editForm.newSerialNo.trim().toUpperCase() || editingSerial.serialNo;
     const previousSerialNo =
       finalSerialNo !== editingSerial.serialNo ? editingSerial.serialNo : undefined;
 
@@ -353,6 +431,13 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
 
         {/* Modal Body */}
         <div className="flex-1 p-6 space-y-4">
+          {formError && (
+            <div className="p-3 bg-rose-50 border border-rose-300 rounded-lg text-xs text-rose-800 font-semibold flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <span>{formError}</span>
+            </div>
+          )}
+
           {/* Always show currently in-stock serial numbers right at top when available */}
           {inStockSerials.length > 0 && !editingSerial && (
             <div className="p-3 bg-emerald-50/70 border border-emerald-200 rounded-lg space-y-2">
@@ -451,21 +536,48 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
                       </div>
 
                       {isVehicle && (
-                        <div className="w-full sm:w-28">
+                        <div className="w-full sm:w-32">
                           <label className="text-[10px] font-semibold text-slate-500 uppercase block mb-0.5">
                             Colour
                           </label>
-                          <select
-                            value={row.batchNo}
-                            onChange={(e) => handleRowChange(idx, 'batchNo', e.target.value)}
-                            className="w-full px-2 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded focus:border-blue-500 focus:outline-none"
-                          >
-                            {modelColours.map((colName) => (
-                              <option key={colName} value={colName}>
-                                {colName}
-                              </option>
-                            ))}
-                          </select>
+                          {modelColours.some((c) => c.toLowerCase() === row.batchNo.toLowerCase()) ? (
+                            <select
+                              value={
+                                modelColours.find((c) => c.toLowerCase() === row.batchNo.toLowerCase()) ||
+                                row.batchNo
+                              }
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                handleRowChange(idx, 'batchNo', val === '__custom__' ? '' : val);
+                              }}
+                              className="w-full px-2 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded focus:border-blue-500 focus:outline-none"
+                            >
+                              {modelColours.map((colName) => (
+                                <option key={colName} value={colName}>
+                                  {colName}
+                                </option>
+                              ))}
+                              <option value="__custom__">+ Custom Colour...</option>
+                            </select>
+                          ) : (
+                            <div className="flex gap-1">
+                              <input
+                                type="text"
+                                placeholder="Colour"
+                                value={row.batchNo}
+                                onChange={(e) => handleRowChange(idx, 'batchNo', e.target.value)}
+                                className="w-full px-2 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded focus:border-blue-500 focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleRowChange(idx, 'batchNo', defaultVehicleColour)}
+                                className="px-1.5 py-1 text-[10px] bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded text-slate-600 cursor-pointer"
+                                title="Switch back to preset colours"
+                              >
+                                ×
+                              </button>
+                            </div>
+                          )}
                         </div>
                       )}
 
@@ -648,24 +760,47 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
                     <label className="text-[11px] font-semibold text-slate-600 block mb-1">
                       Colour
                     </label>
-                    <select
-                      value={
-                        modelColours.some((c) => c.toLowerCase() === editForm.batchNo.toLowerCase())
-                          ? modelColours.find((c) => c.toLowerCase() === editForm.batchNo.toLowerCase()) || editForm.batchNo
-                          : editForm.batchNo
-                      }
-                      onChange={(e) => setEditForm({ ...editForm, batchNo: e.target.value })}
-                      className="w-full px-3 py-1.5 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-500 font-semibold"
-                    >
-                      {modelColours.map((c) => (
-                        <option key={c} value={c}>
-                          {c}
-                        </option>
-                      ))}
-                      {!modelColours.some((c) => c.toLowerCase() === editForm.batchNo.toLowerCase()) && editForm.batchNo && (
-                        <option value={editForm.batchNo}>{editForm.batchNo}</option>
-                      )}
-                    </select>
+                    {modelColours.some((c) => c.toLowerCase() === editForm.batchNo.toLowerCase()) ? (
+                      <select
+                        value={
+                          modelColours.find((c) => c.toLowerCase() === editForm.batchNo.toLowerCase()) ||
+                          editForm.batchNo
+                        }
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setEditForm({
+                            ...editForm,
+                            batchNo: val === '__custom__' ? '' : val,
+                          });
+                        }}
+                        className="w-full px-3 py-1.5 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-500 font-semibold"
+                      >
+                        {modelColours.map((c) => (
+                          <option key={c} value={c}>
+                            {c}
+                          </option>
+                        ))}
+                        <option value="__custom__">+ Custom Colour...</option>
+                      </select>
+                    ) : (
+                      <div className="flex gap-1.5">
+                        <input
+                          type="text"
+                          placeholder="Custom colour"
+                          value={editForm.batchNo}
+                          onChange={(e) => setEditForm({ ...editForm, batchNo: e.target.value })}
+                          className="w-full px-3 py-1.5 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-500 font-semibold"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setEditForm({ ...editForm, batchNo: defaultVehicleColour })}
+                          className="px-2 py-1 text-xs bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg text-slate-700 cursor-pointer"
+                          title="Preset colours"
+                        >
+                          List
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -682,8 +817,14 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
                   >
                     <option value="in_stock">In Stock (Available in Inventory)</option>
                     <option value="dispatched">Dispatched (Out to Customer / Vehicle / Dealer)</option>
-                    <option value="in_repair">In Repair (Under service)</option>
-                    <option value="service_standby">Service Standby (Temporary swap {entityLower})</option>
+                    <option value="in_repair">
+                      {isVehicle ? 'Old Vehicle (Repair / Exchange)' : 'In Repair (Under service)'}
+                    </option>
+                    <option value="service_standby">
+                      {isVehicle
+                        ? getSpecialModelLabel('service', category)
+                        : `Service Standby (Temporary swap ${entityLower})`}
+                    </option>
                   </select>
                 </div>
 

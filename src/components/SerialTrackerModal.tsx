@@ -1,5 +1,13 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { BatteryColumn, BatterySerialItem, BatteryMovementEvent, DEFAULT_BRANCH_ID, StockCategoryId, getVehicleColoursForModel } from '../types/stock';
+import {
+  BatteryColumn,
+  BatterySerialItem,
+  BatteryMovementEvent,
+  DEFAULT_BRANCH_ID,
+  StockCategoryId,
+  getSpecialModelLabel,
+  getVehicleColoursForModel,
+} from '../types/stock';
 import { getIndianTodayDate } from '../utils/date';
 import {
   Search,
@@ -20,6 +28,7 @@ import {
   FileSpreadsheet,
   Camera,
   Lock,
+  AlertCircle,
 } from 'lucide-react';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
 
@@ -66,6 +75,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
 
   // New Serial Quick Add Form
   const [showAddModal, setShowAddModal] = useState(false);
+  const [addSerialError, setAddSerialError] = useState<string | null>(null);
   const [newSerialNo, setNewSerialNo] = useState('');
   const [newModelId, setNewModelId] = useState(
     columns[0]?.id || (isCharger ? '48v3ah' : isVehicle ? 'vista' : '60x24_flat')
@@ -76,6 +86,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       setStatusFilter(initialStatusFilter);
+      setAddSerialError(null);
       if (
         newModelId !== 'repair' &&
         newModelId !== 'service' &&
@@ -86,9 +97,16 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
         if (isVehicle) {
           setNewBatchNo(getVehicleColoursForModel(nextId)[0] || '');
         }
+      } else if (isVehicle && !newBatchNo) {
+        setNewBatchNo(
+          getVehicleColoursForModel(
+            newModelId,
+            columns.find((c) => c.id === newModelId)?.name
+          )[0] || ''
+        );
       }
     }
-  }, [isOpen, initialStatusFilter, columns, isCharger, isVehicle, newModelId]);
+  }, [isOpen, initialStatusFilter, columns, isCharger, isVehicle, newModelId, newBatchNo]);
   const [newPartner, setNewPartner] = useState('');
   const [newCause, setNewCause] = useState('');
 
@@ -153,21 +171,28 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
       // Model
       const matchModel = modelFilter === 'all' || item.modelId === modelFilter;
 
-      // Batch (Battery Model)
+      // Batch (Battery Model) / Colour (Vehicle)
+      const groupKey =
+        isVehicle && item.batchNo
+          ? `${item.modelName} (${item.batchNo})`
+          : item.modelName || item.batchNo;
       const matchBatch =
         batchFilter === 'all' ||
-        item.batchNo === batchFilter ||
-        item.modelName === batchFilter;
+        (isVehicle
+          ? item.batchNo === batchFilter || groupKey === batchFilter
+          : item.batchNo === batchFilter || item.modelName === batchFilter);
 
       return matchSearch && matchStatus && matchModel && matchBatch;
     });
-  }, [serialList, searchTerm, statusFilter, modelFilter, batchFilter]);
+  }, [serialList, searchTerm, statusFilter, modelFilter, batchFilter, isVehicle]);
 
-  // Batch-wise breakdown (Batch = Battery Model)
+  // Batch-wise breakdown (Batch = Battery Model; Vehicles grouped by Model (Colour))
   const batchSummary = useMemo(() => {
     const summary: Record<string, { total: number; inStock: number; dispatched: number; repair: number }> = {};
     serialList.forEach((item) => {
-      const b = item.modelName || item.batchNo || `${entityCap} Model`;
+      const b = isVehicle
+        ? `${item.modelName || entityCap}${item.batchNo ? ` (${item.batchNo})` : ''}`
+        : item.modelName || item.batchNo || `${entityCap} Model`;
       if (!summary[b]) {
         summary[b] = { total: 0, inStock: 0, dispatched: 0, repair: 0 };
       }
@@ -177,7 +202,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
       if (item.status === 'in_repair') summary[b].repair += 1;
     });
     return summary;
-  }, [serialList, entityCap]);
+  }, [serialList, entityCap, isVehicle]);
 
   const handleCopySerial = (s: string) => {
     navigator.clipboard.writeText(s);
@@ -187,14 +212,27 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
 
   const handleCreateNewSerial = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newSerialNo.trim()) return;
+    setAddSerialError(null);
+    const cleanSerial = newSerialNo.trim().toUpperCase();
+    if (!cleanSerial) return;
+
+    if (
+      serials[cleanSerial] ||
+      serialList.some((s) => s.serialNo.trim().toUpperCase() === cleanSerial)
+    ) {
+      setAddSerialError(
+        `Serial No. "${cleanSerial}" already exists! Each serial number acts as a primary key and cannot be inwarded twice.`
+      );
+      return;
+    }
 
     const col =
       newModelId === 'repair'
-        ? { id: 'repair', name: `OLD ${entityUpper} FOR REPAIR` }
+        ? { id: 'repair', name: getSpecialModelLabel('repair', category) }
         : newModelId === 'service'
-        ? { id: 'service', name: `SERVICE ${entityUpper}` }
+        ? { id: 'service', name: getSpecialModelLabel('service', category, 'short') }
         : columns.find((c) => c.id === newModelId) || { id: newModelId, name: newModelId };
+    const defaultClr = isVehicle ? getVehicleColoursForModel(col.id, col.name)[0] || col.name : col.name;
     const nowIso = new Date().toISOString();
     const today = getIndianTodayDate();
     const branchId = activeBranchId || DEFAULT_BRANCH_ID;
@@ -219,8 +257,8 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
     };
 
     const newItem: BatterySerialItem = {
-      serialNo: newSerialNo.trim().toUpperCase(),
-      batchNo: newBatchNo.trim() || col.name,
+      serialNo: cleanSerial,
+      batchNo: newBatchNo.trim() || defaultClr,
       modelId: col.id,
       modelName: col.name,
       branchId,
@@ -236,9 +274,10 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
 
     onSaveSerial(newItem);
     setNewSerialNo('');
-    setNewBatchNo('');
+    setNewBatchNo(isVehicle ? defaultClr : '');
     setNewPartner('');
     setNewCause('');
+    setAddSerialError(null);
     setShowAddModal(false);
   };
 
@@ -423,8 +462,14 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
               { id: 'all', label: `All (${serialList.length})` },
               { id: 'in_stock', label: `In Stock (${serialList.filter((s) => s.status === 'in_stock').length})` },
               { id: 'dispatched', label: `Dispatched (${serialList.filter((s) => s.status === 'dispatched').length})` },
-              { id: 'in_repair', label: `In Repair (${serialList.filter((s) => s.status === 'in_repair').length})` },
-              { id: 'service_standby', label: `Service Standby (${serialList.filter((s) => s.status === 'service_standby').length})` },
+              {
+                id: 'in_repair',
+                label: `${isVehicle ? 'Old Vehicle' : 'In Repair'} (${serialList.filter((s) => s.status === 'in_repair').length})`,
+              },
+              {
+                id: 'service_standby',
+                label: `${isVehicle ? 'Own Vehicle' : 'Service Standby'} (${serialList.filter((s) => s.status === 'service_standby').length})`,
+              },
             ].map((tab) => (
               <button
                 key={tab.id}
@@ -555,7 +600,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
 
                       {/* Outward Details */}
                       <td className="py-2.5 px-3 text-[11px] text-slate-600 max-w-[220px]">
-                        {item.outwardDate ? (
+                        {item.outwardDate && item.status === 'dispatched' ? (
                           <>
                             <div className="font-semibold text-rose-800 flex items-center gap-1">
                               <span>Dispatched:</span>
@@ -791,6 +836,13 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
             </div>
 
             <form onSubmit={handleCreateNewSerial} className="p-6 space-y-3.5 text-xs">
+              {addSerialError && (
+                <div className="p-2.5 bg-rose-50 border border-rose-300 rounded-lg text-xs text-rose-800 font-semibold flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{addSerialError}</span>
+                </div>
+              )}
+
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <label className="block font-medium text-slate-700">
@@ -820,7 +872,10 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                         : 'e.g. 6024-FLAT-0091'
                     }
                     value={newSerialNo}
-                    onChange={(e) => setNewSerialNo(e.target.value)}
+                    onChange={(e) => {
+                      setAddSerialError(null);
+                      setNewSerialNo(e.target.value);
+                    }}
                     className="w-full pl-2.5 pr-18 py-1.5 border border-slate-300 rounded font-mono uppercase bg-slate-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-500"
                   />
                   <button
@@ -861,8 +916,8 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                         {c.name}
                       </option>
                     ))}
-                    <option value="repair">{`OLD ${entityUpper} FOR REPAIR`}</option>
-                    <option value="service">{`SERVICE ${entityUpper}`}</option>
+                    <option value="repair">{getSpecialModelLabel('repair', category)}</option>
+                    <option value="service">{getSpecialModelLabel('service', category, 'short')}</option>
                   </select>
                 </div>
 
@@ -874,10 +929,22 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                     (() => {
                       const colName = columns.find((c) => c.id === newModelId)?.name;
                       const modelColours = getVehicleColoursForModel(newModelId, colName);
-                      return (
+                      const isPreset = modelColours.some(
+                        (clr) => clr.toLowerCase() === (newBatchNo || '').toLowerCase()
+                      );
+                      return isPreset || !newBatchNo ? (
                         <select
-                          value={newBatchNo || modelColours[0] || ''}
-                          onChange={(e) => setNewBatchNo(e.target.value)}
+                          value={
+                            modelColours.find(
+                              (clr) => clr.toLowerCase() === (newBatchNo || '').toLowerCase()
+                            ) ||
+                            modelColours[0] ||
+                            ''
+                          }
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setNewBatchNo(val === '__custom__' ? 'Custom' : val);
+                          }}
                           className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white font-semibold"
                         >
                           {modelColours.map((clr) => (
@@ -885,7 +952,26 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                               {clr}
                             </option>
                           ))}
+                          <option value="__custom__">+ Custom Colour...</option>
                         </select>
+                      ) : (
+                        <div className="flex gap-1">
+                          <input
+                            type="text"
+                            placeholder="Custom colour"
+                            value={newBatchNo}
+                            onChange={(e) => setNewBatchNo(e.target.value)}
+                            className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white font-semibold"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setNewBatchNo(modelColours[0] || '')}
+                            className="px-2 py-1 text-[11px] bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded text-slate-700 cursor-pointer"
+                            title="Preset colours"
+                          >
+                            List
+                          </button>
+                        </div>
                       );
                     })()
                   ) : (
@@ -911,8 +997,12 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                 >
                   <option value="in_stock">In Stock (Currently in store)</option>
                   <option value="dispatched">Dispatched (Out to vehicle / dealer)</option>
-                  <option value="in_repair">In Repair</option>
-                  <option value="service_standby">Service Standby Pool</option>
+                  <option value="in_repair">
+                    {isVehicle ? 'Old Vehicle (Repair / Exchange)' : 'In Repair'}
+                  </option>
+                  <option value="service_standby">
+                    {isVehicle ? 'Own Vehicle' : 'Service Standby Pool'}
+                  </option>
                 </select>
               </div>
 

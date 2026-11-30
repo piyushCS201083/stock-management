@@ -2707,9 +2707,11 @@ export async function saveVehicleSerialWithStatus(
   if (!item || typeof item.serialNo !== 'string' || !item.serialNo.trim()) {
     throw new Error('Valid serialNo is required');
   }
+  const normalizedSerial = item.serialNo.trim().toUpperCase();
+  const normalizedItem: BatterySerialItem = { ...item, serialNo: normalizedSerial };
   const existingAll = await getAllVehicleSerials();
-  const prevItem = existingAll[item.serialNo];
-  const attributedItem = applySerialActorAttribution(item, prevItem, actorLoginId);
+  const prevItem = existingAll[normalizedSerial];
+  const attributedItem = applySerialActorAttribution(normalizedItem, prevItem, actorLoginId);
 
   const merged = {
     ...existingAll,
@@ -2740,9 +2742,9 @@ export async function bulkSaveVehicleSerialsWithStatus(
   items: BatterySerialItem[],
   actorLoginId?: string
 ): Promise<{ items: BatterySerialItem[]; persistedToRemote: boolean; remoteError?: string }> {
-  const validItems = items.filter(
-    (item) => item && typeof item.serialNo === 'string' && item.serialNo.trim()
-  );
+  const validItems = items
+    .filter((item) => item && typeof item.serialNo === 'string' && item.serialNo.trim())
+    .map((item) => ({ ...item, serialNo: item.serialNo.trim().toUpperCase() }));
   if (validItems.length === 0) return { items: [], persistedToRemote: true };
 
   const existingAll = await getAllVehicleSerials();
@@ -3478,6 +3480,7 @@ export async function createBranchTransfer(
       modelId: string;
       modelName: string;
       quantity: number;
+      batchNo?: string;
       serialNos?: string[];
       notes?: string;
     }>;
@@ -3515,6 +3518,7 @@ export async function createBranchTransfer(
       modelId: String(item.modelId).trim(),
       modelName: String(item.modelName || item.modelId).trim(),
       quantity: Math.floor(qty),
+      batchNo: item.batchNo ? String(item.batchNo).trim() : undefined,
       serialNos: Array.isArray(item.serialNos)
         ? item.serialNos.map((s) => String(s).trim()).filter(Boolean)
         : undefined,
@@ -5446,8 +5450,8 @@ export async function getBackendAnalyticsSnapshot() {
     rawBackendSummary: {
       recordsCount: Object.keys(records).length,
       serialsCount: serialList.length,
-      chargersCount: Object.keys(chargerRecords).length,
-      vehiclesCount: Object.keys(vehicleRecords).length,
+      chargersCount: Object.keys(chargerLedgers).length || Object.keys(chargerRecords).length,
+      vehiclesCount: Object.keys(vehicleLedgers).length || Object.keys(vehicleRecords).length,
       transfersCount: branchTransfers.length,
       columnsCount: allCols.length,
       teamMembersCount: teamMembers.length,

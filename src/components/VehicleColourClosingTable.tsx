@@ -73,9 +73,16 @@ export const VehicleColourClosingTable: React.FC<VehicleColourClosingTableProps>
       });
     }
     byDate.set(currentRecord.date, currentRecord);
-    return Array.from(byDate.values())
-      .sort((a, b) => toISODateString(a.date).localeCompare(toISODateString(b.date)))
-      .slice(-10);
+    const sorted = Array.from(byDate.values()).sort((a, b) =>
+      toISODateString(a.date).localeCompare(toISODateString(b.date))
+    );
+    if (sorted.length <= 10) return sorted;
+    const curIdx = sorted.findIndex((r) => r.date === currentRecord.date);
+    if (curIdx === -1 || curIdx >= sorted.length - 10) {
+      return sorted.slice(-10);
+    }
+    const start = Math.max(0, Math.min(sorted.length - 10, curIdx - 4));
+    return sorted.slice(start, start + 10);
   }, [recordsMap, activeBranchId, currentRecord]);
 
   const vehicleColourSections = useMemo(() => {
@@ -146,16 +153,40 @@ export const VehicleColourClosingTable: React.FC<VehicleColourClosingTableProps>
       branchId: activeBranchId,
       stock: { ...targetRec.stock },
       inStock: { ...targetRec.inStock },
+      inCause: { ...targetRec.inCause },
       outStock: { ...targetRec.outStock },
+      outCause: { ...targetRec.outCause },
       colourLedger: nextColourLedger,
       lastModified: new Date().toISOString(),
     };
+    const mId = editingColourCell.modelId;
+    const colourLabel = existingKey;
+    const noteText =
+      delta > 0
+        ? `${colourLabel} (+${delta})`
+        : `${colourLabel} (${delta})`;
     if (delta > 0) {
-      updatedRec.inStock[editingColourCell.modelId] =
-        Number(updatedRec.inStock[editingColourCell.modelId] || 0) + delta;
+      updatedRec.inStock[mId] = Number(updatedRec.inStock[mId] || 0) + delta;
+      if (mId === 'repair') {
+        updatedRec.repairInCause = updatedRec.repairInCause
+          ? `${updatedRec.repairInCause}\n${noteText}`
+          : noteText;
+      } else {
+        updatedRec.inCause[mId] = updatedRec.inCause[mId]
+          ? `${updatedRec.inCause[mId]}\n${noteText}`
+          : noteText;
+      }
     } else {
-      updatedRec.outStock[editingColourCell.modelId] =
-        Number(updatedRec.outStock[editingColourCell.modelId] || 0) + delta;
+      updatedRec.outStock[mId] = Number(updatedRec.outStock[mId] || 0) + delta;
+      if (mId === 'repair') {
+        updatedRec.repairOutCause = updatedRec.repairOutCause
+          ? `${updatedRec.repairOutCause}\n${noteText}`
+          : noteText;
+      } else {
+        updatedRec.outCause[mId] = updatedRec.outCause[mId]
+          ? `${updatedRec.outCause[mId]}\n${noteText}`
+          : noteText;
+      }
     }
     onUpdateRecord(updatedRec);
     setEditingColourCell(null);
@@ -335,10 +366,16 @@ export const VehicleColourClosingTable: React.FC<VehicleColourClosingTableProps>
                       });
                       const ledgerModelClosing =
                         calculateRecordTotals(rec, columns).closingStock[sec.modelId] ?? 0;
-                      const totalVal = anyColourEntry ? colourSum : ledgerModelClosing;
+                      const totalVal = ledgerModelClosing;
+                      const mismatch = anyColourEntry && colourSum !== ledgerModelClosing;
                       return (
                         <td
                           key={`${rec.date}-${sec.modelId}-total`}
+                          title={
+                            mismatch
+                              ? `Total closing stock is ${ledgerModelClosing} (${ledgerModelClosing - colourSum} unit(s) without colour tag)`
+                              : undefined
+                          }
                           className={`py-1.5 px-3 text-center font-mono tabular-nums ${
                             isSheet ? 'border border-slate-400' : 'border-r border-slate-300'
                           } ${
@@ -349,7 +386,12 @@ export const VehicleColourClosingTable: React.FC<VehicleColourClosingTableProps>
                               : ''
                           }`}
                         >
-                          {totalVal}
+                          <span>{totalVal}</span>
+                          {mismatch && (
+                            <span className="block text-[9px] font-normal text-amber-800">
+                              ({colourSum} tagged)
+                            </span>
+                          )}
                         </td>
                       );
                     })}

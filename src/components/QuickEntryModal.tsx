@@ -9,6 +9,7 @@ import {
   StockCategoryId,
   getVehicleColoursForModel,
   normalizeVehicleColourName,
+  getSpecialModelLabel,
 } from '../types/stock';
 import { calculateRecordTotals } from '../utils/storage';
 import {
@@ -63,6 +64,7 @@ export interface BranchTransferDispatchPayload {
     modelId: string;
     modelName: string;
     quantity: number;
+    batchNo?: string;
     serialNos?: string[];
     notes?: string;
   }>;
@@ -128,7 +130,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
   // Inter-Branch Transfer fields (when dispatching OUT to another branch)
   const [targetBranchId, setTargetBranchId] = useState<string>('');
-  const [extraOutItems, setExtraOutItems] = useState<Array<{ modelId: string; quantity: number }>>([]);
+  const [extraOutItems, setExtraOutItems] = useState<
+    Array<{ modelId: string; quantity: number; batchNo?: string }>
+  >([]);
+  const [serviceAction, setServiceAction] = useState<'in' | 'out'>('in');
 
   // Additional INWARD fields used exclusively when entryType === 'both'
   const [inColId, setInColId] = useState<string>(defaultFallbackColId);
@@ -202,17 +207,20 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   };
 
   const isPrimaryInwardMode =
-    entryType === 'in' || entryType === 'repair_in' || entryType === 'service';
+    entryType === 'in' ||
+    entryType === 'repair_in' ||
+    (entryType === 'service' && serviceAction === 'in');
 
   const primarySerialValidation = useMemo(() => {
-    if (!isPrimaryInwardMode) {
-      return {
-        duplicateInInput: [] as string[],
-        existingConflicts: [] as Array<{ serialNo: string; item: BatterySerialItem }>,
-        hasError: false,
-      };
+    const check = validateInwardSerials(serialInput);
+    if (isPrimaryInwardMode) {
+      return check;
     }
-    return validateInwardSerials(serialInput);
+    return {
+      duplicateInInput: check.duplicateInInput,
+      existingConflicts: [] as Array<{ serialNo: string; item: BatterySerialItem }>,
+      hasError: check.duplicateInInput.length > 0,
+    };
   }, [isPrimaryInwardMode, serialInput, normalizedSerialMap]);
 
   const bothInSerialValidation = useMemo(() => {
@@ -235,9 +243,13 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       item.status === 'in_stock'
         ? 'Already in stock'
         : item.status === 'in_repair'
-        ? 'Already in stock (Repair)'
+        ? isVehicle
+          ? 'Already in stock (Old Vehicle)'
+          : 'Already in stock (Repair)'
         : item.status === 'service_standby'
-        ? 'Already in stock (Service)'
+        ? isVehicle
+          ? 'Already in stock (Own Vehicle)'
+          : 'Already in stock (Service)'
         : 'Already inwarded & dispatched';
     return `${statusText} · ${item.modelName} · ${branchShort}${
       item.inwardDate ? ` · Inward: ${item.inwardDate}` : ''
@@ -248,11 +260,15 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     id === 'repair'
       ? {
           id: 'repair',
-          name: `OLD ${entityUpper} FOR REPAIR`,
+          name: getSpecialModelLabel('repair', category, 'short'),
           isSpecial: true,
         }
       : id === 'service'
-      ? { id: 'service', name: `SERVICE ${entityUpper}`, isSpecial: true }
+      ? {
+          id: 'service',
+          name: getSpecialModelLabel('service', category, 'short'),
+          isSpecial: true,
+        }
       : columns.find((c) => c.id === id);
 
   const liveClosingStock = useMemo(() => {
@@ -285,12 +301,25 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       return getVehicleColoursForModel(effId, resolveModel(effId)?.name)[0] || '';
     }
     if (mode === 'repair_in' || mode === 'repair_out') {
-      return `OLD ${entityUpper} FOR REPAIR`;
+      return getSpecialModelLabel('repair', category, 'short');
     }
     if (mode === 'service') {
-      return `SERVICE ${entityUpper}`;
+      return getSpecialModelLabel('service', category, 'short');
     }
     return resolveModel(colId)?.name || '';
+  };
+
+  const handlePrimaryModelChange = (newId: string) => {
+    setSelectedColId(newId);
+    setIsCustomColour(false);
+    isBatchCustomRef.current = false;
+    setBatchNo(getDefaultBatchName(entryType, newId));
+  };
+
+  const handleInModelChange = (newId: string) => {
+    setInColId(newId);
+    setIsCustomInColour(false);
+    setInBatchNo(getDefaultBatchName('in', newId));
   };
 
   useEffect(() => {
@@ -299,6 +328,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       isBatchCustomRef.current = false;
       setIsCustomColour(false);
       setIsCustomInColour(false);
+      setServiceAction('in');
       const nextMode: 'in' | 'out' | 'both' | 'repair_in' | 'repair_out' | 'service' =
         initialEntryType === 'transfer' ? 'out' : initialEntryType || 'in';
       if (initialEntryType === 'transfer') {
@@ -347,7 +377,22 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     ) {
       setInColId(columns[0].id);
     }
-    if (!isBatchCustomRef.current) {
+    if (isVehicle) {
+      const effId =
+        entryType === 'repair_in' || entryType === 'repair_out'
+          ? 'repair'
+          : entryType === 'service'
+          ? 'service'
+          : selectedColId;
+      const options = getVehicleColoursForModel(effId, resolveModel(effId)?.name);
+      if (
+        !isCustomColour &&
+        (!batchNo ||
+          !options.some((c) => normalizeVehicleColourName(c) === normalizeVehicleColourName(batchNo)))
+      ) {
+        setBatchNo(options[0] || '');
+      }
+    } else if (!isBatchCustomRef.current) {
       setBatchNo(getDefaultBatchName(entryType, selectedColId));
     }
     if (isVehicle && !isCustomInColour) {
@@ -358,7 +403,12 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     }
   }, [isOpen, entryType, selectedColId, inColId, columns, isVehicle]);
 
-  const effectiveOutSerialModelId = entryType === 'repair_out' ? 'repair' : selectedColId;
+  const effectiveOutSerialModelId =
+    entryType === 'repair_out'
+      ? 'repair'
+      : entryType === 'service' && serviceAction === 'out'
+      ? 'service'
+      : selectedColId;
 
   const inStockSerialsForOutModel = useMemo(() => {
     const col = resolveModel(effectiveOutSerialModelId);
@@ -371,7 +421,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           : s.status === 'in_stock') &&
         (s.branchId || DEFAULT_BRANCH_ID) === activeBranch.id &&
         (s.modelId === effectiveOutSerialModelId ||
-          (col && (s.modelName === col.name || s.batchNo === col.name)))
+          (col && (s.modelName === col.name || (!isVehicle && s.batchNo === col.name))))
     );
   }, [serials, activeBranch.id, effectiveOutSerialModelId, columns, isCharger, isVehicle]);
 
@@ -549,8 +599,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     qty: number;
     mode: 'in' | 'out' | 'repair_in' | 'repair_out' | 'service';
     alreadyAllocated: Set<string>;
+    preferredColour?: string;
   }): string[] => {
-    const { providedSerials, modelId, modelName, qty, mode, alreadyAllocated } = opts;
+    const { providedSerials, modelId, modelName, qty, mode, alreadyAllocated, preferredColour } = opts;
     const result: string[] = [];
 
     for (const s of providedSerials) {
@@ -562,12 +613,15 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     }
 
     if (result.length < qty && (mode === 'out' || mode === 'repair_out')) {
+      const normPref = preferredColour ? normalizeVehicleColourName(preferredColour) : '';
       const candidates = Object.values(serials)
         .filter((s) => {
           if (alreadyAllocated.has(s.serialNo.toUpperCase())) return false;
           if ((s.branchId || DEFAULT_BRANCH_ID) !== activeBranch.id) return false;
           const modelMatches =
-            s.modelId === modelId || s.modelName === modelName || s.batchNo === modelName;
+            s.modelId === modelId ||
+            s.modelName === modelName ||
+            (!isVehicle && s.batchNo === modelName);
           if (!modelMatches) return false;
           if (mode === 'repair_out' || modelId === 'repair') {
             return s.status === 'in_repair' || s.status === 'in_stock';
@@ -577,9 +631,16 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           }
           return s.status === 'in_stock';
         })
-        .sort((a, b) =>
-          toISODateString(a.inwardDate || '').localeCompare(toISODateString(b.inwardDate || ''))
-        );
+        .sort((a, b) => {
+          if (isVehicle && normPref) {
+            const aClr = normalizeVehicleColourName(a.batchNo) === normPref ? 0 : 1;
+            const bClr = normalizeVehicleColourName(b.batchNo) === normPref ? 0 : 1;
+            if (aClr !== bClr) return aClr - bClr;
+          }
+          return toISODateString(a.inwardDate || '').localeCompare(
+            toISODateString(b.inwardDate || '')
+          );
+        });
 
       for (const item of candidates) {
         if (result.length >= qty) break;
@@ -630,9 +691,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     if (entryType !== 'both') {
       const missingSerial = buildSerialList(effectiveSerialInput).length === 0;
       const missingBatch = !batchNo.trim();
-      const dupCheck = isPrimaryInwardMode
-        ? validateInwardSerials(effectiveSerialInput)
-        : { duplicateInInput: [] as string[], existingConflicts: [], hasError: false };
+      const dupCheck = primarySerialValidation;
       if (missingSerial || missingBatch || dupCheck.hasError) {
         setValidationAttempted(true);
         if (missingSerial || dupCheck.hasError) {
@@ -644,9 +703,19 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       }
     } else {
       const bothInDupCheck = validateInwardSerials(inSerialInput);
-      if (bothInDupCheck.hasError) {
+      const bothOutDupCheck = validateInwardSerials(serialInput);
+      const missingBothVehicleColour = isVehicle && (!inBatchNo.trim() || !batchNo.trim());
+      if (
+        bothInDupCheck.hasError ||
+        bothOutDupCheck.duplicateInInput.length > 0 ||
+        missingBothVehicleColour
+      ) {
         setValidationAttempted(true);
-        inSerialInputRef.current?.focus();
+        if (bothInDupCheck.hasError) {
+          inSerialInputRef.current?.focus();
+        } else if (bothOutDupCheck.duplicateInInput.length > 0) {
+          serialInputRef.current?.focus();
+        }
         return;
       }
     }
@@ -703,9 +772,13 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       const inFullCause =
         [inPartner.trim(), inCauseText.trim()].filter(Boolean).join(' , ') ||
         (inColId === 'repair'
-          ? `Received for repair (+${inQuantity})`
+          ? isVehicle
+            ? `Old Vehicle received (+${inQuantity})`
+            : `Received for repair (+${inQuantity})`
           : inColId === 'service'
-          ? `Service standby pool (+${inQuantity})`
+          ? isVehicle
+            ? `Own Vehicle added (+${inQuantity})`
+            : `Service standby pool (+${inQuantity})`
           : `Inward stock (+${inQuantity})`);
 
       updated.inStock[inColId] = (updated.inStock[inColId] || 0) + inQuantity;
@@ -736,7 +809,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       });
       const inColour = isVehicle
         ? inBatchNo.trim() || getDefaultBatchName('in', inColId)
-        : batchNo.trim() || inCol.name;
+        : inBatchNo.trim() || inCol.name;
       applyColourLedgerDelta(updated, inColId, inColour, inQuantity, 0);
 
       inSerials.forEach((s) => {
@@ -759,19 +832,30 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       const outFullCause =
         [outLocationPart, partnerName.trim(), cause.trim()].filter(Boolean).join(' , ') ||
         (selectedColId === 'repair'
-          ? `Sent for repair (-${quantity})`
+          ? isVehicle
+            ? `Old Vehicle dispatched (-${quantity})`
+            : `Sent for repair (-${quantity})`
           : `Outward dispatch (-${quantity})`);
 
-      const outItems = [
-        { modelId: selectedColId, modelName: outCol.name, quantity },
+      const outItems: Array<{ modelId: string; modelName: string; quantity: number; batchNo?: string }> = [
+        {
+          modelId: selectedColId,
+          modelName: outCol.name,
+          quantity,
+          batchNo: isVehicle ? batchNo.trim() || getDefaultBatchName('out', selectedColId) : outCol.name,
+        },
         ...extraOutItems
           .filter((item) => item.quantity > 0)
           .map((item) => {
             const col = resolveModel(item.modelId);
+            const mName = col?.name || item.modelId;
             return {
               modelId: item.modelId,
-              modelName: col?.name || item.modelId,
+              modelName: mName,
               quantity: item.quantity,
+              batchNo: isVehicle
+                ? (item.batchNo && item.batchNo.trim()) || getDefaultBatchName('out', item.modelId)
+                : mName,
             };
           }),
       ];
@@ -797,6 +881,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
         const outSerialType: SerialEntryPayload['type'] =
           item.modelId === 'repair' ? 'repair_out' : 'out';
+        const outColourForItem = item.batchNo || (isVehicle ? getDefaultBatchName('out', item.modelId) : item.modelName);
 
         const outSerialsForItem = allocateSerialsForMovement({
           providedSerials: idx === 0 ? manualOutSerials : [],
@@ -805,14 +890,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           qty: item.quantity,
           mode: outSerialType,
           alreadyAllocated,
+          preferredColour: isVehicle ? outColourForItem : undefined,
         });
         itemSerialsMap[idx] = outSerialsForItem;
 
-        const outColourForItem = isVehicle
-          ? idx === 0
-            ? batchNo.trim() || getDefaultBatchName('out', item.modelId)
-            : getDefaultBatchName('out', item.modelId)
-          : batchNo.trim() || item.modelName;
         applyColourLedgerDelta(updated, item.modelId, outColourForItem, 0, -item.quantity);
 
         outSerialsForItem.forEach((s) => {
@@ -834,7 +915,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           toBranchId: targetBranch.id,
           date: updated.date,
           items: outItems.map((it, idx) => ({
-            ...it,
+            modelId: it.modelId,
+            modelName: it.modelName,
+            quantity: it.quantity,
+            batchNo: it.batchNo,
             serialNos: itemSerialsMap[idx],
             notes: outFullCause,
           })),
@@ -843,24 +927,39 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         };
       }
     } else {
+      const isServiceOut = entryType === 'service' && serviceAction === 'out';
       const locationPart =
-        (entryType === 'out' || entryType === 'repair_out') && targetBranch
+        (entryType === 'out' || entryType === 'repair_out' || isServiceOut) && targetBranch
           ? `Sent to ${targetBranch.name}`
           : vehicleOrLocation.trim();
       const parts = [locationPart, partnerName.trim(), cause.trim()].filter(Boolean);
       const defaultCause =
         entryType === 'in'
           ? selectedColId === 'repair'
-            ? `Received for repair (+${quantity})`
+            ? isVehicle
+              ? `Old Vehicle received (+${quantity})`
+              : `Received for repair (+${quantity})`
             : `Inward stock (+${quantity})`
           : entryType === 'out'
           ? selectedColId === 'repair'
-            ? `Sent for repair (-${quantity})`
+            ? isVehicle
+              ? `Old Vehicle dispatched (-${quantity})`
+              : `Sent for repair (-${quantity})`
             : `Outward dispatch (-${quantity})`
           : entryType === 'repair_in'
-          ? `Received for repair (+${quantity})`
+          ? isVehicle
+            ? `Old Vehicle received (+${quantity})`
+            : `Received for repair (+${quantity})`
           : entryType === 'repair_out'
-          ? `Sent for repair (-${quantity})`
+          ? isVehicle
+            ? `Old Vehicle dispatched (-${quantity})`
+            : `Sent for repair (-${quantity})`
+          : isServiceOut
+          ? isVehicle
+            ? `Own Vehicle dispatched (-${quantity})`
+            : `Service ${entityLower} dispatched (-${quantity})`
+          : isVehicle
+          ? `Own Vehicle added (+${quantity})`
           : `Service standby pool (+${quantity})`;
       const fullCause = parts.join(' , ') || defaultCause;
 
@@ -888,20 +987,26 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             : summaryLine;
         }
       } else if (entryType === 'out') {
-        const outItems = [
+        const primaryOutName = resolveModel(selectedColId)?.name || selectedColId;
+        const outItems: Array<{ modelId: string; modelName: string; quantity: number; batchNo?: string }> = [
           {
             modelId: selectedColId,
-            modelName: resolveModel(selectedColId)?.name || selectedColId,
+            modelName: primaryOutName,
             quantity,
+            batchNo: batchNo.trim() || getDefaultBatchName('out', selectedColId),
           },
           ...extraOutItems
             .filter((item) => item.quantity > 0)
             .map((item) => {
               const col = resolveModel(item.modelId);
+              const mName = col?.name || item.modelId;
               return {
                 modelId: item.modelId,
-                modelName: col?.name || item.modelId,
+                modelName: mName,
                 quantity: item.quantity,
+                batchNo: isVehicle
+                  ? (item.batchNo && item.batchNo.trim()) || getDefaultBatchName('out', item.modelId)
+                  : mName,
               };
             }),
         ];
@@ -927,6 +1032,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
           const outSerialType: SerialEntryPayload['type'] =
             item.modelId === 'repair' ? 'repair_out' : 'out';
+          const outColourForItem =
+            item.batchNo || (isVehicle ? getDefaultBatchName('out', item.modelId) : item.modelName);
 
           const allocatedForItem = allocateSerialsForMovement({
             providedSerials: idx === 0 ? manualOutSerials : [],
@@ -935,14 +1042,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             qty: item.quantity,
             mode: outSerialType,
             alreadyAllocated,
+            preferredColour: isVehicle ? outColourForItem : undefined,
           });
           itemSerialsMap[idx] = allocatedForItem;
 
-          const outColourForItem = isVehicle
-            ? idx === 0
-              ? batchNo.trim() || getDefaultBatchName('out', item.modelId)
-              : getDefaultBatchName('out', item.modelId)
-            : batchNo.trim() || item.modelName;
           applyColourLedgerDelta(updated, item.modelId, outColourForItem, 0, -item.quantity);
 
           allocatedForItem.forEach((s) => {
@@ -964,7 +1067,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             toBranchId: targetBranch.id,
             date: updated.date,
             items: outItems.map((it, idx) => ({
-              ...it,
+              modelId: it.modelId,
+              modelName: it.modelName,
+              quantity: it.quantity,
+              batchNo: it.batchNo,
               serialNos: itemSerialsMap[idx],
               notes: fullCause,
             })),
@@ -997,29 +1103,48 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           -quantity
         );
       } else if (entryType === 'service') {
-        updated.inStock['service'] = (updated.inStock['service'] || 0) + quantity;
-        updated.inCause['service'] = updated.inCause['service']
-          ? `${updated.inCause['service']}\n${fullCause}`
-          : fullCause;
-        const svcLine = `SERVICE ${entityUpper}: ${fullCause}`;
-        updated.totalInCause = updated.totalInCause
-          ? `${updated.totalInCause}\n${svcLine}`
-          : svcLine;
-        applyColourLedgerDelta(
-          updated,
-          'service',
-          batchNo.trim() || getDefaultBatchName('service', 'service'),
-          quantity,
-          0
-        );
+        const svcLabel = getSpecialModelLabel('service', category, 'short');
+        if (serviceAction === 'out') {
+          updated.outStock['service'] = (updated.outStock['service'] || 0) - quantity;
+          updated.outCause['service'] = updated.outCause['service']
+            ? `${updated.outCause['service']}\n${fullCause}`
+            : fullCause;
+          const svcLine = `${svcLabel}: ${fullCause}`;
+          updated.totalOutCause = updated.totalOutCause
+            ? `${updated.totalOutCause}\n${svcLine}`
+            : svcLine;
+          applyColourLedgerDelta(
+            updated,
+            'service',
+            batchNo.trim() || getDefaultBatchName('service', 'service'),
+            0,
+            -quantity
+          );
+        } else {
+          updated.inStock['service'] = (updated.inStock['service'] || 0) + quantity;
+          updated.inCause['service'] = updated.inCause['service']
+            ? `${updated.inCause['service']}\n${fullCause}`
+            : fullCause;
+          const svcLine = `${svcLabel}: ${fullCause}`;
+          updated.totalInCause = updated.totalInCause
+            ? `${updated.totalInCause}\n${svcLine}`
+            : svcLine;
+          applyColourLedgerDelta(
+            updated,
+            'service',
+            batchNo.trim() || getDefaultBatchName('service', 'service'),
+            quantity,
+            0
+          );
+        }
       }
 
       if (entryType !== 'out') {
         const targetModel =
           entryType === 'repair_in' || entryType === 'repair_out'
-            ? { id: 'repair', name: `OLD ${entityUpper} FOR REPAIR` }
+            ? { id: 'repair', name: getSpecialModelLabel('repair', category, 'short') }
             : entryType === 'service'
-            ? { id: 'service', name: `SERVICE ${entityUpper}` }
+            ? { id: 'service', name: getSpecialModelLabel('service', category, 'short') }
             : resolveModel(selectedColId) || { id: selectedColId, name: selectedColId };
 
         const resolvedSerialType: SerialEntryPayload['type'] =
@@ -1027,8 +1152,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             ? 'repair_in'
             : entryType === 'in' && selectedColId === 'service'
             ? 'service'
+            : entryType === 'service' && serviceAction === 'out'
+            ? 'out'
             : entryType;
 
+        const chosenBatch = batchNo.trim() || targetModel.name;
         const finalSerials = allocateSerialsForMovement({
           providedSerials: buildSerialList(effectiveSerialInput),
           modelId: targetModel.id,
@@ -1036,12 +1164,13 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           qty: quantity,
           mode: resolvedSerialType,
           alreadyAllocated,
+          preferredColour: isVehicle ? chosenBatch : undefined,
         });
 
         finalSerials.forEach((s) => {
           allSerialEntries.push({
             serialNo: s,
-            batchNo: batchNo.trim() || targetModel.name,
+            batchNo: chosenBatch,
             modelId: targetModel.id,
             modelName: targetModel.name,
             type: resolvedSerialType,
@@ -1051,7 +1180,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           });
         });
 
-        if (entryType === 'repair_out' && targetBranch && onCreateBranchTransfer) {
+        if ((entryType === 'repair_out' || isServiceOut) && targetBranch && onCreateBranchTransfer) {
           transferPayload = {
             toBranchId: targetBranch.id,
             date: updated.date,
@@ -1060,6 +1189,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 modelId: targetModel.id,
                 modelName: targetModel.name,
                 quantity,
+                batchNo: chosenBatch,
                 serialNos: finalSerials,
                 notes: fullCause,
               },
@@ -1301,7 +1431,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                     </label>
                     <select
                       value={inColId}
-                      onChange={(e) => setInColId(e.target.value)}
+                      onChange={(e) => handleInModelChange(e.target.value)}
                       className="w-full px-2.5 py-2 text-xs border border-emerald-300 rounded-lg bg-white text-slate-800 font-medium"
                     >
                       {columns.map((col) => (
@@ -1310,10 +1440,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                         </option>
                       ))}
                       <option value="repair">
-                        {`OLD ${entityUpper} FOR REPAIR`} (Closing: {getModelCurrentClosing('repair')} units)
+                        {getSpecialModelLabel('repair', category, 'short')} (Closing: {getModelCurrentClosing('repair')} units)
                       </option>
                       <option value="service">
-                        {`SERVICE ${entityUpper}`} (Closing: {getModelCurrentClosing('service')} units)
+                        {getSpecialModelLabel('service', category, 'short')} (Closing: {getModelCurrentClosing('service')} units)
                       </option>
                     </select>
                   </div>
@@ -1469,7 +1599,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                     </label>
                     <select
                       value={selectedColId}
-                      onChange={(e) => setSelectedColId(e.target.value)}
+                      onChange={(e) => handlePrimaryModelChange(e.target.value)}
                       className="w-full px-2.5 py-2 text-xs border border-rose-300 rounded-lg bg-white text-slate-800 font-medium"
                     >
                       {columns.map((col) => (
@@ -1478,10 +1608,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                         </option>
                       ))}
                       <option value="repair">
-                        {`OLD ${entityUpper} FOR REPAIR`} (Closing: {getModelCurrentClosing('repair')} units)
+                        {getSpecialModelLabel('repair', category, 'short')} (Closing: {getModelCurrentClosing('repair')} units)
                       </option>
                       <option value="service">
-                        {`SERVICE ${entityUpper}`} (Closing: {getModelCurrentClosing('service')} units)
+                        {getSpecialModelLabel('service', category, 'short')} (Closing: {getModelCurrentClosing('service')} units)
                       </option>
                     </select>
                   </div>
@@ -1611,10 +1741,12 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             </div>
           ) : (
             <>
-              {/* If Repair Battery selected, choose In vs Out */}
+              {/* If Repair Battery/Vehicle selected, choose In vs Out */}
               {(entryType === 'repair_in' || entryType === 'repair_out') && (
                 <div className="flex flex-wrap items-center gap-2 p-2 bg-amber-50 border border-amber-200 rounded-lg text-xs">
-                  <span className="font-semibold text-amber-900">Repair Action:</span>
+                  <span className="font-semibold text-amber-900">
+                    {isVehicle ? 'Old Vehicle Action:' : 'Repair Action:'}
+                  </span>
                   <button
                     type="button"
                     onClick={() => setEntryType('repair_in')}
@@ -1624,7 +1756,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                         : 'bg-white text-amber-800 border border-amber-300'
                     }`}
                   >
-                    Received for Repair (+In)
+                    {isVehicle ? 'Old Vehicle (+In)' : 'Received for Repair (+In)'}
                   </button>
                   <button
                     type="button"
@@ -1635,7 +1767,38 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                         : 'bg-white text-amber-800 border border-amber-300'
                     }`}
                   >
-                    Sent for Repair (-Out)
+                    {isVehicle ? 'Old Vehicle (-Out)' : 'Sent for Repair (-Out)'}
+                  </button>
+                </div>
+              )}
+
+              {/* If Service / Own Vehicle selected, choose In vs Out */}
+              {entryType === 'service' && (
+                <div className="flex flex-wrap items-center gap-2 p-2 bg-indigo-50 border border-indigo-200 rounded-lg text-xs">
+                  <span className="font-semibold text-indigo-900">
+                    {isVehicle ? 'Own Vehicle Action:' : 'Service Standby Action:'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setServiceAction('in')}
+                    className={`px-2.5 sm:px-3 py-1 rounded font-medium cursor-pointer ${
+                      serviceAction === 'in'
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-white text-indigo-800 border border-indigo-300'
+                    }`}
+                  >
+                    {isVehicle ? 'Own Vehicle (+In)' : 'Add to Standby (+In)'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setServiceAction('out')}
+                    className={`px-2.5 sm:px-3 py-1 rounded font-medium cursor-pointer ${
+                      serviceAction === 'out'
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-white text-indigo-800 border border-indigo-300'
+                    }`}
+                  >
+                    {isVehicle ? 'Own Vehicle (-Out)' : 'Dispatch from Standby (-Out)'}
                   </button>
                 </div>
               )}
@@ -1649,7 +1812,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                     </label>
                     <select
                       value={selectedColId}
-                      onChange={(e) => setSelectedColId(e.target.value)}
+                      onChange={(e) => handlePrimaryModelChange(e.target.value)}
                       className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-800 focus:ring-2 focus:ring-blue-500 font-medium"
                     >
                       {columns.map((col) => (
@@ -1658,10 +1821,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                         </option>
                       ))}
                       <option value="repair">
-                        {`OLD ${entityUpper} FOR REPAIR`} (Closing: {getModelCurrentClosing('repair')} units)
+                        {getSpecialModelLabel('repair', category, 'short')} (Closing: {getModelCurrentClosing('repair')} units)
                       </option>
                       <option value="service">
-                        {`SERVICE ${entityUpper}`} (Closing: {getModelCurrentClosing('service')} units)
+                        {getSpecialModelLabel('service', category, 'short')} (Closing: {getModelCurrentClosing('service')} units)
                       </option>
                     </select>
                   </div>
@@ -1699,8 +1862,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 </div>
               )}
 
-              {/* Inter-Branch Transfer Option when OUT or Repair OUT */}
-              {(entryType === 'out' || entryType === 'repair_out') && (
+              {/* Inter-Branch Transfer Option when OUT, Repair OUT, or Own/Service OUT */}
+              {(entryType === 'out' ||
+                entryType === 'repair_out' ||
+                (entryType === 'service' && serviceAction === 'out')) && (
                 <div className="p-3 bg-amber-50/80 border border-amber-300 rounded-xl space-y-2.5">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <label className="flex items-center gap-1.5 text-xs font-bold text-amber-950">
@@ -1729,62 +1894,101 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
                   {entryType === 'out' && targetBranchId && (
                     <div className="space-y-2 pt-1">
-                      {extraOutItems.map((extra, idx) => (
-                        <div key={idx} className="flex flex-wrap sm:flex-nowrap items-center gap-2 min-w-0">
-                          <select
-                            value={extra.modelId}
-                            onChange={(e) =>
-                              setExtraOutItems((prev) =>
-                                prev.map((it, i) => (i === idx ? { ...it, modelId: e.target.value } : it))
-                              )
-                            }
-                            className="flex-1 min-w-0 px-2.5 py-1.5 text-xs border border-amber-300 rounded-lg bg-white font-medium"
-                          >
-                            {columns.map((col) => (
-                              <option key={col.id} value={col.id}>
-                                {col.name} (Closing: {getModelCurrentClosing(col.id)} units)
+                      {extraOutItems.map((extra, idx) => {
+                        const extraColours = isVehicle
+                          ? getVehicleColoursForModel(extra.modelId, resolveModel(extra.modelId)?.name)
+                          : [];
+                        return (
+                          <div key={idx} className="flex flex-wrap sm:flex-nowrap items-center gap-2 min-w-0">
+                            <select
+                              value={extra.modelId}
+                              onChange={(e) => {
+                                const nextModelId = e.target.value;
+                                const nextDefaultColour = isVehicle
+                                  ? getVehicleColoursForModel(
+                                      nextModelId,
+                                      resolveModel(nextModelId)?.name
+                                    )[0] || ''
+                                  : undefined;
+                                setExtraOutItems((prev) =>
+                                  prev.map((it, i) =>
+                                    i === idx
+                                      ? { ...it, modelId: nextModelId, batchNo: nextDefaultColour }
+                                      : it
+                                  )
+                                );
+                              }}
+                              className="flex-1 min-w-0 px-2.5 py-1.5 text-xs border border-amber-300 rounded-lg bg-white font-medium"
+                            >
+                              {columns.map((col) => (
+                                <option key={col.id} value={col.id}>
+                                  {col.name} (Closing: {getModelCurrentClosing(col.id)} units)
+                                </option>
+                              ))}
+                              <option value="repair">
+                                {getSpecialModelLabel('repair', category, 'short')} (Closing: {getModelCurrentClosing('repair')} units)
                               </option>
-                            ))}
-                            <option value="repair">
-                              {`OLD ${entityUpper} FOR REPAIR`} (Closing: {getModelCurrentClosing('repair')} units)
-                            </option>
-                            <option value="service">
-                              {`SERVICE ${entityUpper}`} (Closing: {getModelCurrentClosing('service')} units)
-                            </option>
-                          </select>
-                          <input
-                            type="number"
-                            min="1"
-                            max="100"
-                            value={extra.quantity}
-                            onChange={(e) =>
-                              setExtraOutItems((prev) =>
-                                prev.map((it, i) =>
-                                  i === idx ? { ...it, quantity: Math.max(1, parseInt(e.target.value) || 1) } : it
+                              <option value="service">
+                                {getSpecialModelLabel('service', category, 'short')} (Closing: {getModelCurrentClosing('service')} units)
+                              </option>
+                            </select>
+                            {isVehicle && (
+                              <select
+                                value={extra.batchNo || extraColours[0] || ''}
+                                onChange={(e) =>
+                                  setExtraOutItems((prev) =>
+                                    prev.map((it, i) =>
+                                      i === idx ? { ...it, batchNo: e.target.value } : it
+                                    )
+                                  )
+                                }
+                                className="w-24 sm:w-28 px-2 py-1.5 text-xs border border-amber-300 rounded-lg bg-white font-semibold shrink-0"
+                              >
+                                {extraColours.map((clr) => (
+                                  <option key={clr} value={clr}>
+                                    {clr}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                            <input
+                              type="number"
+                              min="1"
+                              max="100"
+                              value={extra.quantity}
+                              onChange={(e) =>
+                                setExtraOutItems((prev) =>
+                                  prev.map((it, i) =>
+                                    i === idx ? { ...it, quantity: Math.max(1, parseInt(e.target.value) || 1) } : it
+                                  )
                                 )
-                              )
-                            }
-                            className="w-16 sm:w-20 px-2 py-1.5 text-xs border border-amber-300 rounded-lg bg-white font-bold tabular-nums shrink-0"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => setExtraOutItems((prev) => prev.filter((_, i) => i !== idx))}
-                            className="p-1.5 text-rose-600 hover:bg-rose-100 rounded-lg cursor-pointer shrink-0"
-                            title="Remove model"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      ))}
+                              }
+                              className="w-16 sm:w-20 px-2 py-1.5 text-xs border border-amber-300 rounded-lg bg-white font-bold tabular-nums shrink-0"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setExtraOutItems((prev) => prev.filter((_, i) => i !== idx))}
+                              className="p-1.5 text-rose-600 hover:bg-rose-100 rounded-lg cursor-pointer shrink-0"
+                              title="Remove model"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
 
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          const nextColId = columns[1]?.id || columns[0]?.id || defaultFallbackColId;
+                          const nextColour = isVehicle
+                            ? getVehicleColoursForModel(nextColId, resolveModel(nextColId)?.name)[0] || ''
+                            : undefined;
                           setExtraOutItems((prev) => [
                             ...prev,
-                            { modelId: columns[1]?.id || columns[0]?.id || defaultFallbackColId, quantity: 1 },
-                          ])
-                        }
+                            { modelId: nextColId, quantity: 1, batchNo: nextColour },
+                          ]);
+                        }}
                         className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-900 hover:text-amber-950 underline cursor-pointer"
                       >
                         <Plus className="w-3 h-3 shrink-0" />
@@ -1826,7 +2030,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 <div className="p-2.5 sm:p-3 bg-amber-50/70 border border-amber-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs min-w-0">
                   <span className="text-amber-900 font-semibold flex items-center gap-1.5">
                     <span className="w-2 h-2 rounded-full bg-amber-600 animate-pulse shrink-0"></span>
-                    <span>Repair {entityCap} Pool Impact:</span>
+                    <span>{isVehicle ? 'Old Vehicle Pool Impact:' : `Repair ${entityCap} Pool Impact:`}</span>
                   </span>
                   <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 font-mono">
                     {(() => {
@@ -1852,7 +2056,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 <div className="p-2.5 sm:p-3 bg-indigo-50/70 border border-indigo-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs min-w-0">
                   <span className="text-indigo-900 font-semibold flex items-center gap-1.5">
                     <span className="w-2 h-2 rounded-full bg-indigo-600 animate-pulse shrink-0"></span>
-                    <span>Service Standby Pool Impact:</span>
+                    <span>{isVehicle ? 'Own Vehicle Pool Impact:' : 'Service Standby Pool Impact:'}</span>
                   </span>
                   <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 font-mono">
                     {(() => {
@@ -1864,7 +2068,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                           </span>
                           <ArrowRight className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
                           <span className="font-bold px-2 sm:px-2.5 py-1 rounded border border-indigo-300 bg-indigo-100 text-indigo-900 text-[11px] sm:text-xs">
-                            New Closing: {serviceClosing + quantity}
+                            New Closing:{' '}
+                            {serviceAction === 'out'
+                              ? serviceClosing - quantity
+                              : serviceClosing + quantity}
                           </span>
                         </>
                       );
@@ -1967,7 +2174,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                   </div>
                 )}
 
-                {(entryType === 'out' || entryType === 'repair_out') && inStockSerialsForOutModel.length > 0 && (
+                {(entryType === 'out' ||
+                  entryType === 'repair_out' ||
+                  (entryType === 'service' && serviceAction === 'out')) &&
+                  inStockSerialsForOutModel.length > 0 && (
                   <div className="p-2 bg-white border border-blue-200 rounded-lg space-y-1.5">
                     <span className="text-[11px] font-bold text-slate-700 block">
                       Tap Available Serial from {activeBranch.shortName} ({resolveModel(effectiveOutSerialModelId)?.name}) to attach:
@@ -1990,6 +2200,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                             }`}
                           >
                             {isPicked ? `✓ ${s.serialNo}` : s.serialNo}
+                            {isVehicle && s.batchNo ? ` (${s.batchNo})` : ''}
                           </button>
                         );
                       })}
@@ -2225,7 +2436,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             >
               <Check className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-slate-600 shrink-0" />
               <span className="truncate">
-                {targetBranchId && (entryType === 'out' || entryType === 'both' || entryType === 'repair_out')
+                {targetBranchId &&
+                (entryType === 'out' ||
+                  entryType === 'both' ||
+                  entryType === 'repair_out' ||
+                  (entryType === 'service' && serviceAction === 'out'))
                   ? 'Save & Send'
                   : 'Update Excel'}
               </span>
@@ -2251,9 +2466,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         onScanComplete={handleScanComplete}
         initialModelName={
           entryType === 'repair_in' || entryType === 'repair_out'
-            ? `OLD ${entityUpper} FOR REPAIR`
+            ? getSpecialModelLabel('repair', category, 'short')
             : entryType === 'service'
-            ? `SERVICE ${entityUpper}`
+            ? getSpecialModelLabel('service', category, 'short')
             : selectedCol?.name
         }
         category={category}
@@ -2267,9 +2482,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         category={category}
         modelHint={
           entryType === 'repair_in' || entryType === 'repair_out'
-            ? `OLD ${entityUpper} FOR REPAIR`
+            ? getSpecialModelLabel('repair', category, 'short')
             : entryType === 'service'
-            ? `SERVICE ${entityUpper}`
+            ? getSpecialModelLabel('service', category, 'short')
             : selectedCol?.name
         }
       />

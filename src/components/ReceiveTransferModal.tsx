@@ -6,6 +6,7 @@ import {
   BranchTransferItem,
   StockCategoryId,
   getVehicleColoursForModel,
+  getSpecialModelLabel,
 } from '../types/stock';
 import {
   Barcode,
@@ -138,9 +139,12 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
         modelId: item.modelId,
         modelName: item.modelName,
         quantity: item.quantity || 1,
-        batchNo: isVehicle
-          ? getVehicleColoursForModel(item.modelId, item.modelName)[0] || item.modelName
-          : item.modelName,
+        batchNo:
+          item.batchNo && item.batchNo.trim()
+            ? item.batchNo.trim()
+            : isVehicle
+            ? getVehicleColoursForModel(item.modelId, item.modelName)[0] || item.modelName
+            : item.modelName,
         serialInput: (item.serialNos || []).join(', '),
         notes:
           item.notes && !item.notes.startsWith('Sent to ')
@@ -158,9 +162,9 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
   const handleModelChange = (index: number, newModelId: string) => {
     let resolvedName = newModelId;
     if (newModelId === 'repair') {
-      resolvedName = `OLD ${entityUpper} FOR REPAIR`;
+      resolvedName = getSpecialModelLabel('repair', category, 'short');
     } else if (newModelId === 'service') {
-      resolvedName = `SERVICE ${entityUpper}`;
+      resolvedName = getSpecialModelLabel('service', category, 'short');
     } else {
       const found = columns.find((c) => c.id === newModelId);
       if (found) resolvedName = found.name;
@@ -399,8 +403,8 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
                           {col.name}
                         </option>
                       ))}
-                      <option value="repair">{`OLD ${entityUpper} FOR REPAIR`}</option>
-                      <option value="service">{`SERVICE ${entityUpper}`}</option>
+                      <option value="repair">{getSpecialModelLabel('repair', category, 'short')}</option>
+                      <option value="service">{getSpecialModelLabel('service', category, 'short')}</option>
                     </select>
                   </div>
 

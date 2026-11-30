@@ -11,6 +11,7 @@ import {
   StockCategoryId,
   StockTransactionEntry,
   VEHICLE_COLOUR_TABLE_SECTIONS,
+  getSpecialModelLabel,
   normalizeVehicleColourName,
   parseBatteryRecordKey,
 } from '../types/stock';
@@ -34,11 +35,10 @@ function buildFallbackDailyTransactions(
   const branchId = record.branchId || DEFAULT_BRANCH_ID;
   const ts = record.lastModified || '';
   const actor = record.lastModifiedBy || '';
-  const upperCat = getCategoryNoun(category).toUpperCase();
   const tracked = [
     ...columns.map((c) => ({ id: c.id, name: c.name })),
-    { id: 'repair', name: `OLD ${upperCat} FOR REPAIR` },
-    { id: 'service', name: `SERVICE ${upperCat}` },
+    { id: 'repair', name: getSpecialModelLabel('repair', category) },
+    { id: 'service', name: getSpecialModelLabel('service', category, 'short') },
   ];
   const entries: StockTransactionEntry[] = [];
   tracked.forEach((col) => {
@@ -117,9 +117,8 @@ export function exportRecordToExcel(
 ) {
   const totals = calculateRecordTotals(record, columns);
   const noun = getCategoryNoun(category);
-  const upperCat = noun.toUpperCase();
-  const repairHeader = `OLD ${upperCat} FOR REPAIR`;
-  const serviceHeader = `SERVICE ${upperCat} TOTAL`;
+  const repairHeader = getSpecialModelLabel('repair', category);
+  const serviceHeader = getSpecialModelLabel('service', category);
 
   const headerRow = [
     'Date',
@@ -271,8 +270,25 @@ export function exportRecordToExcel(
   if (category === 'vehicle') {
     const matrixRows: any[][] = [['model', 'colour', record.date]];
     VEHICLE_COLOUR_TABLE_SECTIONS.forEach((sec) => {
-      sec.colours.forEach((colour, cIdx) => {
-        const map = record.colourLedger?.[sec.modelId] || {};
+      const map = record.colourLedger?.[sec.modelId] || {};
+      const seenNorm = new Set<string>();
+      const allColours: string[] = [];
+      sec.colours.forEach((c) => {
+        const n = normalizeVehicleColourName(c);
+        if (!seenNorm.has(n)) {
+          seenNorm.add(n);
+          allColours.push(c);
+        }
+      });
+      Object.keys(map).forEach((k) => {
+        const n = normalizeVehicleColourName(k);
+        if (n && !seenNorm.has(n)) {
+          seenNorm.add(n);
+          allColours.push(k);
+        }
+      });
+
+      allColours.forEach((colour, cIdx) => {
         const matchKey = Object.keys(map).find(
           (k) => normalizeVehicleColourName(k) === normalizeVehicleColourName(colour)
         );
@@ -302,9 +318,8 @@ export function exportAllRecordsToExcel(
 ) {
   const wb = XLSX.utils.book_new();
   const noun = getCategoryNoun(category);
-  const upperCat = noun.toUpperCase();
-  const repairHeader = `OLD ${upperCat} FOR REPAIR`;
-  const serviceHeader = `SERVICE ${upperCat} TOTAL`;
+  const repairHeader = getSpecialModelLabel('repair', category);
+  const serviceHeader = getSpecialModelLabel('service', category);
   const sortedDates = Object.keys(records).sort((a, b) =>
     toISODateString(parseBatteryRecordKey(a).date).localeCompare(
       toISODateString(parseBatteryRecordKey(b).date)
@@ -390,7 +405,27 @@ export function exportAllRecordsToExcel(
     );
     const matrixRows: any[][] = [['model', 'colour', ...uniqueDates]];
     VEHICLE_COLOUR_TABLE_SECTIONS.forEach((sec) => {
-      sec.colours.forEach((colour, cIdx) => {
+      const seenNorm = new Set<string>();
+      const allColours: string[] = [];
+      sec.colours.forEach((c) => {
+        const n = normalizeVehicleColourName(c);
+        if (!seenNorm.has(n)) {
+          seenNorm.add(n);
+          allColours.push(c);
+        }
+      });
+      Object.values(records).forEach((rec) => {
+        if (!rec) return;
+        Object.keys(rec.colourLedger?.[sec.modelId] || {}).forEach((k) => {
+          const n = normalizeVehicleColourName(k);
+          if (n && !seenNorm.has(n)) {
+            seenNorm.add(n);
+            allColours.push(k);
+          }
+        });
+      });
+
+      allColours.forEach((colour, cIdx) => {
         const vals = uniqueDates.map((d) => {
           let sum = 0;
           Object.values(records).forEach((rec) => {
@@ -434,12 +469,11 @@ function getModelLabel(
   category: StockCategoryId = 'battery'
 ): string {
   if (item.modelName) return item.modelName;
-  const upperCat = getCategoryNoun(category).toUpperCase();
   if (item.modelId === 'repair') {
-    return `OLD ${upperCat} FOR REPAIR`;
+    return getSpecialModelLabel('repair', category);
   }
   if (item.modelId === 'service') {
-    return `SERVICE ${upperCat}`;
+    return getSpecialModelLabel('service', category, 'short');
   }
   return columns.find((c) => c.id === item.modelId)?.name || item.modelId;
 }
@@ -468,8 +502,8 @@ export function exportSerialHistoryToExcel(
   const batchOrColourHeader = isVehicle ? 'Colour' : 'Batch';
   const serialCatLabel = `${upperCat} SERIAL`;
   const ledgerCatLabel = `${upperCat} LEDGER`;
-  const repairHeader = `OLD ${upperCat} FOR REPAIR`;
-  const serviceHeader = `SERVICE ${upperCat} TOTAL`;
+  const repairHeader = getSpecialModelLabel('repair', category);
+  const serviceHeader = getSpecialModelLabel('service', category);
   const allList = Object.values(serials || {}).sort((a, b) => {
     const aBranch = a.branchId || DEFAULT_BRANCH_ID;
     const bBranch = b.branchId || DEFAULT_BRANCH_ID;
@@ -741,7 +775,7 @@ export function exportSerialHistoryToExcel(
   const trackedModels: Array<{ id: string; name: string }> = [
     ...columns.map((c) => ({ id: c.id, name: c.name })),
     { id: 'repair', name: repairHeader },
-    { id: 'service', name: `SERVICE ${upperCat}` },
+    { id: 'service', name: getSpecialModelLabel('service', category, 'short') },
   ];
 
   // Include every daily battery ledger transaction (preferring per-transaction entries with loginId)
@@ -886,7 +920,7 @@ export function exportSerialHistoryToExcel(
               formatTransactionAction(tx),
               tx.modelName || tx.modelId,
               tx.quantity,
-              '',
+              (tx.serialNos || []).join(', '),
               tx.partner || '',
               tx.cause || '',
               'RECORDED',

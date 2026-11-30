@@ -13,6 +13,8 @@ import {
   StockTransactionEntry,
   TeamMember,
   getBatteryRecordKey,
+  getSpecialModelLabel,
+  getVehicleColoursForModel,
   normalizeVehicleColourName,
   parseBatteryRecordKey,
 } from './types/stock';
@@ -1897,7 +1899,9 @@ export default function App() {
       if (stock > 0) {
         const matchingInStock = serialList.filter(
           (s) =>
-            (s.modelId === col.id || s.modelName === col.name || s.batchNo === col.name) &&
+            (s.modelId === col.id ||
+              s.modelName === col.name ||
+              (!isVehicleMode && s.batchNo === col.name)) &&
             s.status === 'in_stock'
         ).length;
         unassigned += Math.max(0, stock - matchingInStock);
@@ -1908,7 +1912,10 @@ export default function App() {
     if (totals.repair.closing > 0) {
       const repairInStock = serialList.filter(
         (s) =>
-          (s.modelId === 'repair' || s.modelName.includes('REPAIR')) && s.status === 'in_stock'
+          (s.modelId === 'repair' ||
+            s.modelName.includes('REPAIR') ||
+            s.modelName === 'OLD VEHICLE') &&
+          (s.status === 'in_repair' || s.status === 'in_stock')
       ).length;
       unassigned += Math.max(0, totals.repair.closing - repairInStock);
     }
@@ -1917,13 +1924,24 @@ export default function App() {
     if (totals.service.closing > 0) {
       const serviceInStock = serialList.filter(
         (s) =>
-          (s.modelId === 'service' || s.modelName.includes('SERVICE')) && s.status === 'in_stock'
+          (s.modelId === 'service' ||
+            s.modelName.includes('SERVICE') ||
+            s.modelName === 'OWN VEHICLE') &&
+          (s.status === 'service_standby' || s.status === 'in_stock')
       ).length;
       unassigned += Math.max(0, totals.service.closing - serviceInStock);
     }
 
     return unassigned;
-  }, [activeColumns, totals.closingStock, totals.repair.closing, totals.service.closing, activeSerialsMap, activeBranchId]);
+  }, [
+    activeColumns,
+    totals.closingStock,
+    totals.repair.closing,
+    totals.service.closing,
+    activeSerialsMap,
+    activeBranchId,
+    isVehicleMode,
+  ]);
 
   // Bulk save serials from AssignSerialModal
   const handleBulkSaveSerials = async (
@@ -2159,19 +2177,11 @@ export default function App() {
         ...targetCols.map((c) => ({ id: c.id, name: c.name })),
         {
           id: 'repair',
-          name: isChg
-            ? 'OLD CHARGER FOR REPAIR'
-            : isVeh
-            ? 'OLD VEHICLE FOR REPAIR'
-            : 'OLD BATTERY FOR REPAIR',
+          name: getSpecialModelLabel('repair', targetCategory),
         },
         {
           id: 'service',
-          name: isChg
-            ? 'SERVICE CHARGER'
-            : isVeh
-            ? 'SERVICE VEHICLE'
-            : 'SERVICE BATTERY',
+          name: getSpecialModelLabel('service', targetCategory, 'short'),
         },
       ];
       trackedModelsForTx.forEach((col) => {
@@ -2239,8 +2249,60 @@ export default function App() {
       ? prevRecordSnapshot.transactions
       : [];
 
+    // For vehicles, if a direct ExcelGrid cell edit occurred (no serialEntries and colourLedger didn't already change for that model),
+    // reflect the opening/in/out deltas in colourLedger under the model's primary colour.
+    let syncedColourLedger = updatedInput.colourLedger
+      ? { ...updatedInput.colourLedger }
+      : prevRecordSnapshot?.colourLedger
+      ? { ...prevRecordSnapshot.colourLedger }
+      : undefined;
+
+    if (isVeh && (!serialEntries || serialEntries.length === 0)) {
+      const allTrackedIds = [
+        ...targetCols.map((c) => ({ id: c.id, name: c.name })),
+        { id: 'repair', name: getSpecialModelLabel('repair', targetCategory) },
+        { id: 'service', name: getSpecialModelLabel('service', targetCategory, 'short') },
+      ];
+      allTrackedIds.forEach((col) => {
+        const openDelta =
+          Number(updatedInput.stock?.[col.id] || 0) - Number(prevRecordSnapshot?.stock?.[col.id] || 0);
+        const inDelta =
+          Number(updatedInput.inStock?.[col.id] || 0) - Number(prevRecordSnapshot?.inStock?.[col.id] || 0);
+        const outDelta =
+          Number(updatedInput.outStock?.[col.id] || 0) - Number(prevRecordSnapshot?.outStock?.[col.id] || 0);
+        if (openDelta === 0 && inDelta === 0 && outDelta === 0) return;
+
+        const prevColours = prevRecordSnapshot?.colourLedger?.[col.id] || {};
+        const nextColours = syncedColourLedger?.[col.id] || {};
+        const allKeys = new Set([...Object.keys(prevColours), ...Object.keys(nextColours)]);
+        let ledgerChangedForModel = false;
+        allKeys.forEach((k) => {
+          const p = prevColours[k] || { opening: 0, in: 0, out: 0 };
+          const n = nextColours[k] || { opening: 0, in: 0, out: 0 };
+          if (p.opening !== n.opening || p.in !== n.in || p.out !== n.out) {
+            ledgerChangedForModel = true;
+          }
+        });
+
+        if (!ledgerChangedForModel) {
+          const defaultClr = getVehicleColoursForModel(col.id, col.name)[0] || col.name;
+          const nextLedger = { ...(syncedColourLedger || {}) };
+          const modelMap = { ...(nextLedger[col.id] || {}) };
+          const cur = modelMap[defaultClr] || { opening: 0, in: 0, out: 0 };
+          modelMap[defaultClr] = {
+            opening: (cur.opening || 0) + openDelta,
+            in: Math.max(0, (cur.in || 0) + inDelta),
+            out: Math.min(0, (cur.out || 0) + outDelta),
+          };
+          nextLedger[col.id] = modelMap;
+          syncedColourLedger = nextLedger;
+        }
+      });
+    }
+
     const updated: DayRecord = {
       ...updatedInput,
+      ...(syncedColourLedger ? { colourLedger: syncedColourLedger } : {}),
       branchId: targetBranch,
       isAutoGenerated: false,
       lastModified: timestamp,
@@ -2295,19 +2357,11 @@ export default function App() {
         ...targetCols.map((c) => ({ id: c.id, name: c.name })),
         {
           id: 'repair',
-          name: isChg
-            ? 'OLD CHARGER FOR REPAIR'
-            : isVeh
-            ? 'OLD VEHICLE FOR REPAIR'
-            : 'OLD BATTERY FOR REPAIR',
+          name: getSpecialModelLabel('repair', targetCategory),
         },
         {
           id: 'service',
-          name: isChg
-            ? 'SERVICE CHARGER'
-            : isVeh
-            ? 'SERVICE VEHICLE'
-            : 'SERVICE BATTERY',
+          name: getSpecialModelLabel('service', targetCategory, 'short'),
         },
       ];
       const allocatedNow = new Set<string>();
@@ -2331,6 +2385,34 @@ export default function App() {
       };
 
       trackedModels.forEach((col) => {
+        const defaultVehicleClr = isVeh
+          ? getVehicleColoursForModel(col.id, col.name)[0] || col.name
+          : col.name;
+
+        const prevModelColours = prevRecordSnapshot?.colourLedger?.[col.id] || {};
+        const nextModelColours = updated.colourLedger?.[col.id] || {};
+        const inColourQueue: string[] = [];
+        const outColourQueue: string[] = [];
+
+        if (isVeh) {
+          const allClrKeys = new Set([
+            ...Object.keys(prevModelColours),
+            ...Object.keys(nextModelColours),
+          ]);
+          allClrKeys.forEach((clr) => {
+            const p = prevModelColours[clr] || { opening: 0, in: 0, out: 0 };
+            const n = nextModelColours[clr] || { opening: 0, in: 0, out: 0 };
+            const clrInDelta = Number(n.in || 0) - Number(p.in || 0);
+            for (let cIdx = 0; cIdx < clrInDelta; cIdx++) {
+              inColourQueue.push(clr);
+            }
+            const clrOutDelta = Math.abs(Number(n.out || 0)) - Math.abs(Number(p.out || 0));
+            for (let cIdx = 0; cIdx < clrOutDelta; cIdx++) {
+              outColourQueue.push(clr);
+            }
+          });
+        }
+
         const prevIn = Number(prevRecordSnapshot?.inStock?.[col.id] || 0);
         const nextIn = Number(updated.inStock?.[col.id] || 0);
         const inDelta = nextIn - prevIn;
@@ -2345,7 +2427,7 @@ export default function App() {
           for (let i = 0; i < inDelta; i++) {
             effectiveSerialEntries.push({
               serialNo: makeUniqueSerial(col.name, tag),
-              batchNo: col.name,
+              batchNo: isVeh ? (inColourQueue[i] || defaultVehicleClr) : col.name,
               modelId: col.id,
               modelName: col.name,
               type: moveType,
@@ -2364,12 +2446,13 @@ export default function App() {
             `Direct spreadsheet OUT (-${outDelta})`;
           const moveType: SerialEntryPayload['type'] = col.id === 'repair' ? 'repair_out' : 'out';
 
-          const fifoCandidates = Object.values(updatedSerials)
+          const fifoPool = Object.values(updatedSerials)
             .filter((s) => {
               if (allocatedNow.has(s.serialNo)) return false;
               if ((s.branchId || DEFAULT_BRANCH_ID) !== targetBranch) return false;
-              const modelMatch =
-                s.modelId === col.id || s.modelName === col.name || s.batchNo === col.name;
+              const modelMatch = isVeh
+                ? s.modelId === col.id || s.modelName === col.name
+                : s.modelId === col.id || s.modelName === col.name || s.batchNo === col.name;
               if (!modelMatch) return false;
               if (col.id === 'repair') return s.status === 'in_repair' || s.status === 'in_stock';
               if (col.id === 'service') return s.status === 'service_standby' || s.status === 'in_stock';
@@ -2379,30 +2462,41 @@ export default function App() {
               toISODateString(a.inwardDate || '').localeCompare(toISODateString(b.inwardDate || ''))
             );
 
-          let assigned = 0;
-          for (const candidate of fifoCandidates) {
-            if (assigned >= outDelta) break;
-            allocatedNow.add(candidate.serialNo);
-            effectiveSerialEntries.push({
-              serialNo: candidate.serialNo,
-              batchNo: col.name,
-              modelId: col.id,
-              modelName: col.name,
-              type: moveType,
-              cause: outCause,
-            });
-            assigned += 1;
-          }
-          while (assigned < outDelta) {
-            effectiveSerialEntries.push({
-              serialNo: makeUniqueSerial(col.name, 'OUT-'),
-              batchNo: col.name,
-              modelId: col.id,
-              modelName: col.name,
-              type: moveType,
-              cause: outCause,
-            });
-            assigned += 1;
+          for (let outIdx = 0; outIdx < outDelta; outIdx++) {
+            const preferredClr = isVeh ? (outColourQueue[outIdx] || defaultVehicleClr) : undefined;
+            let pickIdx = -1;
+            if (preferredClr) {
+              const targetNorm = normalizeVehicleColourName(preferredClr);
+              pickIdx = fifoPool.findIndex(
+                (s) =>
+                  !allocatedNow.has(s.serialNo) &&
+                  normalizeVehicleColourName(s.batchNo) === targetNorm
+              );
+            }
+            if (pickIdx === -1) {
+              pickIdx = fifoPool.findIndex((s) => !allocatedNow.has(s.serialNo));
+            }
+            if (pickIdx !== -1) {
+              const candidate = fifoPool[pickIdx];
+              allocatedNow.add(candidate.serialNo);
+              effectiveSerialEntries.push({
+                serialNo: candidate.serialNo,
+                batchNo: candidate.batchNo || (isVeh ? preferredClr || defaultVehicleClr : col.name),
+                modelId: col.id,
+                modelName: col.name,
+                type: moveType,
+                cause: outCause,
+              });
+            } else {
+              effectiveSerialEntries.push({
+                serialNo: makeUniqueSerial(col.name, 'OUT-'),
+                batchNo: isVeh ? (preferredClr || defaultVehicleClr) : col.name,
+                modelId: col.id,
+                modelName: col.name,
+                type: moveType,
+                cause: outCause,
+              });
+            }
           }
         }
       });
@@ -2455,6 +2549,10 @@ export default function App() {
           existing.inwardCause = entry.cause;
           existing.inwardPartner = entry.partner;
           existing.inwardBy = existing.inwardBy || actorLoginId || undefined;
+          existing.outwardDate = undefined;
+          existing.outwardCause = undefined;
+          existing.outwardPartner = undefined;
+          existing.outwardBy = undefined;
         } else if (entry.type === 'out' || entry.type === 'repair_out') {
           existing.status = 'dispatched';
           existing.outwardDate = updated.date;
@@ -2464,15 +2562,23 @@ export default function App() {
         } else if (entry.type === 'repair_in') {
           existing.status = 'in_repair';
           existing.inwardDate = existing.inwardDate || updated.date;
-          existing.inwardCause = existing.inwardCause || entry.cause;
-          existing.inwardPartner = existing.inwardPartner || entry.partner;
+          existing.inwardCause = entry.cause || existing.inwardCause;
+          existing.inwardPartner = entry.partner || existing.inwardPartner;
           existing.inwardBy = existing.inwardBy || actorLoginId || undefined;
+          existing.outwardDate = undefined;
+          existing.outwardCause = undefined;
+          existing.outwardPartner = undefined;
+          existing.outwardBy = undefined;
         } else if (entry.type === 'service') {
           existing.status = 'service_standby';
           existing.inwardDate = existing.inwardDate || updated.date;
-          existing.inwardCause = existing.inwardCause || entry.cause;
-          existing.inwardPartner = existing.inwardPartner || entry.partner;
+          existing.inwardCause = entry.cause || existing.inwardCause;
+          existing.inwardPartner = entry.partner || existing.inwardPartner;
           existing.inwardBy = existing.inwardBy || actorLoginId || undefined;
+          existing.outwardDate = undefined;
+          existing.outwardCause = undefined;
+          existing.outwardPartner = undefined;
+          existing.outwardBy = undefined;
         }
 
         if (entry.batchNo) existing.batchNo = entry.batchNo;
@@ -3007,10 +3113,25 @@ export default function App() {
       [...activeColumns.map((c) => c.id), 'repair', 'service'].forEach((id) => {
         updatedStock[id] = prevTotals.closingStock[id] || 0;
       });
+      let updatedColourLedger = existingNext.colourLedger;
+      if (currentRecord.colourLedger) {
+        const cloned = { ...(existingNext.colourLedger || {}) };
+        Object.entries(currentRecord.colourLedger).forEach(([mId, cMap]) => {
+          const nextModelMap = { ...(cloned[mId] || {}) };
+          Object.entries(cMap || {}).forEach(([clr, vals]) => {
+            const closing = Number(vals?.opening || 0) + Number(vals?.in || 0) + Number(vals?.out || 0);
+            const cur = nextModelMap[clr] || { opening: 0, in: 0, out: 0 };
+            nextModelMap[clr] = { ...cur, opening: closing };
+          });
+          cloned[mId] = nextModelMap;
+        });
+        updatedColourLedger = cloned;
+      }
       const updatedNext: DayRecord = {
         ...existingNext,
         branchId: activeBranchId,
         stock: updatedStock,
+        ...(updatedColourLedger ? { colourLedger: updatedColourLedger } : {}),
         lastModified: new Date().toISOString(),
       };
       const key = getBatteryRecordKey(activeBranchId, nextDate);
@@ -4311,8 +4432,9 @@ export default function App() {
             (s.branchId || DEFAULT_BRANCH_ID) === activeBranchId &&
             (s.modelId === assignModal.modelId ||
               s.modelName === assignModal.modelName ||
-              s.batchNo === assignModal.modelName)
+              (!isVehicleMode && s.batchNo === assignModal.modelName))
         )}
+        allSerials={activeSerialsMap}
         activeDate={currentRecord.date}
         onSaveSerials={(items) => handleBulkSaveSerials(items, activeLedgerCategory)}
         onUpdateSerial={(item, prevSn) =>
