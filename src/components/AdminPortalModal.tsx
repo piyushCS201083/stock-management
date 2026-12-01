@@ -103,6 +103,7 @@ interface AdminPortalModalProps {
   onShowToast: (msg: string) => void;
   pendingSyncCount?: number;
   onRetryDatabaseSync?: () => Promise<void> | void;
+  onOpenBranch?: (branchId: string) => void;
 }
 
 export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
@@ -127,6 +128,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
   onShowToast,
   pendingSyncCount = 0,
   onRetryDatabaseSync,
+  onOpenBranch,
 }) => {
   const [activeTab, setActiveTab] = useState<AdminTabId>(initialTab);
   const [statusLoading, setStatusLoading] = useState(false);
@@ -1363,32 +1365,116 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                   </div>
 
                   {analyticsLoading && !analytics ? (
-                    <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-                      {Array.from({ length: 6 }).map((_, idx) => (
-                        <div
-                          key={idx}
-                          className="h-24 bg-white border border-slate-200 rounded-lg animate-pulse"
-                        />
-                      ))}
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        {Array.from({ length: 3 }).map((_, idx) => (
+                          <div
+                            key={`main-${idx}`}
+                            className="h-28 bg-white border border-slate-200 rounded-lg animate-pulse"
+                          />
+                        ))}
+                      </div>
+                      <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+                        {Array.from({ length: 5 }).map((_, idx) => (
+                          <div
+                            key={`sub-${idx}`}
+                            className="h-24 bg-white border border-slate-200 rounded-lg animate-pulse"
+                          />
+                        ))}
+                      </div>
                     </div>
                   ) : analytics ? (
                     <>
-                      {/* KPI Strip */}
-                      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-                        <div className="p-3.5 bg-white border border-slate-200 rounded-lg">
-                          <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide block">
-                            All-Branch Closing
-                          </span>
-                          <span className="text-2xl font-extrabold text-slate-900 tabular-nums font-mono mt-1 block">
-                            {analytics.overview.totalGrandBatteryClosing}
-                          </span>
-                          <span className="text-[11px] text-slate-500 mt-0.5 block tabular-nums">
-                            Std {analytics.overview.totalStandardClosing} · Rep{' '}
-                            {analytics.overview.totalRepairClosing} · Svc{' '}
-                            {analytics.overview.totalServiceClosing}
-                          </span>
+                      {/* Combined Stock Across All Branches Summary */}
+                      <div className="space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
+                              Combined Stock Across All Branches ({BRANCHES.length} Locations)
+                            </h3>
+                            <p className="text-[11px] text-slate-500">
+                              Live combined closing stock totals across all branches for Batteries, Chargers, and Vehicles
+                            </p>
+                          </div>
+                          <div className="px-3 py-1 bg-slate-900 text-white rounded-lg text-xs font-semibold font-mono tabular-nums">
+                            Combined Total:{' '}
+                            {analytics.overview.totalGrandBatteryClosing +
+                              analytics.overview.totalChargerModelsLatest +
+                              analytics.overview.totalVehicleModelsLatest}{' '}
+                            units
+                          </div>
                         </div>
 
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                          <div className="p-4 bg-white border border-blue-200 rounded-lg shadow-2xs">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-bold text-blue-900 uppercase tracking-wide">
+                                Total Batteries
+                              </span>
+                              <div className="w-7 h-7 rounded-lg bg-blue-50 border border-blue-200 text-blue-700 flex items-center justify-center shrink-0">
+                                <BatteryCharging className="w-4 h-4" />
+                              </div>
+                            </div>
+                            <span className="text-3xl font-extrabold text-slate-900 tabular-nums font-mono mt-1.5 block">
+                              {analytics.overview.totalGrandBatteryClosing}
+                            </span>
+                            <span className="text-[11px] text-slate-600 mt-1 block tabular-nums">
+                              Std {analytics.overview.totalStandardClosing} · Repair{' '}
+                              {analytics.overview.totalRepairClosing} · Service{' '}
+                              {analytics.overview.totalServiceClosing}
+                            </span>
+                          </div>
+
+                          <div className="p-4 bg-white border border-amber-200 rounded-lg shadow-2xs">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-bold text-amber-900 uppercase tracking-wide">
+                                Total Chargers
+                              </span>
+                              <div className="w-7 h-7 rounded-lg bg-amber-50 border border-amber-200 text-amber-700 flex items-center justify-center shrink-0">
+                                <Zap className="w-4 h-4" />
+                              </div>
+                            </div>
+                            <span className="text-3xl font-extrabold text-slate-900 tabular-nums font-mono mt-1.5 block">
+                              {analytics.overview.totalChargerModelsLatest}
+                            </span>
+                            <span className="text-[11px] text-slate-600 mt-1 block tabular-nums">
+                              Combined across{' '}
+                              {
+                                analytics.branchAnalytics.filter(
+                                  (b) => (b.chargerClosingTotal || 0) > 0
+                                ).length
+                              }{' '}
+                              active / {BRANCHES.length} branches
+                            </span>
+                          </div>
+
+                          <div className="p-4 bg-white border border-emerald-200 rounded-lg shadow-2xs">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-bold text-emerald-900 uppercase tracking-wide">
+                                Total Vehicles
+                              </span>
+                              <div className="w-7 h-7 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center shrink-0">
+                                <Car className="w-4 h-4" />
+                              </div>
+                            </div>
+                            <span className="text-3xl font-extrabold text-slate-900 tabular-nums font-mono mt-1.5 block">
+                              {analytics.overview.totalVehicleModelsLatest}
+                            </span>
+                            <span className="text-[11px] text-slate-600 mt-1 block tabular-nums">
+                              Combined across{' '}
+                              {
+                                analytics.branchAnalytics.filter(
+                                  (b) => (b.vehicleClosingTotal || 0) > 0
+                                ).length
+                              }{' '}
+                              active / {BRANCHES.length} branches
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Secondary Operational KPI Strip */}
+                      <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
                         <div className="p-3.5 bg-white border border-slate-200 rounded-lg">
                           <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide block">
                             Cumulative Inward
@@ -1448,14 +1534,15 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
 
                         <div className="p-3.5 bg-white border border-slate-200 rounded-lg">
                           <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide block">
-                            Chargers & Vehicles
+                            In Transit
                           </span>
                           <span className="text-2xl font-extrabold text-slate-900 tabular-nums font-mono mt-1 block">
-                            {analytics.overview.totalChargerModelsLatest} /{' '}
-                            {analytics.overview.totalVehicleModelsLatest}
+                            {analytics.overview.transfersSummary.pendingUnits}
                           </span>
                           <span className="text-[11px] text-slate-500 mt-0.5 block tabular-nums">
-                            {analytics.overview.transfersSummary.pendingUnits} transit units
+                            {analytics.overview.transfersSummary.pending +
+                              analytics.overview.transfersSummary.partial}{' '}
+                            pending transfers
                           </span>
                         </div>
                       </div>
@@ -1499,10 +1586,10 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                         <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
                           <div>
                             <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
-                              Branch-Wise Inventory Analysis (All 5 Locations)
+                              Branch-Wise Inventory Analysis (All {BRANCHES.length} Locations)
                             </h3>
                             <p className="text-[11px] text-slate-500">
-                              Latest closing balances, cumulative inward/outward throughput, serial coverage, and pending incoming transfers
+                              Per-branch and combined closing stock for Batteries, Chargers, and Vehicles alongside inward/outward throughput
                             </p>
                           </div>
                         </div>
@@ -1512,82 +1599,161 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                               <tr className="bg-slate-50 text-slate-600 font-semibold border-b border-slate-200">
                                 <th className="py-2.5 px-3 text-left">Branch</th>
                                 <th className="py-2.5 px-3 text-left">Latest Date</th>
-                                <th className="py-2.5 px-3 text-right">Opening</th>
-                                <th className="py-2.5 px-3 text-right">Latest IN</th>
-                                <th className="py-2.5 px-3 text-right">Latest OUT</th>
-                                <th className="py-2.5 px-3 text-right">Std Closing</th>
+                                <th className="py-2.5 px-3 text-right">Std Bat.</th>
                                 <th className="py-2.5 px-3 text-right">Repair</th>
                                 <th className="py-2.5 px-3 text-right">Service</th>
+                                <th className="py-2.5 px-3 text-right text-blue-900 bg-blue-50/60">
+                                  Total Batteries
+                                </th>
+                                <th className="py-2.5 px-3 text-right text-amber-900 bg-amber-50/60">
+                                  Total Chargers
+                                </th>
+                                <th className="py-2.5 px-3 text-right text-emerald-900 bg-emerald-50/60">
+                                  Total Vehicles
+                                </th>
                                 <th className="py-2.5 px-3 text-right">Cum. IN / OUT</th>
                                 <th className="py-2.5 px-3 text-right">Serials (Stock / Gap)</th>
                                 <th className="py-2.5 px-3 text-right">Pending Rcv</th>
+                                {onOpenBranch && (
+                                  <th className="py-2.5 px-3 text-right">Open Branch</th>
+                                )}
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100 tabular-nums">
-                              {analytics.branchAnalytics.map((b) => (
-                                <tr key={b.branchId} className="hover:bg-slate-50">
-                                  <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap">
-                                    <div className="flex items-center gap-1.5">
-                                      <Building2 className="w-3.5 h-3.5 text-slate-400" />
-                                      <span>{b.branchName}</span>
-                                    </div>
-                                    <span className="text-[10px] font-mono text-slate-400">
-                                      {b.code} · {b.ledgerDaysCount} day(s)
-                                    </span>
-                                  </td>
-                                  <td className="py-2.5 px-3 font-mono text-slate-700 whitespace-nowrap">
-                                    {b.latestDate || '—'}
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-mono text-slate-700">
-                                    {b.latestOpening}
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-mono text-emerald-700 font-semibold">
-                                    +{b.latestIn}
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-mono text-rose-700 font-semibold">
-                                    {b.latestOut}
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900">
-                                    {b.latestClosing}
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-mono text-amber-800">
-                                    {b.latestRepairClosing}
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-mono text-indigo-800">
-                                    {b.latestServiceClosing}
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-mono text-slate-700 whitespace-nowrap">
-                                    <span className="text-emerald-700">+{b.cumulativeIn}</span>
-                                    <span className="text-slate-300 mx-1">/</span>
-                                    <span className="text-rose-700">-{b.cumulativeOut}</span>
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap">
-                                    <span className="text-slate-900 font-semibold">
-                                      {b.serialsInStock}
-                                    </span>
-                                    <span className="text-slate-400 mx-1">/</span>
-                                    <span
-                                      className={
-                                        b.unserializedGap > 0
-                                          ? 'text-amber-700 font-bold'
-                                          : 'text-emerald-700'
-                                      }
-                                    >
-                                      {b.unserializedGap} gap
-                                    </span>
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right font-mono text-slate-700">
-                                    {b.incomingPendingUnits > 0 ? (
-                                      <span className="text-amber-700 font-bold">
-                                        {b.incomingPendingUnits} unit(s)
+                              {analytics.branchAnalytics.map((b) => {
+                                const branchTotalBatteries =
+                                  (b.latestClosing || 0) +
+                                  (b.latestRepairClosing || 0) +
+                                  (b.latestServiceClosing || 0);
+                                return (
+                                  <tr key={b.branchId} className="hover:bg-slate-50">
+                                    <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap">
+                                      <div className="flex items-center gap-1.5">
+                                        <Building2 className="w-3.5 h-3.5 text-slate-400" />
+                                        <span>{b.branchName}</span>
+                                      </div>
+                                      <span className="text-[10px] font-mono text-slate-400">
+                                        {b.code} · {b.ledgerDaysCount} day(s)
                                       </span>
-                                    ) : (
-                                      <span className="text-slate-400">0</span>
+                                    </td>
+                                    <td className="py-2.5 px-3 font-mono text-slate-700 whitespace-nowrap">
+                                      {b.latestDate || '—'}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-mono text-slate-700">
+                                      {b.latestClosing}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-mono text-amber-800">
+                                      {b.latestRepairClosing}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-mono text-indigo-800">
+                                      {b.latestServiceClosing}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-mono font-bold text-blue-900 bg-blue-50/30">
+                                      {branchTotalBatteries}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-mono font-bold text-amber-900 bg-amber-50/30">
+                                      {b.chargerClosingTotal || 0}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-mono font-bold text-emerald-900 bg-emerald-50/30">
+                                      {b.vehicleClosingTotal || 0}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-mono text-slate-700 whitespace-nowrap">
+                                      <span className="text-emerald-700">+{b.cumulativeIn}</span>
+                                      <span className="text-slate-300 mx-1">/</span>
+                                      <span className="text-rose-700">-{b.cumulativeOut}</span>
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap">
+                                      <span className="text-slate-900 font-semibold">
+                                        {b.serialsInStock}
+                                      </span>
+                                      <span className="text-slate-400 mx-1">/</span>
+                                      <span
+                                        className={
+                                          b.unserializedGap > 0
+                                            ? 'text-amber-700 font-bold'
+                                            : 'text-emerald-700'
+                                        }
+                                      >
+                                        {b.unserializedGap} gap
+                                      </span>
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-mono text-slate-700">
+                                      {b.incomingPendingUnits > 0 ? (
+                                        <span className="text-amber-700 font-bold">
+                                          {b.incomingPendingUnits} unit(s)
+                                        </span>
+                                      ) : (
+                                        <span className="text-slate-400">0</span>
+                                      )}
+                                    </td>
+                                    {onOpenBranch && (
+                                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            onOpenBranch(b.branchId);
+                                            onClose();
+                                          }}
+                                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md cursor-pointer"
+                                        >
+                                          <span>Open</span>
+                                          <ArrowUpRight className="w-3 h-3" />
+                                        </button>
+                                      </td>
                                     )}
-                                  </td>
-                                </tr>
-                              ))}
+                                  </tr>
+                                );
+                              })}
                             </tbody>
+                            <tfoot>
+                              <tr className="bg-slate-900 text-white font-bold tabular-nums border-t-2 border-slate-700">
+                                <td className="py-2.5 px-3 whitespace-nowrap" colSpan={2}>
+                                  Combined Total (All {BRANCHES.length} Branches)
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono">
+                                  {analytics.overview.totalStandardClosing}
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono text-amber-300">
+                                  {analytics.overview.totalRepairClosing}
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono text-indigo-300">
+                                  {analytics.overview.totalServiceClosing}
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono text-blue-300">
+                                  {analytics.overview.totalGrandBatteryClosing}
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono text-amber-300">
+                                  {analytics.overview.totalChargerModelsLatest}
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono text-emerald-300">
+                                  {analytics.overview.totalVehicleModelsLatest}
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap">
+                                  <span className="text-emerald-300">
+                                    +{analytics.overview.cumulativeInward}
+                                  </span>
+                                  <span className="text-slate-500 mx-1">/</span>
+                                  <span className="text-rose-300">
+                                    -{analytics.overview.cumulativeOutward}
+                                  </span>
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap">
+                                  <span>{analytics.overview.serialStatusCounts.in_stock}</span>
+                                  <span className="text-slate-400 mx-1">/</span>
+                                  <span className="text-amber-300">
+                                    {analytics.overview.totalUnserializedGap} gap
+                                  </span>
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono">
+                                  {analytics.overview.transfersSummary.pendingUnits}
+                                </td>
+                                {onOpenBranch && (
+                                  <td className="py-2.5 px-3 text-right text-[11px] text-slate-300">
+                                    All {BRANCHES.length}
+                                  </td>
+                                )}
+                              </tr>
+                            </tfoot>
                           </table>
                         </div>
                       </div>

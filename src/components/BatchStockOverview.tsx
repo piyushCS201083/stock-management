@@ -598,8 +598,7 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                   Vehicle Model &times; Colour Stock Table
                 </h2>
                 <p className="text-[11px] text-slate-500">
-                  Live colour-wise closing stock by model and date.{' '}
-                  {onUpdateRecord ? 'Click any cell to adjust closing stock directly.' : ''}
+                  Live colour-wise closing stock by model and date (read-only).
                 </p>
               </div>
             </div>
@@ -613,7 +612,6 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
             columns={columns}
             activeBranchId={activeBranchId}
             recordsMap={recordsMap}
-            onUpdateRecord={onUpdateRecord}
             variant="standalone"
           />
         </div>

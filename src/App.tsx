@@ -24,7 +24,11 @@ import {
   normalizeVehicleColourName,
   parseBatteryRecordKey,
 } from './types/stock';
-import { BranchCategoryPortal } from './components/BranchCategoryPortal';
+import {
+  AllBranchesStockSummary,
+  BranchCategoryPortal,
+  BranchStockOverviewItem,
+} from './components/BranchCategoryPortal';
 import { BranchLoginScreen } from './components/BranchLoginScreen';
 import { ReceiveGoodsBanner } from './components/ReceiveGoodsBanner';
 import {
@@ -604,8 +608,8 @@ export default function App() {
     setCurrentDate(getIndianTodayDate());
 
     if (session.role === 'master') {
-      const hasVisited = sessionStorage.getItem('has_selected_branch_session');
-      setIsBranchPortalOpen(!hasVisited);
+      sessionStorage.removeItem('has_selected_branch_session');
+      setIsBranchPortalOpen(true);
     } else {
       setIsBranchPortalOpen(false);
     }
@@ -676,6 +680,7 @@ export default function App() {
     setVehicleRecords({});
     setTransfers([]);
     setPendingSyncCount(countAllPendingSyncKeys());
+    sessionStorage.removeItem('has_selected_branch_session');
     setIsBranchPortalOpen(false);
   };
 
@@ -4491,6 +4496,170 @@ export default function App() {
     );
   }, [manufacturingLogs]);
 
+  const allBranchesStockSummary = useMemo<AllBranchesStockSummary>(() => {
+    const getLatestBranchRecord = (
+      map: Record<string, DayRecord>,
+      branchId: string
+    ): DayRecord | null => {
+      let best: DayRecord | null = null;
+      let bestIso = '';
+      let bestMod = '';
+      Object.entries(map || {}).forEach(([key, rec]) => {
+        if (!rec || !rec.date) return;
+        const parsed = parseBatteryRecordKey(key);
+        const recBranch = rec.branchId || parsed.branchId || DEFAULT_BRANCH_ID;
+        if (recBranch !== branchId) return;
+        const iso = toISODateString(rec.date) || '';
+        const mod = String(rec.lastModified || '');
+        if (!best || iso > bestIso || (iso === bestIso && mod >= bestMod)) {
+          best = rec;
+          bestIso = iso;
+          bestMod = mod;
+        }
+      });
+      return best;
+    };
+
+    const getLegacySecondaryLatest = (
+      map: Record<string, any>,
+      branchId: string
+    ): number => {
+      let bestIso = '';
+      let bestTotal = 0;
+      let found = false;
+      Object.values(map || {}).forEach((entry: any) => {
+        if (!entry || entry.branchId !== branchId) return;
+        const iso = toISODateString(entry.date || '') || '';
+        const items = entry.items || {};
+        let sum = 0;
+        Object.values(items).forEach((row: any) => {
+          if (row && typeof row === 'object') {
+            const closing =
+              Number(row.opening || 0) +
+              Number(row.inward ?? row.in ?? 0) +
+              Number(row.outward ?? row.out ?? 0);
+            sum += Math.max(0, closing);
+          } else if (typeof row === 'number') {
+            sum += Math.max(0, row);
+          }
+        });
+        if (!found || iso >= bestIso) {
+          found = true;
+          bestIso = iso;
+          bestTotal = sum;
+        }
+      });
+      return bestTotal;
+    };
+
+    const getComponentTotal = (
+      map: Record<string, DayRecord>,
+      cols: BatteryColumn[]
+    ): number => {
+      const latestRec = getLatestBranchRecord(map, FACTORY_BRANCH_ID);
+      if (!latestRec) return 0;
+      const t = calculateRecordTotals(latestRec, cols);
+      return Math.max(
+        0,
+        (t.closingStockTotal || 0) + (t.repair.closing || 0) + (t.service.closing || 0)
+      );
+    };
+
+    const byBranch: Record<string, BranchStockOverviewItem> = {};
+    const combined = {
+      batteriesStd: 0,
+      batteriesRepair: 0,
+      batteriesService: 0,
+      batteries: 0,
+      chargers: 0,
+      vehicles: 0,
+      chassis: getComponentTotal(chassisLedgers, chassisColumns),
+      motors: getComponentTotal(motorLedgers, motorColumns),
+      controllers: getComponentTotal(controllerLedgers, controllerColumns),
+      totalUnits: 0,
+    };
+
+    BRANCHES.forEach((branch) => {
+      const latestBatteryRec = getLatestBranchRecord(records, branch.id);
+      const batteryTotals = latestBatteryRec
+        ? calculateRecordTotals(latestBatteryRec, columns)
+        : null;
+      const batteriesStd = Math.max(0, batteryTotals?.closingStockTotal || 0);
+      const batteriesRepair = Math.max(0, batteryTotals?.repair.closing || 0);
+      const batteriesService = Math.max(0, batteryTotals?.service.closing || 0);
+      const batteries = batteriesStd + batteriesRepair + batteriesService;
+
+      const latestChargerRec = getLatestBranchRecord(chargerLedgers, branch.id);
+      const chargerTotals = latestChargerRec
+        ? calculateRecordTotals(latestChargerRec, chargerColumns)
+        : null;
+      const chargers = latestChargerRec
+        ? Math.max(
+            0,
+            (chargerTotals?.closingStockTotal || 0) +
+              (chargerTotals?.repair.closing || 0) +
+              (chargerTotals?.service.closing || 0)
+          )
+        : getLegacySecondaryLatest(chargerRecords, branch.id);
+
+      const latestVehicleRec = getLatestBranchRecord(vehicleLedgers, branch.id);
+      const vehicleTotals = latestVehicleRec
+        ? calculateRecordTotals(latestVehicleRec, vehicleColumns)
+        : null;
+      const vehicles = latestVehicleRec
+        ? Math.max(
+            0,
+            (vehicleTotals?.closingStockTotal || 0) +
+              (vehicleTotals?.repair.closing || 0) +
+              (vehicleTotals?.service.closing || 0)
+          )
+        : getLegacySecondaryLatest(vehicleRecords, branch.id);
+
+      const totalUnits = batteries + chargers + vehicles;
+
+      byBranch[branch.id] = {
+        branchId: branch.id,
+        latestDate:
+          latestBatteryRec?.date ||
+          latestChargerRec?.date ||
+          latestVehicleRec?.date ||
+          null,
+        batteriesStd,
+        batteriesRepair,
+        batteriesService,
+        batteries,
+        chargers,
+        vehicles,
+        totalUnits,
+      };
+
+      combined.batteriesStd += batteriesStd;
+      combined.batteriesRepair += batteriesRepair;
+      combined.batteriesService += batteriesService;
+      combined.batteries += batteries;
+      combined.chargers += chargers;
+      combined.vehicles += vehicles;
+      combined.totalUnits += totalUnits;
+    });
+
+    return { byBranch, combined };
+  }, [
+    records,
+    columns,
+    chargerLedgers,
+    chargerColumns,
+    chargerRecords,
+    vehicleLedgers,
+    vehicleColumns,
+    vehicleRecords,
+    chassisLedgers,
+    chassisColumns,
+    motorLedgers,
+    motorColumns,
+    controllerLedgers,
+    controllerColumns,
+  ]);
+
   const adminPortalModal = (
     <AdminPortalModal
       isOpen={isAdminPortalOpen}
@@ -4534,6 +4703,15 @@ export default function App() {
       onShowToast={showToast}
       pendingSyncCount={pendingSyncCount}
       onRetryDatabaseSync={handleRetryDatabaseSync}
+      onOpenBranch={
+        isMasterSession
+          ? (branchId) =>
+              handleSelectBranchAndCategory(
+                branchId,
+                branchId === FACTORY_BRANCH_ID ? 'vehicle' : 'battery'
+              )
+          : undefined
+      }
     />
   );
 
@@ -4834,6 +5012,8 @@ export default function App() {
             onSelectBranchAndCategory={handleSelectBranchAndCategory}
             onClose={() => setIsBranchPortalOpen(false)}
             isModal={false}
+            isMasterView={isMasterSession}
+            stockSummary={isMasterSession ? allBranchesStockSummary : undefined}
           />
         </main>
       ) : allowedCategories.includes(activeCategory) ? (
@@ -5648,6 +5828,8 @@ export default function App() {
             onSelectBranchAndCategory={handleSelectBranchAndCategory}
             onClose={() => setIsBranchPortalOpen(false)}
             isModal={false}
+            isMasterView={isMasterSession}
+            stockSummary={isMasterSession ? allBranchesStockSummary : undefined}
           />
         </main>
       )}

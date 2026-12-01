@@ -7087,31 +7087,39 @@ export async function getBackendAnalyticsSnapshot() {
     return latestByBranch;
   };
 
-  const chargerLedgerLatestByBranch = new Map<string, { iso: string; totalClosing: number }>();
+  const chargerLedgerLatestByBranch = new Map<
+    string,
+    { iso: string; lastModified: string; totalClosing: number }
+  >();
   Object.entries(chargerLedgers || {}).forEach(([key, rec]) => {
     if (!rec || !rec.date) return;
     const parsed = parseBatteryRecordKey(key);
     const bId = rec.branchId || parsed.branchId || DEFAULT_BRANCH_ID;
     const iso = toIsoDateServer(rec.date);
+    const lastModified = String(rec.lastModified || '');
     const t = computeTotals(rec, allChargerCols);
     const totalClosing = Math.max(0, t.close + t.repairClose + t.serviceClose);
     const prev = chargerLedgerLatestByBranch.get(bId);
-    if (!prev || iso >= prev.iso) {
-      chargerLedgerLatestByBranch.set(bId, { iso, totalClosing });
+    if (!prev || iso > prev.iso || (iso === prev.iso && lastModified >= prev.lastModified)) {
+      chargerLedgerLatestByBranch.set(bId, { iso, lastModified, totalClosing });
     }
   });
 
-  const vehicleLedgerLatestByBranch = new Map<string, { iso: string; totalClosing: number }>();
+  const vehicleLedgerLatestByBranch = new Map<
+    string,
+    { iso: string; lastModified: string; totalClosing: number }
+  >();
   Object.entries(vehicleLedgers || {}).forEach(([key, rec]) => {
     if (!rec || !rec.date) return;
     const parsed = parseBatteryRecordKey(key);
     const bId = rec.branchId || parsed.branchId || DEFAULT_BRANCH_ID;
     const iso = toIsoDateServer(rec.date);
+    const lastModified = String(rec.lastModified || '');
     const t = computeTotals(rec, allVehicleCols);
     const totalClosing = Math.max(0, t.close + t.repairClose + t.serviceClose);
     const prev = vehicleLedgerLatestByBranch.get(bId);
-    if (!prev || iso >= prev.iso) {
-      vehicleLedgerLatestByBranch.set(bId, { iso, totalClosing });
+    if (!prev || iso > prev.iso || (iso === prev.iso && lastModified >= prev.lastModified)) {
+      vehicleLedgerLatestByBranch.set(bId, { iso, lastModified, totalClosing });
     }
   });
 
@@ -7187,8 +7195,10 @@ export async function getBackendAnalyticsSnapshot() {
       (t) => t.fromBranchId === branch.id
     ).length;
 
+    const hasChargerLedger = chargerLedgerLatestByBranch.has(branch.id);
     const chargerLedgerTotal = chargerLedgerLatestByBranch.get(branch.id)?.totalClosing || 0;
     const chargerLegacyTotal = chargerLatestByBranch.get(branch.id)?.totalClosing || 0;
+    const hasVehicleLedger = vehicleLedgerLatestByBranch.has(branch.id);
     const vehicleLedgerTotal = vehicleLedgerLatestByBranch.get(branch.id)?.totalClosing || 0;
     const vehicleLegacyTotal = vehicleLatestByBranch.get(branch.id)?.totalClosing || 0;
 
@@ -7219,8 +7229,8 @@ export async function getBackendAnalyticsSnapshot() {
       incomingPendingTransfers: incomingPending.length,
       incomingPendingUnits,
       outgoingTransfersCount,
-      chargerClosingTotal: chargerLedgerTotal || chargerLegacyTotal,
-      vehicleClosingTotal: vehicleLedgerTotal || vehicleLegacyTotal,
+      chargerClosingTotal: hasChargerLedger ? chargerLedgerTotal : chargerLegacyTotal,
+      vehicleClosingTotal: hasVehicleLedger ? vehicleLedgerTotal : vehicleLegacyTotal,
     };
   });
 
@@ -7416,18 +7426,14 @@ export async function getBackendAnalyticsSnapshot() {
       ),
   };
 
-  let totalChargerModelsLatest = 0;
-  BRANCHES.forEach((b) => {
-    const ledgerTotal = chargerLedgerLatestByBranch.get(b.id)?.totalClosing || 0;
-    const legacyTotal = chargerLatestByBranch.get(b.id)?.totalClosing || 0;
-    totalChargerModelsLatest += ledgerTotal || legacyTotal;
-  });
-  let totalVehicleModelsLatest = 0;
-  BRANCHES.forEach((b) => {
-    const ledgerTotal = vehicleLedgerLatestByBranch.get(b.id)?.totalClosing || 0;
-    const legacyTotal = vehicleLatestByBranch.get(b.id)?.totalClosing || 0;
-    totalVehicleModelsLatest += ledgerTotal || legacyTotal;
-  });
+  const totalChargerModelsLatest = branchAnalytics.reduce(
+    (sum, b) => sum + (b.chargerClosingTotal || 0),
+    0
+  );
+  const totalVehicleModelsLatest = branchAnalytics.reduce(
+    (sum, b) => sum + (b.vehicleClosingTotal || 0),
+    0
+  );
 
   return {
     generatedAt: new Date().toISOString(),
