@@ -5040,6 +5040,12 @@ export default function App() {
             records={records}
             chargerLedgers={chargerLedgers}
             vehicleLedgers={vehicleLedgers}
+            serials={serials}
+            chargerSerials={chargerSerials}
+            vehicleSerials={vehicleSerials}
+            chassisSerials={chassisSerials}
+            motorSerials={motorSerials}
+            controllerSerials={controllerSerials}
           />
         </main>
       ) : allowedCategories.includes(activeCategory) ? (
@@ -5584,7 +5590,7 @@ export default function App() {
                 )}
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Synced from last stock entry. Click any quantity/cause cell to edit, or click any Today&apos;s Stock {entityLower} count to see its serial numbers in stock.
+                Synced from last stock entry. Use the + IN / - OUT / Transfer buttons above to update stock, or click any Today&apos;s Stock {entityLower} count to see its serial numbers in stock.
               </p>
             </div>
 
@@ -5660,7 +5666,7 @@ export default function App() {
           <div className="flex flex-col sm:flex-row sm:items-center justify-between text-xs text-slate-500 pt-3 border-t border-slate-100 gap-3">
             <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
               <span className="font-semibold text-slate-700">Daily Workflow:</span>
-              <span>1. Direct cell edits or Log Transaction</span>
+              <span>1. Log Transaction (+ IN / - OUT / Transfer)</span>
               <span>→</span>
               <span>2. Click &quot;Send WhatsApp&quot;</span>
               <span>→</span>
@@ -5886,6 +5892,12 @@ export default function App() {
             records={records}
             chargerLedgers={chargerLedgers}
             vehicleLedgers={vehicleLedgers}
+            serials={serials}
+            chargerSerials={chargerSerials}
+            vehicleSerials={vehicleSerials}
+            chassisSerials={chassisSerials}
+            motorSerials={motorSerials}
+            controllerSerials={controllerSerials}
           />
         </main>
       )}

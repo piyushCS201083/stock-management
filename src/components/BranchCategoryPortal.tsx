@@ -8,8 +8,10 @@ import {
   FACTORY_BRANCH_ID,
   StockCategoryId,
   BatteryColumn,
+  BatterySerialItem,
   DayRecord,
   VEHICLE_COLOUR_TABLE_SECTIONS,
+  getCategoryMeta,
   getSpecialModelLabel,
   normalizeVehicleColourName,
   parseBatteryRecordKey,
@@ -40,6 +42,7 @@ import {
   Cpu,
   X,
   Palette,
+  Search,
 } from 'lucide-react';
 
 export interface BranchStockOverviewItem {
@@ -501,6 +504,12 @@ interface BranchCategoryPortalProps {
   records?: Record<string, DayRecord>;
   chargerLedgers?: Record<string, DayRecord>;
   vehicleLedgers?: Record<string, DayRecord>;
+  serials?: Record<string, BatterySerialItem>;
+  chargerSerials?: Record<string, BatterySerialItem>;
+  vehicleSerials?: Record<string, BatterySerialItem>;
+  chassisSerials?: Record<string, BatterySerialItem>;
+  motorSerials?: Record<string, BatterySerialItem>;
+  controllerSerials?: Record<string, BatterySerialItem>;
 }
 
 export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
@@ -520,8 +529,15 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
   records = {},
   chargerLedgers = {},
   vehicleLedgers = {},
+  serials = {},
+  chargerSerials = {},
+  vehicleSerials = {},
+  chassisSerials = {},
+  motorSerials = {},
+  controllerSerials = {},
 }) => {
   const [selectedDetailCategory, setSelectedDetailCategory] = React.useState<StockCategoryId | null>(null);
+  const [serialSearchQuery, setSerialSearchQuery] = React.useState<string>('');
   const visibleBranches = React.useMemo(() => {
     if (allowedBranchIds && allowedBranchIds.length > 0) {
       const filtered = BRANCHES.filter((b) => allowedBranchIds.includes(b.id));
@@ -544,6 +560,65 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
   );
 
   const isSingleBranchLocked = visibleBranches.length === 1;
+
+  const visibleBranchIdSet = React.useMemo(
+    () => new Set(visibleBranches.map((b) => b.id)),
+    [visibleBranches]
+  );
+
+  const allIndexedSerials = React.useMemo(() => {
+    const entries: Array<{ category: StockCategoryId; item: BatterySerialItem }> = [];
+    const pushMap = (category: StockCategoryId, map: Record<string, BatterySerialItem>) => {
+      Object.values(map || {}).forEach((item) => {
+        if (!item || !item.serialNo) return;
+        const bId = item.branchId || DEFAULT_BRANCH_ID;
+        if (!visibleBranchIdSet.has(bId)) return;
+        entries.push({ category, item });
+      });
+    };
+    pushMap('battery', serials);
+    pushMap('charger', chargerSerials);
+    pushMap('vehicle', vehicleSerials);
+    pushMap('chassis', chassisSerials);
+    pushMap('motor', motorSerials);
+    pushMap('controller', controllerSerials);
+    return entries;
+  }, [
+    serials,
+    chargerSerials,
+    vehicleSerials,
+    chassisSerials,
+    motorSerials,
+    controllerSerials,
+    visibleBranchIdSet,
+  ]);
+
+  const serialSearchMatches = React.useMemo(() => {
+    const q = serialSearchQuery.trim().toLowerCase();
+    if (!q) return [];
+    const matched = allIndexedSerials.filter(({ item }) => {
+      const candidates = [
+        item.serialNo,
+        item.chassisNo,
+        item.motorNo,
+        item.controllerNo,
+        item.batchNo,
+      ];
+      return candidates.some((val) => val && String(val).toLowerCase().includes(q));
+    });
+
+    matched.sort((a, b) => {
+      const aExact = a.item.serialNo.toLowerCase() === q ? 0 : 1;
+      const bExact = b.item.serialNo.toLowerCase() === q ? 0 : 1;
+      if (aExact !== bExact) return aExact - bExact;
+      const aInStock = a.item.status === 'in_stock' ? 0 : 1;
+      const bInStock = b.item.status === 'in_stock' ? 0 : 1;
+      if (aInStock !== bInStock) return aInStock - bInStock;
+      return a.item.serialNo.localeCompare(b.item.serialNo);
+    });
+
+    return matched;
+  }, [allIndexedSerials, serialSearchQuery]);
 
   const [selectedBranchId, setSelectedBranchId] = React.useState<string>(
     () =>
@@ -644,18 +719,159 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
         <div className="space-y-6">
           {stockSummary && visibleBranches.length > 1 && (
             <section className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-              <div className="px-5 py-4 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-sm font-black text-slate-900 uppercase tracking-wider flex items-center gap-2">
-                    <ShieldCheck className="w-4 h-4 text-blue-600" />
-                    <span>Total Stock Combinedly Present in All {visibleBranches.length} Branches</span>
-                  </h2>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Live combined closing inventory across all branches for Batteries, Chargers, and Vehicles
-                  </p>
+              <div className="px-5 py-4 bg-slate-50 border-b border-slate-200 space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-sm font-black text-slate-900 uppercase tracking-wider flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-blue-600" />
+                      <span>Total Stock Combinedly Present in All {visibleBranches.length} Branches</span>
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Live combined closing inventory across all branches for Batteries, Chargers, and Vehicles
+                    </p>
+                  </div>
+                  <div className="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-bold font-mono tabular-nums">
+                    Combined Stock: {stockSummary.combined.totalUnits} units
+                  </div>
                 </div>
-                <div className="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-bold font-mono tabular-nums">
-                  Combined Stock: {stockSummary.combined.totalUnits} units
+
+                {/* Global Serial Number Search Across All Branches & Categories */}
+                <div className="bg-white rounded-xl border border-slate-200 p-2.5 sm:p-3 shadow-2xs space-y-2.5">
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                    <div className="relative flex-1">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={serialSearchQuery}
+                        onChange={(e) => setSerialSearchQuery(e.target.value)}
+                        placeholder="Search any Serial No., Chassis, Motor, or Controller No. to find its branch..."
+                        className="w-full pl-9 pr-8 py-2 text-xs font-medium text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+                      />
+                      {serialSearchQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setSerialSearchQuery('')}
+                          aria-label="Clear serial search"
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-700 rounded cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                    <div className="text-[11px] font-semibold text-slate-500 px-1 shrink-0 tabular-nums">
+                      {serialSearchQuery.trim()
+                        ? `${serialSearchMatches.length} match${serialSearchMatches.length === 1 ? '' : 'es'}`
+                        : `${allIndexedSerials.length} tracked serials`}
+                    </div>
+                  </div>
+
+                  {serialSearchQuery.trim() && (
+                    <div className="border-t border-slate-100 pt-2.5">
+                      {serialSearchMatches.length === 0 ? (
+                        <div className="py-4 text-center text-xs text-slate-500">
+                          No serial number matching <strong className="font-mono text-slate-800">&quot;{serialSearchQuery.trim()}&quot;</strong> found across any branch.
+                        </div>
+                      ) : (
+                        <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 rounded-lg border border-slate-200 bg-slate-50/40">
+                          {serialSearchMatches.slice(0, 25).map(({ category, item }) => {
+                            const branchId = item.branchId || DEFAULT_BRANCH_ID;
+                            const branchObj = BRANCHES.find((b) => b.id === branchId);
+                            const catMeta = getCategoryMeta(category);
+                            const statusConfig =
+                              item.status === 'in_stock'
+                                ? {
+                                    label: 'Present in Stock',
+                                    cls: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+                                  }
+                                : item.status === 'in_repair'
+                                ? {
+                                    label: 'In Repair',
+                                    cls: 'bg-amber-100 text-amber-800 border-amber-200',
+                                  }
+                                : item.status === 'service_standby'
+                                ? {
+                                    label: 'Service Standby',
+                                    cls: 'bg-indigo-100 text-indigo-800 border-indigo-200',
+                                  }
+                                : {
+                                    label: 'Dispatched / Out',
+                                    cls: 'bg-rose-100 text-rose-800 border-rose-200',
+                                  };
+
+                            return (
+                              <div
+                                key={`${category}-${branchId}-${item.serialNo}`}
+                                className="p-2.5 sm:px-3.5 bg-white hover:bg-blue-50/40 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                              >
+                                <div className="min-w-0 space-y-1">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span className="font-mono text-xs font-extrabold text-slate-900 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
+                                      {item.serialNo}
+                                    </span>
+                                    <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200">
+                                      {catMeta.label}
+                                    </span>
+                                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded border ${statusConfig.cls}`}>
+                                      {statusConfig.label}
+                                    </span>
+                                    <span className="text-xs font-bold text-slate-700">
+                                      {item.modelName}
+                                      {item.batchNo ? ` (${item.batchNo})` : ''}
+                                    </span>
+                                  </div>
+
+                                  <div className="flex items-center gap-3 flex-wrap text-[11px] text-slate-600">
+                                    <span className="inline-flex items-center gap-1 font-bold text-slate-900">
+                                      <MapPin className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                                      <span>
+                                        Branch: {branchObj ? branchObj.name : branchId}
+                                      </span>
+                                    </span>
+                                    {item.chassisNo && (
+                                      <span className="font-mono text-[10px] text-slate-500">
+                                        Chassis: {item.chassisNo}
+                                      </span>
+                                    )}
+                                    {item.motorNo && (
+                                      <span className="font-mono text-[10px] text-slate-500">
+                                        Motor: {item.motorNo}
+                                      </span>
+                                    )}
+                                    {item.controllerNo && (
+                                      <span className="font-mono text-[10px] text-slate-500">
+                                        Controller: {item.controllerNo}
+                                      </span>
+                                    )}
+                                    {item.status === 'dispatched' &&
+                                      (item.outwardPartner || item.outwardCause || item.currentHolderOrLocation) && (
+                                        <span className="text-rose-700 font-medium">
+                                          Outward: {item.outwardPartner || item.currentHolderOrLocation || item.outwardCause}
+                                          {item.outwardDate ? ` (${item.outwardDate})` : ''}
+                                        </span>
+                                      )}
+                                  </div>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectBranchAndCategory(branchId, category)}
+                                  className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-[11px] font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md cursor-pointer shrink-0 self-start sm:self-center"
+                                >
+                                  <span>Open {branchObj?.shortName || 'Branch'}</span>
+                                  <ArrowRight className="w-3 h-3" />
+                                </button>
+                              </div>
+                            );
+                          })}
+                          {serialSearchMatches.length > 25 && (
+                            <div className="px-3 py-2 text-[11px] text-slate-500 bg-slate-50 text-center">
+                              Showing first 25 of {serialSearchMatches.length} matching serial numbers. Type more characters to narrow down.
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
 
