@@ -5034,6 +5034,12 @@ export default function App() {
             isModal={false}
             isMasterView={isMasterSession}
             stockSummary={isMasterSession ? allBranchesStockSummary : undefined}
+            columns={columns}
+            chargerColumns={chargerColumns}
+            vehicleColumns={vehicleColumns}
+            records={records}
+            chargerLedgers={chargerLedgers}
+            vehicleLedgers={vehicleLedgers}
           />
         </main>
       ) : allowedCategories.includes(activeCategory) ? (
@@ -5874,6 +5880,12 @@ export default function App() {
             isModal={false}
             isMasterView={isMasterSession}
             stockSummary={isMasterSession ? allBranchesStockSummary : undefined}
+            columns={columns}
+            chargerColumns={chargerColumns}
+            vehicleColumns={vehicleColumns}
+            records={records}
+            chargerLedgers={chargerLedgers}
+            vehicleLedgers={vehicleLedgers}
           />
         </main>
       )}
