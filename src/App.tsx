@@ -184,7 +184,6 @@ import { TeamManagementModal } from './components/TeamManagementModal';
 import { CloudDatabaseSettingsModal } from './components/CloudDatabaseSettingsModal';
 import { AdminPortalModal, AdminTabId } from './components/AdminPortalModal';
 import { SerialTrackerModal } from './components/SerialTrackerModal';
-import { ReferenceImageViewer } from './components/ReferenceImageViewer';
 import { BatchStockOverview } from './components/BatchStockOverview';
 import { AssignSerialModal } from './components/AssignSerialModal';
 import { BarcodeScannerModal } from './components/BarcodeScannerModal';
@@ -3898,8 +3897,30 @@ export default function App() {
 
         if (item.serialNos && item.serialNos.length > 0) {
           item.serialNos.forEach((sn) => {
+            const cleanSn = sn.trim().toUpperCase();
+            const knownVeh = isVehTrf
+              ? vehicleSerialsRef.current[cleanSn] ||
+                Object.values(vehicleSerialsRef.current).find(
+                  (v) =>
+                    v.serialNo?.toUpperCase() === cleanSn ||
+                    v.chassisNo?.toUpperCase() === cleanSn
+                )
+              : undefined;
+            const knownMfg = isVehTrf && !knownVeh
+              ? Object.values(manufacturingLogs).find(
+                  (m) =>
+                    m.vehicleSerialNo?.toUpperCase() === cleanSn ||
+                    m.chassisNo?.toUpperCase() === cleanSn
+                )
+              : undefined;
+            const linkedChassis = knownVeh?.chassisNo || knownMfg?.chassisNo || (isVehTrf ? cleanSn : undefined);
+            const linkedMotor = knownVeh?.motorNo || knownMfg?.motorNo;
+            const linkedController = knownVeh?.controllerNo || knownMfg?.controllerNo;
             serialEntriesToSave.push({
               serialNo: sn,
+              ...(linkedChassis ? { chassisNo: linkedChassis } : {}),
+              ...(linkedMotor ? { motorNo: linkedMotor } : {}),
+              ...(linkedController ? { controllerNo: linkedController } : {}),
               batchNo: item.batchNo || item.modelName,
               modelId: item.modelId,
               modelName: item.modelName,
@@ -5157,8 +5178,41 @@ export default function App() {
                 onManufactureSuccess={handleManufactureSuccess}
                 onSelectVehicleSerial={(sn) => {
                   const key = sn.trim().toUpperCase();
-                  const found = vehicleSerials[key] || vehicleSerials[sn];
-                  if (found) setSelectedSerialHistory(found);
+                  const found =
+                    vehicleSerials[key] ||
+                    vehicleSerials[sn] ||
+                    Object.values(vehicleSerials).find(
+                      (v) =>
+                        v.serialNo?.toUpperCase() === key ||
+                        v.chassisNo?.toUpperCase() === key
+                    );
+                  if (found) {
+                    setSelectedSerialHistory(found);
+                    return;
+                  }
+                  const mfgMatch = sortedManufacturingLogs.find(
+                    (m) =>
+                      m.vehicleSerialNo?.toUpperCase() === key ||
+                      m.chassisNo?.toUpperCase() === key
+                  );
+                  if (mfgMatch) {
+                    setSelectedSerialHistory({
+                      serialNo: mfgMatch.vehicleSerialNo || mfgMatch.chassisNo,
+                      chassisNo: mfgMatch.chassisNo,
+                      motorNo: mfgMatch.motorNo,
+                      controllerNo: mfgMatch.controllerNo,
+                      batchNo: mfgMatch.colour,
+                      modelId: mfgMatch.modelId,
+                      modelName: mfgMatch.modelName,
+                      branchId: FACTORY_BRANCH_ID,
+                      status: 'in_stock',
+                      inwardDate: mfgMatch.date,
+                      inwardCause: `Manufactured ${mfgMatch.modelName} (${mfgMatch.colour})`,
+                      inwardPartner: 'Vehicle Manufacturing Factory',
+                      inwardBy: mfgMatch.performedBy,
+                      history: [],
+                    });
+                  }
                 }}
                 onSelectCategory={handleSelectCategory}
                 showToast={showToast}
@@ -5167,6 +5221,83 @@ export default function App() {
 
           {/* TOP: Workspace Toolbar & Date Bar (Moved to top per user request) */}
           <div className="bg-white border border-slate-200 rounded-xl p-3 sm:p-5 shadow-2xs space-y-3.5 sm:space-y-4 min-w-0 w-full">
+            {/* Active Item Stock Indicator Banner */}
+            {(() => {
+              const catBadgeTheme =
+                activeLedgerCategory === 'vehicle'
+                  ? {
+                      wrap: 'bg-emerald-50 border-emerald-200 text-emerald-950',
+                      iconBox: 'bg-emerald-600 text-white',
+                      tag: 'bg-emerald-100 text-emerald-800 border-emerald-300',
+                      Icon: Car,
+                    }
+                  : activeLedgerCategory === 'chassis'
+                  ? {
+                      wrap: 'bg-cyan-50 border-cyan-200 text-cyan-950',
+                      iconBox: 'bg-cyan-600 text-white',
+                      tag: 'bg-cyan-100 text-cyan-800 border-cyan-300',
+                      Icon: Shield,
+                    }
+                  : activeLedgerCategory === 'motor'
+                  ? {
+                      wrap: 'bg-purple-50 border-purple-200 text-purple-950',
+                      iconBox: 'bg-purple-600 text-white',
+                      tag: 'bg-purple-100 text-purple-800 border-purple-300',
+                      Icon: Cog,
+                    }
+                  : activeLedgerCategory === 'controller'
+                  ? {
+                      wrap: 'bg-orange-50 border-orange-200 text-orange-950',
+                      iconBox: 'bg-orange-600 text-white',
+                      tag: 'bg-orange-100 text-orange-800 border-orange-300',
+                      Icon: Cpu,
+                    }
+                  : activeLedgerCategory === 'charger'
+                  ? {
+                      wrap: 'bg-amber-50 border-amber-200 text-amber-950',
+                      iconBox: 'bg-amber-600 text-white',
+                      tag: 'bg-amber-100 text-amber-900 border-amber-300',
+                      Icon: Zap,
+                    }
+                  : {
+                      wrap: 'bg-blue-50 border-blue-200 text-blue-950',
+                      iconBox: 'bg-blue-600 text-white',
+                      tag: 'bg-blue-100 text-blue-800 border-blue-300',
+                      Icon: BatteryCharging,
+                    };
+              const ActiveCatIcon = catBadgeTheme.Icon;
+              return (
+                <div
+                  className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 sm:px-3.5 sm:py-2.5 rounded-lg border ${catBadgeTheme.wrap}`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div
+                      className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 shadow-2xs ${catBadgeTheme.iconBox}`}
+                    >
+                      <ActiveCatIcon className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-[10px] sm:text-[11px] font-bold uppercase tracking-wider opacity-75">
+                        Currently Editing Stock Register
+                      </div>
+                      <div className="text-sm sm:text-base font-extrabold tracking-tight leading-tight truncate">
+                        {entityCap} Stock
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center flex-wrap gap-1.5 text-[11px] font-bold">
+                    <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border ${catBadgeTheme.tag}`}>
+                      <Building2 className="w-3 h-3 shrink-0" />
+                      <span>{activeBranch.name}</span>
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-white/90 border border-slate-300 text-slate-800 font-mono">
+                      {currentDate}
+                    </span>
+                  </div>
+                </div>
+              );
+            })()}
+
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4 min-w-0">
               {/* Left: Date Switcher & Day Navigation & Cloud Status */}
               <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3 sm:flex-wrap w-full md:w-auto min-w-0">
@@ -5243,10 +5374,10 @@ export default function App() {
                   </button>
                 </div>
 
-                <div className="grid grid-cols-2 sm:contents gap-2 w-full sm:w-auto">
+                <div className="w-full sm:w-auto">
                   <button
                     onClick={handleJumpToTodayIST}
-                    className={`inline-flex items-center justify-center sm:justify-start gap-1.5 px-2.5 sm:px-3 py-2 text-[11px] sm:text-xs font-semibold rounded-lg border transition-all cursor-pointer truncate ${
+                    className={`w-full sm:w-auto inline-flex items-center justify-center sm:justify-start gap-1.5 px-2.5 sm:px-3 py-2 text-[11px] sm:text-xs font-semibold rounded-lg border transition-all cursor-pointer truncate ${
                       isViewingToday
                         ? 'text-emerald-900 bg-emerald-50 border-emerald-400 font-bold shadow-2xs'
                         : 'text-amber-900 bg-amber-50 hover:bg-amber-100 border-amber-300'
@@ -5256,139 +5387,11 @@ export default function App() {
                     {isViewingToday && <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"></span>}
                     <span className="truncate">Today ({todayIST})</span>
                   </button>
-
-                  <button
-                    onClick={handleCreateNextDay}
-                    className="inline-flex items-center justify-center sm:justify-start gap-1.5 px-2.5 sm:px-3 py-2 text-[11px] sm:text-xs font-semibold text-slate-700 bg-slate-50 hover:bg-slate-100 rounded-lg border border-slate-300 transition-colors cursor-pointer"
-                    title="Create next day entry carrying forward today's closing stock"
-                  >
-                    <Plus className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                    <span className="truncate">Next Day Carryover</span>
-                  </button>
-
-                  <button
-                    onClick={() => setIsCloudModalOpen(true)}
-                    className={`inline-flex items-center justify-center sm:justify-start gap-1.5 px-2.5 py-2 sm:py-1.5 text-[11px] sm:text-xs font-medium rounded-lg border cursor-pointer ${
-                      dbConnectionState === 'disconnected' || !backendStatus?.online || saveState === 'error'
-                        ? 'text-rose-800 bg-rose-50 hover:bg-rose-100 border-rose-300'
-                        : dbConnectionState === 'local_mode'
-                        ? 'text-amber-900 bg-amber-50 hover:bg-amber-100 border-amber-300'
-                        : 'text-slate-600 bg-slate-50 hover:bg-slate-100 border-slate-200'
-                    }`}
-                    title="View Cloud DBMS, Supabase & Cloudinary Cloud Space settings"
-                  >
-                    <Database
-                      className={`w-3 h-3 shrink-0 ${
-                        dbConnectionState === 'disconnected' || !backendStatus?.online || saveState === 'error'
-                          ? 'text-rose-600'
-                          : dbConnectionState === 'local_mode'
-                          ? 'text-amber-600'
-                          : 'text-emerald-600'
-                      }`}
-                    />
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                        saveState === 'saving'
-                          ? 'bg-amber-500 animate-ping'
-                          : dbConnectionState === 'disconnected' || !backendStatus?.online || saveState === 'error'
-                          ? 'bg-rose-500'
-                          : pendingSyncCount > 0 || dbConnectionState === 'local_mode'
-                          ? 'bg-amber-500'
-                          : 'bg-emerald-500 animate-pulse'
-                      }`}
-                    />
-                    <span className="hidden sm:inline">DBMS:</span>
-                    <span className="font-semibold truncate">
-                      {saveState === 'saving'
-                        ? 'Saving to DB...'
-                        : dbConnectionState === 'disconnected' || !backendStatus?.online
-                        ? pendingSyncCount > 0
-                          ? `Disconnected (${pendingSyncCount})`
-                          : 'Supabase Disconnected'
-                        : pendingSyncCount > 0
-                        ? `Pending Sync (${pendingSyncCount})`
-                        : dbConnectionState === 'supabase_connected'
-                        ? isRealtimeActive
-                          ? 'Supabase Connected'
-                          : 'Supabase Saved'
-                        : 'Local Mode (Dev)'}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleManualSaveAndBackup(false)}
-                    disabled={isCloudSpaceBackingUp}
-                    className={`inline-flex items-center justify-center sm:justify-start gap-1.5 px-2.5 py-2 sm:py-1.5 text-[11px] sm:text-xs font-bold rounded-lg border transition-colors cursor-pointer ${
-                      backendStatus?.cloudinary?.configured
-                        ? 'text-indigo-800 bg-indigo-50 hover:bg-indigo-100 border-indigo-300'
-                        : 'text-slate-700 bg-white hover:bg-slate-50 border-slate-300'
-                    }`}
-                    title={
-                      backendStatus?.cloudinary?.configured
-                        ? `Save & upload snapshot to Cloudinary Cloud Space (${backendStatus.cloudinary.cloudName})`
-                        : 'Flush pending saves & create server backup snapshot (configure Cloudinary keys in Cloud DBMS settings for Cloud Space upload)'
-                    }
-                  >
-                    {isCloudSpaceBackingUp ? (
-                      <Cloud className="w-3.5 h-3.5 text-indigo-600 animate-pulse shrink-0" />
-                    ) : (
-                      <Save className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                    )}
-                    <span className="truncate">
-                      {isCloudSpaceBackingUp
-                        ? 'Backing up...'
-                        : backendStatus?.cloudinary?.configured
-                        ? 'Save & Cloud Space'
-                        : 'Save & Backup'}
-                    </span>
-                  </button>
-
-                  {activeCategory === 'battery' && (
-                    <div className="col-span-2 sm:col-span-1 flex justify-center sm:block">
-                      <ReferenceImageViewer />
-                    </div>
-                  )}
                 </div>
               </div>
 
               {/* Right: Quick Action Buttons with IN, OUT, and Both IN & OUT */}
               <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:flex-wrap w-full md:w-auto min-w-0">
-                <div className="grid grid-cols-1 sm:flex sm:items-center gap-2 w-full sm:w-auto">
-                  <button
-                    onClick={() => setIsBarcodeScannerOpen(true)}
-                    className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 active:scale-95 border border-blue-700 rounded-lg shadow-xs transition-all cursor-pointer ring-2 ring-blue-500/20 w-full sm:w-auto"
-                    title="Scan any barcode or QR code with high-speed camera scanner"
-                  >
-                    <Barcode className="w-4 h-4 text-white shrink-0" />
-                    <span>Scan Barcode</span>
-                  </button>
-
-                  <button
-                    onClick={() => {
-                      setSerialModalInitialFilter('all');
-                      setIsSerialModalOpen(true);
-                    }}
-                    className="inline-flex items-center justify-between sm:justify-start gap-2 px-3.5 py-2 text-xs font-bold text-slate-900 bg-amber-400 hover:bg-amber-300 border border-amber-500 rounded-lg shadow-xs transition-all cursor-pointer ring-1 ring-amber-400/50 w-full sm:w-auto"
-                    title={`Search ${entityLower} serials, view ${isVehicleMode ? 'colour-wise' : 'batchwise'} stock, and trace complete history`}
-                  >
-                    <span className="inline-flex items-center gap-2">
-                      <Barcode className="w-4 h-4 text-slate-950 shrink-0" />
-                      <span className="font-extrabold text-slate-950">
-                        {isVehicleMode ? 'Serial & Colour Tracker' : 'Serial & Batch Tracker'}
-                      </span>
-                    </span>
-                    {unassignedCount > 0 ? (
-                      <span className="px-1.5 py-0.5 rounded text-[10px] bg-slate-900 text-amber-300 font-bold shrink-0">
-                        {unassignedCount} to Assign
-                      </span>
-                    ) : (
-                      <span className="px-1.5 py-0.5 rounded text-[10px] bg-emerald-800 text-white font-bold shrink-0">
-                        All Serialized
-                      </span>
-                    )}
-                  </button>
-                </div>
 
                 <div className="grid grid-cols-2 sm:inline-flex sm:items-center rounded-lg border border-slate-300 bg-slate-100 p-1 sm:p-0.5 gap-1 sm:gap-0.5 shadow-2xs w-full sm:w-auto">
                   <button
@@ -5976,6 +5979,9 @@ export default function App() {
         recordedDates={recordedDates}
         onSelectDate={handleSelectOrCreateDate}
         serials={activeSerialsMap}
+        chassisSerials={chassisSerials}
+        motorSerials={motorSerials}
+        controllerSerials={controllerSerials}
         closingStock={totals.closingStock}
         category={activeLedgerCategory}
       />

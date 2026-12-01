@@ -286,7 +286,7 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                   : isVehicle
                   ? 'Search Vehicle / Chassis / Motor / Controller No., Colour, Customer, Dealer...'
                   : isFactoryOnlyCategory(category)
-                  ? `Search ${entityCap} Serial No. (e.g. ${catMeta.prefix}-101), Supplier, Fitting Remarks...`
+                  ? `Search ${entityCap} Serial No., Linked Chassis / Motor / Controller No., Fitting Remarks...`
                   : 'Search Battery Serial No. (e.g. BAT-6024F-101), Customer Vehicle, Dealer (e.g. Sonu Bhaiya, Morar, Luvkush)...'
               }
               className="w-full pl-10 pr-9 py-2.5 text-xs sm:text-sm bg-slate-800/90 hover:bg-slate-800 focus:bg-slate-950 text-white placeholder-slate-400 border border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-400 font-mono tracking-wide"
@@ -482,6 +482,25 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                         )}
                       </div>
                     </div>
+
+                    {(item.chassisNo || item.motorNo || item.controllerNo) && (
+                      <div className="p-2.5 rounded-lg bg-indigo-50/70 border border-indigo-200 space-y-1.5">
+                        <div className="text-[10px] font-extrabold uppercase tracking-wider text-indigo-900">
+                          Grouped Vehicle Serials (Chassis · Motor · Controller)
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 font-mono text-[11px]">
+                          <div className="px-2.5 py-1 rounded bg-cyan-50 border border-cyan-200 text-cyan-950 font-bold truncate">
+                            Chassis: {item.chassisNo || item.serialNo}
+                          </div>
+                          <div className="px-2.5 py-1 rounded bg-purple-50 border border-purple-200 text-purple-950 font-bold truncate">
+                            Motor: {item.motorNo || '—'}
+                          </div>
+                          <div className="px-2.5 py-1 rounded bg-orange-50 border border-orange-200 text-orange-950 font-bold truncate">
+                            Controller: {item.controllerNo || '—'}
+                          </div>
+                        </div>
+                      </div>
+                    )}
 
                     {/* Middle Grid: Inward vs Outward Detailed History */}
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">

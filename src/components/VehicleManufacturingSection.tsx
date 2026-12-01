@@ -7,10 +7,12 @@ import {
   StockCategoryId,
   getVehicleColoursForModel,
 } from '../types/stock';
-import {
+  import {
   ExecuteManufacturingResult,
+  AiSerialScanResult,
   apiExecuteVehicleManufacturing,
 } from '../services/api';
+import { AiSerialCameraModal } from './AiSerialCameraModal';
 import {
   fromISODateString,
   getIndianTodayDate,
@@ -36,6 +38,9 @@ import {
   X,
   Loader2,
   Sparkles,
+  Camera,
+  Search,
+  Link2,
 } from 'lucide-react';
 
 interface VehicleManufacturingSectionProps {
@@ -94,10 +99,13 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [aiCameraTarget, setAiCameraTarget] = useState<'chassis' | 'motor' | 'controller' | null>(null);
+  const [logSearchQuery, setLogSearchQuery] = useState('');
 
   useEffect(() => {
     if (isFormOpen) {
       setFormError(null);
+      setAiCameraTarget(null);
       setMfgDate(currentDate && !isAfterTodayIST(currentDate) ? currentDate : todayIST);
       if (vehicleColumns.length > 0 && !vehicleColumns.some((c) => c.id === modelId)) {
         const first = vehicleColumns[0];
@@ -106,6 +114,8 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
         setColour(cols[0] || 'Black');
         setIsCustomColour(false);
       }
+    } else {
+      setAiCameraTarget(null);
     }
   }, [isFormOpen, currentDate, todayIST, vehicleColumns, modelId]);
 
@@ -119,29 +129,75 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
     [selectedModel.id, selectedModel.name]
   );
 
+  const filterFactoryInStockForModel = (
+    map: Record<string, BatterySerialItem>,
+    model: { id: string; name: string }
+  ): BatterySerialItem[] => {
+    const targetId = (model.id || '').trim().toLowerCase();
+    const targetName = (model.name || '').trim().toLowerCase();
+    return Object.values(map)
+      .filter((s) => {
+        if (!s || (s.branchId || FACTORY_BRANCH_ID) !== FACTORY_BRANCH_ID || s.status !== 'in_stock') {
+          return false;
+        }
+        const mId = (s.modelId || '').trim().toLowerCase();
+        const mName = (s.modelName || '').trim().toLowerCase();
+        const bName = (s.batchNo || '').trim().toLowerCase();
+        if (targetId && mId === targetId) return true;
+        if (targetName && (mName === targetName || bName === targetName)) return true;
+        return false;
+      })
+      .sort((a, b) => a.serialNo.localeCompare(b.serialNo));
+  };
+
   const inStockChassis = useMemo(
-    () =>
-      Object.values(chassisSerials).filter(
-        (s) => (s.branchId || FACTORY_BRANCH_ID) === FACTORY_BRANCH_ID && s.status === 'in_stock'
-      ),
-    [chassisSerials]
+    () => filterFactoryInStockForModel(chassisSerials, selectedModel),
+    [chassisSerials, selectedModel]
   );
 
   const inStockMotors = useMemo(
-    () =>
-      Object.values(motorSerials).filter(
-        (s) => (s.branchId || FACTORY_BRANCH_ID) === FACTORY_BRANCH_ID && s.status === 'in_stock'
-      ),
-    [motorSerials]
+    () => filterFactoryInStockForModel(motorSerials, selectedModel),
+    [motorSerials, selectedModel]
   );
 
   const inStockControllers = useMemo(
-    () =>
-      Object.values(controllerSerials).filter(
-        (s) => (s.branchId || FACTORY_BRANCH_ID) === FACTORY_BRANCH_ID && s.status === 'in_stock'
-      ),
-    [controllerSerials]
+    () => filterFactoryInStockForModel(controllerSerials, selectedModel),
+    [controllerSerials, selectedModel]
   );
+
+  const filteredManufacturingLogs = useMemo(() => {
+    const q = logSearchQuery.trim().toLowerCase();
+    if (!q) return manufacturingLogs;
+    return manufacturingLogs.filter((log) =>
+      [
+        log.vehicleSerialNo,
+        log.chassisNo,
+        log.motorNo,
+        log.controllerNo,
+        log.modelName,
+        log.colour,
+        log.date,
+      ].some((val) => val && String(val).toLowerCase().includes(q))
+    );
+  }, [manufacturingLogs, logSearchQuery]);
+
+  const handleAiCameraDetected = (result: AiSerialScanResult) => {
+    const incoming = (
+      result.serialNos && result.serialNos.length > 0
+        ? result.serialNos
+        : (result.serialNo || '').split(/[\n,;]+/)
+    )
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean);
+
+    const detectedSerial = incoming[0] || '';
+    if (detectedSerial && aiCameraTarget) {
+      if (aiCameraTarget === 'chassis') setChassisNo(detectedSerial);
+      else if (aiCameraTarget === 'motor') setMotorNo(detectedSerial);
+      else if (aiCameraTarget === 'controller') setControllerNo(detectedSerial);
+    }
+    setAiCameraTarget(null);
+  };
 
   if (activeBranchId !== FACTORY_BRANCH_ID) {
     return null;
@@ -334,64 +390,98 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
       </div>
 
       {isLogExpanded && (
-        <div className="p-3 sm:p-4 bg-white border-t border-slate-200">
+        <div className="p-3 sm:p-4 bg-white border-t border-slate-200 space-y-3">
           {manufacturingLogs.length === 0 ? (
             <div className="p-5 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-slate-200">
               No manufactured vehicles logged yet. Click <strong>Start Manufacturing</strong> above to assemble your first vehicle.
             </div>
           ) : (
-            <div className="overflow-x-auto border border-slate-200 rounded-xl">
-              <table className="w-full text-left text-xs border-collapse">
-                <thead>
-                  <tr className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
-                    <th className="py-2 px-3">Date</th>
-                    <th className="py-2 px-3">Model &amp; Colour</th>
-                    <th className="py-2 px-3">Unified Vehicle / Chassis No.</th>
-                    <th className="py-2 px-3">Motor No.</th>
-                    <th className="py-2 px-3">Controller No.</th>
-                    <th className="py-2 px-3">By</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200">
-                  {manufacturingLogs.slice(0, 50).map((log) => (
-                    <tr key={log.id} className="hover:bg-slate-50">
-                      <td className="py-2 px-3 font-mono text-slate-700 whitespace-nowrap">{log.date}</td>
-                      <td className="py-2 px-3 whitespace-nowrap">
-                        <span className="font-bold text-slate-900">{log.modelName}</span>
-                        {log.colour && (
-                          <span className="ml-1.5 px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-bold">
-                            {log.colour}
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-2 px-3 font-mono font-extrabold whitespace-nowrap">
-                        {onSelectVehicleSerial ? (
-                          <button
-                            type="button"
-                            onClick={() => onSelectVehicleSerial(log.vehicleSerialNo)}
-                            className="text-blue-700 hover:underline cursor-pointer"
-                            title="Inspect unified vehicle serial lifecycle"
-                          >
-                            {log.vehicleSerialNo}
-                          </button>
-                        ) : (
-                          <span className="text-blue-800">{log.vehicleSerialNo}</span>
-                        )}
-                      </td>
-                      <td className="py-2 px-3 font-mono font-semibold text-purple-800 whitespace-nowrap">
-                        {log.motorNo}
-                      </td>
-                      <td className="py-2 px-3 font-mono font-semibold text-orange-800 whitespace-nowrap">
-                        {log.controllerNo}
-                      </td>
-                      <td className="py-2 px-3 font-mono text-[11px] text-slate-600 whitespace-nowrap">
-                        {log.performedBy || '—'}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="relative flex-1">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={logSearchQuery}
+                    onChange={(e) => setLogSearchQuery(e.target.value)}
+                    placeholder="Search by Chassis No., Motor No., Controller No., or Model..."
+                    className="w-full pl-8 pr-8 py-2 text-xs font-mono text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
+                  />
+                  {logSearchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setLogSearchQuery('')}
+                      aria-label="Clear manufacturing log search"
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+                <span className="text-[11px] font-semibold text-slate-500 shrink-0">
+                  Showing {filteredManufacturingLogs.length} of {manufacturingLogs.length}
+                </span>
+              </div>
+
+              {filteredManufacturingLogs.length === 0 ? (
+                <div className="p-5 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-slate-200">
+                  No manufactured vehicle matching <strong className="font-mono text-slate-800">&quot;{logSearchQuery.trim()}&quot;</strong>.
+                </div>
+              ) : (
+                <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead>
+                      <tr className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
+                        <th className="py-2 px-3">Date</th>
+                        <th className="py-2 px-3">Model &amp; Colour</th>
+                        <th className="py-2 px-3">Unified Vehicle / Chassis No.</th>
+                        <th className="py-2 px-3">Motor No.</th>
+                        <th className="py-2 px-3">Controller No.</th>
+                        <th className="py-2 px-3">By</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {filteredManufacturingLogs.slice(0, 50).map((log) => (
+                        <tr key={log.id} className="hover:bg-slate-50">
+                          <td className="py-2 px-3 font-mono text-slate-700 whitespace-nowrap">{log.date}</td>
+                          <td className="py-2 px-3 whitespace-nowrap">
+                            <span className="font-bold text-slate-900">{log.modelName}</span>
+                            {log.colour && (
+                              <span className="ml-1.5 px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-bold">
+                                {log.colour}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2 px-3 font-mono font-extrabold whitespace-nowrap">
+                            {onSelectVehicleSerial ? (
+                              <button
+                                type="button"
+                                onClick={() => onSelectVehicleSerial(log.vehicleSerialNo)}
+                                className="text-blue-700 hover:underline cursor-pointer"
+                                title="Inspect grouped Chassis, Motor & Controller serial lifecycle"
+                              >
+                                {log.vehicleSerialNo}
+                              </button>
+                            ) : (
+                              <span className="text-blue-800">{log.vehicleSerialNo}</span>
+                            )}
+                          </td>
+                          <td className="py-2 px-3 font-mono font-semibold text-purple-800 whitespace-nowrap">
+                            {log.motorNo}
+                          </td>
+                          <td className="py-2 px-3 font-mono font-semibold text-orange-800 whitespace-nowrap">
+                            {log.controllerNo}
+                          </td>
+                          <td className="py-2 px-3 font-mono text-[11px] text-slate-600 whitespace-nowrap">
+                            {log.performedBy || '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
@@ -516,15 +606,26 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                     </span>
                   )}
                 </div>
-                <input
-                  type="text"
-                  required
-                  list="factory-chassis-serials"
-                  placeholder="Enter or pick Chassis No. (e.g. CHS-VISTA-1001)"
-                  value={chassisNo}
-                  onChange={(e) => setChassisNo(e.target.value.toUpperCase())}
-                  className="w-full px-3 py-2 border border-cyan-300 rounded-lg bg-white font-mono font-bold text-slate-900 uppercase focus:outline-none focus:ring-2 focus:ring-cyan-500"
-                />
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    required
+                    list="factory-chassis-serials"
+                    placeholder={`Enter or pick ${selectedModel.name} Chassis No.`}
+                    value={chassisNo}
+                    onChange={(e) => setChassisNo(e.target.value.toUpperCase())}
+                    className="flex-1 min-w-0 px-3 py-2 border border-cyan-300 rounded-lg bg-white font-mono font-bold text-slate-900 uppercase focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setAiCameraTarget('chassis')}
+                    title="Read Chassis No. with AI Camera"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg shadow-xs whitespace-nowrap cursor-pointer shrink-0 transition-colors"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    <span>AI Camera</span>
+                  </button>
+                </div>
                 <datalist id="factory-chassis-serials">
                   {inStockChassis.map((s) => (
                     <option key={s.serialNo} value={s.serialNo}>
@@ -532,24 +633,36 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                     </option>
                   ))}
                 </datalist>
-                {inStockChassis.length > 0 && (
-                  <div className="flex flex-wrap gap-1">
-                    {inStockChassis.slice(0, 6).map((s) => (
-                      <button
-                        key={s.serialNo}
-                        type="button"
-                        onClick={() => setChassisNo(s.serialNo)}
-                        className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold border cursor-pointer ${
-                          cleanChassisUpper === s.serialNo
-                            ? 'bg-cyan-700 text-white border-cyan-800'
-                            : 'bg-white text-cyan-900 border-cyan-300 hover:bg-cyan-100'
-                        }`}
-                      >
-                        {s.serialNo}
-                      </button>
-                    ))}
+                <div className="pt-1 border-t border-cyan-200/80 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-bold text-cyan-900">
+                    <span>Available Chassis in Stock ({selectedModel.name})</span>
+                    <span className="px-1.5 py-0.5 rounded bg-cyan-100 text-cyan-900 border border-cyan-300 font-mono text-[10px]">
+                      {inStockChassis.length} in stock
+                    </span>
                   </div>
-                )}
+                  {inStockChassis.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto pr-1">
+                      {inStockChassis.map((s) => (
+                        <button
+                          key={s.serialNo}
+                          type="button"
+                          onClick={() => setChassisNo(s.serialNo)}
+                          className={`px-2 py-1 rounded-md font-mono text-[11px] font-bold border cursor-pointer transition-colors ${
+                            cleanChassisUpper === s.serialNo
+                              ? 'bg-cyan-700 text-white border-cyan-800 shadow-xs'
+                              : 'bg-white text-cyan-900 border-cyan-300 hover:bg-cyan-100'
+                          }`}
+                        >
+                          {s.serialNo}
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-cyan-800/80">
+                      No chassis serials currently in stock for {selectedModel.name}.
+                    </p>
+                  )}
+                </div>
               </div>
 
               {/* Motor No. */}
@@ -577,15 +690,26 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                     </span>
                   )}
                 </div>
-                <input
-                  type="text"
-                  required
-                  list="factory-motor-serials"
-                  placeholder="Enter or pick Motor No. (e.g. MTR-VISTA-2001)"
-                  value={motorNo}
-                  onChange={(e) => setMotorNo(e.target.value.toUpperCase())}
-                  className="w-full px-3 py-2 border border-purple-300 rounded-lg bg-white font-mono font-bold text-slate-900 uppercase focus:outline-none focus:ring-2 focus:ring-purple-500"
-                />
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    required
+                    list="factory-motor-serials"
+                    placeholder={`Enter or pick ${selectedModel.name} Motor No.`}
+                    value={motorNo}
+                    onChange={(e) => setMotorNo(e.target.value.toUpperCase())}
+                    className="flex-1 min-w-0 px-3 py-2 border border-purple-300 rounded-lg bg-white font-mono font-bold text-slate-900 uppercase focus:outline-none focus:ring-2 focus:ring-purple-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setAiCameraTarget('motor')}
+                    title="Read Motor No. with AI Camera"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg shadow-xs whitespace-nowrap cursor-pointer shrink-0 transition-colors"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    <span>AI Camera</span>
+                  </button>
+                </div>
                 <datalist id="factory-motor-serials">
                   {inStockMotors.map((s) => (
                     <option key={s.serialNo} value={s.serialNo}>
@@ -593,24 +717,36 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                     </option>
                   ))}
                 </datalist>
-                {inStockMotors.length > 0 && (
-                  <div className="flex flex-wrap gap-1">
-                    {inStockMotors.slice(0, 6).map((s) => (
-                      <button
-                        key={s.serialNo}
-                        type="button"
-                        onClick={() => setMotorNo(s.serialNo)}
-                        className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold border cursor-pointer ${
-                          cleanMotorUpper === s.serialNo
-                            ? 'bg-purple-700 text-white border-purple-800'
-                            : 'bg-white text-purple-900 border-purple-300 hover:bg-purple-100'
-                        }`}
-                      >
-                        {s.serialNo}
-                      </button>
-                    ))}
+                <div className="pt-1 border-t border-purple-200/80 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-bold text-purple-900">
+                    <span>Available Motors in Stock ({selectedModel.name})</span>
+                    <span className="px-1.5 py-0.5 rounded bg-purple-100 text-purple-900 border border-purple-300 font-mono text-[10px]">
+                      {inStockMotors.length} in stock
+                    </span>
                   </div>
-                )}
+                  {inStockMotors.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto pr-1">
+                      {inStockMotors.map((s) => (
+                        <button
+                          key={s.serialNo}
+                          type="button"
+                          onClick={() => setMotorNo(s.serialNo)}
+                          className={`px-2 py-1 rounded-md font-mono text-[11px] font-bold border cursor-pointer transition-colors ${
+                            cleanMotorUpper === s.serialNo
+                              ? 'bg-purple-700 text-white border-purple-800 shadow-xs'
+                              : 'bg-white text-purple-900 border-purple-300 hover:bg-purple-100'
+                          }`}
+                        >
+                          {s.serialNo}
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-purple-800/80">
+                      No motor serials currently in stock for {selectedModel.name}.
+                    </p>
+                  )}
+                </div>
               </div>
 
               {/* Controller No. */}
@@ -638,15 +774,26 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                     </span>
                   )}
                 </div>
-                <input
-                  type="text"
-                  required
-                  list="factory-controller-serials"
-                  placeholder="Enter or pick Controller No. (e.g. CTL-VISTA-3001)"
-                  value={controllerNo}
-                  onChange={(e) => setControllerNo(e.target.value.toUpperCase())}
-                  className="w-full px-3 py-2 border border-orange-300 rounded-lg bg-white font-mono font-bold text-slate-900 uppercase focus:outline-none focus:ring-2 focus:ring-orange-500"
-                />
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    required
+                    list="factory-controller-serials"
+                    placeholder={`Enter or pick ${selectedModel.name} Controller No.`}
+                    value={controllerNo}
+                    onChange={(e) => setControllerNo(e.target.value.toUpperCase())}
+                    className="flex-1 min-w-0 px-3 py-2 border border-orange-300 rounded-lg bg-white font-mono font-bold text-slate-900 uppercase focus:outline-none focus:ring-2 focus:ring-orange-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setAiCameraTarget('controller')}
+                    title="Read Controller No. with AI Camera"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg shadow-xs whitespace-nowrap cursor-pointer shrink-0 transition-colors"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    <span>AI Camera</span>
+                  </button>
+                </div>
                 <datalist id="factory-controller-serials">
                   {inStockControllers.map((s) => (
                     <option key={s.serialNo} value={s.serialNo}>
@@ -654,24 +801,36 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                     </option>
                   ))}
                 </datalist>
-                {inStockControllers.length > 0 && (
-                  <div className="flex flex-wrap gap-1">
-                    {inStockControllers.slice(0, 6).map((s) => (
-                      <button
-                        key={s.serialNo}
-                        type="button"
-                        onClick={() => setControllerNo(s.serialNo)}
-                        className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold border cursor-pointer ${
-                          cleanControllerUpper === s.serialNo
-                            ? 'bg-orange-700 text-white border-orange-800'
-                            : 'bg-white text-orange-900 border-orange-300 hover:bg-orange-100'
-                        }`}
-                      >
-                        {s.serialNo}
-                      </button>
-                    ))}
+                <div className="pt-1 border-t border-orange-200/80 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-bold text-orange-900">
+                    <span>Available Controllers in Stock ({selectedModel.name})</span>
+                    <span className="px-1.5 py-0.5 rounded bg-orange-100 text-orange-900 border border-orange-300 font-mono text-[10px]">
+                      {inStockControllers.length} in stock
+                    </span>
                   </div>
-                )}
+                  {inStockControllers.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto pr-1">
+                      {inStockControllers.map((s) => (
+                        <button
+                          key={s.serialNo}
+                          type="button"
+                          onClick={() => setControllerNo(s.serialNo)}
+                          className={`px-2 py-1 rounded-md font-mono text-[11px] font-bold border cursor-pointer transition-colors ${
+                            cleanControllerUpper === s.serialNo
+                              ? 'bg-orange-700 text-white border-orange-800 shadow-xs'
+                              : 'bg-white text-orange-900 border-orange-300 hover:bg-orange-100'
+                          }`}
+                        >
+                          {s.serialNo}
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-orange-800/80">
+                      No controller serials currently in stock for {selectedModel.name}.
+                    </p>
+                  )}
+                </div>
               </div>
 
               {/* Date & Notes */}
@@ -705,7 +864,7 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
               </div>
 
               {/* Impact Summary */}
-              <div className="p-3 rounded-xl bg-slate-900 text-slate-100 space-y-1.5">
+              <div className="p-3 rounded-xl bg-slate-900 text-slate-100 space-y-2">
                 <div className="text-[11px] font-bold text-amber-300 uppercase tracking-wider flex items-center gap-1.5">
                   <Sparkles className="w-3.5 h-3.5" />
                   <span>Automatic Factory Stock Impact</span>
@@ -724,8 +883,39 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                     <MinusCircle className="w-3 h-3" /> -1 Controller
                   </span>
                 </div>
-                <div className="text-[11px] text-slate-300 font-mono">
-                  Unified Identity: <strong className="text-white">{cleanChassisUpper || 'CHASSIS_NO'}</strong>
+                <div className="p-2.5 rounded-lg bg-slate-800/90 border border-slate-700 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-indigo-200">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Link2 className="w-3.5 h-3.5 text-amber-300" />
+                      <span>Grouped Vehicle Serials (Searchable by Chassis No.)</span>
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-300">
+                      ID: <strong className="text-white">{cleanChassisUpper || 'CHASSIS_NO'}</strong>
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 font-mono text-[11px]">
+                    <div className="px-2 py-1 rounded bg-cyan-500/15 border border-cyan-400/30 text-cyan-200 truncate">
+                      <span className="text-[9px] uppercase text-cyan-300/80 block font-sans font-bold">
+                        Chassis No.
+                      </span>
+                      <strong className="text-white">{cleanChassisUpper || 'CHASSIS_NO'}</strong>
+                    </div>
+                    <div className="px-2 py-1 rounded bg-purple-500/15 border border-purple-400/30 text-purple-200 truncate">
+                      <span className="text-[9px] uppercase text-purple-300/80 block font-sans font-bold">
+                        Motor No.
+                      </span>
+                      <strong className="text-white">{cleanMotorUpper || 'MOTOR_NO'}</strong>
+                    </div>
+                    <div className="px-2 py-1 rounded bg-orange-500/15 border border-orange-400/30 text-orange-200 truncate">
+                      <span className="text-[9px] uppercase text-orange-300/80 block font-sans font-bold">
+                        Controller No.
+                      </span>
+                      <strong className="text-white">{cleanControllerUpper || 'CONTROLLER_NO'}</strong>
+                    </div>
+                  </div>
+                  <p className="text-[10px] text-slate-400 leading-snug">
+                    Chassis No., Motor No., and Controller No. are grouped together on this vehicle so searching by Chassis No. displays its linked Motor No. and Controller No.
+                  </p>
                 </div>
               </div>
 
@@ -761,6 +951,14 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
           </div>
         </div>
       )}
+
+      <AiSerialCameraModal
+        isOpen={aiCameraTarget !== null}
+        onClose={() => setAiCameraTarget(null)}
+        onSerialsDetected={handleAiCameraDetected}
+        category={aiCameraTarget || 'chassis'}
+        modelHint={selectedModel.name}
+      />
     </section>
   );
 };
