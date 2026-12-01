@@ -6,7 +6,14 @@ import {
   BranchInfo,
   FACTORY_BRANCH_ID,
   StockCategoryId,
+  BatteryColumn,
+  DayRecord,
+  VEHICLE_COLOUR_TABLE_SECTIONS,
+  normalizeVehicleColourName,
+  parseBatteryRecordKey,
 } from '../types/stock';
+import { calculateRecordTotals } from '../utils/storage';
+import { toISODateString } from '../utils/date';
 import {
   Building2,
   Warehouse,
@@ -29,6 +36,8 @@ import {
   Shield,
   Cog,
   Cpu,
+  X,
+  Palette,
 } from 'lucide-react';
 
 export interface BranchStockOverviewItem {
@@ -59,6 +68,252 @@ export interface AllBranchesStockSummary {
   };
 }
 
+interface DashboardDetailModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  category: StockCategoryId;
+  stockSummary?: AllBranchesStockSummary;
+  records?: Record<string, DayRecord>;
+  chargerLedgers?: Record<string, DayRecord>;
+  vehicleLedgers?: Record<string, DayRecord>;
+  columns?: BatteryColumn[];
+  chargerColumns?: BatteryColumn[];
+  vehicleColumns?: BatteryColumn[];
+}
+
+const DashboardDetailModal: React.FC<DashboardDetailModalProps> = ({
+  isOpen,
+  onClose,
+  category,
+  records = {},
+  chargerLedgers = {},
+  vehicleLedgers = {},
+  columns = [],
+  chargerColumns = [],
+  vehicleColumns = [],
+}) => {
+  if (!isOpen) return null;
+
+  const isVehicle = category === 'vehicle';
+  const isCharger = category === 'charger';
+  const title = isVehicle
+    ? 'Total Vehicles — Model & Colour-wise Breakdown Across All Branches'
+    : isCharger
+    ? 'Total Chargers — Model-wise Stock Breakdown Across All Branches'
+    : 'Total Batteries — Model-wise Stock Breakdown Across All Branches';
+
+  const activeCols = isVehicle ? vehicleColumns : isCharger ? chargerColumns : columns;
+  const activeLedgers = isVehicle ? vehicleLedgers : isCharger ? chargerLedgers : records;
+
+  const modelClosingMap = React.useMemo(() => {
+    const map: Record<string, { name: string; stock: number; branchBreakdown: Record<string, number> }> = {};
+    activeCols.forEach((col) => {
+      map[col.id] = { name: col.name, stock: 0, branchBreakdown: {} };
+    });
+    map['repair'] = { name: 'Old For Repair / Old Units', stock: 0, branchBreakdown: {} };
+    map['service'] = { name: 'Service Standby / Own Pool', stock: 0, branchBreakdown: {} };
+
+    BRANCHES.forEach((branch) => {
+      let latestRec: DayRecord | null = null;
+      let latestIso = '';
+      Object.entries(activeLedgers).forEach(([k, rec]) => {
+        if (!rec || !rec.date) return;
+        const p = parseBatteryRecordKey(k);
+        if ((rec.branchId || p.branchId || DEFAULT_BRANCH_ID) !== branch.id) return;
+        const iso = toISODateString(rec.date) || '';
+        if (!latestRec || iso > latestIso) {
+          latestRec = rec;
+          latestIso = iso;
+        }
+      });
+
+      if (latestRec) {
+        const totals = calculateRecordTotals(latestRec, activeCols);
+        activeCols.forEach((col) => {
+          const closing = totals.closingStock[col.id] || 0;
+          if (closing > 0) {
+            map[col.id].stock += closing;
+            map[col.id].branchBreakdown[branch.shortName] = closing;
+          }
+        });
+        if (totals.repair.closing > 0) {
+          map['repair'].stock += totals.repair.closing;
+          map['repair'].branchBreakdown[branch.shortName] = totals.repair.closing;
+        }
+        if (totals.service.closing > 0) {
+          map['service'].stock += totals.service.closing;
+          map['service'].branchBreakdown[branch.shortName] = totals.service.closing;
+        }
+      }
+    });
+
+    return Object.values(map);
+  }, [activeCols, activeLedgers]);
+
+  const vehicleColourAgg = React.useMemo(() => {
+    if (!isVehicle) return [];
+    const agg: Array<{ modelId: string; modelName: string; colours: Array<{ name: string; closing: number }> }> = [];
+
+    VEHICLE_COLOUR_TABLE_SECTIONS.forEach((sec) => {
+      const colourSumMap: Record<string, number> = {};
+      const colMeta = vehicleColumns.find((c) => c.id === sec.modelId);
+      const modelName = colMeta ? colMeta.name : sec.label;
+
+      sec.colours.forEach((c) => {
+        colourSumMap[normalizeVehicleColourName(c)] = 0;
+      });
+
+      BRANCHES.forEach((branch) => {
+        let latestRec: DayRecord | null = null;
+        let latestIso = '';
+        Object.entries(vehicleLedgers).forEach(([k, rec]) => {
+          if (!rec || !rec.date) return;
+          const p = parseBatteryRecordKey(k);
+          if ((rec.branchId || p.branchId || DEFAULT_BRANCH_ID) !== branch.id) return;
+          const iso = toISODateString(rec.date) || '';
+          if (!latestRec || iso > latestIso) {
+            latestRec = rec;
+            latestIso = iso;
+          }
+        });
+
+        if (latestRec && latestRec.colourLedger?.[sec.modelId]) {
+          const modelLedger = latestRec.colourLedger[sec.modelId];
+          Object.entries(modelLedger).forEach(([cName, entry]) => {
+            const norm = normalizeVehicleColourName(cName);
+            const closing = Number(entry.opening || 0) + Number(entry.in || 0) + Number(entry.out || 0);
+            if (closing > 0) {
+              colourSumMap[norm] = (colourSumMap[norm] || 0) + closing;
+            }
+          });
+        }
+      });
+
+      const coloursList = Object.entries(colourSumMap).map(([norm, closing]) => {
+        const origName = sec.colours.find((c) => normalizeVehicleColourName(c) === norm) || norm;
+        return { name: origName, closing };
+      }).filter((item) => item.closing > 0);
+
+      agg.push({ modelId: sec.modelId, modelName, colours: coloursList });
+    });
+
+    return agg;
+  }, [isVehicle, vehicleColumns, vehicleLedgers]);
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-200">
+      <div className="relative w-full max-w-4xl bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[90vh]">
+        <div className="flex items-center justify-between px-6 py-4 bg-slate-900 text-white shrink-0">
+          <div className="flex items-center gap-3">
+            <div className="p-2 bg-blue-600/30 rounded-lg border border-blue-400/30 text-blue-300">
+              {isVehicle && <Car className="w-5 h-5 text-emerald-400" />}
+              {isCharger && <Zap className="w-5 h-5 text-amber-400" />}
+              {!isVehicle && !isCharger && <BatteryCharging className="w-5 h-5 text-blue-400" />}
+            </div>
+            <div>
+              <h2 className="text-lg font-bold">{title}</h2>
+              <p className="text-xs text-slate-300">
+                Combined inventory across all 5 active branch locations
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={onClose}
+            className="p-2 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="p-6 overflow-y-auto space-y-6">
+          <div className="space-y-3">
+            <h3 className="text-sm font-bold text-slate-800 flex items-center gap-2">
+              <Layers className="w-4 h-4 text-blue-600" />
+              Model-wise Stock Summary
+            </h3>
+            <div className="border border-slate-200 rounded-xl overflow-hidden shadow-2xs">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
+                    <th className="py-3 px-4">Model / Batch Name</th>
+                    <th className="py-3 px-4">Branch Breakdown</th>
+                    <th className="py-3 px-4 text-right">Total Closing Units</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {modelClosingMap.map((item) => {
+                    if (item.stock <= 0) return null;
+                    return (
+                      <tr key={item.name} className="hover:bg-slate-50 transition-colors">
+                        <td className="py-3 px-4 font-bold text-slate-900">{item.name}</td>
+                        <td className="py-3 px-4 text-slate-600">
+                          <div className="flex flex-wrap gap-1.5">
+                            {Object.entries(item.branchBreakdown).map(([bName, cnt]) => (
+                              <span key={bName} className="px-2 py-0.5 rounded bg-slate-100 text-slate-800 text-[11px] font-medium border border-slate-200">
+                                {bName}: <strong>{cnt}</strong>
+                              </span>
+                            ))}
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 text-right font-extrabold text-blue-900 text-sm tabular-nums">
+                          {item.stock}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {isVehicle && vehicleColourAgg.length > 0 && (
+            <div className="space-y-4 pt-4 border-t border-slate-200">
+              <h3 className="text-sm font-bold text-slate-800 flex items-center gap-2">
+                <Palette className="w-4 h-4 text-indigo-600" />
+                Vehicle Model & Colour-wise Breakdown Matrix
+              </h3>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {vehicleColourAgg.map((sec) => (
+                  <div key={sec.modelId} className="p-4 rounded-xl border border-slate-200 bg-slate-50/50 space-y-2">
+                    <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+                      <h4 className="font-bold text-slate-900 text-sm">{sec.modelName}</h4>
+                      <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
+                        Total: {sec.colours.reduce((s, c) => s + c.closing, 0)}
+                      </span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {sec.colours.map((col) => (
+                        <div key={col.name} className="flex items-center justify-between px-3 py-2 rounded-lg bg-white border border-slate-200 text-xs">
+                          <div className="flex items-center gap-2">
+                            <span className="w-2 h-2 rounded-full bg-indigo-600"></span>
+                            <span className="font-medium text-slate-800">{col.name}</span>
+                          </div>
+                          <strong className="text-blue-900 text-sm font-extrabold font-mono">
+                            {col.closing} units
+                          </strong>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center justify-end px-6 py-3 bg-slate-50 border-t border-slate-200 shrink-0">
+          <button
+            onClick={onClose}
+            className="px-5 py-2 bg-slate-900 text-white font-semibold rounded-lg hover:bg-slate-800 transition-colors text-xs cursor-pointer"
+          >
+            Close Breakdown
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 interface BranchCategoryPortalProps {
   currentBranchId: string;
   currentCategoryId: StockCategoryId;
@@ -70,6 +325,12 @@ interface BranchCategoryPortalProps {
   isModal?: boolean;
   isMasterView?: boolean;
   stockSummary?: AllBranchesStockSummary;
+  columns?: BatteryColumn[];
+  chargerColumns?: BatteryColumn[];
+  vehicleColumns?: BatteryColumn[];
+  records?: Record<string, DayRecord>;
+  chargerLedgers?: Record<string, DayRecord>;
+  vehicleLedgers?: Record<string, DayRecord>;
 }
 
 export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
@@ -83,7 +344,14 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
   isModal = false,
   isMasterView = false,
   stockSummary,
+  columns = [],
+  chargerColumns = [],
+  vehicleColumns = [],
+  records = {},
+  chargerLedgers = {},
+  vehicleLedgers = {},
 }) => {
+  const [selectedDetailCategory, setSelectedDetailCategory] = React.useState<StockCategoryId | null>(null);
   const visibleBranches = React.useMemo(() => {
     if (allowedBranchIds && allowedBranchIds.length > 0) {
       const filtered = BRANCHES.filter((b) => allowedBranchIds.includes(b.id));
@@ -224,10 +492,14 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
               <div className="p-4 sm:p-5 space-y-5">
                 {/* 3 Combined Category Totals */}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-                  <div className="p-4 rounded-xl border-2 border-blue-200 bg-blue-50/40">
+                  <div
+                    onClick={() => setSelectedDetailCategory('battery')}
+                    className="p-4 rounded-xl border-2 border-blue-200 bg-blue-50/40 cursor-pointer hover:shadow-md hover:scale-[1.01] transition-all group"
+                    title="Click to view detailed model-wise battery stock breakdown"
+                  >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-extrabold text-blue-900 uppercase tracking-wider">
-                        Total Batteries
+                      <span className="text-[11px] font-extrabold text-blue-900 uppercase tracking-wider group-hover:text-blue-700">
+                        Total Batteries 🔍
                       </span>
                       <div className="w-8 h-8 rounded-lg bg-blue-100 text-blue-700 border border-blue-200 flex items-center justify-center shrink-0">
                         <BatteryCharging className="w-4 h-4" />
@@ -243,10 +515,14 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                     </div>
                   </div>
 
-                  <div className="p-4 rounded-xl border-2 border-amber-200 bg-amber-50/40">
+                  <div
+                    onClick={() => setSelectedDetailCategory('charger')}
+                    className="p-4 rounded-xl border-2 border-amber-200 bg-amber-50/40 cursor-pointer hover:shadow-md hover:scale-[1.01] transition-all group"
+                    title="Click to view detailed model-wise charger stock breakdown"
+                  >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-extrabold text-amber-900 uppercase tracking-wider">
-                        Total Chargers
+                      <span className="text-[11px] font-extrabold text-amber-900 uppercase tracking-wider group-hover:text-amber-700">
+                        Total Chargers 🔍
                       </span>
                       <div className="w-8 h-8 rounded-lg bg-amber-100 text-amber-700 border border-amber-200 flex items-center justify-center shrink-0">
                         <Zap className="w-4 h-4" />
@@ -260,10 +536,14 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                     </div>
                   </div>
 
-                  <div className="p-4 rounded-xl border-2 border-emerald-200 bg-emerald-50/40">
+                  <div
+                    onClick={() => setSelectedDetailCategory('vehicle')}
+                    className="p-4 rounded-xl border-2 border-emerald-200 bg-emerald-50/40 cursor-pointer hover:shadow-md hover:scale-[1.01] transition-all group"
+                    title="Click to view detailed model and colour-wise vehicle stock breakdown"
+                  >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-extrabold text-emerald-900 uppercase tracking-wider">
-                        Total Vehicles
+                      <span className="text-[11px] font-extrabold text-emerald-900 uppercase tracking-wider group-hover:text-emerald-700">
+                        Total Vehicles 🔍
                       </span>
                       <div className="w-8 h-8 rounded-lg bg-emerald-100 text-emerald-700 border border-emerald-200 flex items-center justify-center shrink-0">
                         <Car className="w-4 h-4" />

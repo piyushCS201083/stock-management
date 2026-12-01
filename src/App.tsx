@@ -189,6 +189,7 @@ import { BatchStockOverview } from './components/BatchStockOverview';
 import { AssignSerialModal } from './components/AssignSerialModal';
 import { BarcodeScannerModal } from './components/BarcodeScannerModal';
 import { VehicleManufacturingSection } from './components/VehicleManufacturingSection';
+import { DetailedStockModal, MetricType } from './components/DetailedStockModal';
 import { formatPhoneNumber, getWhatsAppUrl } from './utils/whatsapp';
 import {
   Calendar,
@@ -390,6 +391,15 @@ export default function App() {
   const [chargerRecords, setChargerRecords] = useState<Record<string, any>>({});
   const [vehicleRecords, setVehicleRecords] = useState<Record<string, any>>({});
   const [transfers, setTransfers] = useState<BranchTransfer[]>([]);
+  const [detailedModalState, setDetailedModalState] = useState<{
+    isOpen: boolean;
+    metricType: MetricType;
+    metricTitle: string;
+  }>({
+    isOpen: false,
+    metricType: 'opening',
+    metricTitle: '',
+  });
   const [isReceivingGoods, setIsReceivingGoods] = useState<boolean>(false);
   const [backendStatus, setBackendStatus] = useState<BackendStatus | null>(null);
   const [dbSyncError, setDbSyncError] = useState<string | null>(null);
@@ -4338,6 +4348,9 @@ export default function App() {
   const handlePrevDate = () => {
     if (currentIndex > 0) {
       setCurrentDate(recordedDates[currentIndex - 1]);
+    } else {
+      const prevDate = addDaysToDateString(currentDate, -1);
+      handleSelectOrCreateDate(prevDate);
     }
   };
 
@@ -4755,6 +4768,13 @@ export default function App() {
         branchRole={branchSession.role}
         canSwitchBranch={isMasterSession}
         onBranchLogout={() => handleBranchLogout()}
+        onBack={() => {
+          if (isBranchPortalOpen) {
+            setIsBranchPortalOpen(false);
+          } else {
+            window.history.back();
+          }
+        }}
       />
 
       {/* Branch & Category Navigation Bar */}
@@ -5422,9 +5442,13 @@ export default function App() {
 
             {/* KPI Summary Strip */}
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 sm:gap-3 pt-3 border-t border-slate-100">
-              <div className="p-2.5 sm:p-3 bg-slate-50 rounded-lg border border-slate-200">
-                <span className="text-[10px] sm:text-[11px] font-semibold text-slate-500 uppercase tracking-wide block">
-                  Opening Stock
+              <div
+                onClick={() => setDetailedModalState({ isOpen: true, metricType: 'opening', metricTitle: 'Opening Stock' })}
+                className="p-2.5 sm:p-3 bg-slate-50 rounded-lg border border-slate-200 cursor-pointer hover:shadow-md hover:border-blue-400 transition-all group"
+                title="Click to view detailed model-wise opening stock breakdown"
+              >
+                <span className="text-[10px] sm:text-[11px] font-semibold text-slate-500 uppercase tracking-wide block group-hover:text-blue-600">
+                  Opening Stock 🔍
                 </span>
                 <span className="text-lg sm:text-xl font-extrabold text-slate-900 tabular-nums">
                   {totals.openingStockTotal}
@@ -5432,9 +5456,13 @@ export default function App() {
                 <span className="text-[10px] sm:text-[11px] text-slate-400 block mt-0.5">Standard models</span>
               </div>
 
-              <div className="p-2.5 sm:p-3 bg-emerald-50/60 rounded-lg border border-emerald-200">
-                <span className="text-[10px] sm:text-[11px] font-semibold text-emerald-700 uppercase tracking-wide block">
-                  Inward (In Stock)
+              <div
+                onClick={() => setDetailedModalState({ isOpen: true, metricType: 'in', metricTitle: 'Inward (In Stock)' })}
+                className="p-2.5 sm:p-3 bg-emerald-50/60 rounded-lg border border-emerald-200 cursor-pointer hover:shadow-md hover:border-emerald-400 transition-all group"
+                title="Click to view detailed model-wise inward breakdown"
+              >
+                <span className="text-[10px] sm:text-[11px] font-semibold text-emerald-700 uppercase tracking-wide block group-hover:text-emerald-900">
+                  Inward (In Stock) 🔍
                 </span>
                 <span className="text-lg sm:text-xl font-extrabold text-emerald-700 tabular-nums">
                   +{totals.inStockTotal}
@@ -5444,9 +5472,13 @@ export default function App() {
                 </span>
               </div>
 
-              <div className="p-2.5 sm:p-3 bg-rose-50/60 rounded-lg border border-rose-200">
-                <span className="text-[10px] sm:text-[11px] font-semibold text-rose-700 uppercase tracking-wide block">
-                  Outward (Out Stock)
+              <div
+                onClick={() => setDetailedModalState({ isOpen: true, metricType: 'out', metricTitle: 'Outward (Out Stock)' })}
+                className="p-2.5 sm:p-3 bg-rose-50/60 rounded-lg border border-rose-200 cursor-pointer hover:shadow-md hover:border-rose-400 transition-all group"
+                title="Click to view detailed model-wise outward breakdown"
+              >
+                <span className="text-[10px] sm:text-[11px] font-semibold text-rose-700 uppercase tracking-wide block group-hover:text-rose-900">
+                  Outward (Out Stock) 🔍
                 </span>
                 <span className="text-lg sm:text-xl font-extrabold text-rose-700 tabular-nums">
                   {totals.outStockTotal}
@@ -5456,9 +5488,13 @@ export default function App() {
                 </span>
               </div>
 
-              <div className="p-2.5 sm:p-3 bg-blue-50/60 rounded-lg border border-blue-200">
-                <span className="text-[10px] sm:text-[11px] font-semibold text-blue-700 uppercase tracking-wide block">
-                  Today's Closing
+              <div
+                onClick={() => setDetailedModalState({ isOpen: true, metricType: 'closing', metricTitle: "Today's Closing Stock" })}
+                className="p-2.5 sm:p-3 bg-blue-50/60 rounded-lg border border-blue-200 cursor-pointer hover:shadow-md hover:border-blue-500 transition-all group"
+                title="Click to view detailed model-wise and colour-wise closing stock breakdown"
+              >
+                <span className="text-[10px] sm:text-[11px] font-semibold text-blue-700 uppercase tracking-wide block group-hover:text-blue-900">
+                  Today's Closing 🔍
                 </span>
                 <span className="text-lg sm:text-xl font-extrabold text-blue-800 tabular-nums">
                   {totals.closingStockTotal}
@@ -5466,9 +5502,13 @@ export default function App() {
                 <span className="text-[10px] sm:text-[11px] text-blue-600/80 block mt-0.5">Units in store</span>
               </div>
 
-              <div className="p-2.5 sm:p-3 bg-amber-50/60 rounded-lg border border-amber-200">
-                <span className="text-[10px] sm:text-[11px] font-semibold text-amber-800 uppercase tracking-wide block">
-                  {isVehicleMode ? 'Old Vehicle' : 'Old For Repair'}
+              <div
+                onClick={() => setDetailedModalState({ isOpen: true, metricType: 'repair', metricTitle: isVehicleMode ? 'Old Vehicle' : 'Old For Repair' })}
+                className="p-2.5 sm:p-3 bg-amber-50/60 rounded-lg border border-amber-200 cursor-pointer hover:shadow-md hover:border-amber-400 transition-all group"
+                title="Click to view detailed breakdown for repair / old units"
+              >
+                <span className="text-[10px] sm:text-[11px] font-semibold text-amber-800 uppercase tracking-wide block group-hover:text-amber-950">
+                  {isVehicleMode ? 'Old Vehicle' : 'Old For Repair'} 🔍
                 </span>
                 <span className="text-lg sm:text-xl font-extrabold text-amber-900 tabular-nums">
                   {totals.repair.closing}
@@ -5478,9 +5518,13 @@ export default function App() {
                 </span>
               </div>
 
-              <div className="p-2.5 sm:p-3 bg-indigo-50/60 rounded-lg border border-indigo-200">
-                <span className="text-[10px] sm:text-[11px] font-semibold text-indigo-800 uppercase tracking-wide block">
-                  {isVehicleMode ? 'Own Vehicle' : 'Service Standby'}
+              <div
+                onClick={() => setDetailedModalState({ isOpen: true, metricType: 'service', metricTitle: isVehicleMode ? 'Own Vehicle' : 'Service Standby' })}
+                className="p-2.5 sm:p-3 bg-indigo-50/60 rounded-lg border border-indigo-200 cursor-pointer hover:shadow-md hover:border-indigo-400 transition-all group"
+                title="Click to view detailed breakdown for service / own pool units"
+              >
+                <span className="text-[10px] sm:text-[11px] font-semibold text-indigo-800 uppercase tracking-wide block group-hover:text-indigo-950">
+                  {isVehicleMode ? 'Own Vehicle' : 'Service Standby'} 🔍
                 </span>
                 <span className="text-lg sm:text-xl font-extrabold text-indigo-900 tabular-nums">
                   {totals.service.closing}
@@ -6228,6 +6272,17 @@ export default function App() {
         </div>
         );
       })()}
+
+      <DetailedStockModal
+        isOpen={detailedModalState.isOpen}
+        onClose={() => setDetailedModalState((prev) => ({ ...prev, isOpen: false }))}
+        metricType={detailedModalState.metricType}
+        metricTitle={detailedModalState.metricTitle}
+        currentRecord={currentRecord}
+        columns={activeColumns}
+        category={activeLedgerCategory}
+      />
     </div>
   );
 }
+
