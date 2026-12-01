@@ -591,6 +591,17 @@ app.get('/api/realtime', async (req, res) => {
   });
 });
 
+function getDbResponseMeta() {
+  const db = getDbStatus();
+  return {
+    storage: db.storage,
+    connectionState: db.connectionState,
+    remoteRequired: db.remoteRequired,
+    remoteConnected: db.remoteConnected,
+    ...(db.remoteError ? { remoteError: db.remoteError } : {}),
+  };
+}
+
 // API Routes
 app.get('/api/health', async (req, res) => {
   const force = req.query.force === '1' || req.query.force === 'true';
@@ -1039,12 +1050,12 @@ app.get('/api/records', requireBranchAccess, requireBranchCategory('battery'), a
     res.json({
       success: true,
       data: scoped,
-      storage: getActiveStorageTarget(),
+      ...getDbResponseMeta(),
       resetEpoch: getResetEpoch(),
       resetDateIST: getResetDateIST(),
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1058,9 +1069,9 @@ app.get('/api/records/:date', requireBranchAccess, requireBranchCategory('batter
     if (!record) {
       return res.status(404).json({ success: false, error: 'Record not found' });
     }
-    res.json({ success: true, data: record, storage: getActiveStorageTarget() });
+    res.json({ success: true, data: record, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1075,13 +1086,13 @@ app.post('/api/records', requireBranchAccess, requireBranchCategory('battery'), 
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
     const result = await saveRecordWithStatus(record, req.branchAccess?.loginId);
-    const storage = getActiveStorageTarget();
+    const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
         data: result.record,
-        storage,
+        ...dbMeta,
         persistedToRemote: false,
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
@@ -1090,12 +1101,12 @@ app.post('/api/records', requireBranchAccess, requireBranchCategory('battery'), 
     res.json({
       success: true,
       data: result.record,
-      storage,
-      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1105,16 +1116,27 @@ app.delete('/api/records/:date', requireBranchAccess, requireBranchCategory('bat
     if (!isBranchAllowed(req.branchAccess, targetBranch)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
-    const success = await deleteRecord(req.params.date);
-    if (!success && isStrictRemoteRequired()) {
-      return res.status(503).json({ success: false, error: 'Remote database delete failed' });
+    const delRes = await deleteRecord(req.params.date);
+    const dbMeta = getDbResponseMeta();
+    if (isStrictRemoteRequired() && (!delRes.success || !delRes.persistedToRemote)) {
+      return res.status(503).json({
+        success: false,
+        ...dbMeta,
+        persistedToRemote: false,
+        error: delRes.remoteError || 'Remote database delete failed',
+      });
     }
-    if (success) {
+    if (delRes.success) {
       broadcastRealtime('RECORD_DELETED', { date: req.params.date }, [targetBranch]);
     }
-    res.json({ success });
+    res.json({
+      success: delRes.success,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : delRes.persistedToRemote,
+      remoteError: delRes.remoteError,
+    });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1122,9 +1144,9 @@ app.delete('/api/records/:date', requireBranchAccess, requireBranchCategory('bat
 app.get('/api/columns', requireBranchAccess, async (req, res) => {
   try {
     const columns = await getColumns();
-    res.json({ success: true, data: columns, storage: getActiveStorageTarget() });
+    res.json({ success: true, data: columns, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1135,13 +1157,13 @@ app.post('/api/columns', requireBranchAccess, requireBranchCategory('battery'), 
       return res.status(400).json({ success: false, error: 'Columns must be an array' });
     }
     const result = await saveColumnsWithStatus(columns);
-    const storage = getActiveStorageTarget();
+    const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
         data: result.columns,
-        storage,
+        ...dbMeta,
         persistedToRemote: false,
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
@@ -1150,12 +1172,12 @@ app.post('/api/columns', requireBranchAccess, requireBranchCategory('battery'), 
     res.json({
       success: true,
       data: result.columns,
-      storage,
-      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1163,9 +1185,9 @@ app.post('/api/columns', requireBranchAccess, requireBranchCategory('battery'), 
 app.get('/api/team', requireBranchAccess, async (req, res) => {
   try {
     const team = await getTeamMembers();
-    res.json({ success: true, data: team, storage: getActiveStorageTarget() });
+    res.json({ success: true, data: team, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1176,13 +1198,13 @@ app.post('/api/team', requireBranchAccess, async (req, res) => {
       return res.status(400).json({ success: false, error: 'Team members must be an array' });
     }
     const result = await saveTeamMembersWithStatus(team);
-    const storage = getActiveStorageTarget();
+    const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
         data: result.team,
-        storage,
+        ...dbMeta,
         persistedToRemote: false,
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
@@ -1191,12 +1213,12 @@ app.post('/api/team', requireBranchAccess, async (req, res) => {
     res.json({
       success: true,
       data: result.team,
-      storage,
-      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1214,12 +1236,12 @@ app.get('/api/serials', requireBranchAccess, requireBranchCategory('battery'), a
     res.json({
       success: true,
       data: scoped,
-      storage: getActiveStorageTarget(),
+      ...getDbResponseMeta(),
       resetEpoch: getResetEpoch(),
       resetDateIST: getResetDateIST(),
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1232,9 +1254,9 @@ app.get('/api/serials/:serialNo', requireBranchAccess, requireBranchCategory('ba
     if (!isBranchAllowed(req.branchAccess, item.branchId || DEFAULT_BRANCH_ID)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch serial' });
     }
-    res.json({ success: true, data: item, storage: getActiveStorageTarget() });
+    res.json({ success: true, data: item, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1249,13 +1271,13 @@ app.post('/api/serials', requireBranchAccess, requireBranchCategory('battery'), 
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
     const result = await saveSerialWithStatus(item, req.branchAccess?.loginId);
-    const storage = getActiveStorageTarget();
+    const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
         data: result.item,
-        storage,
+        ...dbMeta,
         persistedToRemote: false,
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
@@ -1264,12 +1286,12 @@ app.post('/api/serials', requireBranchAccess, requireBranchCategory('battery'), 
     res.json({
       success: true,
       data: result.item,
-      storage,
-      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1288,13 +1310,13 @@ app.post('/api/serials/bulk', requireBranchAccess, requireBranchCategory('batter
       targetBranches.add(bId);
     }
     const result = await bulkSaveSerialsWithStatus(items, req.branchAccess?.loginId);
-    const storage = getActiveStorageTarget();
+    const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
         data: result.items,
-        storage,
+        ...dbMeta,
         persistedToRemote: false,
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
@@ -1303,12 +1325,12 @@ app.post('/api/serials/bulk', requireBranchAccess, requireBranchCategory('batter
     res.json({
       success: true,
       data: result.items,
-      storage,
-      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1319,16 +1341,27 @@ app.delete('/api/serials/:serialNo', requireBranchAccess, requireBranchCategory(
     if (existing && !isBranchAllowed(req.branchAccess, bId)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch serial' });
     }
-    const success = await deleteSerial(req.params.serialNo);
-    if (!success && isStrictRemoteRequired()) {
-      return res.status(503).json({ success: false, error: 'Remote database delete failed' });
+    const delRes = await deleteSerial(req.params.serialNo);
+    const dbMeta = getDbResponseMeta();
+    if (isStrictRemoteRequired() && (!delRes.success || !delRes.persistedToRemote)) {
+      return res.status(503).json({
+        success: false,
+        ...dbMeta,
+        persistedToRemote: false,
+        error: delRes.remoteError || 'Remote database delete failed',
+      });
     }
-    if (success) {
+    if (delRes.success) {
       broadcastRealtime('SERIAL_DELETED', { serialNo: req.params.serialNo }, [bId]);
     }
-    res.json({ success });
+    res.json({
+      success: delRes.success,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : delRes.persistedToRemote,
+      remoteError: delRes.remoteError,
+    });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1349,12 +1382,12 @@ app.get('/api/charger-records', requireBranchAccess, requireBranchCategory('char
     res.json({
       success: true,
       data: scoped,
-      storage: getActiveStorageTarget(),
+      ...getDbResponseMeta(),
       resetEpoch: getResetEpoch(),
       resetDateIST: getResetDateIST(),
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1368,9 +1401,9 @@ app.get('/api/charger-records/:date', requireBranchAccess, requireBranchCategory
     if (!record) {
       return res.status(404).json({ success: false, error: 'Charger record not found' });
     }
-    res.json({ success: true, data: record, storage: getActiveStorageTarget() });
+    res.json({ success: true, data: record, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1385,13 +1418,13 @@ app.post('/api/charger-records', requireBranchAccess, requireBranchCategory('cha
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
     const result = await saveChargerLedgerWithStatus(record, req.branchAccess?.loginId);
-    const storage = getActiveStorageTarget();
+    const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
         data: result.record,
-        storage,
+        ...dbMeta,
         persistedToRemote: false,
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
@@ -1400,12 +1433,12 @@ app.post('/api/charger-records', requireBranchAccess, requireBranchCategory('cha
     res.json({
       success: true,
       data: result.record,
-      storage,
-      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1415,25 +1448,36 @@ app.delete('/api/charger-records/:date', requireBranchAccess, requireBranchCateg
     if (!isBranchAllowed(req.branchAccess, targetBranch)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
-    const success = await deleteChargerLedger(req.params.date);
-    if (!success && isStrictRemoteRequired()) {
-      return res.status(503).json({ success: false, error: 'Remote database delete failed' });
+    const delRes = await deleteChargerLedger(req.params.date);
+    const dbMeta = getDbResponseMeta();
+    if (isStrictRemoteRequired() && (!delRes.success || !delRes.persistedToRemote)) {
+      return res.status(503).json({
+        success: false,
+        ...dbMeta,
+        persistedToRemote: false,
+        error: delRes.remoteError || 'Remote database delete failed',
+      });
     }
-    if (success) {
+    if (delRes.success) {
       broadcastRealtime('CHARGER_RECORD_DELETED', { date: req.params.date }, [targetBranch]);
     }
-    res.json({ success });
+    res.json({
+      success: delRes.success,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : delRes.persistedToRemote,
+      remoteError: delRes.remoteError,
+    });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
 app.get('/api/charger-columns', requireBranchAccess, async (req, res) => {
   try {
     const columns = await getChargerColumns();
-    res.json({ success: true, data: columns, storage: getActiveStorageTarget() });
+    res.json({ success: true, data: columns, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1444,13 +1488,13 @@ app.post('/api/charger-columns', requireBranchAccess, requireBranchCategory('cha
       return res.status(400).json({ success: false, error: 'Columns must be an array' });
     }
     const result = await saveChargerColumnsWithStatus(columns);
-    const storage = getActiveStorageTarget();
+    const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
         data: result.columns,
-        storage,
+        ...dbMeta,
         persistedToRemote: false,
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
@@ -1459,12 +1503,12 @@ app.post('/api/charger-columns', requireBranchAccess, requireBranchCategory('cha
     res.json({
       success: true,
       data: result.columns,
-      storage,
-      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1481,12 +1525,12 @@ app.get('/api/charger-serials', requireBranchAccess, requireBranchCategory('char
     res.json({
       success: true,
       data: scoped,
-      storage: getActiveStorageTarget(),
+      ...getDbResponseMeta(),
       resetEpoch: getResetEpoch(),
       resetDateIST: getResetDateIST(),
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1499,9 +1543,9 @@ app.get('/api/charger-serials/:serialNo', requireBranchAccess, requireBranchCate
     if (!isBranchAllowed(req.branchAccess, item.branchId || DEFAULT_BRANCH_ID)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch serial' });
     }
-    res.json({ success: true, data: item, storage: getActiveStorageTarget() });
+    res.json({ success: true, data: item, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1516,13 +1560,13 @@ app.post('/api/charger-serials', requireBranchAccess, requireBranchCategory('cha
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
     const result = await saveChargerSerialWithStatus(item, req.branchAccess?.loginId);
-    const storage = getActiveStorageTarget();
+    const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
         data: result.item,
-        storage,
+        ...dbMeta,
         persistedToRemote: false,
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
@@ -1531,12 +1575,12 @@ app.post('/api/charger-serials', requireBranchAccess, requireBranchCategory('cha
     res.json({
       success: true,
       data: result.item,
-      storage,
-      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1555,13 +1599,13 @@ app.post('/api/charger-serials/bulk', requireBranchAccess, requireBranchCategory
       targetBranches.add(bId);
     }
     const result = await bulkSaveChargerSerialsWithStatus(items, req.branchAccess?.loginId);
-    const storage = getActiveStorageTarget();
+    const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
         data: result.items,
-        storage,
+        ...dbMeta,
         persistedToRemote: false,
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
@@ -1570,12 +1614,12 @@ app.post('/api/charger-serials/bulk', requireBranchAccess, requireBranchCategory
     res.json({
       success: true,
       data: result.items,
-      storage,
-      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1586,16 +1630,27 @@ app.delete('/api/charger-serials/:serialNo', requireBranchAccess, requireBranchC
     if (existing && !isBranchAllowed(req.branchAccess, bId)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch serial' });
     }
-    const success = await deleteChargerSerial(req.params.serialNo);
-    if (!success && isStrictRemoteRequired()) {
-      return res.status(503).json({ success: false, error: 'Remote database delete failed' });
+    const delRes = await deleteChargerSerial(req.params.serialNo);
+    const dbMeta = getDbResponseMeta();
+    if (isStrictRemoteRequired() && (!delRes.success || !delRes.persistedToRemote)) {
+      return res.status(503).json({
+        success: false,
+        ...dbMeta,
+        persistedToRemote: false,
+        error: delRes.remoteError || 'Remote database delete failed',
+      });
     }
-    if (success) {
+    if (delRes.success) {
       broadcastRealtime('CHARGER_SERIAL_DELETED', { serialNo: req.params.serialNo }, [bId]);
     }
-    res.json({ success });
+    res.json({
+      success: delRes.success,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : delRes.persistedToRemote,
+      remoteError: delRes.remoteError,
+    });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1616,12 +1671,12 @@ app.get('/api/vehicle-records', requireBranchAccess, requireBranchCategory('vehi
     res.json({
       success: true,
       data: scoped,
-      storage: getActiveStorageTarget(),
+      ...getDbResponseMeta(),
       resetEpoch: getResetEpoch(),
       resetDateIST: getResetDateIST(),
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1635,9 +1690,9 @@ app.get('/api/vehicle-records/:date', requireBranchAccess, requireBranchCategory
     if (!record) {
       return res.status(404).json({ success: false, error: 'Vehicle record not found' });
     }
-    res.json({ success: true, data: record, storage: getActiveStorageTarget() });
+    res.json({ success: true, data: record, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1652,13 +1707,13 @@ app.post('/api/vehicle-records', requireBranchAccess, requireBranchCategory('veh
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
     const result = await saveVehicleLedgerWithStatus(record, req.branchAccess?.loginId);
-    const storage = getActiveStorageTarget();
+    const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
         data: result.record,
-        storage,
+        ...dbMeta,
         persistedToRemote: false,
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
@@ -1667,12 +1722,12 @@ app.post('/api/vehicle-records', requireBranchAccess, requireBranchCategory('veh
     res.json({
       success: true,
       data: result.record,
-      storage,
-      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1682,25 +1737,36 @@ app.delete('/api/vehicle-records/:date', requireBranchAccess, requireBranchCateg
     if (!isBranchAllowed(req.branchAccess, targetBranch)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
-    const success = await deleteVehicleLedger(req.params.date);
-    if (!success && isStrictRemoteRequired()) {
-      return res.status(503).json({ success: false, error: 'Remote database delete failed' });
+    const delRes = await deleteVehicleLedger(req.params.date);
+    const dbMeta = getDbResponseMeta();
+    if (isStrictRemoteRequired() && (!delRes.success || !delRes.persistedToRemote)) {
+      return res.status(503).json({
+        success: false,
+        ...dbMeta,
+        persistedToRemote: false,
+        error: delRes.remoteError || 'Remote database delete failed',
+      });
     }
-    if (success) {
+    if (delRes.success) {
       broadcastRealtime('VEHICLE_RECORD_DELETED', { date: req.params.date }, [targetBranch]);
     }
-    res.json({ success });
+    res.json({
+      success: delRes.success,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : delRes.persistedToRemote,
+      remoteError: delRes.remoteError,
+    });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
 app.get('/api/vehicle-columns', requireBranchAccess, async (req, res) => {
   try {
     const columns = await getVehicleColumns();
-    res.json({ success: true, data: columns, storage: getActiveStorageTarget() });
+    res.json({ success: true, data: columns, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1711,13 +1777,13 @@ app.post('/api/vehicle-columns', requireBranchAccess, requireBranchCategory('veh
       return res.status(400).json({ success: false, error: 'Columns must be an array' });
     }
     const result = await saveVehicleColumnsWithStatus(columns);
-    const storage = getActiveStorageTarget();
+    const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
         data: result.columns,
-        storage,
+        ...dbMeta,
         persistedToRemote: false,
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
@@ -1726,12 +1792,12 @@ app.post('/api/vehicle-columns', requireBranchAccess, requireBranchCategory('veh
     res.json({
       success: true,
       data: result.columns,
-      storage,
-      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1748,12 +1814,12 @@ app.get('/api/vehicle-serials', requireBranchAccess, requireBranchCategory('vehi
     res.json({
       success: true,
       data: scoped,
-      storage: getActiveStorageTarget(),
+      ...getDbResponseMeta(),
       resetEpoch: getResetEpoch(),
       resetDateIST: getResetDateIST(),
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1766,9 +1832,9 @@ app.get('/api/vehicle-serials/:serialNo', requireBranchAccess, requireBranchCate
     if (!isBranchAllowed(req.branchAccess, item.branchId || DEFAULT_BRANCH_ID)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch serial' });
     }
-    res.json({ success: true, data: item, storage: getActiveStorageTarget() });
+    res.json({ success: true, data: item, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1783,13 +1849,13 @@ app.post('/api/vehicle-serials', requireBranchAccess, requireBranchCategory('veh
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
     const result = await saveVehicleSerialWithStatus(item, req.branchAccess?.loginId);
-    const storage = getActiveStorageTarget();
+    const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
         data: result.item,
-        storage,
+        ...dbMeta,
         persistedToRemote: false,
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
@@ -1798,12 +1864,12 @@ app.post('/api/vehicle-serials', requireBranchAccess, requireBranchCategory('veh
     res.json({
       success: true,
       data: result.item,
-      storage,
-      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1822,13 +1888,13 @@ app.post('/api/vehicle-serials/bulk', requireBranchAccess, requireBranchCategory
       targetBranches.add(bId);
     }
     const result = await bulkSaveVehicleSerialsWithStatus(items, req.branchAccess?.loginId);
-    const storage = getActiveStorageTarget();
+    const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
       return res.status(503).json({
         success: false,
         data: result.items,
-        storage,
+        ...dbMeta,
         persistedToRemote: false,
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
@@ -1837,12 +1903,12 @@ app.post('/api/vehicle-serials/bulk', requireBranchAccess, requireBranchCategory
     res.json({
       success: true,
       data: result.items,
-      storage,
-      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1853,16 +1919,27 @@ app.delete('/api/vehicle-serials/:serialNo', requireBranchAccess, requireBranchC
     if (existing && !isBranchAllowed(req.branchAccess, bId)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch serial' });
     }
-    const success = await deleteVehicleSerial(req.params.serialNo);
-    if (!success && isStrictRemoteRequired()) {
-      return res.status(503).json({ success: false, error: 'Remote database delete failed' });
+    const delRes = await deleteVehicleSerial(req.params.serialNo);
+    const dbMeta = getDbResponseMeta();
+    if (isStrictRemoteRequired() && (!delRes.success || !delRes.persistedToRemote)) {
+      return res.status(503).json({
+        success: false,
+        ...dbMeta,
+        persistedToRemote: false,
+        error: delRes.remoteError || 'Remote database delete failed',
+      });
     }
-    if (success) {
+    if (delRes.success) {
       broadcastRealtime('VEHICLE_SERIAL_DELETED', { serialNo: req.params.serialNo }, [bId]);
     }
-    res.json({ success });
+    res.json({
+      success: delRes.success,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : delRes.persistedToRemote,
+      remoteError: delRes.remoteError,
+    });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1877,9 +1954,9 @@ app.get('/api/chargers', requireBranchAccess, requireBranchCategory('charger'), 
         scoped[k] = val;
       }
     });
-    res.json({ success: true, data: scoped, storage: getActiveStorageTarget() });
+    res.json({ success: true, data: scoped, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1893,13 +1970,13 @@ app.post('/api/chargers', requireBranchAccess, requireBranchCategory('charger'),
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
     const saved = await saveChargerRecord(branchId, date, record, req.branchAccess?.loginId);
-    const storage = getActiveStorageTarget();
+    const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !saved.persistedToRemote) {
       return res.status(503).json({
         success: false,
         data: saved,
-        storage,
+        ...dbMeta,
         persistedToRemote: false,
         error: saved.remoteError || 'Remote database write failed; queued for retry',
       });
@@ -1908,12 +1985,12 @@ app.post('/api/chargers', requireBranchAccess, requireBranchCategory('charger'),
     res.json({
       success: true,
       data: saved,
-      storage,
-      persistedToRemote: storage === 'local_file' ? false : saved.persistedToRemote,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : saved.persistedToRemote,
       remoteError: saved.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1928,9 +2005,9 @@ app.get('/api/vehicles', requireBranchAccess, requireBranchCategory('vehicle'), 
         scoped[k] = val;
       }
     });
-    res.json({ success: true, data: scoped, storage: getActiveStorageTarget() });
+    res.json({ success: true, data: scoped, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1944,13 +2021,13 @@ app.post('/api/vehicles', requireBranchAccess, requireBranchCategory('vehicle'),
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
     const saved = await saveVehicleRecord(branchId, date, record, req.branchAccess?.loginId);
-    const storage = getActiveStorageTarget();
+    const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !saved.persistedToRemote) {
       return res.status(503).json({
         success: false,
         data: saved,
-        storage,
+        ...dbMeta,
         persistedToRemote: false,
         error: saved.remoteError || 'Remote database write failed; queued for retry',
       });
@@ -1959,12 +2036,12 @@ app.post('/api/vehicles', requireBranchAccess, requireBranchCategory('vehicle'),
     res.json({
       success: true,
       data: saved,
-      storage,
-      persistedToRemote: storage === 'local_file' ? false : saved.persistedToRemote,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : saved.persistedToRemote,
       remoteError: saved.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1999,12 +2076,12 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
         res.json({
           success: true,
           data: scoped,
-          storage: getActiveStorageTarget(),
+          ...getDbResponseMeta(),
           resetEpoch: getResetEpoch(),
           resetDateIST: getResetDateIST(),
         });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -2022,9 +2099,9 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
         if (!record) {
           return res.status(404).json({ success: false, error: `${componentCategory} record not found` });
         }
-        res.json({ success: true, data: record, storage: getActiveStorageTarget() });
+        res.json({ success: true, data: record, ...getDbResponseMeta() });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -2051,13 +2128,13 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           normalizedRecord,
           req.branchAccess?.loginId
         );
-        const storage = getActiveStorageTarget();
+        const dbMeta = getDbResponseMeta();
         const remoteRequired = isStrictRemoteRequired();
         if (remoteRequired && !result.persistedToRemote) {
           return res.status(503).json({
             success: false,
             data: result.record,
-            storage,
+            ...dbMeta,
             persistedToRemote: false,
             error: result.remoteError || 'Remote database write failed; queued for retry',
           });
@@ -2066,12 +2143,12 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
         res.json({
           success: true,
           data: result.record,
-          storage,
-          persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+          ...dbMeta,
+          persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
           remoteError: result.remoteError,
         });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -2085,16 +2162,27 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
         if (!isBranchAllowed(req.branchAccess, FACTORY_BRANCH_ID)) {
           return res.status(403).json({ success: false, error: 'Access denied for this branch' });
         }
-        const success = await deleteComponentLedger(componentCategory, req.params.date);
-        if (!success && isStrictRemoteRequired()) {
-          return res.status(503).json({ success: false, error: 'Remote database delete failed' });
+        const delRes = await deleteComponentLedger(componentCategory, req.params.date);
+        const dbMeta = getDbResponseMeta();
+        if (isStrictRemoteRequired() && (!delRes.success || !delRes.persistedToRemote)) {
+          return res.status(503).json({
+            success: false,
+            ...dbMeta,
+            persistedToRemote: false,
+            error: delRes.remoteError || 'Remote database delete failed',
+          });
         }
-        if (success) {
+        if (delRes.success) {
           broadcastRealtime(`${upperPrefix}_RECORD_DELETED`, { date: req.params.date }, [FACTORY_BRANCH_ID]);
         }
-        res.json({ success });
+        res.json({
+          success: delRes.success,
+          ...dbMeta,
+          persistedToRemote: dbMeta.storage === 'local_file' ? false : delRes.persistedToRemote,
+          remoteError: delRes.remoteError,
+        });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -2102,9 +2190,9 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
   app.get(`/api/${componentCategory}-columns`, requireBranchAccess, async (req, res) => {
     try {
       const columns = await getComponentColumns(componentCategory);
-      res.json({ success: true, data: columns, storage: getActiveStorageTarget() });
+      res.json({ success: true, data: columns, ...getDbResponseMeta() });
     } catch (err: any) {
-      res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+      res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
     }
   });
 
@@ -2122,13 +2210,13 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           return res.status(400).json({ success: false, error: 'Columns must be an array' });
         }
         const result = await saveComponentColumnsWithStatus(componentCategory, columns);
-        const storage = getActiveStorageTarget();
+        const dbMeta = getDbResponseMeta();
         const remoteRequired = isStrictRemoteRequired();
         if (remoteRequired && !result.persistedToRemote) {
           return res.status(503).json({
             success: false,
             data: result.columns,
-            storage,
+            ...dbMeta,
             persistedToRemote: false,
             error: result.remoteError || 'Remote database write failed; queued for retry',
           });
@@ -2137,12 +2225,12 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
         res.json({
           success: true,
           data: result.columns,
-          storage,
-          persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+          ...dbMeta,
+          persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
           remoteError: result.remoteError,
         });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -2170,12 +2258,12 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
         res.json({
           success: true,
           data: scoped,
-          storage: getActiveStorageTarget(),
+          ...getDbResponseMeta(),
           resetEpoch: getResetEpoch(),
           resetDateIST: getResetDateIST(),
         });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -2193,9 +2281,9 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
         if (!item) {
           return res.status(404).json({ success: false, error: `${componentCategory} serial not found` });
         }
-        res.json({ success: true, data: item, storage: getActiveStorageTarget() });
+        res.json({ success: true, data: item, ...getDbResponseMeta() });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -2218,13 +2306,13 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           { ...item, branchId: FACTORY_BRANCH_ID },
           req.branchAccess?.loginId
         );
-        const storage = getActiveStorageTarget();
+        const dbMeta = getDbResponseMeta();
         const remoteRequired = isStrictRemoteRequired();
         if (remoteRequired && !result.persistedToRemote) {
           return res.status(503).json({
             success: false,
             data: result.item,
-            storage,
+            ...dbMeta,
             persistedToRemote: false,
             error: result.remoteError || 'Remote database write failed; queued for retry',
           });
@@ -2233,12 +2321,12 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
         res.json({
           success: true,
           data: result.item,
-          storage,
-          persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+          ...dbMeta,
+          persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
           remoteError: result.remoteError,
         });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -2262,13 +2350,13 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           normalized,
           req.branchAccess?.loginId
         );
-        const storage = getActiveStorageTarget();
+        const dbMeta = getDbResponseMeta();
         const remoteRequired = isStrictRemoteRequired();
         if (remoteRequired && !result.persistedToRemote) {
           return res.status(503).json({
             success: false,
             data: result.items,
-            storage,
+            ...dbMeta,
             persistedToRemote: false,
             error: result.remoteError || 'Remote database write failed; queued for retry',
           });
@@ -2277,12 +2365,12 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
         res.json({
           success: true,
           data: result.items,
-          storage,
-          persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+          ...dbMeta,
+          persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
           remoteError: result.remoteError,
         });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -2296,20 +2384,31 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
         if (!isBranchAllowed(req.branchAccess, FACTORY_BRANCH_ID)) {
           return res.status(403).json({ success: false, error: 'Access denied' });
         }
-        const success = await deleteComponentSerial(componentCategory, req.params.serialNo);
-        if (!success && isStrictRemoteRequired()) {
-          return res.status(503).json({ success: false, error: 'Remote database delete failed' });
+        const delRes = await deleteComponentSerial(componentCategory, req.params.serialNo);
+        const dbMeta = getDbResponseMeta();
+        if (isStrictRemoteRequired() && (!delRes.success || !delRes.persistedToRemote)) {
+          return res.status(503).json({
+            success: false,
+            ...dbMeta,
+            persistedToRemote: false,
+            error: delRes.remoteError || 'Remote database delete failed',
+          });
         }
-        if (success) {
+        if (delRes.success) {
           broadcastRealtime(
             `${upperPrefix}_SERIAL_DELETED`,
             { serialNo: req.params.serialNo },
             [FACTORY_BRANCH_ID]
           );
         }
-        res.json({ success });
+        res.json({
+          success: delRes.success,
+          ...dbMeta,
+          persistedToRemote: dbMeta.storage === 'local_file' ? false : delRes.persistedToRemote,
+          remoteError: delRes.remoteError,
+        });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -2330,10 +2429,10 @@ app.get(
       res.json({
         success: true,
         data: logs,
-        storage: getActiveStorageTarget(),
+        ...getDbResponseMeta(),
       });
     } catch (err: any) {
-      res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+      res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
     }
   }
 );
@@ -2351,13 +2450,13 @@ app.post(
         });
       }
       const result = await executeVehicleManufacturing(req.body || {}, req.branchAccess?.loginId);
-      const storage = getActiveStorageTarget();
+      const dbMeta = getDbResponseMeta();
       const remoteRequired = isStrictRemoteRequired();
       if (remoteRequired && !result.persistedToRemote) {
         return res.status(503).json({
           success: false,
           data: result,
-          storage,
+          ...dbMeta,
           persistedToRemote: false,
           error: result.remoteError || 'Remote database write failed during manufacturing',
         });
@@ -2392,13 +2491,13 @@ app.post(
       res.json({
         success: true,
         data: result,
-        storage,
-        persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+        ...dbMeta,
+        persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
         remoteError: result.remoteError,
       });
     } catch (err: any) {
       const statusCode = err?.statusCode === 503 ? 503 : 400;
-      res.status(statusCode).json({ success: false, error: err?.message || 'Manufacturing failed' });
+      res.status(statusCode).json({ success: false, ...getDbResponseMeta(), error: err?.message || 'Manufacturing failed' });
     }
   }
 );
@@ -2413,9 +2512,9 @@ app.get('/api/transfers', requireBranchAccess, async (req: express.Request & { b
           isBranchAllowed(req.branchAccess, t.toBranchId)) &&
         isCategoryAllowed(req.branchAccess, t.category || 'battery')
     );
-    res.json({ success: true, data: scoped, storage: getActiveStorageTarget() });
+    res.json({ success: true, data: scoped, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2436,7 +2535,7 @@ app.post('/api/transfers', requireBranchAccess, async (req: express.Request & { 
       return res.status(403).json({ success: false, error: `Access denied: your account cannot send ${transferCategory} stock transfers` });
     }
     const result = await createBranchTransfer(body, req.branchAccess?.loginId);
-    const storage = getActiveStorageTarget();
+    const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     const filteredTransfers = result.transfers.filter(
       (t) =>
@@ -2449,7 +2548,7 @@ app.post('/api/transfers', requireBranchAccess, async (req: express.Request & { 
         success: false,
         data: result.created,
         transfers: filteredTransfers,
-        storage,
+        ...dbMeta,
         persistedToRemote: false,
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
@@ -2459,12 +2558,12 @@ app.post('/api/transfers', requireBranchAccess, async (req: express.Request & { 
       success: true,
       data: result.created,
       transfers: filteredTransfers,
-      storage,
-      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2485,7 +2584,7 @@ app.post('/api/transfers/receive', requireBranchAccess, async (req: express.Requ
       }
     }
     const result = await receiveBranchTransfers(selections, receivedBy, req.branchAccess?.loginId);
-    const storage = getActiveStorageTarget();
+    const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     const filteredTransfers = result.transfers.filter(
       (t) =>
@@ -2498,7 +2597,7 @@ app.post('/api/transfers/receive', requireBranchAccess, async (req: express.Requ
         success: false,
         data: filteredTransfers,
         newlyReceived: result.newlyReceived,
-        storage,
+        ...dbMeta,
         persistedToRemote: false,
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
@@ -2513,12 +2612,12 @@ app.post('/api/transfers/receive', requireBranchAccess, async (req: express.Requ
       success: true,
       data: filteredTransfers,
       newlyReceived: result.newlyReceived,
-      storage,
-      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2535,11 +2634,11 @@ app.delete('/api/transfers/:id', requireBranchAccess, async (req: express.Reques
       return res.status(403).json({ success: false, error: 'Access denied for this transfer' });
     }
     const delRes = await deleteBranchTransfer(req.params.id);
-    const storage = getActiveStorageTarget();
+    const dbMeta = getDbResponseMeta();
     if (isStrictRemoteRequired() && !delRes.persistedToRemote) {
       return res.status(503).json({
         success: false,
-        storage,
+        ...dbMeta,
         persistedToRemote: false,
         error: delRes.remoteError || 'Remote database delete failed',
       });
@@ -2550,12 +2649,12 @@ app.delete('/api/transfers/:id', requireBranchAccess, async (req: express.Reques
     res.json({
       success: true,
       data: delRes.transfers,
-      storage,
-      persistedToRemote: storage === 'local_file' ? false : delRes.persistedToRemote,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : delRes.persistedToRemote,
       remoteError: delRes.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2564,12 +2663,12 @@ app.post('/api/backup-permanent', requireAdmin, async (req, res) => {
   try {
     const { records, serials } = req.body || {};
     const result = await backupPermanentCodebase(records, serials);
-    const storage = getActiveStorageTarget();
+    const dbMeta = getDbResponseMeta();
     if (isStrictRemoteRequired() && !result.persistedToRemote) {
       return res.status(503).json({
         ...result,
         success: false,
-        storage,
+        ...dbMeta,
         persistedToRemote: false,
         error: 'Remote Supabase/PostgreSQL database backup failed',
       });
@@ -2584,11 +2683,11 @@ app.post('/api/backup-permanent', requireAdmin, async (req, res) => {
     res.json({
       ...result,
       cloudSpace,
-      storage,
-      persistedToRemote: storage === 'local_file' ? false : result.persistedToRemote,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2626,15 +2725,15 @@ app.post('/api/cloud/cloudinary/backup', requireAdmin, async (req, res) => {
       uploadedToCloudinary: result.uploadedToCloudinary,
       timestamp: new Date().toISOString(),
     });
-    const storage = getActiveStorageTarget();
+    const dbMeta = getDbResponseMeta();
     res.json({
       ...result,
-      storage,
-      persistedToRemote: storage !== 'local_file',
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage !== 'local_file',
       cloudinaryStatus: getCloudinaryStatus(),
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 

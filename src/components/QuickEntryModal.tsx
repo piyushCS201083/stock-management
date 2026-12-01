@@ -88,8 +88,30 @@ interface QuickEntryModalProps {
     updated: DayRecord,
     triggerWhatsApp?: boolean,
     serialEntries?: SerialEntryPayload[]
-  ) => void;
-  onCreateBranchTransfer?: (transfer: BranchTransferDispatchPayload) => Promise<void> | void;
+  ) =>
+    | Promise<{
+        ok: boolean;
+        persistedToRemote?: boolean;
+        isLocalMode?: boolean;
+        error?: string;
+      } | void>
+    | {
+        ok: boolean;
+        persistedToRemote?: boolean;
+        isLocalMode?: boolean;
+        error?: string;
+      }
+    | void;
+  onCreateBranchTransfer?: (
+    transfer: BranchTransferDispatchPayload
+  ) =>
+    | Promise<{
+        ok: boolean;
+        persistedToRemote?: boolean;
+        isLocalMode?: boolean;
+        error?: string;
+      } | void>
+    | void;
   recordedDates?: string[];
   onSelectDate?: (date: string) => void;
   serials?: Record<string, BatterySerialItem>;
@@ -168,6 +190,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     message: string;
   } | null>(null);
   const [validationAttempted, setValidationAttempted] = useState<boolean>(false);
+  const [isSaving, setIsSaving] = useState<boolean>(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const serialInputRef = React.useRef<HTMLInputElement>(null);
   const inSerialInputRef = React.useRef<HTMLInputElement>(null);
   const batchInputRef = React.useRef<HTMLInputElement>(null);
@@ -343,6 +367,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       setValidationAttempted(false);
+      setSaveError(null);
+      setIsSaving(false);
       setExcelImportStatus(null);
       isBatchCustomRef.current = false;
       setIsCustomColour(false);
@@ -1390,32 +1416,55 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       }
     }
 
-    updated.lastModified = new Date().toISOString();
-    onSaveRecord(updated, andSendWhatsApp, allSerialEntries);
-    if (transferPayload && onCreateBranchTransfer) {
-      await onCreateBranchTransfer(transferPayload);
-    }
-    onClose();
+    if (isSaving) return;
+    setIsSaving(true);
+    setSaveError(null);
+    try {
+      updated.lastModified = new Date().toISOString();
+      const saveOutcome = await onSaveRecord(updated, andSendWhatsApp, allSerialEntries);
+      if (saveOutcome && saveOutcome.ok === false) {
+        setSaveError(
+          saveOutcome.error ||
+            'Failed to confirm save in Supabase PostgreSQL. Your entry is preserved for retry.'
+        );
+        return;
+      }
+      if (transferPayload && onCreateBranchTransfer) {
+        const transferOutcome = await onCreateBranchTransfer(transferPayload);
+        if (transferOutcome && transferOutcome.ok === false) {
+          setSaveError(
+            transferOutcome.error ||
+              'Stock ledger updated, but failed to save branch transfer to Supabase PostgreSQL.'
+          );
+          return;
+        }
+      }
+      onClose();
 
-    // Reset form
-    setQuantity(1);
-    setInQuantity(1);
-    setCause('');
-    setInCauseText('');
-    setPartnerName('');
-    setInPartner('');
-    setVehicleOrLocation('');
-    setSerialInput('');
-    setInSerialInput('');
-    isBatchCustomRef.current = false;
-    setIsCustomColour(false);
-    setIsCustomInColour(false);
-    setBatchNo(getDefaultBatchName(entryType, selectedColId));
-    setInBatchNo(getDefaultBatchName('in', inColId));
-    setTargetBranchId('');
-    setExtraOutItems([]);
-    setExcelImportStatus(null);
-    setValidationAttempted(false);
+      // Reset form only after confirmed save
+      setQuantity(1);
+      setInQuantity(1);
+      setCause('');
+      setInCauseText('');
+      setPartnerName('');
+      setInPartner('');
+      setVehicleOrLocation('');
+      setSerialInput('');
+      setInSerialInput('');
+      isBatchCustomRef.current = false;
+      setIsCustomColour(false);
+      setIsCustomInColour(false);
+      setBatchNo(getDefaultBatchName(entryType, selectedColId));
+      setInBatchNo(getDefaultBatchName('in', inColId));
+      setTargetBranchId('');
+      setExtraOutItems([]);
+      setExcelImportStatus(null);
+      setValidationAttempted(false);
+    } catch (err: any) {
+      setSaveError(err?.message || 'Failed to save transaction to Supabase.');
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const selectedCol = resolveModel(selectedColId);
@@ -2659,12 +2708,32 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           )}
         </div>
 
+        {/* Save Error Alert */}
+        {saveError && (
+          <div className="mx-3 sm:mx-6 mb-2 p-2.5 sm:p-3 rounded-lg bg-rose-50 border border-rose-300 text-rose-900 text-xs flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <div className="flex-1 min-w-0">
+              <div className="font-bold">Could Not Confirm Save in Supabase</div>
+              <div className="text-[11px] text-rose-800 break-words">{saveError}</div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSaveError(null)}
+              className="text-rose-500 hover:text-rose-800 p-0.5 cursor-pointer"
+              aria-label="Dismiss save error"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {/* Pinned Footer */}
         <div className="shrink-0 bg-slate-100 border-t-2 border-slate-200 px-3 sm:px-6 py-2.5 sm:py-3.5 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 rounded-b-xl sm:rounded-b-2xl">
           <button
             type="button"
+            disabled={isSaving}
             onClick={onClose}
-            className="px-3 sm:px-4 py-1.5 sm:py-2 text-xs font-semibold text-slate-600 hover:text-slate-800 hover:bg-slate-200/80 rounded-lg transition-colors order-3 sm:order-1 text-center cursor-pointer"
+            className="px-3 sm:px-4 py-1.5 sm:py-2 text-xs font-semibold text-slate-600 hover:text-slate-800 hover:bg-slate-200/80 disabled:opacity-50 rounded-lg transition-colors order-3 sm:order-1 text-center cursor-pointer"
           >
             Cancel
           </button>
@@ -2672,17 +2741,20 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           <div className="grid grid-cols-2 sm:flex sm:flex-row items-stretch sm:items-center gap-2 order-1 sm:order-2">
             <button
               type="button"
+              disabled={isSaving}
               onClick={() => handleSave(false)}
-              className="inline-flex items-center justify-center gap-1 sm:gap-1.5 px-2.5 sm:px-4 py-2 sm:py-2.5 text-[11px] sm:text-xs font-bold text-slate-800 bg-white hover:bg-slate-50 border border-slate-300 rounded-lg transition-all shadow-xs active:scale-[0.98] cursor-pointer text-center"
+              className="inline-flex items-center justify-center gap-1 sm:gap-1.5 px-2.5 sm:px-4 py-2 sm:py-2.5 text-[11px] sm:text-xs font-bold text-slate-800 bg-white hover:bg-slate-50 disabled:opacity-60 border border-slate-300 rounded-lg transition-all shadow-xs active:scale-[0.98] cursor-pointer text-center"
               title="Save changes and update spreadsheet ledger"
             >
               <Check className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-slate-600 shrink-0" />
               <span className="truncate">
-                {targetBranchId &&
-                (entryType === 'out' ||
-                  entryType === 'both' ||
-                  entryType === 'repair_out' ||
-                  (entryType === 'service' && serviceAction === 'out'))
+                {isSaving
+                  ? 'Saving...'
+                  : targetBranchId &&
+                    (entryType === 'out' ||
+                      entryType === 'both' ||
+                      entryType === 'repair_out' ||
+                      (entryType === 'service' && serviceAction === 'out'))
                   ? 'Save & Send'
                   : 'Update Excel'}
               </span>
@@ -2690,12 +2762,13 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
             <button
               type="button"
+              disabled={isSaving}
               onClick={() => handleSave(true)}
-              className="inline-flex items-center justify-center gap-1.5 sm:gap-2 px-3 sm:px-5 py-2 sm:py-2.5 text-[11px] sm:text-xs font-extrabold text-white bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 rounded-lg transition-all shadow-sm active:scale-[0.98] cursor-pointer ring-2 ring-emerald-500/30 text-center"
+              className="inline-flex items-center justify-center gap-1.5 sm:gap-2 px-3 sm:px-5 py-2 sm:py-2.5 text-[11px] sm:text-xs font-extrabold text-white bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-60 rounded-lg transition-all shadow-sm active:scale-[0.98] cursor-pointer ring-2 ring-emerald-500/30 text-center"
               title="Save transaction and immediately open WhatsApp dispatch"
             >
               <Send className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
-              <span className="truncate">Save & WhatsApp</span>
+              <span className="truncate">{isSaving ? 'Saving...' : 'Save & WhatsApp'}</span>
             </button>
           </div>
         </div>

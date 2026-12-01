@@ -99,7 +99,15 @@ export const CloudDatabaseSettingsModal: React.FC<CloudDatabaseSettingsModalProp
     const res = await retestBackendConnection();
     setStatus(res);
     setBackendUrl(getApiBaseUrl());
-    if (res.supabaseReady || res.hasPostgresUrl) {
+    const checkedState: 'supabase_connected' | 'disconnected' | 'local_mode' = !res.online
+      ? 'disconnected'
+      : res.connectionState ||
+        (res.remoteConnected || res.supabaseReady || res.postgresConnected
+          ? 'supabase_connected'
+          : res.remoteRequired
+          ? 'disconnected'
+          : 'local_mode');
+    if (res.online && checkedState !== 'disconnected') {
       onDataReload();
     }
     setIsChecking(false);
@@ -232,6 +240,17 @@ export const CloudDatabaseSettingsModal: React.FC<CloudDatabaseSettingsModalProp
 
   if (!isOpen) return null;
 
+  const connState: 'supabase_connected' | 'disconnected' | 'local_mode' = !status?.online
+    ? 'disconnected'
+    : status.connectionState ||
+      (status.remoteConnected || status.supabaseReady || status.postgresConnected
+        ? 'supabase_connected'
+        : status.remoteRequired
+        ? 'disconnected'
+        : 'local_mode');
+  const remoteErrorText =
+    status?.remoteError || status?.supabaseLastError || status?.error || undefined;
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-950/70 backdrop-blur-xs overflow-y-auto">
       <div
@@ -280,33 +299,69 @@ export const CloudDatabaseSettingsModal: React.FC<CloudDatabaseSettingsModalProp
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
               <div className="p-2.5 bg-white rounded border border-slate-200">
-                <span className="text-slate-500 block text-[11px]">Server Status</span>
+                <span className="text-slate-500 block text-[11px]">Database Connection Status</span>
                 <div className="flex items-center gap-2 mt-1">
                   <span
-                    className={`w-2 h-2 rounded-full ${
-                      status?.online ? 'bg-emerald-500' : 'bg-amber-500'
+                    className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                      connState === 'supabase_connected'
+                        ? 'bg-emerald-500'
+                        : connState === 'local_mode'
+                        ? 'bg-amber-500'
+                        : 'bg-rose-500'
                     }`}
                   ></span>
-                  <span className="font-bold text-slate-900">
-                    {status?.online ? 'Connected & Active' : 'Connecting / Local Cache Active'}
+                  <span
+                    className={`font-bold ${
+                      connState === 'supabase_connected'
+                        ? 'text-emerald-800'
+                        : connState === 'local_mode'
+                        ? 'text-amber-800'
+                        : 'text-rose-800'
+                    }`}
+                  >
+                    {connState === 'supabase_connected'
+                      ? 'Supabase Connected'
+                      : connState === 'local_mode'
+                      ? 'Local Mode (Ephemeral Dev JSON)'
+                      : 'Supabase Disconnected'}
                   </span>
                 </div>
               </div>
 
               <div className="p-2.5 bg-white rounded border border-slate-200">
-                <span className="text-slate-500 block text-[11px]">Database Engine</span>
+                <span className="text-slate-500 block text-[11px]">Storage Mode / Engine</span>
                 <span className="font-bold text-slate-900 mt-1 block">
-                  {status?.engine || 'Persistent DBMS'}
+                  {status?.engine || 'Checking...'}
                 </span>
               </div>
             </div>
 
-            <div className="flex items-center gap-2 text-slate-600 text-[11px] pt-1">
-              <CheckCircle className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-              <span>
-                <strong>Zero Data Loss Guarantee:</strong> All changes sync to Supabase PostgreSQL when configured and are cached locally so records never get lost.
-              </span>
-            </div>
+            {connState === 'supabase_connected' ? (
+              <div className="flex items-center gap-2 text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg p-2.5 text-[11px]">
+                <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>
+                  <strong>Supabase Single Source of Truth Active:</strong> All entries are written directly to remote Supabase PostgreSQL across all branches before confirmation.
+                </span>
+              </div>
+            ) : connState === 'local_mode' ? (
+              <div className="flex items-start gap-2 text-amber-900 bg-amber-50 border border-amber-200 rounded-lg p-2.5 text-[11px]">
+                <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <span>
+                  <strong>Local Mode Only (NOT Supabase):</strong> Writing to local JSON files on disk because Supabase secrets are not set in this dev environment. Render ephemeral disk does not persist across restarts — configure Supabase PostgreSQL before production deployment.
+                </span>
+              </div>
+            ) : (
+              <div className="flex items-start gap-2 text-rose-900 bg-rose-50 border border-rose-200 rounded-lg p-2.5 text-[11px]">
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <div>
+                  <strong className="block">Supabase Disconnected — Writes Blocked / Queued Safely</strong>
+                  <span>
+                    Entries are NOT marked saved until Supabase confirms the write.{' '}
+                    {remoteErrorText ? `Details: ${remoteErrorText}` : ''}
+                  </span>
+                </div>
+              </div>
+            )}
 
             {status && !status.online && status.error && (
               <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-900 text-[11px]">
@@ -357,12 +412,18 @@ export const CloudDatabaseSettingsModal: React.FC<CloudDatabaseSettingsModalProp
               </span>
               <span
                 className={`font-mono text-[10px] font-bold px-2 py-0.5 rounded ${
-                  status?.supabaseReady || status?.hasPostgresUrl
+                  connState === 'supabase_connected'
                     ? 'bg-emerald-100 text-emerald-800'
-                    : 'bg-slate-200 text-slate-700'
+                    : connState === 'local_mode'
+                    ? 'bg-amber-100 text-amber-800'
+                    : 'bg-rose-100 text-rose-800'
                 }`}
               >
-                {status?.supabaseReady || status?.hasPostgresUrl ? 'CONNECTED & LIVE' : 'SETUP REQUIRED'}
+                {connState === 'supabase_connected'
+                  ? 'SUPABASE CONNECTED'
+                  : connState === 'local_mode'
+                  ? 'LOCAL MODE (DEV)'
+                  : 'DISCONNECTED'}
               </span>
             </div>
 
@@ -756,7 +817,13 @@ export const CloudDatabaseSettingsModal: React.FC<CloudDatabaseSettingsModalProp
                   <Server className="w-3.5 h-3.5 text-indigo-600" />
                   1. Backend Deployed on Render
                 </span>
-                <span className="text-emerald-600 font-mono text-[10px] font-bold">ONLINE</span>
+                <span
+                  className={`font-mono text-[10px] font-bold ${
+                    status?.online ? 'text-emerald-600' : 'text-rose-600'
+                  }`}
+                >
+                  {status?.online ? 'ONLINE' : 'OFFLINE'}
+                </span>
               </div>
               <p className="text-slate-600 text-[11px]">
                 Active URL: <code className="bg-slate-200 px-1 py-0.5 rounded text-[11px] font-mono text-blue-700 font-semibold">https://stock-management-hbuv.onrender.com</code>

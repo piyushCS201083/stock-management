@@ -37,6 +37,7 @@ const STORAGE_KEYS = {
 
 export const STORAGE_KEY_RESET_EPOCH = 'battery_app_reset_epoch';
 export const STORAGE_KEY_RESET_DATE_IST = 'battery_app_reset_date_ist';
+export const STORAGE_KEY_PENDING_OWNER = 'battery_pending_owner_login_id_v1';
 
 export function getLocalResetEpoch(): string | null {
   try {
@@ -66,8 +67,109 @@ export function setLocalResetDateIST(dateIST: string) {
   } catch {}
 }
 
-export function clearAllLocalStockStorage(resetEpoch?: string, resetDateIST?: string) {
+export function getPendingOwnerLoginId(): string | null {
   try {
+    return localStorage.getItem(STORAGE_KEY_PENDING_OWNER);
+  } catch {
+    return null;
+  }
+}
+
+export function setPendingOwnerLoginId(loginId: string | null) {
+  try {
+    if (loginId && loginId.trim()) {
+      localStorage.setItem(STORAGE_KEY_PENDING_OWNER, loginId.trim());
+    } else {
+      localStorage.removeItem(STORAGE_KEY_PENDING_OWNER);
+    }
+  } catch {}
+}
+
+export function clearAllLocalStockStorage(
+  resetEpoch?: string,
+  resetDateIST?: string,
+  options?: { preservePendingOwner?: string }
+) {
+  try {
+    const storedOwner = getPendingOwnerLoginId();
+    const preserveOwner = options?.preservePendingOwner?.trim() || null;
+    const shouldPreservePending = Boolean(
+      preserveOwner && storedOwner && storedOwner === preserveOwner && !resetEpoch
+    );
+
+    const pendingPairs: Array<{ pendingKey: string; dataKey: string; upperKey?: boolean }> = [
+      { pendingKey: 'battery_pending_sync_keys_v1', dataKey: STORAGE_KEYS.RECORDS },
+      { pendingKey: 'charger_pending_sync_keys_v1', dataKey: STORAGE_KEYS.CHARGER_RECORDS },
+      { pendingKey: 'vehicle_ledger_pending_sync_keys_v1', dataKey: STORAGE_KEYS.VEHICLE_RECORDS },
+      { pendingKey: 'vehicle_pending_sync_keys_v1', dataKey: 'vehicle_stock_records_v1' },
+      { pendingKey: 'chassis_pending_sync_keys_v1', dataKey: STORAGE_KEYS.CHASSIS_RECORDS },
+      { pendingKey: 'motor_pending_sync_keys_v1', dataKey: STORAGE_KEYS.MOTOR_RECORDS },
+      { pendingKey: 'controller_pending_sync_keys_v1', dataKey: STORAGE_KEYS.CONTROLLER_RECORDS },
+      { pendingKey: 'battery_pending_serial_sync_keys_v1', dataKey: 'battery_stock_serials_v3', upperKey: true },
+      { pendingKey: 'charger_pending_serial_sync_keys_v1', dataKey: 'charger_serials_v1', upperKey: true },
+      { pendingKey: 'vehicle_pending_serial_sync_keys_v1', dataKey: 'vehicle_serials_v1', upperKey: true },
+      { pendingKey: 'chassis_pending_serial_sync_keys_v1', dataKey: 'chassis_serials_v1', upperKey: true },
+      { pendingKey: 'motor_pending_serial_sync_keys_v1', dataKey: 'motor_serials_v1', upperKey: true },
+      { pendingKey: 'controller_pending_serial_sync_keys_v1', dataKey: 'controller_serials_v1', upperKey: true },
+    ];
+
+    const preservedPendingData: Record<string, string> = {};
+    if (shouldPreservePending) {
+      for (const pair of pendingPairs) {
+        const rawPending = localStorage.getItem(pair.pendingKey);
+        if (!rawPending) continue;
+        try {
+          const pendingKeys = JSON.parse(rawPending);
+          if (!Array.isArray(pendingKeys) || pendingKeys.length === 0) continue;
+          preservedPendingData[pair.pendingKey] = rawPending;
+          const rawMap = localStorage.getItem(pair.dataKey);
+          if (rawMap) {
+            const parsedMap = JSON.parse(rawMap);
+            if (parsedMap && typeof parsedMap === 'object') {
+              const subset: Record<string, unknown> = {};
+              for (const k of pendingKeys) {
+                if (typeof k !== 'string') continue;
+                const lookupKey = pair.upperKey ? k.trim().toUpperCase() : k;
+                if (parsedMap[k] !== undefined) {
+                  subset[k] = parsedMap[k];
+                } else if (parsedMap[lookupKey] !== undefined) {
+                  subset[lookupKey] = parsedMap[lookupKey];
+                }
+              }
+              if (Object.keys(subset).length > 0) {
+                preservedPendingData[pair.dataKey] = JSON.stringify(subset);
+              }
+            }
+          }
+        } catch {}
+      }
+
+      const rawPendingMeta = localStorage.getItem('battery_pending_meta_sync_v1');
+      if (rawPendingMeta) {
+        try {
+          const metaKeys = JSON.parse(rawPendingMeta);
+          if (Array.isArray(metaKeys) && metaKeys.length > 0) {
+            preservedPendingData['battery_pending_meta_sync_v1'] = rawPendingMeta;
+            const metaKeyToStorage: Record<string, string> = {
+              battery_columns: STORAGE_KEYS.COLUMNS,
+              charger_columns: STORAGE_KEYS.CHARGER_COLUMNS,
+              vehicle_columns: STORAGE_KEYS.VEHICLE_COLUMNS,
+              chassis_columns: STORAGE_KEYS.CHASSIS_COLUMNS,
+              motor_columns: STORAGE_KEYS.MOTOR_COLUMNS,
+              controller_columns: STORAGE_KEYS.CONTROLLER_COLUMNS,
+              team: STORAGE_KEYS.TEAM,
+            };
+            for (const mk of metaKeys) {
+              const storageKey = metaKeyToStorage[mk];
+              if (!storageKey) continue;
+              const rawVal = localStorage.getItem(storageKey);
+              if (rawVal) preservedPendingData[storageKey] = rawVal;
+            }
+          }
+        } catch {}
+      }
+    }
+
     localStorage.removeItem(STORAGE_KEYS.RECORDS);
     localStorage.removeItem(STORAGE_KEYS.COLUMNS);
     localStorage.removeItem(STORAGE_KEYS.CHARGER_RECORDS);
@@ -97,6 +199,7 @@ export function clearAllLocalStockStorage(resetEpoch?: string, resetDateIST?: st
     localStorage.removeItem('charger_pending_sync_keys_v1');
     localStorage.removeItem('charger_pending_serial_sync_keys_v1');
     localStorage.removeItem('vehicle_pending_sync_keys_v1');
+    localStorage.removeItem('vehicle_ledger_pending_sync_keys_v1');
     localStorage.removeItem('vehicle_pending_serial_sync_keys_v1');
     localStorage.removeItem('chassis_pending_sync_keys_v1');
     localStorage.removeItem('chassis_pending_serial_sync_keys_v1');
@@ -104,6 +207,7 @@ export function clearAllLocalStockStorage(resetEpoch?: string, resetDateIST?: st
     localStorage.removeItem('motor_pending_serial_sync_keys_v1');
     localStorage.removeItem('controller_pending_sync_keys_v1');
     localStorage.removeItem('controller_pending_serial_sync_keys_v1');
+    localStorage.removeItem('battery_pending_meta_sync_v1');
 
     // Also sweep any legacy or older version cache keys from previous deployments
     const keysToRemove: string[] = [];
@@ -123,6 +227,7 @@ export function clearAllLocalStockStorage(resetEpoch?: string, resetDateIST?: st
         k.startsWith('vehicle_ledgers_') ||
         k.startsWith('vehicle_columns_') ||
         k.startsWith('vehicle_serials_') ||
+        k.startsWith('vehicle_ledger_') ||
         k.startsWith('vehicle_pending_') ||
         k.startsWith('chassis_') ||
         k.startsWith('motor_') ||
@@ -133,6 +238,13 @@ export function clearAllLocalStockStorage(resetEpoch?: string, resetDateIST?: st
       }
     }
     keysToRemove.forEach((k) => localStorage.removeItem(k));
+
+    if (shouldPreservePending && preserveOwner) {
+      localStorage.setItem(STORAGE_KEY_PENDING_OWNER, preserveOwner);
+      for (const [k, v] of Object.entries(preservedPendingData)) {
+        localStorage.setItem(k, v);
+      }
+    }
 
     if (resetEpoch) {
       localStorage.setItem(STORAGE_KEY_RESET_EPOCH, resetEpoch);

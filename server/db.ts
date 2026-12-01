@@ -759,6 +759,59 @@ function markRemoteDbFailure(source: 'postgresql' | 'supabase', err: any): strin
   return msg;
 }
 
+const dbKeyLockQueues = new Map<string, Promise<void>>();
+
+async function withDbKeyLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
+  const prev = dbKeyLockQueues.get(lockKey) || Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.catch(() => undefined).then(() => gate);
+  dbKeyLockQueues.set(lockKey, chained);
+
+  await prev.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (dbKeyLockQueues.get(lockKey) === chained) {
+      dbKeyLockQueues.delete(lockKey);
+    }
+  }
+}
+
+async function fetchAllSupabaseRows<T = any>(
+  table: string,
+  selectColumns: string,
+  orderCol?: string,
+  ascending = false
+): Promise<T[]> {
+  if (!supabaseClient) return [];
+  const pageSize = 1000;
+  const allRows: T[] = [];
+  let from = 0;
+
+  while (true) {
+    let query = supabaseClient.from(table).select(selectColumns);
+    if (orderCol) {
+      query = query.order(orderCol, { ascending });
+    }
+    const { data, error } = await query.range(from, from + pageSize - 1);
+    if (error) {
+      throw error;
+    }
+    const chunk = Array.isArray(data) ? (data as T[]) : [];
+    allRows.push(...chunk);
+    if (chunk.length < pageSize) {
+      break;
+    }
+    from += pageSize;
+  }
+
+  return allRows;
+}
+
 function isTransientPgError(err: any): boolean {
   const code = String(err?.code || '');
   const msg = String(err?.message || '').toLowerCase();
@@ -1371,34 +1424,49 @@ export async function getAllRecords(): Promise<Record<string, DayRecord>> {
   await assertRemoteDbReadyIfConfigured();
 
   if (isPostgresConnected && pgPool) {
-    const res = await pgQueryWithRetry(
-      'SELECT date, data FROM stock_records ORDER BY updated_at DESC'
-    );
-    const remoteMap: Record<string, DayRecord> = {};
-    res.rows.forEach((row) => {
-      remoteMap[row.date] = typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
-    });
-    const normalized: Record<string, DayRecord> = {};
-    mergeNormalizedRecordMap(normalized, remoteMap);
-    return normalized;
+    try {
+      const res = await pgQueryWithRetry(
+        'SELECT date, data FROM stock_records ORDER BY updated_at DESC'
+      );
+      lastVerifiedAt = new Date().toISOString();
+      const remoteMap: Record<string, DayRecord> = {};
+      res.rows.forEach((row) => {
+        remoteMap[row.date] = typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
+      });
+      const normalized: Record<string, DayRecord> = {};
+      mergeNormalizedRecordMap(normalized, remoteMap);
+      return normalized;
+    } catch (err: any) {
+      const msg = markRemoteDbFailure('postgresql', err);
+      throw new RemoteDbUnavailableError(msg || 'PostgreSQL getAllRecords failed');
+    }
   }
 
   if (isSupabaseReady && supabaseClient) {
-    const { data, error } = await supabaseClient
-      .from('stock_records')
-      .select('date, data')
-      .order('updated_at', { ascending: false });
-    if (error) {
-      console.error('[DBMS] Supabase getAllRecords error:', error.message);
-      throw new Error(error.message || 'Supabase getAllRecords failed');
+    try {
+      const data = await fetchAllSupabaseRows<{ date: string; data: any }>(
+        'stock_records',
+        'date, data',
+        'updated_at',
+        false
+      );
+      lastVerifiedAt = new Date().toISOString();
+      const remoteMap: Record<string, DayRecord> = {};
+      data.forEach((row: any) => {
+        remoteMap[row.date] = typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
+      });
+      const normalized: Record<string, DayRecord> = {};
+      mergeNormalizedRecordMap(normalized, remoteMap);
+      return normalized;
+    } catch (error: any) {
+      const msg = markRemoteDbFailure('supabase', error);
+      console.error('[DBMS] Supabase getAllRecords error:', msg);
+      throw new RemoteDbUnavailableError(msg || 'Supabase getAllRecords failed');
     }
-    const remoteMap: Record<string, DayRecord> = {};
-    (data || []).forEach((row: any) => {
-      remoteMap[row.date] = typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
-    });
-    const normalized: Record<string, DayRecord> = {};
-    mergeNormalizedRecordMap(normalized, remoteMap);
-    return normalized;
+  }
+
+  if (isStrictRemoteRequired()) {
+    throw new RemoteDbUnavailableError('Supabase database is disconnected.');
   }
 
   const local = readLocalFile();
@@ -1456,13 +1524,19 @@ export async function saveRecordWithStatus(
       ? record.branchId.trim()
       : DEFAULT_BRANCH_ID;
   const storageKey = getBatteryRecordKey(branchId, record.date);
-  const nowIso = new Date().toISOString();
-  const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
 
-  const [prevRecord, columns] = await Promise.all([
-    getRecord(storageKey),
-    getColumns().catch(() => DEFAULT_BATTERY_COLUMNS),
-  ]);
+  return withDbKeyLock(`record:${storageKey}`, async () => {
+    await assertRemoteDbReadyIfConfigured();
+
+    const nowIso = new Date().toISOString();
+    const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
+
+    const [prevRecord, columns] = await Promise.all([
+      getRecord(storageKey),
+      isStrictRemoteRequired()
+        ? getColumns()
+        : getColumns().catch(() => DEFAULT_BATTERY_COLUMNS),
+    ]);
 
   const prevTxIds = new Set((prevRecord?.transactions || []).map((t) => t.id));
   const incomingTx = Array.isArray(record.transactions) ? record.transactions : [];
@@ -1698,6 +1772,7 @@ export async function saveRecordWithStatus(
     persistedToRemote,
     remoteError,
   };
+  });
 }
 
 export async function saveRecord(record: DayRecord, actorLoginId?: string): Promise<DayRecord> {
@@ -1705,52 +1780,67 @@ export async function saveRecord(record: DayRecord, actorLoginId?: string): Prom
   return res.record;
 }
 
-export async function deleteRecord(date: string): Promise<boolean> {
-  if (typeof date !== 'string' || !date.trim()) return false;
-  await assertRemoteDbReadyIfConfigured();
-
-  if (isPostgresConnected && pgPool) {
-    try {
-      await pgQueryWithRetry('DELETE FROM stock_records WHERE date = $1', [date]);
-      lastVerifiedAt = new Date().toISOString();
-      scheduleCloudSpaceBackup(`deleteRecord:${date}`);
-      return true;
-    } catch (err) {
-      markRemoteDbFailure('postgresql', err);
-      console.error('[DBMS] PG deleteRecord error:', err);
-      return false;
-    }
+export async function deleteRecord(date: string): Promise<{
+  success: boolean;
+  persistedToRemote: boolean;
+  remoteError?: string;
+}> {
+  if (typeof date !== 'string' || !date.trim()) {
+    return { success: false, persistedToRemote: false, remoteError: 'Valid record date is required' };
   }
 
-  if (isSupabaseReady && supabaseClient) {
-    try {
-      const { error } = await supabaseClient.from('stock_records').delete().eq('date', date);
-      if (!error) {
+  return withDbKeyLock(`record:${date}`, async () => {
+    await assertRemoteDbReadyIfConfigured();
+
+    if (isPostgresConnected && pgPool) {
+      try {
+        await pgQueryWithRetry('DELETE FROM stock_records WHERE date = $1', [date]);
         lastVerifiedAt = new Date().toISOString();
+        supabaseLastError = '';
         scheduleCloudSpaceBackup(`deleteRecord:${date}`);
-        return true;
+        return { success: true, persistedToRemote: true };
+      } catch (err: any) {
+        const remoteError = markRemoteDbFailure('postgresql', err);
+        console.error('[DBMS] PG deleteRecord error:', remoteError);
+        return { success: false, persistedToRemote: false, remoteError };
       }
-      markRemoteDbFailure('supabase', error);
-      console.error('[DBMS] Supabase deleteRecord error:', error.message);
-      return false;
-    } catch (err) {
-      markRemoteDbFailure('supabase', err);
-      console.error('[DBMS] Supabase deleteRecord exception:', err);
-      return false;
     }
-  }
 
-  if (isStrictRemoteRequired()) {
-    return false;
-  }
-
-  mirrorToLocalFile((local) => {
-    if (local.records[date]) {
-      delete local.records[date];
+    if (isSupabaseReady && supabaseClient) {
+      try {
+        const { error } = await supabaseClient.from('stock_records').delete().eq('date', date);
+        if (!error) {
+          lastVerifiedAt = new Date().toISOString();
+          supabaseLastError = '';
+          scheduleCloudSpaceBackup(`deleteRecord:${date}`);
+          return { success: true, persistedToRemote: true };
+        }
+        const remoteError = markRemoteDbFailure('supabase', error);
+        console.error('[DBMS] Supabase deleteRecord error:', remoteError);
+        return { success: false, persistedToRemote: false, remoteError };
+      } catch (err: any) {
+        const remoteError = markRemoteDbFailure('supabase', err);
+        console.error('[DBMS] Supabase deleteRecord exception:', remoteError);
+        return { success: false, persistedToRemote: false, remoteError };
+      }
     }
+
+    if (isStrictRemoteRequired()) {
+      return {
+        success: false,
+        persistedToRemote: false,
+        remoteError: supabaseLastError || 'Supabase database is disconnected.',
+      };
+    }
+
+    mirrorToLocalFile((local) => {
+      if (local.records[date]) {
+        delete local.records[date];
+      }
+    });
+    scheduleCloudSpaceBackup(`deleteRecord:${date}`);
+    return { success: true, persistedToRemote: false };
   });
-  scheduleCloudSpaceBackup(`deleteRecord:${date}`);
-  return true;
 }
 
 export async function getColumns(): Promise<BatteryColumn[]> {
@@ -1893,30 +1983,45 @@ export async function getAllSerials(): Promise<Record<string, BatterySerialItem>
   await assertRemoteDbReadyIfConfigured();
 
   if (isPostgresConnected && pgPool) {
-    const res = await pgQueryWithRetry(
-      'SELECT serial_no, data FROM battery_serials ORDER BY updated_at DESC'
-    );
-    const map: Record<string, BatterySerialItem> = {};
-    res.rows.forEach((r) => {
-      map[r.serial_no] = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
-    });
-    return map;
+    try {
+      const res = await pgQueryWithRetry(
+        'SELECT serial_no, data FROM battery_serials ORDER BY updated_at DESC'
+      );
+      lastVerifiedAt = new Date().toISOString();
+      const map: Record<string, BatterySerialItem> = {};
+      res.rows.forEach((r) => {
+        map[r.serial_no] = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
+      });
+      return map;
+    } catch (err: any) {
+      const msg = markRemoteDbFailure('postgresql', err);
+      throw new RemoteDbUnavailableError(msg || 'PostgreSQL getAllSerials failed');
+    }
   }
 
   if (isSupabaseReady && supabaseClient) {
-    const { data, error } = await supabaseClient
-      .from('battery_serials')
-      .select('serial_no, data')
-      .order('updated_at', { ascending: false });
-    if (error) {
-      console.error('[DBMS] Supabase getAllSerials error:', error.message);
-      throw new Error(error.message || 'Supabase getAllSerials failed');
+    try {
+      const data = await fetchAllSupabaseRows<{ serial_no: string; data: any }>(
+        'battery_serials',
+        'serial_no, data',
+        'updated_at',
+        false
+      );
+      lastVerifiedAt = new Date().toISOString();
+      const map: Record<string, BatterySerialItem> = {};
+      data.forEach((r: any) => {
+        map[r.serial_no] = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
+      });
+      return map;
+    } catch (error: any) {
+      const msg = markRemoteDbFailure('supabase', error);
+      console.error('[DBMS] Supabase getAllSerials error:', msg);
+      throw new RemoteDbUnavailableError(msg || 'Supabase getAllSerials failed');
     }
-    const map: Record<string, BatterySerialItem> = {};
-    (data || []).forEach((r: any) => {
-      map[r.serial_no] = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
-    });
-    return map;
+  }
+
+  if (isStrictRemoteRequired()) {
+    throw new RemoteDbUnavailableError('Supabase database is disconnected.');
   }
 
   const local = readLocalFile();
@@ -2008,71 +2113,74 @@ export async function saveSerialWithStatus(
   if (!item || typeof item.serialNo !== 'string' || !item.serialNo.trim()) {
     throw new Error('Valid serialNo is required');
   }
-  await assertRemoteDbReadyIfConfigured();
 
-  const prevItem = await getSerial(item.serialNo);
-  const attributedItem = applySerialActorAttribution(item, prevItem, actorLoginId);
+  return withDbKeyLock(`serial:${item.serialNo.trim()}`, async () => {
+    await assertRemoteDbReadyIfConfigured();
 
-  let persistedToRemote = false;
-  let remoteError: string | undefined;
+    const prevItem = await getSerial(item.serialNo);
+    const attributedItem = applySerialActorAttribution(item, prevItem, actorLoginId);
 
-  if (isPostgresConnected && pgPool) {
-    try {
-      const pgRes = await pgQueryWithRetry(
-        `INSERT INTO battery_serials (serial_no, data, updated_at)
-         VALUES ($1, $2, NOW())
-         ON CONFLICT (serial_no) DO UPDATE SET data = $2, updated_at = NOW()
-         RETURNING serial_no`,
-        [attributedItem.serialNo, JSON.stringify(attributedItem)]
-      );
-      if ((pgRes.rowCount || 0) < 1) {
-        throw new Error('PostgreSQL saveSerial returned 0 rows');
-      }
-      persistedToRemote = true;
-      lastVerifiedAt = new Date().toISOString();
-      supabaseLastError = '';
-    } catch (err: any) {
-      remoteError = markRemoteDbFailure('postgresql', err);
-      console.error('[DBMS] PG saveSerial error:', remoteError);
-    }
-  } else if (isSupabaseReady && supabaseClient) {
-    try {
-      const { data, error } = await supabaseClient
-        .from('battery_serials')
-        .upsert(
-          {
-            serial_no: attributedItem.serialNo,
-            data: attributedItem,
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: 'serial_no' }
-        )
-        .select('serial_no');
-      if (!error && Array.isArray(data) && data.length > 0) {
+    let persistedToRemote = false;
+    let remoteError: string | undefined;
+
+    if (isPostgresConnected && pgPool) {
+      try {
+        const pgRes = await pgQueryWithRetry(
+          `INSERT INTO battery_serials (serial_no, data, updated_at)
+           VALUES ($1, $2, NOW())
+           ON CONFLICT (serial_no) DO UPDATE SET data = $2, updated_at = NOW()
+           RETURNING serial_no`,
+          [attributedItem.serialNo, JSON.stringify(attributedItem)]
+        );
+        if ((pgRes.rowCount || 0) < 1) {
+          throw new Error('PostgreSQL saveSerial returned 0 rows');
+        }
         persistedToRemote = true;
         lastVerifiedAt = new Date().toISOString();
         supabaseLastError = '';
-      } else {
-        remoteError = markRemoteDbFailure(
-          'supabase',
-          error || new Error('Supabase saveSerial did not return confirmation row')
-        );
-        console.error('[DBMS] Supabase saveSerial error:', remoteError);
+      } catch (err: any) {
+        remoteError = markRemoteDbFailure('postgresql', err);
+        console.error('[DBMS] PG saveSerial error:', remoteError);
       }
-    } catch (err: any) {
-      remoteError = markRemoteDbFailure('supabase', err);
-      console.error('[DBMS] Supabase saveSerial exception:', remoteError);
+    } else if (isSupabaseReady && supabaseClient) {
+      try {
+        const { data, error } = await supabaseClient
+          .from('battery_serials')
+          .upsert(
+            {
+              serial_no: attributedItem.serialNo,
+              data: attributedItem,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: 'serial_no' }
+          )
+          .select('serial_no');
+        if (!error && Array.isArray(data) && data.length > 0) {
+          persistedToRemote = true;
+          lastVerifiedAt = new Date().toISOString();
+          supabaseLastError = '';
+        } else {
+          remoteError = markRemoteDbFailure(
+            'supabase',
+            error || new Error('Supabase saveSerial did not return confirmation row')
+          );
+          console.error('[DBMS] Supabase saveSerial error:', remoteError);
+        }
+      } catch (err: any) {
+        remoteError = markRemoteDbFailure('supabase', err);
+        console.error('[DBMS] Supabase saveSerial exception:', remoteError);
+      }
     }
-  }
 
-  if (!isStrictRemoteRequired() || persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      local.serials = local.serials || {};
-      local.serials[attributedItem.serialNo] = attributedItem;
-    });
-    scheduleCloudSpaceBackup(`saveSerial:${attributedItem.serialNo}`);
-  }
-  return { item: attributedItem, persistedToRemote, remoteError };
+    if (!isStrictRemoteRequired() || persistedToRemote) {
+      mirrorToLocalFile((local) => {
+        local.serials = local.serials || {};
+        local.serials[attributedItem.serialNo] = attributedItem;
+      });
+      scheduleCloudSpaceBackup(`saveSerial:${attributedItem.serialNo}`);
+    }
+    return { item: attributedItem, persistedToRemote, remoteError };
+  });
 }
 
 export async function saveSerial(
@@ -2094,75 +2202,84 @@ export async function bulkSaveSerialsWithStatus(
     await assertRemoteDbReadyIfConfigured();
     return { items: [], persistedToRemote: isRemoteDbConfigured() };
   }
-  await assertRemoteDbReadyIfConfigured();
 
-  const existingAll = await getAllSerials();
-  const attributedItems = validItems.map((item) =>
-    applySerialActorAttribution(item, existingAll[item.serialNo], actorLoginId)
-  );
+  return withDbKeyLock('serials:bulk', async () => {
+    await assertRemoteDbReadyIfConfigured();
 
-  let persistedToRemote = false;
-  let remoteError: string | undefined;
+    const existingAll = await getAllSerials();
+    const attributedItems = validItems.map((item) =>
+      applySerialActorAttribution(item, existingAll[item.serialNo], actorLoginId)
+    );
 
-  if (isPostgresConnected && pgPool) {
-    try {
-      for (const item of attributedItems) {
-        const pgRes = await pgQueryWithRetry(
-          `INSERT INTO battery_serials (serial_no, data, updated_at)
-           VALUES ($1, $2, NOW())
-           ON CONFLICT (serial_no) DO UPDATE SET data = $2, updated_at = NOW()
-           RETURNING serial_no`,
-          [item.serialNo, JSON.stringify(item)]
-        );
-        if ((pgRes.rowCount || 0) < 1) {
-          throw new Error(`PostgreSQL bulkSaveSerials failed for ${item.serialNo}`);
+    let persistedToRemote = false;
+    let remoteError: string | undefined;
+
+    if (isPostgresConnected && pgPool) {
+      const client = await pgPool.connect();
+      try {
+        await client.query('BEGIN');
+        for (const item of attributedItems) {
+          const pgRes = await client.query(
+            `INSERT INTO battery_serials (serial_no, data, updated_at)
+             VALUES ($1, $2, NOW())
+             ON CONFLICT (serial_no) DO UPDATE SET data = $2, updated_at = NOW()
+             RETURNING serial_no`,
+            [item.serialNo, JSON.stringify(item)]
+          );
+          if ((pgRes.rowCount || 0) < 1) {
+            throw new Error(`PostgreSQL bulkSaveSerials failed for ${item.serialNo}`);
+          }
         }
-      }
-      persistedToRemote = true;
-      lastVerifiedAt = new Date().toISOString();
-      supabaseLastError = '';
-    } catch (err: any) {
-      remoteError = markRemoteDbFailure('postgresql', err);
-      console.error('[DBMS] PG bulkSaveSerials error:', remoteError);
-    }
-  } else if (isSupabaseReady && supabaseClient) {
-    try {
-      const rows = attributedItems.map((item) => ({
-        serial_no: item.serialNo,
-        data: item,
-        updated_at: new Date().toISOString(),
-      }));
-      const { data, error } = await supabaseClient
-        .from('battery_serials')
-        .upsert(rows, { onConflict: 'serial_no' })
-        .select('serial_no');
-      if (!error && Array.isArray(data) && data.length === rows.length) {
+        await client.query('COMMIT');
         persistedToRemote = true;
         lastVerifiedAt = new Date().toISOString();
         supabaseLastError = '';
-      } else {
-        remoteError = markRemoteDbFailure(
-          'supabase',
-          error || new Error('Supabase bulkSaveSerials did not confirm all rows')
-        );
-        console.error('[DBMS] Supabase bulkSaveSerials error:', remoteError);
+      } catch (err: any) {
+        await client.query('ROLLBACK').catch(() => {});
+        remoteError = markRemoteDbFailure('postgresql', err);
+        console.error('[DBMS] PG bulkSaveSerials error:', remoteError);
+      } finally {
+        client.release();
       }
-    } catch (err: any) {
-      remoteError = markRemoteDbFailure('supabase', err);
-      console.error('[DBMS] Supabase bulkSaveSerials exception:', remoteError);
+    } else if (isSupabaseReady && supabaseClient) {
+      try {
+        const rows = attributedItems.map((item) => ({
+          serial_no: item.serialNo,
+          data: item,
+          updated_at: new Date().toISOString(),
+        }));
+        const { data, error } = await supabaseClient
+          .from('battery_serials')
+          .upsert(rows, { onConflict: 'serial_no' })
+          .select('serial_no');
+        if (!error && Array.isArray(data) && data.length === rows.length) {
+          persistedToRemote = true;
+          lastVerifiedAt = new Date().toISOString();
+          supabaseLastError = '';
+        } else {
+          remoteError = markRemoteDbFailure(
+            'supabase',
+            error || new Error('Supabase bulkSaveSerials did not confirm all rows')
+          );
+          console.error('[DBMS] Supabase bulkSaveSerials error:', remoteError);
+        }
+      } catch (err: any) {
+        remoteError = markRemoteDbFailure('supabase', err);
+        console.error('[DBMS] Supabase bulkSaveSerials exception:', remoteError);
+      }
     }
-  }
 
-  if (!isStrictRemoteRequired() || persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      local.serials = local.serials || {};
-      attributedItems.forEach((item) => {
-        local.serials[item.serialNo] = item;
+    if (!isStrictRemoteRequired() || persistedToRemote) {
+      mirrorToLocalFile((local) => {
+        local.serials = local.serials || {};
+        attributedItems.forEach((item) => {
+          local.serials[item.serialNo] = item;
+        });
       });
-    });
-    scheduleCloudSpaceBackup(`bulkSaveSerials:${attributedItems.length}`);
-  }
-  return { items: attributedItems, persistedToRemote, remoteError };
+      scheduleCloudSpaceBackup(`bulkSaveSerials:${attributedItems.length}`);
+    }
+    return { items: attributedItems, persistedToRemote, remoteError };
+  });
 }
 
 export async function bulkSaveSerials(
@@ -2173,55 +2290,70 @@ export async function bulkSaveSerials(
   return res.items;
 }
 
-export async function deleteSerial(serialNo: string): Promise<boolean> {
-  if (typeof serialNo !== 'string' || !serialNo.trim()) return false;
-  await assertRemoteDbReadyIfConfigured();
-
-  if (isPostgresConnected && pgPool) {
-    try {
-      await pgQueryWithRetry('DELETE FROM battery_serials WHERE serial_no = $1', [serialNo]);
-      lastVerifiedAt = new Date().toISOString();
-      scheduleCloudSpaceBackup(`deleteSerial:${serialNo}`);
-      return true;
-    } catch (err) {
-      markRemoteDbFailure('postgresql', err);
-      console.error('[DBMS] PG deleteSerial error:', err);
-      return false;
-    }
+export async function deleteSerial(serialNo: string): Promise<{
+  success: boolean;
+  persistedToRemote: boolean;
+  remoteError?: string;
+}> {
+  if (typeof serialNo !== 'string' || !serialNo.trim()) {
+    return { success: false, persistedToRemote: false, remoteError: 'Valid serialNo is required' };
   }
 
-  if (isSupabaseReady && supabaseClient) {
-    try {
-      const { error } = await supabaseClient
-        .from('battery_serials')
-        .delete()
-        .eq('serial_no', serialNo);
-      if (!error) {
+  return withDbKeyLock(`serial:${serialNo.trim()}`, async () => {
+    await assertRemoteDbReadyIfConfigured();
+
+    if (isPostgresConnected && pgPool) {
+      try {
+        await pgQueryWithRetry('DELETE FROM battery_serials WHERE serial_no = $1', [serialNo]);
         lastVerifiedAt = new Date().toISOString();
+        supabaseLastError = '';
         scheduleCloudSpaceBackup(`deleteSerial:${serialNo}`);
-        return true;
+        return { success: true, persistedToRemote: true };
+      } catch (err: any) {
+        const remoteError = markRemoteDbFailure('postgresql', err);
+        console.error('[DBMS] PG deleteSerial error:', remoteError);
+        return { success: false, persistedToRemote: false, remoteError };
       }
-      markRemoteDbFailure('supabase', error);
-      console.error('[DBMS] Supabase deleteSerial error:', error.message);
-      return false;
-    } catch (err) {
-      markRemoteDbFailure('supabase', err);
-      console.error('[DBMS] Supabase deleteSerial exception:', err);
-      return false;
     }
-  }
 
-  if (isStrictRemoteRequired()) {
-    return false;
-  }
-
-  mirrorToLocalFile((local) => {
-    if (local.serials && local.serials[serialNo]) {
-      delete local.serials[serialNo];
+    if (isSupabaseReady && supabaseClient) {
+      try {
+        const { error } = await supabaseClient
+          .from('battery_serials')
+          .delete()
+          .eq('serial_no', serialNo);
+        if (!error) {
+          lastVerifiedAt = new Date().toISOString();
+          supabaseLastError = '';
+          scheduleCloudSpaceBackup(`deleteSerial:${serialNo}`);
+          return { success: true, persistedToRemote: true };
+        }
+        const remoteError = markRemoteDbFailure('supabase', error);
+        console.error('[DBMS] Supabase deleteSerial error:', remoteError);
+        return { success: false, persistedToRemote: false, remoteError };
+      } catch (err: any) {
+        const remoteError = markRemoteDbFailure('supabase', err);
+        console.error('[DBMS] Supabase deleteSerial exception:', remoteError);
+        return { success: false, persistedToRemote: false, remoteError };
+      }
     }
+
+    if (isStrictRemoteRequired()) {
+      return {
+        success: false,
+        persistedToRemote: false,
+        remoteError: supabaseLastError || 'Supabase database is disconnected.',
+      };
+    }
+
+    mirrorToLocalFile((local) => {
+      if (local.serials && local.serials[serialNo]) {
+        delete local.serials[serialNo];
+      }
+    });
+    scheduleCloudSpaceBackup(`deleteSerial:${serialNo}`);
+    return { success: true, persistedToRemote: false };
   });
-  scheduleCloudSpaceBackup(`deleteSerial:${serialNo}`);
-  return true;
 }
 
 // =========================================================================
@@ -2329,6 +2461,80 @@ async function writeMetadataValue(
   return { persistedToRemote, remoteError };
 }
 
+async function writeMetadataBatch(
+  entries: Array<{ key: string; value: any }>,
+  reason: string
+): Promise<{ persistedToRemote: boolean; remoteError?: string }> {
+  await assertRemoteDbReadyIfConfigured();
+  if (entries.length === 0) {
+    return { persistedToRemote: isRemoteDbConfigured() };
+  }
+
+  let persistedToRemote = false;
+  let remoteError: string | undefined;
+
+  if (isPostgresConnected && pgPool) {
+    const client = await pgPool.connect();
+    try {
+      await client.query('BEGIN');
+      for (const entry of entries) {
+        const pgRes = await client.query(
+          `INSERT INTO battery_metadata (key, data, updated_at)
+           VALUES ($1, $2, NOW())
+           ON CONFLICT (key) DO UPDATE SET data = $2, updated_at = NOW()
+           RETURNING key`,
+          [entry.key, JSON.stringify(entry.value)]
+        );
+        if ((pgRes.rowCount || 0) < 1) {
+          throw new Error(`PostgreSQL writeMetadataBatch(${entry.key}) returned 0 rows`);
+        }
+      }
+      await client.query('COMMIT');
+      persistedToRemote = true;
+      lastVerifiedAt = new Date().toISOString();
+      supabaseLastError = '';
+    } catch (err: any) {
+      await client.query('ROLLBACK').catch(() => {});
+      remoteError = markRemoteDbFailure('postgresql', err);
+      console.error(`[DBMS] PG writeMetadataBatch(${reason}) error:`, remoteError);
+    } finally {
+      client.release();
+    }
+  } else if (isSupabaseReady && supabaseClient) {
+    try {
+      const nowIso = new Date().toISOString();
+      const rows = entries.map((entry) => ({
+        key: entry.key,
+        data: entry.value,
+        updated_at: nowIso,
+      }));
+      const { data, error } = await supabaseClient
+        .from('battery_metadata')
+        .upsert(rows, { onConflict: 'key' })
+        .select('key');
+      if (!error && Array.isArray(data) && data.length === rows.length) {
+        persistedToRemote = true;
+        lastVerifiedAt = new Date().toISOString();
+        supabaseLastError = '';
+      } else {
+        remoteError = markRemoteDbFailure(
+          'supabase',
+          error || new Error(`Supabase batch write did not confirm all ${rows.length} keys`)
+        );
+        console.error(`[DBMS] Supabase writeMetadataBatch(${reason}) error:`, remoteError);
+      }
+    } catch (err: any) {
+      remoteError = markRemoteDbFailure('supabase', err);
+      console.error(`[DBMS] Supabase writeMetadataBatch(${reason}) exception:`, remoteError);
+    }
+  }
+
+  if (!isStrictRemoteRequired() || persistedToRemote) {
+    scheduleCloudSpaceBackup(reason);
+  }
+  return { persistedToRemote, remoteError };
+}
+
 export async function getChargerColumns(): Promise<BatteryColumn[]> {
   await assertRemoteDbReadyIfConfigured();
 
@@ -2414,13 +2620,19 @@ export async function saveChargerLedgerWithStatus(
       ? record.branchId.trim()
       : DEFAULT_BRANCH_ID;
   const storageKey = getBatteryRecordKey(branchId, record.date);
-  const nowIso = new Date().toISOString();
-  const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
 
-  const [allLedgers, columns] = await Promise.all([
-    getAllChargerLedgers(),
-    getChargerColumns().catch(() => DEFAULT_CHARGER_COLUMNS),
-  ]);
+  return withDbKeyLock('meta:charger_ledgers', async () => {
+    await assertRemoteDbReadyIfConfigured();
+
+    const nowIso = new Date().toISOString();
+    const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
+
+    const [allLedgers, columns] = await Promise.all([
+      getAllChargerLedgers(),
+      isStrictRemoteRequired()
+        ? getChargerColumns()
+        : getChargerColumns().catch(() => DEFAULT_CHARGER_COLUMNS),
+    ]);
   const prevRecord = allLedgers[storageKey] || null;
 
   const prevTxIds = new Set((prevRecord?.transactions || []).map((t) => t.id));
@@ -2595,23 +2807,33 @@ export async function saveChargerLedgerWithStatus(
     persistedToRemote: writeRes.persistedToRemote,
     remoteError: writeRes.remoteError,
   };
+  });
 }
 
-export async function deleteChargerLedger(date: string): Promise<boolean> {
-  if (typeof date !== 'string' || !date.trim()) return false;
-  const all = await getAllChargerLedgers();
-  if (all[date]) {
-    delete all[date];
+export async function deleteChargerLedger(date: string): Promise<{
+  success: boolean;
+  persistedToRemote: boolean;
+  remoteError?: string;
+}> {
+  if (typeof date !== 'string' || !date.trim()) {
+    return { success: false, persistedToRemote: false, remoteError: 'Valid record date is required' };
   }
-  const writeRes = await writeMetadataValue('charger_ledgers', all, `deleteChargerLedger:${date}`);
-  if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      if (local.chargerLedgers && local.chargerLedgers[date]) {
-        delete local.chargerLedgers[date];
-      }
-    });
-  }
-  return isStrictRemoteRequired() ? writeRes.persistedToRemote : true;
+  return withDbKeyLock('meta:charger_ledgers', async () => {
+    const all = await getAllChargerLedgers();
+    if (all[date]) {
+      delete all[date];
+    }
+    const writeRes = await writeMetadataValue('charger_ledgers', all, `deleteChargerLedger:${date}`);
+    if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
+      mirrorToLocalFile((local) => {
+        if (local.chargerLedgers && local.chargerLedgers[date]) {
+          delete local.chargerLedgers[date];
+        }
+      });
+    }
+    const success = isStrictRemoteRequired() ? writeRes.persistedToRemote : true;
+    return { success, persistedToRemote: writeRes.persistedToRemote, remoteError: writeRes.remoteError };
+  });
 }
 
 export async function getAllChargerSerials(): Promise<Record<string, BatterySerialItem>> {
@@ -2641,26 +2863,28 @@ export async function saveChargerSerialWithStatus(
   if (!item || typeof item.serialNo !== 'string' || !item.serialNo.trim()) {
     throw new Error('Valid serialNo is required');
   }
-  const existingAll = await getAllChargerSerials();
-  const prevItem = existingAll[item.serialNo];
-  const attributedItem = applySerialActorAttribution(item, prevItem, actorLoginId);
+  return withDbKeyLock('meta:charger_serials', async () => {
+    const existingAll = await getAllChargerSerials();
+    const prevItem = existingAll[item.serialNo];
+    const attributedItem = applySerialActorAttribution(item, prevItem, actorLoginId);
 
-  const merged = {
-    ...existingAll,
-    [attributedItem.serialNo]: attributedItem,
-  };
+    const merged = {
+      ...existingAll,
+      [attributedItem.serialNo]: attributedItem,
+    };
 
-  const res = await writeMetadataValue(
-    'charger_serials',
-    merged,
-    `saveChargerSerial:${attributedItem.serialNo}`
-  );
-  if (!isStrictRemoteRequired() || res.persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      local.chargerSerials = merged;
-    });
-  }
-  return { item: attributedItem, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+    const res = await writeMetadataValue(
+      'charger_serials',
+      merged,
+      `saveChargerSerial:${attributedItem.serialNo}`
+    );
+    if (!isStrictRemoteRequired() || res.persistedToRemote) {
+      mirrorToLocalFile((local) => {
+        local.chargerSerials = merged;
+      });
+    }
+    return { item: attributedItem, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+  });
 }
 
 export async function saveChargerSerial(
@@ -2683,26 +2907,28 @@ export async function bulkSaveChargerSerialsWithStatus(
     return { items: [], persistedToRemote: isRemoteDbConfigured() };
   }
 
-  const existingAll = await getAllChargerSerials();
-  const attributedItems = validItems.map((item) =>
-    applySerialActorAttribution(item, existingAll[item.serialNo], actorLoginId)
-  );
-  const merged = { ...existingAll };
-  attributedItems.forEach((item) => {
-    merged[item.serialNo] = item;
-  });
-
-  const res = await writeMetadataValue(
-    'charger_serials',
-    merged,
-    `bulkSaveChargerSerials:${attributedItems.length}`
-  );
-  if (!isStrictRemoteRequired() || res.persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      local.chargerSerials = merged;
+  return withDbKeyLock('meta:charger_serials', async () => {
+    const existingAll = await getAllChargerSerials();
+    const attributedItems = validItems.map((item) =>
+      applySerialActorAttribution(item, existingAll[item.serialNo], actorLoginId)
+    );
+    const merged = { ...existingAll };
+    attributedItems.forEach((item) => {
+      merged[item.serialNo] = item;
     });
-  }
-  return { items: attributedItems, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+
+    const res = await writeMetadataValue(
+      'charger_serials',
+      merged,
+      `bulkSaveChargerSerials:${attributedItems.length}`
+    );
+    if (!isStrictRemoteRequired() || res.persistedToRemote) {
+      mirrorToLocalFile((local) => {
+        local.chargerSerials = merged;
+      });
+    }
+    return { items: attributedItems, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+  });
 }
 
 export async function bulkSaveChargerSerials(
@@ -2713,21 +2939,30 @@ export async function bulkSaveChargerSerials(
   return res.items;
 }
 
-export async function deleteChargerSerial(serialNo: string): Promise<boolean> {
-  if (typeof serialNo !== 'string' || !serialNo.trim()) return false;
-  const existingAll = await getAllChargerSerials();
-  if (existingAll[serialNo]) {
-    delete existingAll[serialNo];
+export async function deleteChargerSerial(serialNo: string): Promise<{
+  success: boolean;
+  persistedToRemote: boolean;
+  remoteError?: string;
+}> {
+  if (typeof serialNo !== 'string' || !serialNo.trim()) {
+    return { success: false, persistedToRemote: false, remoteError: 'Valid serialNo is required' };
   }
-  const res = await writeMetadataValue('charger_serials', existingAll, `deleteChargerSerial:${serialNo}`);
-  if (!isStrictRemoteRequired() || res.persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      if (local.chargerSerials && local.chargerSerials[serialNo]) {
-        delete local.chargerSerials[serialNo];
-      }
-    });
-  }
-  return isStrictRemoteRequired() ? res.persistedToRemote : true;
+  return withDbKeyLock('meta:charger_serials', async () => {
+    const existingAll = await getAllChargerSerials();
+    if (existingAll[serialNo]) {
+      delete existingAll[serialNo];
+    }
+    const res = await writeMetadataValue('charger_serials', existingAll, `deleteChargerSerial:${serialNo}`);
+    if (!isStrictRemoteRequired() || res.persistedToRemote) {
+      mirrorToLocalFile((local) => {
+        if (local.chargerSerials && local.chargerSerials[serialNo]) {
+          delete local.chargerSerials[serialNo];
+        }
+      });
+    }
+    const success = isStrictRemoteRequired() ? res.persistedToRemote : true;
+    return { success, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+  });
 }
 
 export async function getVehicleColumns(): Promise<BatteryColumn[]> {
@@ -2815,13 +3050,19 @@ export async function saveVehicleLedgerWithStatus(
       ? record.branchId.trim()
       : DEFAULT_BRANCH_ID;
   const storageKey = getBatteryRecordKey(branchId, record.date);
-  const nowIso = new Date().toISOString();
-  const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
 
-  const [allLedgers, columns] = await Promise.all([
-    getAllVehicleLedgers(),
-    getVehicleColumns().catch(() => DEFAULT_VEHICLE_COLUMNS),
-  ]);
+  return withDbKeyLock('meta:vehicle_ledgers', async () => {
+    await assertRemoteDbReadyIfConfigured();
+
+    const nowIso = new Date().toISOString();
+    const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
+
+    const [allLedgers, columns] = await Promise.all([
+      getAllVehicleLedgers(),
+      isStrictRemoteRequired()
+        ? getVehicleColumns()
+        : getVehicleColumns().catch(() => DEFAULT_VEHICLE_COLUMNS),
+    ]);
   const prevRecord = allLedgers[storageKey] || null;
 
   const prevTxIds = new Set((prevRecord?.transactions || []).map((t) => t.id));
@@ -3001,23 +3242,33 @@ export async function saveVehicleLedgerWithStatus(
     persistedToRemote: writeRes.persistedToRemote,
     remoteError: writeRes.remoteError,
   };
+  });
 }
 
-export async function deleteVehicleLedger(date: string): Promise<boolean> {
-  if (typeof date !== 'string' || !date.trim()) return false;
-  const all = await getAllVehicleLedgers();
-  if (all[date]) {
-    delete all[date];
+export async function deleteVehicleLedger(date: string): Promise<{
+  success: boolean;
+  persistedToRemote: boolean;
+  remoteError?: string;
+}> {
+  if (typeof date !== 'string' || !date.trim()) {
+    return { success: false, persistedToRemote: false, remoteError: 'Valid record date is required' };
   }
-  const writeRes = await writeMetadataValue('vehicle_ledgers', all, `deleteVehicleLedger:${date}`);
-  if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      if (local.vehicleLedgers && local.vehicleLedgers[date]) {
-        delete local.vehicleLedgers[date];
-      }
-    });
-  }
-  return isStrictRemoteRequired() ? writeRes.persistedToRemote : true;
+  return withDbKeyLock('meta:vehicle_ledgers', async () => {
+    const all = await getAllVehicleLedgers();
+    if (all[date]) {
+      delete all[date];
+    }
+    const writeRes = await writeMetadataValue('vehicle_ledgers', all, `deleteVehicleLedger:${date}`);
+    if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
+      mirrorToLocalFile((local) => {
+        if (local.vehicleLedgers && local.vehicleLedgers[date]) {
+          delete local.vehicleLedgers[date];
+        }
+      });
+    }
+    const success = isStrictRemoteRequired() ? writeRes.persistedToRemote : true;
+    return { success, persistedToRemote: writeRes.persistedToRemote, remoteError: writeRes.remoteError };
+  });
 }
 
 export async function getAllVehicleSerials(): Promise<Record<string, BatterySerialItem>> {
@@ -3049,26 +3300,29 @@ export async function saveVehicleSerialWithStatus(
   }
   const normalizedSerial = item.serialNo.trim().toUpperCase();
   const normalizedItem: BatterySerialItem = { ...item, serialNo: normalizedSerial };
-  const existingAll = await getAllVehicleSerials();
-  const prevItem = existingAll[normalizedSerial];
-  const attributedItem = applySerialActorAttribution(normalizedItem, prevItem, actorLoginId);
 
-  const merged = {
-    ...existingAll,
-    [attributedItem.serialNo]: attributedItem,
-  };
+  return withDbKeyLock('meta:vehicle_serials', async () => {
+    const existingAll = await getAllVehicleSerials();
+    const prevItem = existingAll[normalizedSerial];
+    const attributedItem = applySerialActorAttribution(normalizedItem, prevItem, actorLoginId);
 
-  const res = await writeMetadataValue(
-    'vehicle_serials',
-    merged,
-    `saveVehicleSerial:${attributedItem.serialNo}`
-  );
-  if (!isStrictRemoteRequired() || res.persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      local.vehicleSerials = merged;
-    });
-  }
-  return { item: attributedItem, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+    const merged = {
+      ...existingAll,
+      [attributedItem.serialNo]: attributedItem,
+    };
+
+    const res = await writeMetadataValue(
+      'vehicle_serials',
+      merged,
+      `saveVehicleSerial:${attributedItem.serialNo}`
+    );
+    if (!isStrictRemoteRequired() || res.persistedToRemote) {
+      mirrorToLocalFile((local) => {
+        local.vehicleSerials = merged;
+      });
+    }
+    return { item: attributedItem, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+  });
 }
 
 export async function saveVehicleSerial(
@@ -3091,26 +3345,28 @@ export async function bulkSaveVehicleSerialsWithStatus(
     return { items: [], persistedToRemote: isRemoteDbConfigured() };
   }
 
-  const existingAll = await getAllVehicleSerials();
-  const attributedItems = validItems.map((item) =>
-    applySerialActorAttribution(item, existingAll[item.serialNo], actorLoginId)
-  );
-  const merged = { ...existingAll };
-  attributedItems.forEach((item) => {
-    merged[item.serialNo] = item;
-  });
-
-  const res = await writeMetadataValue(
-    'vehicle_serials',
-    merged,
-    `bulkSaveVehicleSerials:${attributedItems.length}`
-  );
-  if (!isStrictRemoteRequired() || res.persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      local.vehicleSerials = merged;
+  return withDbKeyLock('meta:vehicle_serials', async () => {
+    const existingAll = await getAllVehicleSerials();
+    const attributedItems = validItems.map((item) =>
+      applySerialActorAttribution(item, existingAll[item.serialNo], actorLoginId)
+    );
+    const merged = { ...existingAll };
+    attributedItems.forEach((item) => {
+      merged[item.serialNo] = item;
     });
-  }
-  return { items: attributedItems, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+
+    const res = await writeMetadataValue(
+      'vehicle_serials',
+      merged,
+      `bulkSaveVehicleSerials:${attributedItems.length}`
+    );
+    if (!isStrictRemoteRequired() || res.persistedToRemote) {
+      mirrorToLocalFile((local) => {
+        local.vehicleSerials = merged;
+      });
+    }
+    return { items: attributedItems, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+  });
 }
 
 export async function bulkSaveVehicleSerials(
@@ -3121,21 +3377,30 @@ export async function bulkSaveVehicleSerials(
   return res.items;
 }
 
-export async function deleteVehicleSerial(serialNo: string): Promise<boolean> {
-  if (typeof serialNo !== 'string' || !serialNo.trim()) return false;
-  const existingAll = await getAllVehicleSerials();
-  if (existingAll[serialNo]) {
-    delete existingAll[serialNo];
+export async function deleteVehicleSerial(serialNo: string): Promise<{
+  success: boolean;
+  persistedToRemote: boolean;
+  remoteError?: string;
+}> {
+  if (typeof serialNo !== 'string' || !serialNo.trim()) {
+    return { success: false, persistedToRemote: false, remoteError: 'Valid serialNo is required' };
   }
-  const res = await writeMetadataValue('vehicle_serials', existingAll, `deleteVehicleSerial:${serialNo}`);
-  if (!isStrictRemoteRequired() || res.persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      if (local.vehicleSerials && local.vehicleSerials[serialNo]) {
-        delete local.vehicleSerials[serialNo];
-      }
-    });
-  }
-  return isStrictRemoteRequired() ? res.persistedToRemote : true;
+  return withDbKeyLock('meta:vehicle_serials', async () => {
+    const existingAll = await getAllVehicleSerials();
+    if (existingAll[serialNo]) {
+      delete existingAll[serialNo];
+    }
+    const res = await writeMetadataValue('vehicle_serials', existingAll, `deleteVehicleSerial:${serialNo}`);
+    if (!isStrictRemoteRequired() || res.persistedToRemote) {
+      mirrorToLocalFile((local) => {
+        if (local.vehicleSerials && local.vehicleSerials[serialNo]) {
+          delete local.vehicleSerials[serialNo];
+        }
+      });
+    }
+    const success = isStrictRemoteRequired() ? res.persistedToRemote : true;
+    return { success, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+  });
 }
 
 // =========================================================================
@@ -3276,13 +3541,19 @@ export async function saveComponentLedgerWithStatus(
   const cfg = COMPONENT_META_KEYS[category];
   const branchId = FACTORY_BRANCH_ID;
   const storageKey = getBatteryRecordKey(branchId, record.date);
-  const nowIso = new Date().toISOString();
-  const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
 
-  const [allLedgers, columns] = await Promise.all([
-    getAllComponentLedgers(category),
-    getComponentColumns(category).catch(() => cfg.defaultColumns),
-  ]);
+  return withDbKeyLock(`meta:${cfg.ledgersKey}`, async () => {
+    await assertRemoteDbReadyIfConfigured();
+
+    const nowIso = new Date().toISOString();
+    const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
+
+    const [allLedgers, columns] = await Promise.all([
+      getAllComponentLedgers(category),
+      isStrictRemoteRequired()
+        ? getComponentColumns(category)
+        : getComponentColumns(category).catch(() => cfg.defaultColumns),
+    ]);
   const prevRecord = allLedgers[storageKey] || null;
 
   const prevTxIds = new Set((prevRecord?.transactions || []).map((t) => t.id));
@@ -3421,30 +3692,40 @@ export async function saveComponentLedgerWithStatus(
     persistedToRemote: writeRes.persistedToRemote,
     remoteError: writeRes.remoteError,
   };
+  });
 }
 
 export async function deleteComponentLedger(
   category: FactoryComponentCategoryId,
   dateKey: string
-): Promise<boolean> {
-  if (typeof dateKey !== 'string' || !dateKey.trim()) return false;
+): Promise<{
+  success: boolean;
+  persistedToRemote: boolean;
+  remoteError?: string;
+}> {
+  if (typeof dateKey !== 'string' || !dateKey.trim()) {
+    return { success: false, persistedToRemote: false, remoteError: 'Valid record date is required' };
+  }
   const cfg = COMPONENT_META_KEYS[category];
-  const all = await getAllComponentLedgers(category);
-  if (all[dateKey]) {
-    delete all[dateKey];
-  }
-  const writeRes = await writeMetadataValue(
-    cfg.ledgersKey,
-    all,
-    `deleteComponentLedger:${category}:${dateKey}`
-  );
-  if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      const map = local[cfg.localLedgersField];
-      if (map && map[dateKey]) delete map[dateKey];
-    });
-  }
-  return isStrictRemoteRequired() ? writeRes.persistedToRemote : true;
+  return withDbKeyLock(`meta:${cfg.ledgersKey}`, async () => {
+    const all = await getAllComponentLedgers(category);
+    if (all[dateKey]) {
+      delete all[dateKey];
+    }
+    const writeRes = await writeMetadataValue(
+      cfg.ledgersKey,
+      all,
+      `deleteComponentLedger:${category}:${dateKey}`
+    );
+    if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
+      mirrorToLocalFile((local) => {
+        const map = local[cfg.localLedgersField];
+        if (map && map[dateKey]) delete map[dateKey];
+      });
+    }
+    const success = isStrictRemoteRequired() ? writeRes.persistedToRemote : true;
+    return { success, persistedToRemote: writeRes.persistedToRemote, remoteError: writeRes.remoteError };
+  });
 }
 
 export async function getAllComponentSerials(
@@ -3487,26 +3768,29 @@ export async function saveComponentSerialWithStatus(
     serialNo: normalizedSerial,
     branchId: FACTORY_BRANCH_ID,
   };
-  const existingAll = await getAllComponentSerials(category);
-  const prevItem = existingAll[normalizedSerial];
-  const attributedItem = applySerialActorAttribution(normalizedItem, prevItem, actorLoginId);
 
-  const merged = {
-    ...existingAll,
-    [attributedItem.serialNo]: attributedItem,
-  };
+  return withDbKeyLock(`meta:${cfg.serialsKey}`, async () => {
+    const existingAll = await getAllComponentSerials(category);
+    const prevItem = existingAll[normalizedSerial];
+    const attributedItem = applySerialActorAttribution(normalizedItem, prevItem, actorLoginId);
 
-  const res = await writeMetadataValue(
-    cfg.serialsKey,
-    merged,
-    `saveComponentSerial:${category}:${attributedItem.serialNo}`
-  );
-  if (!isStrictRemoteRequired() || res.persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      local[cfg.localSerialsField] = merged;
-    });
-  }
-  return { item: attributedItem, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+    const merged = {
+      ...existingAll,
+      [attributedItem.serialNo]: attributedItem,
+    };
+
+    const res = await writeMetadataValue(
+      cfg.serialsKey,
+      merged,
+      `saveComponentSerial:${category}:${attributedItem.serialNo}`
+    );
+    if (!isStrictRemoteRequired() || res.persistedToRemote) {
+      mirrorToLocalFile((local) => {
+        local[cfg.localSerialsField] = merged;
+      });
+    }
+    return { item: attributedItem, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+  });
 }
 
 export async function bulkSaveComponentSerialsWithStatus(
@@ -3527,54 +3811,65 @@ export async function bulkSaveComponentSerialsWithStatus(
     return { items: [], persistedToRemote: isRemoteDbConfigured() };
   }
 
-  const existingAll = await getAllComponentSerials(category);
-  const attributedItems = validItems.map((item) =>
-    applySerialActorAttribution(item, existingAll[item.serialNo], actorLoginId)
-  );
-  const merged = { ...existingAll };
-  attributedItems.forEach((item) => {
-    merged[item.serialNo] = item;
-  });
-
-  const res = await writeMetadataValue(
-    cfg.serialsKey,
-    merged,
-    `bulkSaveComponentSerials:${category}:${attributedItems.length}`
-  );
-  if (!isStrictRemoteRequired() || res.persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      local[cfg.localSerialsField] = merged;
+  return withDbKeyLock(`meta:${cfg.serialsKey}`, async () => {
+    const existingAll = await getAllComponentSerials(category);
+    const attributedItems = validItems.map((item) =>
+      applySerialActorAttribution(item, existingAll[item.serialNo], actorLoginId)
+    );
+    const merged = { ...existingAll };
+    attributedItems.forEach((item) => {
+      merged[item.serialNo] = item;
     });
-  }
-  return { items: attributedItems, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+
+    const res = await writeMetadataValue(
+      cfg.serialsKey,
+      merged,
+      `bulkSaveComponentSerials:${category}:${attributedItems.length}`
+    );
+    if (!isStrictRemoteRequired() || res.persistedToRemote) {
+      mirrorToLocalFile((local) => {
+        local[cfg.localSerialsField] = merged;
+      });
+    }
+    return { items: attributedItems, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+  });
 }
 
 export async function deleteComponentSerial(
   category: FactoryComponentCategoryId,
   serialNo: string
-): Promise<boolean> {
-  if (typeof serialNo !== 'string' || !serialNo.trim()) return false;
-  const cfg = COMPONENT_META_KEYS[category];
-  const existingAll = await getAllComponentSerials(category);
-  const norm = serialNo.trim().toUpperCase();
-  if (existingAll[norm]) delete existingAll[norm];
-  if (existingAll[serialNo]) delete existingAll[serialNo];
-
-  const res = await writeMetadataValue(
-    cfg.serialsKey,
-    existingAll,
-    `deleteComponentSerial:${category}:${norm}`
-  );
-  if (!isStrictRemoteRequired() || res.persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      const map = local[cfg.localSerialsField];
-      if (map) {
-        delete map[norm];
-        delete map[serialNo];
-      }
-    });
+): Promise<{
+  success: boolean;
+  persistedToRemote: boolean;
+  remoteError?: string;
+}> {
+  if (typeof serialNo !== 'string' || !serialNo.trim()) {
+    return { success: false, persistedToRemote: false, remoteError: 'Valid serialNo is required' };
   }
-  return isStrictRemoteRequired() ? res.persistedToRemote : true;
+  const cfg = COMPONENT_META_KEYS[category];
+  return withDbKeyLock(`meta:${cfg.serialsKey}`, async () => {
+    const existingAll = await getAllComponentSerials(category);
+    const norm = serialNo.trim().toUpperCase();
+    if (existingAll[norm]) delete existingAll[norm];
+    if (existingAll[serialNo]) delete existingAll[serialNo];
+
+    const res = await writeMetadataValue(
+      cfg.serialsKey,
+      existingAll,
+      `deleteComponentSerial:${category}:${norm}`
+    );
+    if (!isStrictRemoteRequired() || res.persistedToRemote) {
+      mirrorToLocalFile((local) => {
+        const map = local[cfg.localSerialsField];
+        if (map) {
+          delete map[norm];
+          delete map[serialNo];
+        }
+      });
+    }
+    const success = isStrictRemoteRequired() ? res.persistedToRemote : true;
+    return { success, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+  });
 }
 
 export async function getAllManufacturingLogs(): Promise<Record<string, ManufacturingRecord>> {
@@ -3791,6 +4086,7 @@ export async function executeVehicleManufacturing(
     throw new Error(`Cannot record manufacturing for future date ${date}`);
   }
 
+  return withDbKeyLock('factory:manufacturing', async () => {
   await assertRemoteDbReadyIfConfigured();
 
   const chassisNo = String(input.chassisNo || '').trim().toUpperCase();
@@ -3816,6 +4112,7 @@ export async function executeVehicleManufacturing(
     throw new Error('Vehicle Colour is required');
   }
 
+  const strictRemote = isStrictRemoteRequired();
   const [
     vehicleColumns,
     chassisColumns,
@@ -3831,10 +4128,16 @@ export async function executeVehicleManufacturing(
     controllerSerials,
     manufacturingLogs,
   ] = await Promise.all([
-    getVehicleColumns().catch(() => DEFAULT_VEHICLE_COLUMNS),
-    getComponentColumns('chassis').catch(() => DEFAULT_CHASSIS_COLUMNS),
-    getComponentColumns('motor').catch(() => DEFAULT_MOTOR_COLUMNS),
-    getComponentColumns('controller').catch(() => DEFAULT_CONTROLLER_COLUMNS),
+    strictRemote ? getVehicleColumns() : getVehicleColumns().catch(() => DEFAULT_VEHICLE_COLUMNS),
+    strictRemote
+      ? getComponentColumns('chassis')
+      : getComponentColumns('chassis').catch(() => DEFAULT_CHASSIS_COLUMNS),
+    strictRemote
+      ? getComponentColumns('motor')
+      : getComponentColumns('motor').catch(() => DEFAULT_MOTOR_COLUMNS),
+    strictRemote
+      ? getComponentColumns('controller')
+      : getComponentColumns('controller').catch(() => DEFAULT_CONTROLLER_COLUMNS),
     getAllVehicleLedgers(),
     getAllComponentLedgers('chassis'),
     getAllComponentLedgers('motor'),
@@ -4158,20 +4461,22 @@ export async function executeVehicleManufacturing(
     [manufacturingRecord.id]: manufacturingRecord,
   };
 
-  const writes = await Promise.all([
-    writeMetadataValue('vehicle_ledgers', nextVehicleLedgers, `mfg:veh_ledger:${chassisNo}`),
-    writeMetadataValue('vehicle_serials', nextVehicleSerials, `mfg:veh_serial:${chassisNo}`),
-    writeMetadataValue('chassis_ledgers', chsRes.nextLedgers, `mfg:chs_ledger:${chassisNo}`),
-    writeMetadataValue('chassis_serials', chsRes.nextSerials, `mfg:chs_serial:${chassisNo}`),
-    writeMetadataValue('motor_ledgers', mtrRes.nextLedgers, `mfg:mtr_ledger:${motorNo}`),
-    writeMetadataValue('motor_serials', mtrRes.nextSerials, `mfg:mtr_serial:${motorNo}`),
-    writeMetadataValue('controller_ledgers', ctlRes.nextLedgers, `mfg:ctl_ledger:${controllerNo}`),
-    writeMetadataValue('controller_serials', ctlRes.nextSerials, `mfg:ctl_serial:${controllerNo}`),
-    writeMetadataValue('manufacturing_logs', nextMfgLogs, `mfg:log:${manufacturingRecord.id}`),
-  ]);
+  const batchRes = await writeMetadataBatch(
+    [
+      { key: 'vehicle_ledgers', value: nextVehicleLedgers },
+      { key: 'vehicle_serials', value: nextVehicleSerials },
+      { key: 'chassis_ledgers', value: chsRes.nextLedgers },
+      { key: 'chassis_serials', value: chsRes.nextSerials },
+      { key: 'motor_ledgers', value: mtrRes.nextLedgers },
+      { key: 'motor_serials', value: mtrRes.nextSerials },
+      { key: 'controller_ledgers', value: ctlRes.nextLedgers },
+      { key: 'controller_serials', value: ctlRes.nextSerials },
+      { key: 'manufacturing_logs', value: nextMfgLogs },
+    ],
+    `mfg:${manufacturingRecord.id}:${chassisNo}`
+  );
 
-  const failedWrite = writes.find((w) => !w.persistedToRemote);
-  const persistedToRemote = isStrictRemoteRequired() ? !failedWrite : true;
+  const persistedToRemote = isStrictRemoteRequired() ? batchRes.persistedToRemote : batchRes.persistedToRemote;
 
   if (!isStrictRemoteRequired() || persistedToRemote) {
     mirrorToLocalFile((local) => {
@@ -4222,8 +4527,9 @@ export async function executeVehicleManufacturing(
     controllerCascadedRecords: ctlRes.cascaded,
     controllerSerial: ctlRes.nextSerial,
     persistedToRemote,
-    remoteError: failedWrite?.remoteError,
+    remoteError: batchRes.remoteError,
   };
+  });
 }
 
 export async function getChargerRecords(): Promise<Record<string, any>> {
@@ -4355,59 +4661,61 @@ export async function saveChargerRecord(
     throw new Error('Valid branchId and date are required');
   }
 
-  const compositeKey = `${branchId}::${date}`;
-  const updatedAt = new Date().toISOString();
-  const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
-  const existing = await getChargerRecords();
-  const prevEntry = existing[compositeKey];
-  const updatedBy = cleanActor || prevEntry?.updatedBy || undefined;
-  const transactions = buildSecondaryCategoryTransactions(
-    'charger',
-    branchId,
-    date,
-    prevEntry,
-    record,
-    cleanActor || prevEntry?.updatedBy || '',
-    updatedAt
-  );
-
-  const merged = {
-    ...existing,
-    [compositeKey]: {
+  return withDbKeyLock('meta:charger_records', async () => {
+    const compositeKey = `${branchId}::${date}`;
+    const updatedAt = new Date().toISOString();
+    const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
+    const existing = await getChargerRecords();
+    const prevEntry = existing[compositeKey];
+    const updatedBy = cleanActor || prevEntry?.updatedBy || undefined;
+    const transactions = buildSecondaryCategoryTransactions(
+      'charger',
       branchId,
       date,
-      items: record,
-      updatedBy,
-      transactions,
-      updatedAt,
-    },
-  };
+      prevEntry,
+      record,
+      cleanActor || prevEntry?.updatedBy || '',
+      updatedAt
+    );
 
-  const writeRes = await writeMetadataValue('charger_records', merged, `saveCharger:${compositeKey}`);
-  if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      local.chargerRecords = merged;
-    });
-    await logAudit('SAVE_CHARGER_RECORD', {
+    const merged = {
+      ...existing,
+      [compositeKey]: {
+        branchId,
+        date,
+        items: record,
+        updatedBy,
+        transactions,
+        updatedAt,
+      },
+    };
+
+    const writeRes = await writeMetadataValue('charger_records', merged, `saveCharger:${compositeKey}`);
+    if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
+      mirrorToLocalFile((local) => {
+        local.chargerRecords = merged;
+      });
+      await logAudit('SAVE_CHARGER_RECORD', {
+        key: compositeKey,
+        branchId,
+        date,
+        performedBy: updatedBy || 'system',
+        timestamp: updatedAt,
+      });
+    }
+
+    return {
       key: compositeKey,
       branchId,
       date,
-      performedBy: updatedBy || 'system',
-      timestamp: updatedAt,
-    });
-  }
-
-  return {
-    key: compositeKey,
-    branchId,
-    date,
-    record,
-    updatedBy,
-    transactions,
-    updatedAt,
-    persistedToRemote: writeRes.persistedToRemote,
-    remoteError: writeRes.remoteError,
-  };
+      record,
+      updatedBy,
+      transactions,
+      updatedAt,
+      persistedToRemote: writeRes.persistedToRemote,
+      remoteError: writeRes.remoteError,
+    };
+  });
 }
 
 export async function getVehicleRecords(): Promise<Record<string, any>> {
@@ -4440,59 +4748,61 @@ export async function saveVehicleRecord(
     throw new Error('Valid branchId and date are required');
   }
 
-  const compositeKey = `${branchId}::${date}`;
-  const updatedAt = new Date().toISOString();
-  const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
-  const existing = await getVehicleRecords();
-  const prevEntry = existing[compositeKey];
-  const updatedBy = cleanActor || prevEntry?.updatedBy || undefined;
-  const transactions = buildSecondaryCategoryTransactions(
-    'vehicle',
-    branchId,
-    date,
-    prevEntry,
-    record,
-    cleanActor || prevEntry?.updatedBy || '',
-    updatedAt
-  );
-
-  const merged = {
-    ...existing,
-    [compositeKey]: {
+  return withDbKeyLock('meta:vehicle_records', async () => {
+    const compositeKey = `${branchId}::${date}`;
+    const updatedAt = new Date().toISOString();
+    const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
+    const existing = await getVehicleRecords();
+    const prevEntry = existing[compositeKey];
+    const updatedBy = cleanActor || prevEntry?.updatedBy || undefined;
+    const transactions = buildSecondaryCategoryTransactions(
+      'vehicle',
       branchId,
       date,
-      items: record,
-      updatedBy,
-      transactions,
-      updatedAt,
-    },
-  };
+      prevEntry,
+      record,
+      cleanActor || prevEntry?.updatedBy || '',
+      updatedAt
+    );
 
-  const writeRes = await writeMetadataValue('vehicle_records', merged, `saveVehicle:${compositeKey}`);
-  if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      local.vehicleRecords = merged;
-    });
-    await logAudit('SAVE_VEHICLE_RECORD', {
+    const merged = {
+      ...existing,
+      [compositeKey]: {
+        branchId,
+        date,
+        items: record,
+        updatedBy,
+        transactions,
+        updatedAt,
+      },
+    };
+
+    const writeRes = await writeMetadataValue('vehicle_records', merged, `saveVehicle:${compositeKey}`);
+    if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
+      mirrorToLocalFile((local) => {
+        local.vehicleRecords = merged;
+      });
+      await logAudit('SAVE_VEHICLE_RECORD', {
+        key: compositeKey,
+        branchId,
+        date,
+        performedBy: updatedBy || 'system',
+        timestamp: updatedAt,
+      });
+    }
+
+    return {
       key: compositeKey,
       branchId,
       date,
-      performedBy: updatedBy || 'system',
-      timestamp: updatedAt,
-    });
-  }
-
-  return {
-    key: compositeKey,
-    branchId,
-    date,
-    record,
-    updatedBy,
-    transactions,
-    updatedAt,
-    persistedToRemote: writeRes.persistedToRemote,
-    remoteError: writeRes.remoteError,
-  };
+      record,
+      updatedBy,
+      transactions,
+      updatedAt,
+      persistedToRemote: writeRes.persistedToRemote,
+      remoteError: writeRes.remoteError,
+    };
+  });
 }
 
 export async function exportFullDatabaseSnapshot(reason = 'manual') {
@@ -5045,83 +5355,85 @@ export async function createBranchTransfer(
     throw new Error('At least one transfer item is required');
   }
 
-  await assertRemoteDbReadyIfConfigured();
-  const existing = await getBranchTransfers();
+  return withDbKeyLock('meta:branch_transfers', async () => {
+    await assertRemoteDbReadyIfConfigured();
+    const existing = await getBranchTransfers();
 
-  const clientTransferId =
-    typeof input.clientTransferId === 'string' && input.clientTransferId.trim()
-      ? input.clientTransferId.trim()
-      : '';
-  if (clientTransferId) {
-    const duplicate = existing.find((t) => t.id === clientTransferId);
-    if (duplicate) {
+    const clientTransferId =
+      typeof input.clientTransferId === 'string' && input.clientTransferId.trim()
+        ? input.clientTransferId.trim()
+        : '';
+    if (clientTransferId) {
+      const duplicate = existing.find((t) => t.id === clientTransferId);
+      if (duplicate) {
+        return {
+          created: duplicate,
+          transfers: existing,
+          persistedToRemote: isRemoteDbConfigured(),
+        };
+      }
+    }
+
+    const fromBranch = BRANCHES.find((b) => b.id === fromBranchId);
+    const toBranch = BRANCHES.find((b) => b.id === toBranchId);
+
+    const normalizedItems: BranchTransferItem[] = input.items.map((item, idx) => {
+      const qty = Number(item.quantity);
+      if (!item.modelId || !Number.isFinite(qty) || qty <= 0) {
+        throw new Error('Each transfer item must have a valid modelId and positive quantity');
+      }
       return {
-        created: duplicate,
-        transfers: existing,
-        persistedToRemote: isRemoteDbConfigured(),
+        id: `item_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+        modelId: String(item.modelId).trim(),
+        modelName: String(item.modelName || item.modelId).trim(),
+        quantity: Math.floor(qty),
+        batchNo: item.batchNo ? String(item.batchNo).trim() : undefined,
+        serialNos: Array.isArray(item.serialNos)
+          ? item.serialNos.map((s) => String(s).trim()).filter(Boolean)
+          : undefined,
+        notes: item.notes ? String(item.notes).trim() : undefined,
+        received: false,
       };
-    }
-  }
+    });
 
-  const fromBranch = BRANCHES.find((b) => b.id === fromBranchId);
-  const toBranch = BRANCHES.find((b) => b.id === toBranchId);
+    const created: BranchTransfer = {
+      id: clientTransferId || `trf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      fromBranchId,
+      fromBranchName: fromBranch?.name || fromBranchId,
+      toBranchId,
+      toBranchName: toBranch?.name || toBranchId,
+      date,
+      category: ALL_FACTORY_CATEGORIES.includes(input.category as StockCategoryId)
+        ? (input.category as StockCategoryId)
+        : 'battery',
+      items: normalizedItems,
+      partner: input.partner ? String(input.partner).trim() : undefined,
+      notes: input.notes ? String(input.notes).trim() : undefined,
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+      createdBy: cleanActor || input.createdBy || undefined,
+    };
 
-  const normalizedItems: BranchTransferItem[] = input.items.map((item, idx) => {
-    const qty = Number(item.quantity);
-    if (!item.modelId || !Number.isFinite(qty) || qty <= 0) {
-      throw new Error('Each transfer item must have a valid modelId and positive quantity');
+    const updatedList = [created, ...existing].slice(0, 300);
+    const saveRes = await saveBranchTransfersList(updatedList);
+    if (!isStrictRemoteRequired() || saveRes.persistedToRemote) {
+      await logAudit('CREATE_BRANCH_TRANSFER', {
+        transferId: created.id,
+        fromBranchId,
+        toBranchId,
+        date,
+        itemCount: normalizedItems.length,
+        performedBy: created.createdBy || 'system',
+      });
     }
+
     return {
-      id: `item_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
-      modelId: String(item.modelId).trim(),
-      modelName: String(item.modelName || item.modelId).trim(),
-      quantity: Math.floor(qty),
-      batchNo: item.batchNo ? String(item.batchNo).trim() : undefined,
-      serialNos: Array.isArray(item.serialNos)
-        ? item.serialNos.map((s) => String(s).trim()).filter(Boolean)
-        : undefined,
-      notes: item.notes ? String(item.notes).trim() : undefined,
-      received: false,
+      created,
+      transfers: updatedList,
+      persistedToRemote: saveRes.persistedToRemote,
+      remoteError: saveRes.remoteError,
     };
   });
-
-  const created: BranchTransfer = {
-    id: clientTransferId || `trf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    fromBranchId,
-    fromBranchName: fromBranch?.name || fromBranchId,
-    toBranchId,
-    toBranchName: toBranch?.name || toBranchId,
-    date,
-    category: ALL_FACTORY_CATEGORIES.includes(input.category as StockCategoryId)
-      ? (input.category as StockCategoryId)
-      : 'battery',
-    items: normalizedItems,
-    partner: input.partner ? String(input.partner).trim() : undefined,
-    notes: input.notes ? String(input.notes).trim() : undefined,
-    status: 'pending',
-    createdAt: new Date().toISOString(),
-    createdBy: cleanActor || input.createdBy || undefined,
-  };
-
-  const updatedList = [created, ...existing].slice(0, 300);
-  const saveRes = await saveBranchTransfersList(updatedList);
-  if (!isStrictRemoteRequired() || saveRes.persistedToRemote) {
-    await logAudit('CREATE_BRANCH_TRANSFER', {
-      transferId: created.id,
-      fromBranchId,
-      toBranchId,
-      date,
-      itemCount: normalizedItems.length,
-      performedBy: created.createdBy || 'system',
-    });
-  }
-
-  return {
-    created,
-    transfers: updatedList,
-    persistedToRemote: saveRes.persistedToRemote,
-    remoteError: saveRes.remoteError,
-  };
 }
 
 export async function receiveBranchTransfers(
@@ -5138,86 +5450,90 @@ export async function receiveBranchTransfers(
     throw new Error('At least one transfer selection is required');
   }
 
-  const now = new Date().toISOString();
-  const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
-  const existing = await getBranchTransfers();
-  const selectionMap = new Map<string, Set<string> | null>();
+  return withDbKeyLock('meta:branch_transfers', async () => {
+    const now = new Date().toISOString();
+    const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
+    const existing = await getBranchTransfers();
+    const selectionMap = new Map<string, Set<string> | null>();
 
-  for (const sel of selections) {
-    if (!sel?.transferId) continue;
-    if (Array.isArray(sel.itemIds) && sel.itemIds.length > 0) {
-      const prevSet = selectionMap.get(sel.transferId);
-      if (prevSet === null) continue;
-      const nextSet = prevSet ? new Set(prevSet) : new Set<string>();
-      sel.itemIds.forEach((id) => nextSet.add(id));
-      selectionMap.set(sel.transferId, nextSet);
-    } else {
-      selectionMap.set(sel.transferId, null); // null = receive all items in this transfer
+    for (const sel of selections) {
+      if (!sel?.transferId) continue;
+      if (Array.isArray(sel.itemIds) && sel.itemIds.length > 0) {
+        const prevSet = selectionMap.get(sel.transferId);
+        if (prevSet === null) continue;
+        const nextSet = prevSet ? new Set(prevSet) : new Set<string>();
+        sel.itemIds.forEach((id) => nextSet.add(id));
+        selectionMap.set(sel.transferId, nextSet);
+      } else {
+        selectionMap.set(sel.transferId, null); // null = receive all items in this transfer
+      }
     }
-  }
 
-  const newlyReceived: Array<{ transfer: BranchTransfer; items: BranchTransferItem[] }> = [];
+    const newlyReceived: Array<{ transfer: BranchTransfer; items: BranchTransferItem[] }> = [];
 
-  const updatedTransfers = existing.map((trf) => {
-    if (!selectionMap.has(trf.id)) return trf;
-    const itemFilter = selectionMap.get(trf.id);
-    const receivedItemsForTrf: BranchTransferItem[] = [];
+    const updatedTransfers = existing.map((trf) => {
+      if (!selectionMap.has(trf.id)) return trf;
+      const itemFilter = selectionMap.get(trf.id);
+      const receivedItemsForTrf: BranchTransferItem[] = [];
 
-    const nextItems = trf.items.map((item) => {
-      if (item.received) return item;
-      const shouldReceive = !itemFilter || itemFilter.has(item.id);
-      if (!shouldReceive) return item;
-      const marked: BranchTransferItem = {
-        ...item,
-        received: true,
-        receivedAt: now,
+      const nextItems = trf.items.map((item) => {
+        if (item.received) return item;
+        const shouldReceive = !itemFilter || itemFilter.has(item.id);
+        if (!shouldReceive) return item;
+        const marked: BranchTransferItem = {
+          ...item,
+          received: true,
+          receivedAt: now,
+        };
+        receivedItemsForTrf.push(marked);
+        return marked;
+      });
+
+      if (receivedItemsForTrf.length === 0) return trf;
+
+      const allReceived = nextItems.every((i) => Boolean(i.received));
+      const nextTransfer: BranchTransfer = {
+        ...trf,
+        items: nextItems,
+        status: allReceived ? 'received' : 'partial',
+        receivedAt: allReceived ? now : trf.receivedAt,
+        receivedBy: receivedBy || cleanActor || trf.receivedBy,
+        receivedByLoginId: cleanActor || trf.receivedByLoginId,
       };
-      receivedItemsForTrf.push(marked);
-      return marked;
+
+      newlyReceived.push({ transfer: nextTransfer, items: receivedItemsForTrf });
+      return nextTransfer;
     });
 
-    if (receivedItemsForTrf.length === 0) return trf;
+    let persistedToRemote = isRemoteDbConfigured();
+    let remoteError: string | undefined;
 
-    const allReceived = nextItems.every((i) => Boolean(i.received));
-    const nextTransfer: BranchTransfer = {
-      ...trf,
-      items: nextItems,
-      status: allReceived ? 'received' : 'partial',
-      receivedAt: allReceived ? now : trf.receivedAt,
-      receivedBy: receivedBy || cleanActor || trf.receivedBy,
-      receivedByLoginId: cleanActor || trf.receivedByLoginId,
-    };
-
-    newlyReceived.push({ transfer: nextTransfer, items: receivedItemsForTrf });
-    return nextTransfer;
-  });
-
-  let persistedToRemote = !isStrictRemoteRequired();
-  let remoteError: string | undefined;
-
-  if (newlyReceived.length > 0) {
-    const saveRes = await saveBranchTransfersList(updatedTransfers);
-    persistedToRemote = saveRes.persistedToRemote;
-    remoteError = saveRes.remoteError;
-    if (!isStrictRemoteRequired() || persistedToRemote) {
-      await logAudit('RECEIVE_BRANCH_TRANSFER', {
-        count: newlyReceived.length,
-        receivedBy: receivedBy || cleanActor || 'Branch User',
-        performedBy: cleanActor || receivedBy || 'system',
-        timestamp: now,
-      });
+    if (newlyReceived.length > 0) {
+      const saveRes = await saveBranchTransfersList(updatedTransfers);
+      persistedToRemote = saveRes.persistedToRemote;
+      remoteError = saveRes.remoteError;
+      if (!isStrictRemoteRequired() || persistedToRemote) {
+        await logAudit('RECEIVE_BRANCH_TRANSFER', {
+          count: newlyReceived.length,
+          receivedBy: receivedBy || cleanActor || 'Branch User',
+          performedBy: cleanActor || receivedBy || 'system',
+          timestamp: now,
+        });
+      }
     }
-  }
 
-  return { transfers: updatedTransfers, newlyReceived, persistedToRemote, remoteError };
+    return { transfers: updatedTransfers, newlyReceived, persistedToRemote, remoteError };
+  });
 }
 
 export async function deleteBranchTransfer(
   transferId: string
 ): Promise<{ transfers: BranchTransfer[]; persistedToRemote: boolean; remoteError?: string }> {
-  const existing = await getBranchTransfers();
-  const filtered = existing.filter((t) => t.id !== transferId);
-  return await saveBranchTransfersList(filtered);
+  return withDbKeyLock('meta:branch_transfers', async () => {
+    const existing = await getBranchTransfers();
+    const filtered = existing.filter((t) => t.id !== transferId);
+    return await saveBranchTransfersList(filtered);
+  });
 }
 
 export async function factoryResetAllData(): Promise<{
@@ -5376,42 +5692,33 @@ export async function factoryResetAllData(): Promise<{
     }
   } else if (isSupabaseReady && supabaseClient) {
     try {
-      const { data: existingRecs, error: selRecErr } = await supabaseClient
-        .from('stock_records')
-        .select('date');
-      if (selRecErr) throw selRecErr;
-      const recKeys = (existingRecs || []).map((r: any) => r.date).filter(Boolean);
-      if (recKeys.length > 0) {
+      const existingRecs = await fetchAllSupabaseRows<{ date: string }>('stock_records', 'date');
+      const recKeys = existingRecs.map((r: any) => r.date).filter(Boolean);
+      for (let i = 0; i < recKeys.length; i += 500) {
         const { error: delRecErr } = await supabaseClient
           .from('stock_records')
           .delete()
-          .in('date', recKeys);
+          .in('date', recKeys.slice(i, i + 500));
         if (delRecErr) throw delRecErr;
       }
 
-      const { data: existingSerials, error: selSerErr } = await supabaseClient
-        .from('battery_serials')
-        .select('serial_no');
-      if (selSerErr) throw selSerErr;
-      const serialKeys = (existingSerials || []).map((r: any) => r.serial_no).filter(Boolean);
-      if (serialKeys.length > 0) {
+      const existingSerials = await fetchAllSupabaseRows<{ serial_no: string }>('battery_serials', 'serial_no');
+      const serialKeys = existingSerials.map((r: any) => r.serial_no).filter(Boolean);
+      for (let i = 0; i < serialKeys.length; i += 500) {
         const { error: delSerErr } = await supabaseClient
           .from('battery_serials')
           .delete()
-          .in('serial_no', serialKeys);
+          .in('serial_no', serialKeys.slice(i, i + 500));
         if (delSerErr) throw delSerErr;
       }
 
-      const { data: existingLogs, error: selLogErr } = await supabaseClient
-        .from('audit_logs')
-        .select('id');
-      if (selLogErr) throw selLogErr;
-      const logIds = (existingLogs || []).map((r: any) => r.id).filter((id: any) => id !== undefined);
-      if (logIds.length > 0) {
+      const existingLogs = await fetchAllSupabaseRows<{ id: any }>('audit_logs', 'id');
+      const logIds = existingLogs.map((r: any) => r.id).filter((id: any) => id !== undefined);
+      for (let i = 0; i < logIds.length; i += 500) {
         const { error: delLogErr } = await supabaseClient
           .from('audit_logs')
           .delete()
-          .in('id', logIds);
+          .in('id', logIds.slice(i, i + 500));
         if (delLogErr) throw delLogErr;
       }
 
@@ -6202,63 +6509,65 @@ export async function updateBranchLoginPassword(
   summary: BranchCredentialSummary;
   githubSync: GitHubCommitResult;
 }> {
-  const loginId = typeof rawLoginId === 'string' ? rawLoginId.trim().toLowerCase() : '';
-  const map = { ...(await ensureBranchCredentialsMap()) };
-  const prev = map[loginId];
-  const account = resolveAccountMetaFromRecord(loginId, prev);
-  if (!account || prev?.deleted) {
-    throw new Error('Unknown branch or master login ID');
-  }
-  if (typeof newPassword !== 'string' || newPassword.length < 4) {
-    throw new Error('Password must be at least 4 characters long');
-  }
+  return withDbKeyLock('meta:branch_credentials', async () => {
+    const loginId = typeof rawLoginId === 'string' ? rawLoginId.trim().toLowerCase() : '';
+    const map = { ...(await ensureBranchCredentialsMap()) };
+    const prev = map[loginId];
+    const account = resolveAccountMetaFromRecord(loginId, prev);
+    if (!account || prev?.deleted) {
+      throw new Error('Unknown branch or master login ID');
+    }
+    if (typeof newPassword !== 'string' || newPassword.length < 4) {
+      throw new Error('Password must be at least 4 characters long');
+    }
 
-  const nextVersion = (prev?.version || 1) + 1;
-  const now = new Date().toISOString();
-  const salt = crypto.randomBytes(16).toString('hex');
+    const nextVersion = (prev?.version || 1) + 1;
+    const now = new Date().toISOString();
+    const salt = crypto.randomBytes(16).toString('hex');
 
-  map[loginId] = {
-    loginId,
-    passwordHash: hashPasswordWithScrypt(newPassword, salt),
-    salt,
-    isCustomPassword: true,
-    version: nextVersion,
-    updatedAt: now,
-    role: account.role,
-    branchId: account.branchId,
-    allowedCategories: [...account.allowedCategories],
-    label: account.label,
-    isBuiltIn: Boolean(account.isBuiltIn),
-  };
-
-  const githubSync = await persistBranchCredentialsMap(
-    map,
-    `security: rotate hashed credential for ${loginId} (v${nextVersion})`
-  );
-
-  await logAudit('ADMIN_BRANCH_PASSWORD_UPDATED', {
-    loginId,
-    label: account.label,
-    version: nextVersion,
-    githubSynced: githubSync.synced,
-    timestamp: now,
-  });
-
-  return {
-    summary: {
-      loginId: account.loginId,
-      role: account.role,
-      branchId: account.branchId,
-      allowedBranchIds: account.allowedBranchIds,
-      allowedCategories: [...account.allowedCategories],
-      label: account.label,
-      isBuiltIn: Boolean(account.isBuiltIn),
+    map[loginId] = {
+      loginId,
+      passwordHash: hashPasswordWithScrypt(newPassword, salt),
+      salt,
       isCustomPassword: true,
       version: nextVersion,
       updatedAt: now,
-    },
-    githubSync,
-  };
+      role: account.role,
+      branchId: account.branchId,
+      allowedCategories: [...account.allowedCategories],
+      label: account.label,
+      isBuiltIn: Boolean(account.isBuiltIn),
+    };
+
+    const githubSync = await persistBranchCredentialsMap(
+      map,
+      `security: rotate hashed credential for ${loginId} (v${nextVersion})`
+    );
+
+    await logAudit('ADMIN_BRANCH_PASSWORD_UPDATED', {
+      loginId,
+      label: account.label,
+      version: nextVersion,
+      githubSynced: githubSync.synced,
+      timestamp: now,
+    });
+
+    return {
+      summary: {
+        loginId: account.loginId,
+        role: account.role,
+        branchId: account.branchId,
+        allowedBranchIds: account.allowedBranchIds,
+        allowedCategories: [...account.allowedCategories],
+        label: account.label,
+        isBuiltIn: Boolean(account.isBuiltIn),
+        isCustomPassword: true,
+        version: nextVersion,
+        updatedAt: now,
+      },
+      githubSync,
+    };
+  });
 }
 
 export async function bulkUpdateBranchLoginPasswords(
@@ -6272,56 +6581,58 @@ export async function bulkUpdateBranchLoginPasswords(
     throw new Error('At least one password update is required');
   }
 
-  const map = { ...(await ensureBranchCredentialsMap()) };
-  const now = new Date().toISOString();
-  const updatedIds: string[] = [];
+  return withDbKeyLock('meta:branch_credentials', async () => {
+    const map = { ...(await ensureBranchCredentialsMap()) };
+    const now = new Date().toISOString();
+    const updatedIds: string[] = [];
 
-  for (const item of updates) {
-    const loginId = typeof item?.loginId === 'string' ? item.loginId.trim().toLowerCase() : '';
-    const prev = map[loginId];
-    const account = resolveAccountMetaFromRecord(loginId, prev);
-    if (!account || prev?.deleted) {
-      throw new Error(`Unknown login ID: ${item?.loginId}`);
-    }
-    if (typeof item?.newPassword !== 'string' || item.newPassword.length < 4) {
-      throw new Error(`Password for ${loginId} must be at least 4 characters long`);
+    for (const item of updates) {
+      const loginId = typeof item?.loginId === 'string' ? item.loginId.trim().toLowerCase() : '';
+      const prev = map[loginId];
+      const account = resolveAccountMetaFromRecord(loginId, prev);
+      if (!account || prev?.deleted) {
+        throw new Error(`Unknown login ID: ${item?.loginId}`);
+      }
+      if (typeof item?.newPassword !== 'string' || item.newPassword.length < 4) {
+        throw new Error(`Password for ${loginId} must be at least 4 characters long`);
+      }
+
+      const nextVersion = (prev?.version || 1) + 1;
+      const salt = crypto.randomBytes(16).toString('hex');
+      map[loginId] = {
+        loginId,
+        passwordHash: hashPasswordWithScrypt(item.newPassword, salt),
+        salt,
+        isCustomPassword: true,
+        version: nextVersion,
+        updatedAt: now,
+        role: account.role,
+        branchId: account.branchId,
+        allowedCategories: [...account.allowedCategories],
+        label: account.label,
+        isBuiltIn: Boolean(account.isBuiltIn),
+      };
+      updatedIds.push(loginId);
     }
 
-    const nextVersion = (prev?.version || 1) + 1;
-    const salt = crypto.randomBytes(16).toString('hex');
-    map[loginId] = {
-      loginId,
-      passwordHash: hashPasswordWithScrypt(item.newPassword, salt),
-      salt,
-      isCustomPassword: true,
-      version: nextVersion,
-      updatedAt: now,
-      role: account.role,
-      branchId: account.branchId,
-      allowedCategories: [...account.allowedCategories],
-      label: account.label,
-      isBuiltIn: Boolean(account.isBuiltIn),
+    const githubSync = await persistBranchCredentialsMap(
+      map,
+      `security: rotate hashed credentials for [${updatedIds.join(', ')}]`
+    );
+
+    await logAudit('ADMIN_BRANCH_PASSWORDS_BULK_UPDATED', {
+      updatedIds,
+      githubSynced: githubSync.synced,
+      timestamp: now,
+    });
+
+    const { credentials } = await getBranchCredentialsSummary();
+    return {
+      updatedIds,
+      credentials,
+      githubSync,
     };
-    updatedIds.push(loginId);
-  }
-
-  const githubSync = await persistBranchCredentialsMap(
-    map,
-    `security: rotate hashed credentials for [${updatedIds.join(', ')}]`
-  );
-
-  await logAudit('ADMIN_BRANCH_PASSWORDS_BULK_UPDATED', {
-    updatedIds,
-    githubSynced: githubSync.synced,
-    timestamp: now,
   });
-
-  const { credentials } = await getBranchCredentialsSummary();
-  return {
-    updatedIds,
-    credentials,
-    githubSync,
-  };
 }
 
 export async function createBranchLoginUser(input: {
@@ -6334,87 +6645,89 @@ export async function createBranchLoginUser(input: {
   summary: BranchCredentialSummary;
   githubSync: GitHubCommitResult;
 }> {
-  const loginId = typeof input?.loginId === 'string' ? input.loginId.trim().toLowerCase() : '';
-  if (!/^[a-z0-9][a-z0-9._-]{1,39}$/.test(loginId)) {
-    throw new Error('Login ID must be 2–40 characters (letters, numbers, dot, underscore, or hyphen).');
-  }
+  return withDbKeyLock('meta:branch_credentials', async () => {
+    const loginId = typeof input?.loginId === 'string' ? input.loginId.trim().toLowerCase() : '';
+    if (!/^[a-z0-9][a-z0-9._-]{1,39}$/.test(loginId)) {
+      throw new Error('Login ID must be 2–40 characters (letters, numbers, dot, underscore, or hyphen).');
+    }
 
-  const branch = BRANCHES.find((b) => b.id === input?.branchId);
-  if (!branch) {
-    throw new Error('Please select a valid branch.');
-  }
+    const branch = BRANCHES.find((b) => b.id === input?.branchId);
+    if (!branch) {
+      throw new Error('Please select a valid branch.');
+    }
 
-  if (typeof input?.password !== 'string' || input.password.length < 4) {
-    throw new Error('Password must be at least 4 characters long.');
-  }
+    if (typeof input?.password !== 'string' || input.password.length < 4) {
+      throw new Error('Password must be at least 4 characters long.');
+    }
 
-  const allowedCategories = sanitizeAllowedCategories(input?.allowedCategories, false);
-  if (allowedCategories.length === 0) {
-    throw new Error('Select at least one stock category permission (Battery, Charger, or Vehicle).');
-  }
+    const allowedCategories = sanitizeAllowedCategories(input?.allowedCategories, false, branch.id);
+    if (allowedCategories.length === 0) {
+      throw new Error('Select at least one stock category permission (Battery, Charger, or Vehicle).');
+    }
 
-  const map = { ...(await ensureBranchCredentialsMap()) };
-  const builtIn = BRANCH_LOGIN_ACCOUNTS.find((a) => a.loginId === loginId);
-  if (builtIn) {
-    throw new Error(`"${loginId}" is a built-in system ID. Choose another Login ID.`);
-  }
+    const map = { ...(await ensureBranchCredentialsMap()) };
+    const builtIn = BRANCH_LOGIN_ACCOUNTS.find((a) => a.loginId === loginId);
+    if (builtIn) {
+      throw new Error(`"${loginId}" is a built-in system ID. Choose another Login ID.`);
+    }
 
-  const existing = map[loginId];
-  if (existing && !existing.deleted) {
-    throw new Error(`Login ID "${loginId}" already exists.`);
-  }
+    const existing = map[loginId];
+    if (existing && !existing.deleted) {
+      throw new Error(`Login ID "${loginId}" already exists.`);
+    }
 
-  const now = new Date().toISOString();
-  const nextVersion = (existing?.version || 0) + 1;
-  const salt = crypto.randomBytes(16).toString('hex');
-  const cleanLabel =
-    typeof input.label === 'string' && input.label.trim()
-      ? `${branch.shortName} — ${input.label.trim().slice(0, 60)}`
-      : `${branch.name} (${loginId})`;
+    const now = new Date().toISOString();
+    const nextVersion = (existing?.version || 0) + 1;
+    const salt = crypto.randomBytes(16).toString('hex');
+    const cleanLabel =
+      typeof input.label === 'string' && input.label.trim()
+        ? `${branch.shortName} — ${input.label.trim().slice(0, 60)}`
+        : `${branch.name} (${loginId})`;
 
-  map[loginId] = {
-    loginId,
-    passwordHash: hashPasswordWithScrypt(input.password, salt),
-    salt,
-    isCustomPassword: true,
-    version: nextVersion,
-    updatedAt: now,
-    role: 'branch',
-    branchId: branch.id,
-    allowedCategories,
-    label: cleanLabel,
-    isBuiltIn: false,
-  };
-
-  const githubSync = await persistBranchCredentialsMap(
-    map,
-    `security: create branch user ${loginId} for ${branch.id}`
-  );
-
-  await logAudit('ADMIN_BRANCH_USER_CREATED', {
-    loginId,
-    branchId: branch.id,
-    allowedCategories,
-    label: cleanLabel,
-    githubSynced: githubSync.synced,
-    timestamp: now,
-  });
-
-  return {
-    summary: {
+    map[loginId] = {
       loginId,
-      role: 'branch',
-      branchId: branch.id,
-      allowedBranchIds: [branch.id],
-      allowedCategories,
-      label: cleanLabel,
-      isBuiltIn: false,
+      passwordHash: hashPasswordWithScrypt(input.password, salt),
+      salt,
       isCustomPassword: true,
       version: nextVersion,
       updatedAt: now,
-    },
-    githubSync,
-  };
+      role: 'branch',
+      branchId: branch.id,
+      allowedCategories,
+      label: cleanLabel,
+      isBuiltIn: false,
+    };
+
+    const githubSync = await persistBranchCredentialsMap(
+      map,
+      `security: create branch user ${loginId} for ${branch.id}`
+    );
+
+    await logAudit('ADMIN_BRANCH_USER_CREATED', {
+      loginId,
+      branchId: branch.id,
+      allowedCategories,
+      label: cleanLabel,
+      githubSynced: githubSync.synced,
+      timestamp: now,
+    });
+
+    return {
+      summary: {
+        loginId,
+        role: 'branch',
+        branchId: branch.id,
+        allowedBranchIds: [branch.id],
+        allowedCategories,
+        label: cleanLabel,
+        isBuiltIn: false,
+        isCustomPassword: true,
+        version: nextVersion,
+        updatedAt: now,
+      },
+      githubSync,
+    };
+  });
 }
 
 export async function updateBranchUserPermissions(input: {
@@ -6425,115 +6738,119 @@ export async function updateBranchUserPermissions(input: {
   summary: BranchCredentialSummary;
   githubSync: GitHubCommitResult;
 }> {
-  const loginId = typeof input?.loginId === 'string' ? input.loginId.trim().toLowerCase() : '';
-  const map = { ...(await ensureBranchCredentialsMap()) };
-  const prev = map[loginId];
-  const account = resolveAccountMetaFromRecord(loginId, prev);
-  if (!account || prev?.deleted) {
-    throw new Error('Unknown branch or master login ID');
-  }
+  return withDbKeyLock('meta:branch_credentials', async () => {
+    const loginId = typeof input?.loginId === 'string' ? input.loginId.trim().toLowerCase() : '';
+    const map = { ...(await ensureBranchCredentialsMap()) };
+    const prev = map[loginId];
+    const account = resolveAccountMetaFromRecord(loginId, prev);
+    if (!account || prev?.deleted) {
+      throw new Error('Unknown branch or master login ID');
+    }
 
-  if (account.role === 'master') {
-    throw new Error('Master administrator account always retains access to all stock categories.');
-  }
+    if (account.role === 'master') {
+      throw new Error('Master administrator account always retains access to all stock categories.');
+    }
 
-  const allowedCategories = sanitizeAllowedCategories(input?.allowedCategories, false);
-  if (allowedCategories.length === 0) {
-    throw new Error('At least one stock category permission must remain enabled.');
-  }
+    const allowedCategories = sanitizeAllowedCategories(input?.allowedCategories, false, account.branchId);
+    if (allowedCategories.length === 0) {
+      throw new Error('At least one stock category permission must remain enabled.');
+    }
 
-  const now = new Date().toISOString();
-  const nextVersion = (prev?.version || 1) + 1;
-  const updatedLabel =
-    typeof input.label === 'string' && input.label.trim()
-      ? input.label.trim().slice(0, 80)
-      : account.label;
+    const now = new Date().toISOString();
+    const nextVersion = (prev?.version || 1) + 1;
+    const updatedLabel =
+      typeof input.label === 'string' && input.label.trim()
+        ? input.label.trim().slice(0, 80)
+        : account.label;
 
-  map[loginId] = {
-    ...prev,
-    loginId,
-    version: nextVersion,
-    updatedAt: now,
-    role: account.role,
-    branchId: account.branchId,
-    allowedCategories,
-    label: updatedLabel,
-    isBuiltIn: Boolean(account.isBuiltIn),
-  };
-
-  const githubSync = await persistBranchCredentialsMap(
-    map,
-    `security: update stock permissions for ${loginId} [${allowedCategories.join(', ')}]`
-  );
-
-  await logAudit('ADMIN_BRANCH_USER_PERMISSIONS_UPDATED', {
-    loginId,
-    allowedCategories,
-    label: updatedLabel,
-    version: nextVersion,
-    githubSynced: githubSync.synced,
-    timestamp: now,
-  });
-
-  return {
-    summary: {
-      loginId: account.loginId,
+    map[loginId] = {
+      ...prev,
+      loginId,
+      version: nextVersion,
+      updatedAt: now,
       role: account.role,
       branchId: account.branchId,
-      allowedBranchIds: account.allowedBranchIds,
       allowedCategories,
       label: updatedLabel,
       isBuiltIn: Boolean(account.isBuiltIn),
-      isCustomPassword: Boolean(prev.isCustomPassword),
+    };
+
+    const githubSync = await persistBranchCredentialsMap(
+      map,
+      `security: update stock permissions for ${loginId} [${allowedCategories.join(', ')}]`
+    );
+
+    await logAudit('ADMIN_BRANCH_USER_PERMISSIONS_UPDATED', {
+      loginId,
+      allowedCategories,
+      label: updatedLabel,
       version: nextVersion,
-      updatedAt: now,
-    },
-    githubSync,
-  };
+      githubSynced: githubSync.synced,
+      timestamp: now,
+    });
+
+    return {
+      summary: {
+        loginId: account.loginId,
+        role: account.role,
+        branchId: account.branchId,
+        allowedBranchIds: account.allowedBranchIds,
+        allowedCategories,
+        label: updatedLabel,
+        isBuiltIn: Boolean(account.isBuiltIn),
+        isCustomPassword: Boolean(prev.isCustomPassword),
+        version: nextVersion,
+        updatedAt: now,
+      },
+      githubSync,
+    };
+  });
 }
 
 export async function deleteBranchLoginUser(rawLoginId: string): Promise<{
   deletedLoginId: string;
   githubSync: GitHubCommitResult;
 }> {
-  const loginId = typeof rawLoginId === 'string' ? rawLoginId.trim().toLowerCase() : '';
-  if (BRANCH_LOGIN_ACCOUNTS.some((a) => a.loginId === loginId)) {
-    throw new Error(`Built-in login "${loginId}" cannot be deleted.`);
-  }
+  return withDbKeyLock('meta:branch_credentials', async () => {
+    const loginId = typeof rawLoginId === 'string' ? rawLoginId.trim().toLowerCase() : '';
+    if (BRANCH_LOGIN_ACCOUNTS.some((a) => a.loginId === loginId)) {
+      throw new Error(`Built-in login "${loginId}" cannot be deleted.`);
+    }
 
-  const map = { ...(await ensureBranchCredentialsMap()) };
-  const prev = map[loginId];
-  if (!prev || prev.deleted) {
-    throw new Error(`User "${loginId}" does not exist.`);
-  }
+    const map = { ...(await ensureBranchCredentialsMap()) };
+    const prev = map[loginId];
+    if (!prev || prev.deleted) {
+      throw new Error(`User "${loginId}" does not exist.`);
+    }
 
-  const now = new Date().toISOString();
-  const nextVersion = (prev.version || 1) + 1;
-  map[loginId] = {
-    loginId,
-    passwordHash: '',
-    salt: '',
-    isCustomPassword: false,
-    version: nextVersion,
-    updatedAt: now,
-    branchId: prev.branchId,
-    isBuiltIn: false,
-    deleted: true,
-  };
+    const now = new Date().toISOString();
+    const nextVersion = (prev.version || 1) + 1;
+    map[loginId] = {
+      loginId,
+      passwordHash: '',
+      salt: '',
+      isCustomPassword: false,
+      version: nextVersion,
+      updatedAt: now,
+      branchId: prev.branchId,
+      isBuiltIn: false,
+      deleted: true,
+    };
 
-  const githubSync = await persistBranchCredentialsMap(
-    map,
-    `security: remove custom branch user ${loginId}`
-  );
+    const githubSync = await persistBranchCredentialsMap(
+      map,
+      `security: remove custom branch user ${loginId}`
+    );
 
-  await logAudit('ADMIN_BRANCH_USER_DELETED', {
-    loginId,
-    branchId: prev.branchId,
-    githubSynced: githubSync.synced,
-    timestamp: now,
+    await logAudit('ADMIN_BRANCH_USER_DELETED', {
+      loginId,
+      branchId: prev.branchId,
+      githubSynced: githubSync.synced,
+      timestamp: now,
+    });
+
+    return { deletedLoginId: loginId, githubSync };
   });
-
-  return { deletedLoginId: loginId, githubSync };
 }
 
 // =========================================================================
@@ -6544,6 +6861,7 @@ export async function getAuditLogs(limit = 50): Promise<
   Array<{ id?: number | string; action: string; details?: any; timestamp: string }>
 > {
   const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+  await assertRemoteDbReadyIfConfigured();
 
   if (isPostgresConnected && pgPool) {
     try {
@@ -6558,8 +6876,12 @@ export async function getAuditLogs(limit = 50): Promise<
         timestamp:
           r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
       }));
-    } catch (err) {
-      console.error('[DBMS] PG getAuditLogs error:', err);
+    } catch (err: any) {
+      const msg = markRemoteDbFailure('postgresql', err);
+      console.error('[DBMS] PG getAuditLogs error:', msg);
+      if (isStrictRemoteRequired()) {
+        throw new RemoteDbUnavailableError(msg || 'PostgreSQL getAuditLogs failed');
+      }
     }
   }
 
@@ -6578,9 +6900,24 @@ export async function getAuditLogs(limit = 50): Promise<
           timestamp: r.created_at,
         }));
       }
-    } catch (err) {
-      console.error('[DBMS] Supabase getAuditLogs error:', err);
+      if (error) {
+        const msg = markRemoteDbFailure('supabase', error);
+        if (isStrictRemoteRequired()) {
+          throw new RemoteDbUnavailableError(msg || 'Supabase getAuditLogs failed');
+        }
+      }
+    } catch (err: any) {
+      if (err instanceof RemoteDbUnavailableError) throw err;
+      const msg = markRemoteDbFailure('supabase', err);
+      console.error('[DBMS] Supabase getAuditLogs error:', msg);
+      if (isStrictRemoteRequired()) {
+        throw new RemoteDbUnavailableError(msg || 'Supabase getAuditLogs failed');
+      }
     }
+  }
+
+  if (isStrictRemoteRequired()) {
+    throw new RemoteDbUnavailableError('Supabase database is disconnected.');
   }
 
   const local = readLocalFile();

@@ -206,7 +206,9 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
       setNotes('');
       setIsFormOpen(false);
       showToast?.(
-        `Manufactured 1 ${selectedModel.name} (${cleanColour}) — Unified ID: ${cleanChassis}; deducted 1 Chassis, 1 Motor, 1 Controller.`
+        result.isLocalMode || result.connectionState !== 'supabase_connected'
+          ? `⚠ Manufactured 1 ${selectedModel.name} (${cleanColour}) in Local Mode (Dev — NOT Supabase) — ID: ${cleanChassis}`
+          : `✓ Manufactured 1 ${selectedModel.name} (${cleanColour}) & saved to Supabase — ID: ${cleanChassis}`
       );
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Manufacturing failed.');

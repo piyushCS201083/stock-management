@@ -69,11 +69,14 @@ import {
   setLocalResetEpoch,
   getLocalResetDateIST,
   setLocalResetDateIST,
+  getPendingOwnerLoginId,
+  setPendingOwnerLoginId,
   clearAllLocalStockStorage,
   prunePreResetRecords,
   prunePreResetSerials,
 } from './utils/storage';
 import {
+  FetchRecordsWithMetaResult,
   apiFetchRecordsWithMeta,
   apiSaveRecordWithMeta,
   flushPendingRecordsToServer,
@@ -104,6 +107,7 @@ import {
   apiDeleteChargerSerial,
   flushPendingChargerSerialsToServer,
   getPendingChargerSerialSyncKeys,
+  loadLocalChargerSerials,
   saveLocalChargerSerials,
   apiFetchVehicleLedgersWithMeta,
   apiSaveVehicleLedgerWithMeta,
@@ -117,10 +121,12 @@ import {
   apiDeleteVehicleSerial,
   flushPendingVehicleSerialsToServer,
   getPendingVehicleSerialSyncKeys,
+  loadLocalVehicleSerials,
   saveLocalVehicleSerials,
   apiFetchVehicles,
   flushPendingVehiclesToServer,
   getPendingVehicleSyncKeys,
+  loadLocalVehicles,
   saveLocalVehicles,
   FactoryComponentCategory,
   apiFetchComponentLedgersWithMeta,
@@ -135,6 +141,7 @@ import {
   apiDeleteComponentSerial,
   flushPendingComponentSerialsToServer,
   getPendingComponentSerialSyncKeys,
+  loadLocalComponentSerials,
   saveLocalComponentSerials,
   loadLocalManufacturingLogs,
   saveLocalManufacturingLogs,
@@ -432,8 +439,9 @@ export default function App() {
   }, [activeBranchId]);
 
   const handleBranchAuthenticated = (token: string, session: BranchAuthSession) => {
-    // Isolate local browser caches so zero records from another branch remain on this device
-    clearAllLocalStockStorage();
+    // Isolate local browser caches across different login accounts while preserving same-owner pending unsynced entries
+    clearAllLocalStockStorage(undefined, undefined, { preservePendingOwner: session.loginId });
+    setPendingOwnerLoginId(session.loginId);
     inFlightRecordKeysRef.current.clear();
     inFlightSerialKeysRef.current.clear();
     inFlightChargerRecordKeysRef.current.clear();
@@ -497,6 +505,20 @@ export default function App() {
     const chsCols = loadChassisColumns();
     const mtrCols = loadMotorColumns();
     const ctlCols = loadControllerColumns();
+    const survivingRecords = getPendingSyncKeys().length > 0 ? loadRecords() : {};
+    const survivingChargerLedgers = getPendingChargerSyncKeys().length > 0 ? loadChargerRecords() : {};
+    const survivingVehicleLedgers = getPendingVehicleLedgerSyncKeys().length > 0 ? loadVehicleRecords() : {};
+    const survivingChassisLedgers = getPendingComponentLedgerSyncKeys('chassis').length > 0 ? loadChassisRecords() : {};
+    const survivingMotorLedgers = getPendingComponentLedgerSyncKeys('motor').length > 0 ? loadMotorRecords() : {};
+    const survivingControllerLedgers = getPendingComponentLedgerSyncKeys('controller').length > 0 ? loadControllerRecords() : {};
+    const survivingSerials = getPendingSerialSyncKeys().length > 0 ? loadLocalSerials() : {};
+    const survivingChargerSerials = getPendingChargerSerialSyncKeys().length > 0 ? loadLocalChargerSerials() : {};
+    const survivingVehicleSerials = getPendingVehicleSerialSyncKeys().length > 0 ? loadLocalVehicleSerials() : {};
+    const survivingChassisSerials = getPendingComponentSerialSyncKeys('chassis').length > 0 ? loadLocalComponentSerials('chassis') : {};
+    const survivingMotorSerials = getPendingComponentSerialSyncKeys('motor').length > 0 ? loadLocalComponentSerials('motor') : {};
+    const survivingControllerSerials = getPendingComponentSerialSyncKeys('controller').length > 0 ? loadLocalComponentSerials('controller') : {};
+    const survivingVehicles = getPendingVehicleSyncKeys().length > 0 ? loadLocalVehicles() : {};
+
     setColumns(cols);
     setChargerColumns(chCols);
     setVehicleColumns(vehCols);
@@ -505,13 +527,13 @@ export default function App() {
     setControllerColumns(ctlCols);
     setRecords(
       effectiveCats.includes('battery')
-        ? ensureTodayLedger({}, cols, false, targetBranch, saveRecords, apiSaveRecordWithMeta)
+        ? ensureTodayLedger(survivingRecords, cols, false, targetBranch, saveRecords, apiSaveRecordWithMeta)
         : {}
     );
     setChargerLedgers(
       effectiveCats.includes('charger')
         ? ensureTodayLedger(
-            {},
+            survivingChargerLedgers,
             chCols,
             false,
             targetBranch,
@@ -523,7 +545,7 @@ export default function App() {
     setVehicleLedgers(
       effectiveCats.includes('vehicle')
         ? ensureTodayLedger(
-            {},
+            survivingVehicleLedgers,
             vehCols,
             false,
             targetBranch,
@@ -535,7 +557,7 @@ export default function App() {
     setChassisLedgers(
       targetBranch === FACTORY_BRANCH_ID && effectiveCats.includes('chassis')
         ? ensureTodayLedger(
-            {},
+            survivingChassisLedgers,
             chsCols,
             false,
             FACTORY_BRANCH_ID,
@@ -547,7 +569,7 @@ export default function App() {
     setMotorLedgers(
       targetBranch === FACTORY_BRANCH_ID && effectiveCats.includes('motor')
         ? ensureTodayLedger(
-            {},
+            survivingMotorLedgers,
             mtrCols,
             false,
             FACTORY_BRANCH_ID,
@@ -559,7 +581,7 @@ export default function App() {
     setControllerLedgers(
       targetBranch === FACTORY_BRANCH_ID && effectiveCats.includes('controller')
         ? ensureTodayLedger(
-            {},
+            survivingControllerLedgers,
             ctlCols,
             false,
             FACTORY_BRANCH_ID,
@@ -568,16 +590,17 @@ export default function App() {
           )
         : {}
     );
-    setSerials({});
-    setChargerSerials({});
-    setVehicleSerials({});
-    setChassisSerials({});
-    setMotorSerials({});
-    setControllerSerials({});
+    setSerials(effectiveCats.includes('battery') ? survivingSerials : {});
+    setChargerSerials(effectiveCats.includes('charger') ? survivingChargerSerials : {});
+    setVehicleSerials(effectiveCats.includes('vehicle') ? survivingVehicleSerials : {});
+    setChassisSerials(targetBranch === FACTORY_BRANCH_ID && effectiveCats.includes('chassis') ? survivingChassisSerials : {});
+    setMotorSerials(targetBranch === FACTORY_BRANCH_ID && effectiveCats.includes('motor') ? survivingMotorSerials : {});
+    setControllerSerials(targetBranch === FACTORY_BRANCH_ID && effectiveCats.includes('controller') ? survivingControllerSerials : {});
     setManufacturingLogs({});
     setChargerRecords({});
-    setVehicleRecords({});
+    setVehicleRecords(effectiveCats.includes('vehicle') ? survivingVehicles : {});
     setTransfers([]);
+    setPendingSyncCount(countAllPendingSyncKeys());
     setCurrentDate(getIndianTodayDate());
 
     if (session.role === 'master') {
@@ -601,6 +624,10 @@ export default function App() {
   }, [branchSession, allowedCategories, activeCategory, activeBranchId]);
 
   const handleBranchLogout = (notice?: string) => {
+    const closingLoginId = branchSessionRef.current?.loginId || getPendingOwnerLoginId();
+    if (closingLoginId) {
+      setPendingOwnerLoginId(closingLoginId);
+    }
     const tokenToRevoke = branchTokenRef.current;
     if (tokenToRevoke) {
       apiBranchLogout(tokenToRevoke);
@@ -608,7 +635,9 @@ export default function App() {
     setApiBranchToken(null);
     branchTokenRef.current = null;
     branchSessionRef.current = null;
-    clearAllLocalStockStorage();
+    clearAllLocalStockStorage(undefined, undefined, {
+      preservePendingOwner: closingLoginId || undefined,
+    });
     inFlightRecordKeysRef.current.clear();
     inFlightSerialKeysRef.current.clear();
     inFlightChargerRecordKeysRef.current.clear();
@@ -646,6 +675,7 @@ export default function App() {
     setChargerRecords({});
     setVehicleRecords({});
     setTransfers([]);
+    setPendingSyncCount(countAllPendingSyncKeys());
     setIsBranchPortalOpen(false);
   };
 
@@ -806,7 +836,7 @@ export default function App() {
     sessionStorage.setItem('has_selected_branch_session', 'true');
     setIsBranchPortalOpen(false);
     setDismissedPopupSignature(null);
-    const shouldPersist = Boolean(backendStatus?.online && dbConnectionState !== 'disconnected');
+    const shouldPersist = Boolean(backendStatus?.online && dbConnectionState === 'supabase_connected');
     if (sessionCats.includes('battery')) {
       const protectedBat = new Set([
         ...getPendingSyncKeys(),
@@ -1261,7 +1291,7 @@ export default function App() {
           setLocalResetEpoch(health.resetEpoch);
           if (health.resetDateIST) setLocalResetDateIST(health.resetDateIST);
         }
-        if (!isInitialUnsynced && health.online && healthState !== 'disconnected') {
+        if (!isInitialUnsynced && health.online && healthState === 'supabase_connected') {
           const epochRef = health.resetEpoch || initialEpochBeforeSync;
           const dateRef = health.resetDateIST || getLocalResetDateIST();
           if (getPendingSyncKeys().length > 0) {
@@ -1404,7 +1434,7 @@ export default function App() {
       const canMotor = canFactoryBranch && sessionCats.includes('motor');
       const canController = canFactoryBranch && sessionCats.includes('controller');
 
-      const emptyMeta = {
+      const emptyMeta: FetchRecordsWithMetaResult = {
         records: {},
         resetEpoch: health.resetEpoch || initialEpochBeforeSync || undefined,
         resetDateIST: health.resetDateIST || getLocalResetDateIST() || undefined,
@@ -1511,9 +1541,9 @@ export default function App() {
       }
 
       if (
-        (!canBattery || recordsMeta.fromRemote) &&
-        (!canCharger || chargerLedgersMeta.fromRemote) &&
-        (!canVehicle || vehicleLedgersMeta.fromRemote)
+        (!canBattery || recordsMeta.fromRemote || healthState === 'local_mode') &&
+        (!canCharger || chargerLedgersMeta.fromRemote || healthState === 'local_mode') &&
+        (!canVehicle || vehicleLedgersMeta.fromRemote || healthState === 'local_mode')
       ) {
         hasCompletedInitialSyncRef.current = true;
       }
@@ -1703,7 +1733,7 @@ export default function App() {
         recordsRef.current = withToday;
         setRecords(withToday);
 
-        if (localNewerKeys.length > 0 && health.online && healthState !== 'disconnected') {
+        if (localNewerKeys.length > 0 && health.online && healthState === 'supabase_connected') {
           flushPendingRecordsToServer(withToday, localNewerKeys)
             .then(() => setPendingSyncCount(countAllPendingSyncKeys()))
             .catch(() => {});
@@ -1736,7 +1766,7 @@ export default function App() {
         chargerLedgersRef.current = withTodayCharger;
         setChargerLedgers(withTodayCharger);
 
-        if (localNewerChargerKeys.length > 0 && health.online && healthState !== 'disconnected') {
+        if (localNewerChargerKeys.length > 0 && health.online && healthState === 'supabase_connected') {
           flushPendingChargerLedgersToServer(withTodayCharger, localNewerChargerKeys)
             .then(() => setPendingSyncCount(countAllPendingSyncKeys()))
             .catch(() => {});
@@ -1779,7 +1809,7 @@ export default function App() {
         vehicleLedgersRef.current = withTodayVehicle;
         setVehicleLedgers(withTodayVehicle);
 
-        if (localNewerVehicleKeys.length > 0 && health.online && healthState !== 'disconnected') {
+        if (localNewerVehicleKeys.length > 0 && health.online && healthState === 'supabase_connected') {
           flushPendingVehicleLedgersToServer(withTodayVehicle, localNewerVehicleKeys)
             .then(() => setPendingSyncCount(countAllPendingSyncKeys()))
             .catch(() => {});
@@ -1835,12 +1865,12 @@ export default function App() {
           prunedSerials,
           remoteSerials || {},
           latestProtectedSerials,
-          { authoritativeRemote: health.online || recordsMeta.fromRemote }
+          { authoritativeRemote: healthState === 'supabase_connected' || recordsMeta.fromRemote }
         );
         saveLocalSerials(mergedSerials);
         serialsRef.current = mergedSerials;
         setSerials(mergedSerials);
-        if (localNewerSerials.length > 0 && health.online) {
+        if (localNewerSerials.length > 0 && health.online && healthState === 'supabase_connected') {
           flushPendingSerialsToServer(
             mergedSerials,
             localNewerSerials.map((s) => s.serialNo)
@@ -1862,12 +1892,12 @@ export default function App() {
             prunedChargerSerials,
             remoteChargerSerials || {},
             latestProtectedChargerSerials,
-            { authoritativeRemote: health.online || chargerLedgersMeta.fromRemote }
+            { authoritativeRemote: healthState === 'supabase_connected' || chargerLedgersMeta.fromRemote }
           );
         saveLocalChargerSerials(mergedChargerSerials);
         chargerSerialsRef.current = mergedChargerSerials;
         setChargerSerials(mergedChargerSerials);
-        if (localNewerChargerSerials.length > 0 && health.online) {
+        if (localNewerChargerSerials.length > 0 && health.online && healthState === 'supabase_connected') {
           flushPendingChargerSerialsToServer(
             mergedChargerSerials,
             localNewerChargerSerials.map((s) => s.serialNo)
@@ -1894,12 +1924,12 @@ export default function App() {
             prunedVehicleSerials,
             remoteVehicleSerials || {},
             latestProtectedVehicleSerials,
-            { authoritativeRemote: health.online || vehicleLedgersMeta.fromRemote }
+            { authoritativeRemote: healthState === 'supabase_connected' || vehicleLedgersMeta.fromRemote }
           );
         saveLocalVehicleSerials(mergedVehicleSerials);
         vehicleSerialsRef.current = mergedVehicleSerials;
         setVehicleSerials(mergedVehicleSerials);
-        if (localNewerVehicleSerials.length > 0 && health.online) {
+        if (localNewerVehicleSerials.length > 0 && health.online && healthState === 'supabase_connected') {
           flushPendingVehicleSerialsToServer(
             mergedVehicleSerials,
             localNewerVehicleSerials.map((s) => s.serialNo)
@@ -2003,7 +2033,7 @@ export default function App() {
           hooks.saveLedgersLocal(withTodayComp);
           hooks.ledgersRef.current = withTodayComp;
           hooks.setLedgers(withTodayComp);
-          if (localNewerCompKeys.length > 0 && health.online) {
+          if (localNewerCompKeys.length > 0 && health.online && healthState === 'supabase_connected') {
             flushPendingComponentLedgersToServer(cat, withTodayComp, localNewerCompKeys)
               .then(() => setPendingSyncCount(countAllPendingSyncKeys()))
               .catch(() => {});
@@ -2027,12 +2057,12 @@ export default function App() {
             prunedCompSer,
             remoteSers || {},
             latestProtectedCompSer,
-            { authoritativeRemote: health.online || meta.fromRemote }
+            { authoritativeRemote: healthState === 'supabase_connected' || meta.fromRemote }
           );
           saveLocalComponentSerials(cat, mergedCompSer);
           hooks.serialsRef.current = mergedCompSer;
           hooks.setSerials(mergedCompSer);
-          if (localNewerCompSer.length > 0 && health.online) {
+          if (localNewerCompSer.length > 0 && health.online && healthState === 'supabase_connected') {
             flushPendingComponentSerialsToServer(
               cat,
               mergedCompSer,
@@ -2833,9 +2863,7 @@ export default function App() {
     setPendingSyncCount(remaining);
     const catTag =
       targetCategory === 'battery' ? '' : `${getCategoryMeta(targetCategory).label.toLowerCase()} `;
-    const persisted = Boolean(
-      bulkRes?.persistedToServer && (bulkRes.persistedToRemote || bulkRes.storage === 'local_file')
-    );
+    const persisted = Boolean(bulkRes?.persistedToServer);
     if (!persisted) {
       const errMsg = bulkRes?.error || 'Supabase database unavailable';
       setDbSyncError(errMsg);
@@ -2843,12 +2871,13 @@ export default function App() {
       showToast(`❌ Failed to save ${stamped.length} ${catTag}serial(s) to Supabase: ${errMsg}`);
       return;
     }
+    const isLocalMode = Boolean(bulkRes?.isLocalMode || !bulkRes?.persistedToRemote);
     setDbSyncError(null);
-    setSaveState(remaining > 0 ? 'pending' : 'saved');
+    setSaveState(remaining > 0 || isLocalMode ? 'pending' : 'saved');
     showToast(
-      bulkRes?.persistedToRemote
+      !isLocalMode
         ? `✓ Assigned & saved ${stamped.length} ${catTag}serials to Supabase`
-        : `⚠ Assigned ${stamped.length} ${catTag}serials in Local Mode (Dev — not Supabase)`
+        : `⚠ Assigned ${stamped.length} ${catTag}serials in Local Mode (Dev — NOT Supabase)`
     );
   };
 
@@ -2906,11 +2935,7 @@ export default function App() {
     setPendingSyncCount(remaining);
     const catTag =
       targetCategory === 'battery' ? '' : `${getCategoryMeta(targetCategory).label.toLowerCase()} `;
-    const persisted = Boolean(
-      deleteOk &&
-        saveRes?.persistedToServer &&
-        (saveRes.persistedToRemote || saveRes.storage === 'local_file')
-    );
+    const persisted = Boolean(deleteOk && saveRes?.persistedToServer);
     if (!persisted) {
       const errMsg = !deleteOk
         ? 'Failed to remove previous serial number from Supabase'
@@ -2920,12 +2945,13 @@ export default function App() {
       showToast(`❌ Failed to update ${catTag}serial ${stamped.serialNo} in Supabase: ${errMsg}`);
       return;
     }
+    const isLocalMode = Boolean(saveRes?.isLocalMode || !saveRes?.persistedToRemote);
     setDbSyncError(null);
-    setSaveState(remaining > 0 ? 'pending' : 'saved');
+    setSaveState(remaining > 0 || isLocalMode ? 'pending' : 'saved');
     showToast(
-      saveRes?.persistedToRemote
+      !isLocalMode
         ? `✓ Updated ${catTag}serial ${stamped.serialNo} in Supabase`
-        : `⚠ Updated ${catTag}serial ${stamped.serialNo} in Local Mode (Dev — not Supabase)`
+        : `⚠ Updated ${catTag}serial ${stamped.serialNo} in Local Mode (Dev — NOT Supabase)`
     );
   };
 
@@ -3280,6 +3306,7 @@ export default function App() {
     }
 
     let serialsPersisted = true;
+    let serialsLocalMode = false;
     let serialSaveError: string | undefined;
     if (effectiveSerialEntries.length > 0) {
       effectiveSerialEntries.forEach((entry, idx) => {
@@ -3371,10 +3398,8 @@ export default function App() {
       saveSerialsLocal(updatedSerials);
       try {
         const bulkSerRes = await apiBulkSaveSerialsFn(savedList);
-        serialsPersisted = Boolean(
-          bulkSerRes.persistedToServer &&
-            (bulkSerRes.persistedToRemote || bulkSerRes.storage === 'local_file')
-        );
+        serialsPersisted = Boolean(bulkSerRes.persistedToServer);
+        serialsLocalMode = Boolean(bulkSerRes.isLocalMode || !bulkSerRes.persistedToRemote);
         if (!serialsPersisted) {
           serialSaveError = bulkSerRes.error || 'Serial numbers failed to save to Supabase';
         }
@@ -3385,6 +3410,13 @@ export default function App() {
         savedList.forEach((s) => inFlightSerSet.delete(s.serialNo));
       }
     }
+
+    let saveOutcome: {
+      ok: boolean;
+      persistedToRemote: boolean;
+      isLocalMode: boolean;
+      error?: string;
+    } = { ok: false, persistedToRemote: false, isLocalMode: false };
 
     try {
       const saveResult = await apiSaveRecFn(updated);
@@ -3402,13 +3434,17 @@ export default function App() {
 
       // Persist any cascaded later days so their opening stock proceeds from this edit directly in DB
       let allCascadedPersisted = true;
+      let allCascadedRemote = true;
       for (const downstreamRec of cascadedChanged) {
         const dKey = getBatteryRecordKey(downstreamRec.branchId || targetBranch, downstreamRec.date);
         try {
           const dRes = await apiSaveRecFn(downstreamRec);
           const dSaved = dRes.record;
-          if (!(dRes.persistedToServer && (dRes.persistedToRemote || dRes.storage === 'local_file'))) {
+          if (!dRes.persistedToServer) {
             allCascadedPersisted = false;
+            allCascadedRemote = false;
+          } else if (dRes.isLocalMode || !dRes.persistedToRemote) {
+            allCascadedRemote = false;
           }
           if ((editSeqMap[dKey] || 0) === cascadedEditSeqs[dKey]) {
             setRecsState((prev) => {
@@ -3420,6 +3456,7 @@ export default function App() {
           }
         } catch {
           allCascadedPersisted = false;
+          allCascadedRemote = false;
         } finally {
           inFlightRecSet.delete(dKey);
         }
@@ -3428,14 +3465,15 @@ export default function App() {
       const remaining = countAllPendingSyncKeys();
       setPendingSyncCount(remaining);
 
-      if (
-        saveResult.persistedToServer &&
-        (saveResult.persistedToRemote || saveResult.storage === 'local_file') &&
-        allCascadedPersisted &&
-        serialsPersisted
-      ) {
+      if (saveResult.persistedToServer && allCascadedPersisted && serialsPersisted) {
+        const isRemoteConfirmed = Boolean(
+          saveResult.persistedToRemote &&
+            !saveResult.isLocalMode &&
+            allCascadedRemote &&
+            !serialsLocalMode
+        );
         setDbSyncError(null);
-        setSaveState(remaining > 0 ? 'pending' : 'saved');
+        setSaveState(remaining > 0 || !isRemoteConfirmed ? 'pending' : 'saved');
         const cascadeMsg =
           cascadedChanged.length > 0 ? ` + synced ${cascadedChanged.length} next day(s)` : '';
         const catSerialTag =
@@ -3446,7 +3484,7 @@ export default function App() {
           targetCategory === 'battery'
             ? 'Stock'
             : `${getCategoryMeta(targetCategory).label} stock`;
-        if (saveResult.persistedToRemote) {
+        if (isRemoteConfirmed) {
           showToast(
             savedList.length > 0
               ? `✓ Saved ${savedList.length} ${catSerialTag}serials & stock to Supabase${cascadeMsg}!`
@@ -3455,10 +3493,15 @@ export default function App() {
         } else {
           showToast(
             savedList.length > 0
-              ? `⚠ Saved ${savedList.length} ${catSerialTag}serials & stock in Local Mode (Dev — not Supabase)${cascadeMsg}`
-              : `⚠ ${catStockTag} saved in Local Mode (Dev — not Supabase)${cascadeMsg}`
+              ? `⚠ Saved ${savedList.length} ${catSerialTag}serials & stock in Local Mode (Dev — NOT Supabase)${cascadeMsg}`
+              : `⚠ ${catStockTag} saved in Local Mode (Dev — NOT Supabase)${cascadeMsg}`
           );
         }
+        saveOutcome = {
+          ok: true,
+          persistedToRemote: isRemoteConfirmed,
+          isLocalMode: !isRemoteConfirmed,
+        };
       } else {
         const errMsg =
           saveResult.error ||
@@ -3467,14 +3510,26 @@ export default function App() {
           'Supabase database unavailable';
         setDbSyncError(errMsg);
         setSaveState('error');
-        showToast(`❌ Not saved to Supabase — queued safely for retry (${errMsg})`);
+        showToast(`❌ Not saved to Supabase — entry kept queued safely (${errMsg})`);
+        saveOutcome = {
+          ok: false,
+          persistedToRemote: false,
+          isLocalMode: false,
+          error: errMsg,
+        };
       }
     } catch (err: any) {
       const errMsg = err?.message || 'Network or Supabase database unavailable';
       setPendingSyncCount(countAllPendingSyncKeys());
       setDbSyncError(errMsg);
       setSaveState('error');
-      showToast(`❌ Not saved to Supabase — queued safely for retry (${errMsg})`);
+      showToast(`❌ Not saved to Supabase — entry kept queued safely (${errMsg})`);
+      saveOutcome = {
+        ok: false,
+        persistedToRemote: false,
+        isLocalMode: false,
+        error: errMsg,
+      };
     } finally {
       inFlightRecSet.delete(recordKey);
       cascadedChanged.forEach((rec) => {
@@ -3483,9 +3538,10 @@ export default function App() {
       });
     }
 
-    if (andTriggerWhatsApp) {
+    if (saveOutcome.ok && andTriggerWhatsApp) {
       setIsWhatsAppOpen(true);
     }
+    return saveOutcome;
   };
 
   // Manual Save & Cloudinary Cloud Space Backup action from Top Toolbar
@@ -3646,23 +3702,25 @@ export default function App() {
       partner: payload.partner,
       notes: payload.notes,
     });
-    if (!res.persistedToServer || !(res.persistedToRemote || res.storage === 'local_file')) {
+    if (!res.persistedToServer) {
       const errMsg = res.error || 'Supabase database unavailable';
       setDbSyncError(errMsg);
       setSaveState('error');
       showToast(`❌ Branch transfer was NOT saved to Supabase: ${errMsg}`);
-      return;
+      return { ok: false, persistedToRemote: false, isLocalMode: false, error: errMsg };
     }
     if (res.transfers) {
       setTransfers(res.transfers);
     }
     const targetName = BRANCHES.find((b) => b.id === payload.toBranchId)?.name || payload.toBranchId;
     const totalUnits = payload.items.reduce((s, it) => s + (it.quantity || 0), 0);
+    const isLocalMode = Boolean(res.isLocalMode || !res.persistedToRemote);
     showToast(
-      res.persistedToRemote
+      !isLocalMode
         ? `📦 Sent ${totalUnits} ${isChargerMode ? 'charger' : isVehicleMode ? 'vehicle' : 'unit'}(s) to ${targetName} (Saved in Supabase)`
-        : `⚠ Sent ${totalUnits} unit(s) to ${targetName} in Local Mode (Dev — not Supabase)`
+        : `⚠ Sent ${totalUnits} unit(s) to ${targetName} in Local Mode (Dev — NOT Supabase)`
     );
+    return { ok: true, persistedToRemote: !isLocalMode, isLocalMode };
   };
 
   // Open Review & Edit modal when receiving stock transfer(s)
@@ -3713,10 +3771,7 @@ export default function App() {
       const prefixTag = isChgTrf ? 'CHG' : isVehTrf ? 'VEH' : 'BAT';
 
       const receiveRes = await apiReceiveTransfersWithMeta(payload.selections, activeBranch.name);
-      if (
-        !receiveRes.persistedToServer ||
-        !(receiveRes.persistedToRemote || receiveRes.storage === 'local_file')
-      ) {
+      if (!receiveRes.persistedToServer) {
         const errMsg = receiveRes.error || 'Supabase database unavailable';
         setDbSyncError(errMsg);
         setSaveState('error');
@@ -3846,12 +3901,15 @@ export default function App() {
         }
       });
 
-      await handleUpdateRecord(
+      const saveOutcome = await handleUpdateRecord(
         updatedRecord,
         false,
         serialEntriesToSave.length > 0 ? serialEntriesToSave : undefined,
         trfCategory
       );
+      if (saveOutcome && !saveOutcome.ok) {
+        return;
+      }
       if (targetDate !== currentDate) {
         setCurrentDate(targetDate);
       }
@@ -3868,7 +3926,9 @@ export default function App() {
         ? 'battery'
         : 'batteries';
       showToast(
-        `✓ Saved & Added ${totalReceivedUnits} ${unitLabel} into ${activeBranch.shortName} stock!`
+        saveOutcome?.persistedToRemote
+          ? `✓ Saved & Added ${totalReceivedUnits} ${unitLabel} into ${activeBranch.shortName} (Supabase)!`
+          : `⚠ Added ${totalReceivedUnits} ${unitLabel} into ${activeBranch.shortName} in Local Mode (Dev — NOT Supabase)`
       );
     } finally {
       setIsReceivingGoods(false);
@@ -4022,14 +4082,15 @@ export default function App() {
       setRecsState(res.updatedRecordsMap);
       setCurrentDate(nextDate);
       const primaryRes = await apiSaveRecFn(updatedNext);
-      let allSaved = Boolean(
-        primaryRes.persistedToServer &&
-          (primaryRes.persistedToRemote || primaryRes.storage === 'local_file')
-      );
+      let allSaved = Boolean(primaryRes.persistedToServer);
+      let allRemote = Boolean(primaryRes.persistedToRemote && !primaryRes.isLocalMode);
       for (const rec of res.changedRecords) {
         const dRes = await apiSaveRecFn(rec);
-        if (!(dRes.persistedToServer && (dRes.persistedToRemote || dRes.storage === 'local_file'))) {
+        if (!dRes.persistedToServer) {
           allSaved = false;
+          allRemote = false;
+        } else if (dRes.isLocalMode || !dRes.persistedToRemote) {
+          allRemote = false;
         }
       }
       setPendingSyncCount(countAllPendingSyncKeys());
@@ -4037,8 +4098,13 @@ export default function App() {
         setDbSyncError(primaryRes.error || 'Supabase database unavailable');
         setSaveState('error');
         showToast(`❌ Synced ${nextDate} locally only — failed to confirm in Supabase`);
+      } else if (!allRemote) {
+        setDbSyncError(null);
+        setSaveState('pending');
+        showToast(`⚠ Synced ${nextDate} in Local Mode (Dev — NOT Supabase)`);
       } else {
-        showToast(`Synced opening balance into ${nextDate} while preserving existing transactions!`);
+        setDbSyncError(null);
+        showToast(`✓ Synced opening balance into ${nextDate} in Supabase!`);
       }
       return;
     }
@@ -4058,15 +4124,17 @@ export default function App() {
     setCurrentDate(nextDayRecord.date);
     const createRes = await apiSaveRecFn(nextDayRecord);
     setPendingSyncCount(countAllPendingSyncKeys());
-    if (
-      !createRes.persistedToServer ||
-      !(createRes.persistedToRemote || createRes.storage === 'local_file')
-    ) {
+    if (!createRes.persistedToServer) {
       setDbSyncError(createRes.error || 'Supabase database unavailable');
       setSaveState('error');
       showToast(`❌ Created ${nextDayRecord.date} locally — failed to save to Supabase`);
+    } else if (createRes.isLocalMode || !createRes.persistedToRemote) {
+      setDbSyncError(null);
+      setSaveState('pending');
+      showToast(`⚠ Created ${nextDayRecord.date} in Local Mode (Dev — NOT Supabase)`);
     } else {
-      showToast(`Created new ledger for ${nextDayRecord.date} with closing balance carried over!`);
+      setDbSyncError(null);
+      showToast(`✓ Created ${nextDayRecord.date} ledger in Supabase!`);
     }
   };
 
@@ -4113,14 +4181,15 @@ export default function App() {
     setRecsState(res.updatedRecordsMap);
     setCurrentDate(targetDate);
     const createRes = await apiSaveRecFn(newDayRecord);
-    let allSaved = Boolean(
-      createRes.persistedToServer &&
-        (createRes.persistedToRemote || createRes.storage === 'local_file')
-    );
+    let allSaved = Boolean(createRes.persistedToServer);
+    let allRemote = Boolean(createRes.persistedToRemote && !createRes.isLocalMode);
     for (const rec of res.changedRecords) {
       const dRes = await apiSaveRecFn(rec);
-      if (!(dRes.persistedToServer && (dRes.persistedToRemote || dRes.storage === 'local_file'))) {
+      if (!dRes.persistedToServer) {
         allSaved = false;
+        allRemote = false;
+      } else if (dRes.isLocalMode || !dRes.persistedToRemote) {
+        allRemote = false;
       }
     }
     setPendingSyncCount(countAllPendingSyncKeys());
@@ -4128,8 +4197,13 @@ export default function App() {
       setDbSyncError(createRes.error || 'Supabase database unavailable');
       setSaveState('error');
       showToast(`❌ Created ${targetDate} locally — failed to confirm in Supabase`);
+    } else if (!allRemote) {
+      setDbSyncError(null);
+      setSaveState('pending');
+      showToast(`⚠ Created ${targetDate} ledger in Local Mode (Dev — NOT Supabase)`);
     } else {
-      showToast(`Created ${targetDate} ledger carrying forward closing balance!`);
+      setDbSyncError(null);
+      showToast(`✓ Created ${targetDate} ledger in Supabase!`);
     }
   };
 
@@ -4151,7 +4225,7 @@ export default function App() {
     const checkDayRollover = () => {
       if (!branchTokenRef.current || !hasCompletedInitialSyncRef.current) return;
       const canPersistRollover = Boolean(
-        backendStatusRef.current?.online && dbConnectionStateRef.current !== 'disconnected'
+        backendStatusRef.current?.online && dbConnectionStateRef.current === 'supabase_connected'
       );
       const liveToday = getIndianTodayDate();
       const bId = activeBranchRef.current;
@@ -4305,15 +4379,17 @@ export default function App() {
       setCurrentDate(todayIST);
       const createRes = await apiSaveRecFn(newDayRecord);
       setPendingSyncCount(countAllPendingSyncKeys());
-      if (
-        !createRes.persistedToServer ||
-        !(createRes.persistedToRemote || createRes.storage === 'local_file')
-      ) {
+      if (!createRes.persistedToServer) {
         setDbSyncError(createRes.error || 'Supabase database unavailable');
         setSaveState('error');
         showToast(`❌ Created ${todayIST} locally — failed to confirm in Supabase`);
+      } else if (createRes.isLocalMode || !createRes.persistedToRemote) {
+        setDbSyncError(null);
+        setSaveState('pending');
+        showToast(`⚠ Created today's ledger (${todayIST}) in Local Mode (Dev — NOT Supabase)`);
       } else {
-        showToast(`Created today's ledger (${todayIST} IST) with closing balance carried over!`);
+        setDbSyncError(null);
+        showToast(`✓ Created today's ledger (${todayIST} IST) in Supabase!`);
       }
     }
   };
@@ -4456,6 +4532,8 @@ export default function App() {
       activeBranchId={activeBranchId}
       activeCategory={activeLedgerCategory}
       onShowToast={showToast}
+      pendingSyncCount={pendingSyncCount}
+      onRetryDatabaseSync={handleRetryDatabaseSync}
     />
   );
 
@@ -5679,19 +5757,19 @@ export default function App() {
           saveTeamMembers(updated);
           const teamRes = await apiSaveTeamWithMeta(updated);
           setPendingSyncCount(countAllPendingSyncKeys());
-          if (
-            !teamRes.persistedToServer ||
-            !(teamRes.persistedToRemote || teamRes.storage === 'local_file')
-          ) {
+          if (!teamRes.persistedToServer) {
             setDbSyncError(teamRes.error || 'Supabase database unavailable');
             setSaveState('error');
             showToast(`❌ Team list queued locally — failed to save to Supabase: ${teamRes.error || 'DB error'}`);
             return;
           }
+          const isLocalMode = Boolean(teamRes.isLocalMode || !teamRes.persistedToRemote);
+          setDbSyncError(null);
+          setSaveState(isLocalMode ? 'pending' : 'saved');
           showToast(
-            teamRes.persistedToRemote
+            !isLocalMode
               ? '✓ Team members saved to Supabase'
-              : '⚠ Team members saved in Local Mode (Dev — not Supabase)'
+              : '⚠ Team members saved in Local Mode (Dev — NOT Supabase)'
           );
         }}
       />
