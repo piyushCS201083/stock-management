@@ -156,11 +156,15 @@ export interface BackendStatus {
   online: boolean;
   engine: string;
   url: string;
+  connectionState?: 'supabase_connected' | 'disconnected' | 'local_mode';
+  status?: 'connected' | 'disconnected' | 'local_mode';
   storage?: 'postgresql' | 'supabase' | 'local_file';
   storageLocation?: string;
   postgresConnected?: boolean;
   remoteConfigured?: boolean;
+  remoteRequired?: boolean;
   remoteConnected?: boolean;
+  ephemeralStorageWarning?: boolean;
   hasPostgresUrl?: boolean;
   supabaseConfigured?: boolean;
   supabaseReady?: boolean;
@@ -169,6 +173,8 @@ export interface BackendStatus {
   supabaseUsingSecretKey?: boolean;
   supabaseJwksConfigured?: boolean;
   supabaseLastError?: string;
+  remoteError?: string;
+  lastVerifiedAt?: string;
   supabaseProjectRef?: string;
   resetEpoch?: string;
   resetDateIST?: string;
@@ -176,28 +182,53 @@ export interface BackendStatus {
   error?: string;
 }
 
+function deriveConnectionState(db: any): 'supabase_connected' | 'disconnected' | 'local_mode' {
+  if (
+    db?.connectionState === 'supabase_connected' ||
+    db?.connectionState === 'disconnected' ||
+    db?.connectionState === 'local_mode'
+  ) {
+    return db.connectionState;
+  }
+  const remoteConnected = Boolean(
+    db?.remoteConnected || db?.supabaseReady || db?.postgresConnected
+  );
+  if (remoteConnected) return 'supabase_connected';
+  if (db?.remoteRequired) return 'disconnected';
+  return 'local_mode';
+}
+
 function mapHealthResponse(data: any, resolvedUrl: string): BackendStatus {
+  const db = data?.db || data || {};
+  const connectionState = deriveConnectionState(db);
   return {
     online: true,
-    engine: data.db?.engine || 'Cloud DBMS',
+    engine: db.engine || (connectionState === 'disconnected' ? 'Disconnected' : 'Cloud DBMS'),
     url: resolvedUrl,
-    storage: data.db?.storage,
-    storageLocation: data.db?.storageLocation,
-    postgresConnected: data.db?.postgresConnected,
-    remoteConfigured: data.db?.remoteConfigured,
-    remoteConnected: data.db?.remoteConnected,
-    hasPostgresUrl: data.db?.hasPostgresUrl,
-    supabaseConfigured: data.db?.supabaseConfigured,
-    supabaseReady: data.db?.supabaseReady,
-    supabaseNeedsSchema: data.db?.supabaseNeedsSchema,
-    supabaseNeedsServiceKey: data.db?.supabaseNeedsServiceKey,
-    supabaseUsingSecretKey: data.db?.supabaseUsingSecretKey,
-    supabaseJwksConfigured: data.db?.supabaseJwksConfigured,
-    supabaseLastError: data.db?.supabaseLastError,
-    supabaseProjectRef: data.db?.supabaseProjectRef,
-    resetEpoch: data.db?.resetEpoch,
-    resetDateIST: data.db?.resetDateIST,
-    cloudinary: data.db?.cloudinary,
+    connectionState,
+    status: db.status || (connectionState === 'supabase_connected' ? 'connected' : connectionState),
+    storage: db.storage,
+    storageLocation: db.storageLocation,
+    postgresConnected: db.postgresConnected,
+    remoteConfigured: db.remoteConfigured,
+    remoteRequired: db.remoteRequired,
+    remoteConnected: db.remoteConnected,
+    ephemeralStorageWarning: db.ephemeralStorageWarning,
+    hasPostgresUrl: db.hasPostgresUrl,
+    supabaseConfigured: db.supabaseConfigured,
+    supabaseReady: db.supabaseReady,
+    supabaseNeedsSchema: db.supabaseNeedsSchema,
+    supabaseNeedsServiceKey: db.supabaseNeedsServiceKey,
+    supabaseUsingSecretKey: db.supabaseUsingSecretKey,
+    supabaseJwksConfigured: db.supabaseJwksConfigured,
+    supabaseLastError: db.supabaseLastError,
+    remoteError: db.remoteError || db.supabaseLastError || data?.error,
+    lastVerifiedAt: db.lastVerifiedAt || data?.timestamp,
+    supabaseProjectRef: db.supabaseProjectRef,
+    resetEpoch: db.resetEpoch,
+    resetDateIST: db.resetDateIST,
+    cloudinary: db.cloudinary,
+    error: data?.error || db.remoteError || db.supabaseLastError,
   };
 }
 
@@ -215,15 +246,18 @@ export async function checkBackendHealth(): Promise<BackendStatus> {
         headers: { 'Content-Type': 'application/json' },
       });
 
-      if (res.ok) {
-        const data = await res.json();
+      const data = await safeParseJsonResponse(res);
+      if (data && (res.ok || data.db)) {
         if (base && candidateBase === '' && typeof window !== 'undefined') {
           localStorage.removeItem('battery_custom_backend_url');
         }
-        return mapHealthResponse(data, candidateBase || (typeof window !== 'undefined' ? window.location.origin : ''));
+        return mapHealthResponse(
+          data,
+          candidateBase || (typeof window !== 'undefined' ? window.location.origin : '')
+        );
       }
       lastStatus = res.status;
-      lastError = `Server status: ${res.status}`;
+      lastError = data?.error || `Server status: ${res.status}`;
     } catch (err: any) {
       lastError = err?.message || 'Cannot reach backend';
     }
@@ -231,9 +265,12 @@ export async function checkBackendHealth(): Promise<BackendStatus> {
 
   return {
     online: false,
-    engine: lastStatus ? 'Disconnected' : 'Offline / Standalone Cache',
+    connectionState: 'disconnected',
+    status: 'disconnected',
+    engine: lastStatus ? 'Disconnected' : 'Backend Unreachable',
     url: base || (typeof window !== 'undefined' ? window.location.origin : ''),
     error: lastError,
+    remoteError: lastError,
   };
 }
 
@@ -248,18 +285,84 @@ export async function retestBackendConnection(): Promise<BackendStatus> {
         cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
       });
-      if (res.ok) {
-        const data = await res.json();
+      const data = await safeParseJsonResponse(res);
+      if (data && (res.ok || data.db)) {
         if (base && candidateBase === '' && typeof window !== 'undefined') {
           localStorage.removeItem('battery_custom_backend_url');
         }
-        return mapHealthResponse(data, candidateBase || (typeof window !== 'undefined' ? window.location.origin : ''));
+        return mapHealthResponse(
+          data,
+          candidateBase || (typeof window !== 'undefined' ? window.location.origin : '')
+        );
       }
     } catch {
       // try next candidate or health fallback
     }
   }
   return checkBackendHealth();
+}
+
+function evaluateServerPersistence(resOk: boolean, json: any): {
+  persistedToServer: boolean;
+  persistedToRemote: boolean;
+  canClearPending: boolean;
+} {
+  const success = Boolean(resOk && json?.success);
+  const storage = json?.storage;
+  const persistedToRemote = Boolean(
+    success && json?.persistedToRemote === true && storage !== 'local_file'
+  );
+  // Only permit clearing pending queue on local_file if server explicitly says remoteRequired === false (local dev without Supabase)
+  const localDevAllowed = Boolean(
+    success && storage === 'local_file' && json?.remoteRequired === false
+  );
+  return {
+    persistedToServer: success,
+    persistedToRemote,
+    canClearPending: persistedToRemote || localDevAllowed,
+  };
+}
+
+export type PendingMetadataKey =
+  | 'battery_columns'
+  | 'charger_columns'
+  | 'vehicle_columns'
+  | 'chassis_columns'
+  | 'motor_columns'
+  | 'controller_columns'
+  | 'team';
+
+const STORAGE_KEY_PENDING_META = 'battery_pending_meta_sync_v1';
+
+export function getPendingMetadataSyncKeys(): PendingMetadataKey[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_PENDING_META);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    }
+  } catch {}
+  return [];
+}
+
+function setPendingMetadataSyncKeys(keys: PendingMetadataKey[]) {
+  try {
+    localStorage.setItem(STORAGE_KEY_PENDING_META, JSON.stringify(Array.from(new Set(keys))));
+  } catch {}
+}
+
+export function addPendingMetadataSyncKey(key: PendingMetadataKey) {
+  const current = getPendingMetadataSyncKeys();
+  if (!current.includes(key)) {
+    setPendingMetadataSyncKeys([...current, key]);
+  }
+}
+
+export function removePendingMetadataSyncKey(key: PendingMetadataKey) {
+  const current = getPendingMetadataSyncKeys();
+  if (current.includes(key)) {
+    setPendingMetadataSyncKeys(current.filter((k) => k !== key));
+  }
 }
 
 const STORAGE_KEY_PENDING_SYNC = 'battery_pending_sync_keys_v1';
@@ -302,6 +405,7 @@ export interface FetchRecordsWithMetaResult {
   resetDateIST?: string;
   epochResetTriggered: boolean;
   fromRemote: boolean;
+  error?: string;
 }
 
 export async function apiFetchRecordsWithMeta(
@@ -327,58 +431,65 @@ export async function apiFetchRecordsWithMeta(
         fromRemote: true,
       };
     }
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) {
-        const remoteEpoch: string | undefined = json.resetEpoch;
-        const remoteResetDate: string | undefined = json.resetDateIST;
+    const json = await safeParseJsonResponse(res);
+    if (res.ok && json?.success && json?.data) {
+      const remoteEpoch: string | undefined = json.resetEpoch;
+      const remoteResetDate: string | undefined = json.resetDateIST;
 
-        if (localEpoch && remoteEpoch && localEpoch !== remoteEpoch) {
-          clearAllLocalStockStorage(remoteEpoch, remoteResetDate);
-          saveLocalRecords(json.data);
-          return {
-            records: json.data,
-            resetEpoch: remoteEpoch,
-            resetDateIST: remoteResetDate,
-            epochResetTriggered: true,
-            fromRemote: true,
-          };
-        }
-        if (!localEpoch && remoteEpoch) {
-          setLocalResetEpoch(remoteEpoch);
-          if (remoteResetDate) setLocalResetDateIST(remoteResetDate);
-        }
-
-        const effectiveEpoch = remoteEpoch || localEpoch;
-        const effectiveDateIST = remoteResetDate || localResetDate;
-        const prunedLocal = prunePreResetRecords(local, effectiveEpoch, effectiveDateIST);
-        const combinedProtected = new Set([
-          ...getPendingSyncKeys(),
-          ...(protectedKeys ? Array.from(protectedKeys) : []),
-        ]);
-        const { merged } = mergeRecordsByTimestamp(prunedLocal, json.data, combinedProtected, {
-          authoritativeRemote: true,
-        });
-        saveLocalRecords(merged);
+      if (localEpoch && remoteEpoch && localEpoch !== remoteEpoch) {
+        clearAllLocalStockStorage(remoteEpoch, remoteResetDate);
+        saveLocalRecords(json.data);
         return {
-          records: merged,
+          records: json.data,
           resetEpoch: remoteEpoch,
           resetDateIST: remoteResetDate,
-          epochResetTriggered: false,
+          epochResetTriggered: true,
           fromRemote: true,
         };
       }
+      if (!localEpoch && remoteEpoch) {
+        setLocalResetEpoch(remoteEpoch);
+        if (remoteResetDate) setLocalResetDateIST(remoteResetDate);
+      }
+
+      const effectiveEpoch = remoteEpoch || localEpoch;
+      const effectiveDateIST = remoteResetDate || localResetDate;
+      const prunedLocal = prunePreResetRecords(local, effectiveEpoch, effectiveDateIST);
+      const combinedProtected = new Set([
+        ...getPendingSyncKeys(),
+        ...(protectedKeys ? Array.from(protectedKeys) : []),
+      ]);
+      const { merged } = mergeRecordsByTimestamp(prunedLocal, json.data, combinedProtected, {
+        authoritativeRemote: true,
+      });
+      saveLocalRecords(merged);
+      return {
+        records: merged,
+        resetEpoch: remoteEpoch,
+        resetDateIST: remoteResetDate,
+        epochResetTriggered: false,
+        fromRemote: true,
+      };
     }
-  } catch (err) {
+    return {
+      records: local,
+      resetEpoch: localEpoch || undefined,
+      resetDateIST: localResetDate || undefined,
+      epochResetTriggered: false,
+      fromRemote: false,
+      error: json?.error || `Database unavailable (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
     console.warn('[API] Could not fetch remote records, using local cache:', err);
+    return {
+      records: local,
+      resetEpoch: localEpoch || undefined,
+      resetDateIST: localResetDate || undefined,
+      epochResetTriggered: false,
+      fromRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
   }
-  return {
-    records: local,
-    resetEpoch: localEpoch || undefined,
-    resetDateIST: localResetDate || undefined,
-    epochResetTriggered: false,
-    fromRemote: false,
-  };
 }
 
 // Fetch all records and merge safely with local cache by lastModified timestamp
@@ -395,6 +506,30 @@ export interface SaveRecordResponse {
   error?: string;
 }
 
+export interface SaveSerialResult {
+  item: BatterySerialItem;
+  persistedToServer: boolean;
+  persistedToRemote: boolean;
+  storage?: string;
+  error?: string;
+}
+
+export interface BulkSaveSerialsResult {
+  items: BatterySerialItem[];
+  persistedToServer: boolean;
+  persistedToRemote: boolean;
+  storage?: string;
+  error?: string;
+}
+
+export interface SaveMetadataResult<T> {
+  data: T;
+  persistedToServer: boolean;
+  persistedToRemote: boolean;
+  storage?: string;
+  error?: string;
+}
+
 // Save single day record to cloud database with explicit persistence metadata & retry queue
 export async function apiSaveRecordWithMeta(record: DayRecord): Promise<SaveRecordResponse> {
   const key = getBatteryRecordKey(record.branchId, record.date);
@@ -404,7 +539,7 @@ export async function apiSaveRecordWithMeta(record: DayRecord): Promise<SaveReco
     lastModified: record.lastModified || new Date().toISOString(),
   };
 
-  // Persist locally & queue immediately so no edit can vanish during network/poll race
+  // Persist locally & queue immediately so no edit can vanish during network/DB interruption
   const local = loadLocalRecords();
   local[key] = recordWithBranch;
   saveLocalRecords(local);
@@ -418,37 +553,30 @@ export async function apiSaveRecordWithMeta(record: DayRecord): Promise<SaveReco
       body: JSON.stringify(recordWithBranch),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) {
-        const persistedToRemote = Boolean(json.persistedToRemote);
-        const isIntentionalLocalMode = json.storage === 'local_file';
-        if (persistedToRemote || isIntentionalLocalMode) {
-          removePendingSyncKey(key);
-          const refreshedLocal = loadLocalRecords();
-          refreshedLocal[key] = json.data;
-          saveLocalRecords(refreshedLocal);
-        }
-        return {
-          record: json.data,
-          persistedToServer: true,
-          persistedToRemote,
-          storage: json.storage,
-          error: json.remoteError,
-        };
-      }
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, persistedToRemote, canClearPending } = evaluateServerPersistence(
+      res.ok,
+      json
+    );
+    if (persistedToServer && json?.data && canClearPending) {
+      removePendingSyncKey(key);
+      const refreshedLocal = loadLocalRecords();
+      refreshedLocal[key] = json.data;
+      saveLocalRecords(refreshedLocal);
       return {
-        record: recordWithBranch,
-        persistedToServer: false,
-        persistedToRemote: false,
-        error: json?.error || 'Server rejected save',
+        record: json.data,
+        persistedToServer: true,
+        persistedToRemote,
+        storage: json.storage,
+        error: json.remoteError,
       };
     }
     return {
-      record: recordWithBranch,
+      record: json?.data || recordWithBranch,
       persistedToServer: false,
       persistedToRemote: false,
-      error: `HTTP ${res.status}`,
+      storage: json?.storage,
+      error: json?.error || json?.remoteError || `Database rejected save (HTTP ${res.status})`,
     };
   } catch (err: any) {
     console.warn('[API] Cloud save deferred, record queued locally:', err);
@@ -486,7 +614,7 @@ export async function flushPendingRecordsToServer(
       continue;
     }
     const res = await apiSaveRecordWithMeta(rec);
-    if (res.persistedToServer && (res.persistedToRemote || res.storage === 'local_file')) {
+    if (res.persistedToServer && (res.persistedToRemote || !getPendingSyncKeys().includes(key))) {
       flushed++;
     }
   }
@@ -497,12 +625,8 @@ export async function flushPendingRecordsToServer(
   };
 }
 
-// Delete day record
+// Delete day record (only remove from local cache after server/DB confirms deletion)
 export async function apiDeleteRecord(recordKey: string): Promise<boolean> {
-  const local = loadLocalRecords();
-  delete local[recordKey];
-  saveLocalRecords(local);
-
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/records/${encodeURIComponent(recordKey)}`, {
@@ -510,8 +634,16 @@ export async function apiDeleteRecord(recordKey: string): Promise<boolean> {
       headers: buildBranchHeaders(),
     });
     handleMaybeUnauthorized(res);
-    return res.ok;
-  } catch (err) {
+    const json = await safeParseJsonResponse(res);
+    if (res.ok && json?.success) {
+      const local = loadLocalRecords();
+      delete local[recordKey];
+      saveLocalRecords(local);
+      removePendingSyncKey(recordKey);
+      return true;
+    }
+    return false;
+  } catch {
     return false;
   }
 }
@@ -528,8 +660,10 @@ export async function apiFetchColumns(): Promise<BatteryColumn[]> {
     if (res.ok) {
       const json = await res.json();
       if (json.success && json.data) {
-        saveLocalColumns(json.data);
-        return json.data;
+        if (!getPendingMetadataSyncKeys().includes('battery_columns')) {
+          saveLocalColumns(json.data);
+          return json.data;
+        }
       }
     }
   } catch (err) {
@@ -538,9 +672,11 @@ export async function apiFetchColumns(): Promise<BatteryColumn[]> {
   return loadLocalColumns();
 }
 
-// Save Columns
-export async function apiSaveColumns(columns: BatteryColumn[]): Promise<BatteryColumn[]> {
+export async function apiSaveColumnsWithMeta(
+  columns: BatteryColumn[]
+): Promise<SaveMetadataResult<BatteryColumn[]>> {
   saveLocalColumns(columns);
+  addPendingMetadataSyncKey('battery_columns');
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/columns`, {
@@ -549,14 +685,45 @@ export async function apiSaveColumns(columns: BatteryColumn[]): Promise<BatteryC
       body: JSON.stringify(columns),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) return json.data;
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, persistedToRemote, canClearPending } = evaluateServerPersistence(
+      res.ok,
+      json
+    );
+    if (persistedToServer && canClearPending) {
+      removePendingMetadataSyncKey('battery_columns');
+      const saved = json?.data || columns;
+      saveLocalColumns(saved);
+      return {
+        data: saved,
+        persistedToServer: true,
+        persistedToRemote,
+        storage: json?.storage,
+        error: json?.remoteError,
+      };
     }
-  } catch (err) {
+    return {
+      data: columns,
+      persistedToServer: false,
+      persistedToRemote: false,
+      storage: json?.storage,
+      error: json?.error || `Database rejected save (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
     console.warn('[API] Cloud columns save deferred:', err);
+    return {
+      data: columns,
+      persistedToServer: false,
+      persistedToRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
   }
-  return columns;
+}
+
+// Save Columns
+export async function apiSaveColumns(columns: BatteryColumn[]): Promise<BatteryColumn[]> {
+  const res = await apiSaveColumnsWithMeta(columns);
+  return res.data;
 }
 
 // Fetch Team Members
@@ -571,8 +738,10 @@ export async function apiFetchTeam(): Promise<TeamMember[]> {
     if (res.ok) {
       const json = await res.json();
       if (json.success && json.data) {
-        saveLocalTeamMembers(json.data);
-        return json.data;
+        if (!getPendingMetadataSyncKeys().includes('team')) {
+          saveLocalTeamMembers(json.data);
+          return json.data;
+        }
       }
     }
   } catch (err) {
@@ -581,9 +750,11 @@ export async function apiFetchTeam(): Promise<TeamMember[]> {
   return loadLocalTeamMembers();
 }
 
-// Save Team Members
-export async function apiSaveTeam(team: TeamMember[]): Promise<TeamMember[]> {
+export async function apiSaveTeamWithMeta(
+  team: TeamMember[]
+): Promise<SaveMetadataResult<TeamMember[]>> {
   saveLocalTeamMembers(team);
+  addPendingMetadataSyncKey('team');
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/team`, {
@@ -592,14 +763,45 @@ export async function apiSaveTeam(team: TeamMember[]): Promise<TeamMember[]> {
       body: JSON.stringify(team),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) return json.data;
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, persistedToRemote, canClearPending } = evaluateServerPersistence(
+      res.ok,
+      json
+    );
+    if (persistedToServer && canClearPending) {
+      removePendingMetadataSyncKey('team');
+      const saved = json?.data || team;
+      saveLocalTeamMembers(saved);
+      return {
+        data: saved,
+        persistedToServer: true,
+        persistedToRemote,
+        storage: json?.storage,
+        error: json?.remoteError,
+      };
     }
-  } catch (err) {
+    return {
+      data: team,
+      persistedToServer: false,
+      persistedToRemote: false,
+      storage: json?.storage,
+      error: json?.error || `Database rejected save (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
     console.warn('[API] Cloud team save deferred:', err);
+    return {
+      data: team,
+      persistedToServer: false,
+      persistedToRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
   }
-  return team;
+}
+
+// Save Team Members
+export async function apiSaveTeam(team: TeamMember[]): Promise<TeamMember[]> {
+  const res = await apiSaveTeamWithMeta(team);
+  return res.data;
 }
 
 // Log WhatsApp Dispatch to Cloud Audit Log
@@ -733,8 +935,7 @@ export async function apiFetchSerials(
   return local;
 }
 
-// Save single serial with pending-sync tracking
-export async function apiSaveSerial(item: BatterySerialItem): Promise<BatterySerialItem> {
+export async function apiSaveSerialWithMeta(item: BatterySerialItem): Promise<SaveSerialResult> {
   const normalized: BatterySerialItem = {
     ...item,
     serialNo: item.serialNo.trim().toUpperCase(),
@@ -752,26 +953,51 @@ export async function apiSaveSerial(item: BatterySerialItem): Promise<BatterySer
       body: JSON.stringify(normalized),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) {
-        if (Boolean(json.persistedToRemote) || json.storage === 'local_file') {
-          removePendingSerialSyncKey(normalized.serialNo);
-          const refreshed = loadLocalSerials();
-          refreshed[normalized.serialNo] = json.data;
-          saveLocalSerials(refreshed);
-        }
-        return json.data;
-      }
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, persistedToRemote, canClearPending } = evaluateServerPersistence(
+      res.ok,
+      json
+    );
+    if (persistedToServer && json?.data && canClearPending) {
+      removePendingSerialSyncKey(normalized.serialNo);
+      const refreshed = loadLocalSerials();
+      refreshed[normalized.serialNo] = json.data;
+      saveLocalSerials(refreshed);
+      return {
+        item: json.data,
+        persistedToServer: true,
+        persistedToRemote,
+        storage: json.storage,
+        error: json.remoteError,
+      };
     }
-  } catch (err) {
+    return {
+      item: normalized,
+      persistedToServer: false,
+      persistedToRemote: false,
+      storage: json?.storage,
+      error: json?.error || json?.remoteError || `Database rejected save (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
     console.warn('[API] Cloud save serial deferred:', err);
+    return {
+      item: normalized,
+      persistedToServer: false,
+      persistedToRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
   }
-  return normalized;
 }
 
-// Bulk save serials with pending-sync tracking
-export async function apiBulkSaveSerials(items: BatterySerialItem[]): Promise<BatterySerialItem[]> {
+// Save single serial with pending-sync tracking
+export async function apiSaveSerial(item: BatterySerialItem): Promise<BatterySerialItem> {
+  const res = await apiSaveSerialWithMeta(item);
+  return res.item;
+}
+
+export async function apiBulkSaveSerialsWithMeta(
+  items: BatterySerialItem[]
+): Promise<BulkSaveSerialsResult> {
   const normalizedItems = items.map((item) => ({
     ...item,
     serialNo: item.serialNo.trim().toUpperCase(),
@@ -791,28 +1017,52 @@ export async function apiBulkSaveSerials(items: BatterySerialItem[]): Promise<Ba
       body: JSON.stringify(normalizedItems),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) {
-        if (Boolean(json.persistedToRemote) || json.storage === 'local_file') {
-          normalizedItems.forEach((it) => removePendingSerialSyncKey(it.serialNo));
-          if (Array.isArray(json.data)) {
-            const refreshed = loadLocalSerials();
-            json.data.forEach((savedItem: BatterySerialItem) => {
-              if (savedItem?.serialNo) {
-                refreshed[savedItem.serialNo.trim().toUpperCase()] = savedItem;
-              }
-            });
-            saveLocalSerials(refreshed);
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, persistedToRemote, canClearPending } = evaluateServerPersistence(
+      res.ok,
+      json
+    );
+    if (persistedToServer && json?.data && canClearPending) {
+      normalizedItems.forEach((it) => removePendingSerialSyncKey(it.serialNo));
+      if (Array.isArray(json.data)) {
+        const refreshed = loadLocalSerials();
+        json.data.forEach((savedItem: BatterySerialItem) => {
+          if (savedItem?.serialNo) {
+            refreshed[savedItem.serialNo.trim().toUpperCase()] = savedItem;
           }
-        }
-        return json.data;
+        });
+        saveLocalSerials(refreshed);
       }
+      return {
+        items: json.data,
+        persistedToServer: true,
+        persistedToRemote,
+        storage: json.storage,
+        error: json.remoteError,
+      };
     }
-  } catch (err) {
+    return {
+      items: normalizedItems,
+      persistedToServer: false,
+      persistedToRemote: false,
+      storage: json?.storage,
+      error: json?.error || json?.remoteError || `Database rejected bulk save (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
     console.warn('[API] Cloud bulk save serials deferred:', err);
+    return {
+      items: normalizedItems,
+      persistedToServer: false,
+      persistedToRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
   }
-  return normalizedItems;
+}
+
+// Bulk save serials with pending-sync tracking
+export async function apiBulkSaveSerials(items: BatterySerialItem[]): Promise<BatterySerialItem[]> {
+  const res = await apiBulkSaveSerialsWithMeta(items);
+  return res.items;
 }
 
 export async function flushPendingSerialsToServer(
@@ -834,12 +1084,11 @@ export async function flushPendingSerialsToServer(
       body: JSON.stringify(items),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && (Boolean(json.persistedToRemote) || json.storage === 'local_file')) {
-        items.forEach((it) => removePendingSerialSyncKey(it.serialNo));
-        return items.length;
-      }
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, canClearPending } = evaluateServerPersistence(res.ok, json);
+    if (persistedToServer && canClearPending) {
+      items.forEach((it) => removePendingSerialSyncKey(it.serialNo));
+      return items.length;
     }
   } catch (err) {
     console.warn('[API] Pending serial flush deferred:', err);
@@ -851,14 +1100,6 @@ export async function apiDeleteSerial(serialNo: string): Promise<boolean> {
   const clean = serialNo.trim().toUpperCase();
   if (!clean) return false;
 
-  const local = loadLocalSerials();
-  if (local[clean] || local[serialNo]) {
-    delete local[clean];
-    delete local[serialNo];
-    saveLocalSerials(local);
-  }
-  removePendingSerialSyncKey(clean);
-
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/serials/${encodeURIComponent(clean)}`, {
@@ -866,9 +1107,16 @@ export async function apiDeleteSerial(serialNo: string): Promise<boolean> {
       headers: buildBranchHeaders(),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      return Boolean(json.success);
+    const json = await safeParseJsonResponse(res);
+    if (res.ok && json?.success) {
+      const local = loadLocalSerials();
+      if (local[clean] || local[serialNo]) {
+        delete local[clean];
+        delete local[serialNo];
+        saveLocalSerials(local);
+      }
+      removePendingSerialSyncKey(clean);
+      return true;
     }
   } catch (err) {
     console.warn('[API] Cloud delete serial failed:', err);
@@ -1741,14 +1989,35 @@ export async function apiSaveChargerRecord(
       body: JSON.stringify({ branchId, date, record }),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) return json.data;
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, persistedToRemote } = evaluateServerPersistence(res.ok, json);
+    if (persistedToServer && json?.data) {
+      return {
+        ...json.data,
+        persistedToServer: true,
+        persistedToRemote,
+        storage: json.storage,
+        error: json.remoteError,
+      };
     }
-  } catch (err) {
+    return {
+      key: compositeKey,
+      ...payload,
+      persistedToServer: false,
+      persistedToRemote: false,
+      storage: json?.storage,
+      error: json?.error || `Database rejected save (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
     console.warn('[API] Cloud charger save deferred:', err);
+    return {
+      key: compositeKey,
+      ...payload,
+      persistedToServer: false,
+      persistedToRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
   }
-  return { key: compositeKey, ...payload };
 }
 
 // =========================================================================
@@ -1811,58 +2080,65 @@ export async function apiFetchChargerLedgersWithMeta(
         fromRemote: true,
       };
     }
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) {
-        const remoteEpoch: string | undefined = json.resetEpoch;
-        const remoteResetDate: string | undefined = json.resetDateIST;
+    const json = await safeParseJsonResponse(res);
+    if (res.ok && json?.success && json?.data) {
+      const remoteEpoch: string | undefined = json.resetEpoch;
+      const remoteResetDate: string | undefined = json.resetDateIST;
 
-        if (localEpoch && remoteEpoch && localEpoch !== remoteEpoch) {
-          clearAllLocalStockStorage(remoteEpoch, remoteResetDate);
-          saveLocalChargerLedgers(json.data);
-          return {
-            records: json.data,
-            resetEpoch: remoteEpoch,
-            resetDateIST: remoteResetDate,
-            epochResetTriggered: true,
-            fromRemote: true,
-          };
-        }
-        if (!localEpoch && remoteEpoch) {
-          setLocalResetEpoch(remoteEpoch);
-          if (remoteResetDate) setLocalResetDateIST(remoteResetDate);
-        }
-
-        const effectiveEpoch = remoteEpoch || localEpoch;
-        const effectiveDateIST = remoteResetDate || localResetDate;
-        const prunedLocal = prunePreResetRecords(local, effectiveEpoch, effectiveDateIST);
-        const combinedProtected = new Set([
-          ...getPendingChargerSyncKeys(),
-          ...(protectedKeys ? Array.from(protectedKeys) : []),
-        ]);
-        const { merged } = mergeRecordsByTimestamp(prunedLocal, json.data, combinedProtected, {
-          authoritativeRemote: true,
-        });
-        saveLocalChargerLedgers(merged);
+      if (localEpoch && remoteEpoch && localEpoch !== remoteEpoch) {
+        clearAllLocalStockStorage(remoteEpoch, remoteResetDate);
+        saveLocalChargerLedgers(json.data);
         return {
-          records: merged,
+          records: json.data,
           resetEpoch: remoteEpoch,
           resetDateIST: remoteResetDate,
-          epochResetTriggered: false,
+          epochResetTriggered: true,
           fromRemote: true,
         };
       }
+      if (!localEpoch && remoteEpoch) {
+        setLocalResetEpoch(remoteEpoch);
+        if (remoteResetDate) setLocalResetDateIST(remoteResetDate);
+      }
+
+      const effectiveEpoch = remoteEpoch || localEpoch;
+      const effectiveDateIST = remoteResetDate || localResetDate;
+      const prunedLocal = prunePreResetRecords(local, effectiveEpoch, effectiveDateIST);
+      const combinedProtected = new Set([
+        ...getPendingChargerSyncKeys(),
+        ...(protectedKeys ? Array.from(protectedKeys) : []),
+      ]);
+      const { merged } = mergeRecordsByTimestamp(prunedLocal, json.data, combinedProtected, {
+        authoritativeRemote: true,
+      });
+      saveLocalChargerLedgers(merged);
+      return {
+        records: merged,
+        resetEpoch: remoteEpoch,
+        resetDateIST: remoteResetDate,
+        epochResetTriggered: false,
+        fromRemote: true,
+      };
     }
-  } catch (err) {
+    return {
+      records: local,
+      resetEpoch: localEpoch || undefined,
+      resetDateIST: localResetDate || undefined,
+      epochResetTriggered: false,
+      fromRemote: false,
+      error: json?.error || `Database unavailable (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
     console.warn('[API] Could not fetch remote charger ledgers, using local cache:', err);
+    return {
+      records: local,
+      resetEpoch: localEpoch || undefined,
+      resetDateIST: localResetDate || undefined,
+      epochResetTriggered: false,
+      fromRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
   }
-  return {
-    records: local,
-    resetEpoch: localEpoch || undefined,
-    resetDateIST: localResetDate || undefined,
-    epochResetTriggered: false,
-    fromRemote: false,
-  };
 }
 
 export async function apiSaveChargerLedgerWithMeta(record: DayRecord): Promise<SaveRecordResponse> {
@@ -1886,37 +2162,30 @@ export async function apiSaveChargerLedgerWithMeta(record: DayRecord): Promise<S
       body: JSON.stringify(recordWithBranch),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) {
-        const persistedToRemote = Boolean(json.persistedToRemote);
-        const isIntentionalLocalMode = json.storage === 'local_file';
-        if (persistedToRemote || isIntentionalLocalMode) {
-          removePendingChargerSyncKey(key);
-          const refreshedLocal = loadLocalChargerLedgers();
-          refreshedLocal[key] = json.data;
-          saveLocalChargerLedgers(refreshedLocal);
-        }
-        return {
-          record: json.data,
-          persistedToServer: true,
-          persistedToRemote,
-          storage: json.storage,
-          error: json.remoteError,
-        };
-      }
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, persistedToRemote, canClearPending } = evaluateServerPersistence(
+      res.ok,
+      json
+    );
+    if (persistedToServer && json?.data && canClearPending) {
+      removePendingChargerSyncKey(key);
+      const refreshedLocal = loadLocalChargerLedgers();
+      refreshedLocal[key] = json.data;
+      saveLocalChargerLedgers(refreshedLocal);
       return {
-        record: recordWithBranch,
-        persistedToServer: false,
-        persistedToRemote: false,
-        error: json?.error || 'Server rejected save',
+        record: json.data,
+        persistedToServer: true,
+        persistedToRemote,
+        storage: json.storage,
+        error: json.remoteError,
       };
     }
     return {
-      record: recordWithBranch,
+      record: json?.data || recordWithBranch,
       persistedToServer: false,
       persistedToRemote: false,
-      error: `HTTP ${res.status}`,
+      storage: json?.storage,
+      error: json?.error || json?.remoteError || `Database rejected save (HTTP ${res.status})`,
     };
   } catch (err: any) {
     console.warn('[API] Cloud charger save deferred, record queued locally:', err);
@@ -1947,7 +2216,7 @@ export async function flushPendingChargerLedgersToServer(
       continue;
     }
     const res = await apiSaveChargerLedgerWithMeta(rec);
-    if (res.persistedToServer && (res.persistedToRemote || res.storage === 'local_file')) {
+    if (res.persistedToServer && (res.persistedToRemote || !getPendingChargerSyncKeys().includes(key))) {
       flushed++;
     }
   }
@@ -1959,10 +2228,6 @@ export async function flushPendingChargerLedgersToServer(
 }
 
 export async function apiDeleteChargerLedger(recordKey: string): Promise<boolean> {
-  const local = loadLocalChargerLedgers();
-  delete local[recordKey];
-  saveLocalChargerLedgers(local);
-
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/charger-records/${encodeURIComponent(recordKey)}`, {
@@ -1970,7 +2235,15 @@ export async function apiDeleteChargerLedger(recordKey: string): Promise<boolean
       headers: buildBranchHeaders(),
     });
     handleMaybeUnauthorized(res);
-    return res.ok;
+    const json = await safeParseJsonResponse(res);
+    if (res.ok && json?.success) {
+      const local = loadLocalChargerLedgers();
+      delete local[recordKey];
+      saveLocalChargerLedgers(local);
+      removePendingChargerSyncKey(recordKey);
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -1987,8 +2260,10 @@ export async function apiFetchChargerColumns(): Promise<BatteryColumn[]> {
     if (res.ok) {
       const json = await res.json();
       if (json.success && json.data) {
-        saveLocalChargerColumns(json.data);
-        return json.data;
+        if (!getPendingMetadataSyncKeys().includes('charger_columns')) {
+          saveLocalChargerColumns(json.data);
+          return json.data;
+        }
       }
     }
   } catch (err) {
@@ -1997,8 +2272,11 @@ export async function apiFetchChargerColumns(): Promise<BatteryColumn[]> {
   return loadLocalChargerColumns();
 }
 
-export async function apiSaveChargerColumns(columns: BatteryColumn[]): Promise<BatteryColumn[]> {
+export async function apiSaveChargerColumnsWithMeta(
+  columns: BatteryColumn[]
+): Promise<SaveMetadataResult<BatteryColumn[]>> {
   saveLocalChargerColumns(columns);
+  addPendingMetadataSyncKey('charger_columns');
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/charger-columns`, {
@@ -2007,14 +2285,44 @@ export async function apiSaveChargerColumns(columns: BatteryColumn[]): Promise<B
       body: JSON.stringify(columns),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) return json.data;
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, persistedToRemote, canClearPending } = evaluateServerPersistence(
+      res.ok,
+      json
+    );
+    if (persistedToServer && canClearPending) {
+      removePendingMetadataSyncKey('charger_columns');
+      const saved = json?.data || columns;
+      saveLocalChargerColumns(saved);
+      return {
+        data: saved,
+        persistedToServer: true,
+        persistedToRemote,
+        storage: json?.storage,
+        error: json?.remoteError,
+      };
     }
-  } catch (err) {
+    return {
+      data: columns,
+      persistedToServer: false,
+      persistedToRemote: false,
+      storage: json?.storage,
+      error: json?.error || `Database rejected save (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
     console.warn('[API] Cloud charger columns save deferred:', err);
+    return {
+      data: columns,
+      persistedToServer: false,
+      persistedToRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
   }
-  return columns;
+}
+
+export async function apiSaveChargerColumns(columns: BatteryColumn[]): Promise<BatteryColumn[]> {
+  const res = await apiSaveChargerColumnsWithMeta(columns);
+  return res.data;
 }
 
 const STORAGE_KEY_CHARGER_SERIALS = 'charger_serials_v1';
@@ -2128,7 +2436,9 @@ export async function apiFetchChargerSerials(
   return local;
 }
 
-export async function apiSaveChargerSerial(item: BatterySerialItem): Promise<BatterySerialItem> {
+export async function apiSaveChargerSerialWithMeta(
+  item: BatterySerialItem
+): Promise<SaveSerialResult> {
   const normalized: BatterySerialItem = {
     ...item,
     serialNo: item.serialNo.trim().toUpperCase(),
@@ -2146,27 +2456,50 @@ export async function apiSaveChargerSerial(item: BatterySerialItem): Promise<Bat
       body: JSON.stringify(normalized),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) {
-        if (Boolean(json.persistedToRemote) || json.storage === 'local_file') {
-          removePendingChargerSerialSyncKey(normalized.serialNo);
-          const refreshed = loadLocalChargerSerials();
-          refreshed[normalized.serialNo] = json.data;
-          saveLocalChargerSerials(refreshed);
-        }
-        return json.data;
-      }
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, persistedToRemote, canClearPending } = evaluateServerPersistence(
+      res.ok,
+      json
+    );
+    if (persistedToServer && json?.data && canClearPending) {
+      removePendingChargerSerialSyncKey(normalized.serialNo);
+      const refreshed = loadLocalChargerSerials();
+      refreshed[normalized.serialNo] = json.data;
+      saveLocalChargerSerials(refreshed);
+      return {
+        item: json.data,
+        persistedToServer: true,
+        persistedToRemote,
+        storage: json.storage,
+        error: json.remoteError,
+      };
     }
-  } catch (err) {
+    return {
+      item: normalized,
+      persistedToServer: false,
+      persistedToRemote: false,
+      storage: json?.storage,
+      error: json?.error || json?.remoteError || `Database rejected save (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
     console.warn('[API] Cloud save charger serial deferred:', err);
+    return {
+      item: normalized,
+      persistedToServer: false,
+      persistedToRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
   }
-  return normalized;
 }
 
-export async function apiBulkSaveChargerSerials(
+export async function apiSaveChargerSerial(item: BatterySerialItem): Promise<BatterySerialItem> {
+  const res = await apiSaveChargerSerialWithMeta(item);
+  return res.item;
+}
+
+export async function apiBulkSaveChargerSerialsWithMeta(
   items: BatterySerialItem[]
-): Promise<BatterySerialItem[]> {
+): Promise<BulkSaveSerialsResult> {
   const normalizedItems = items.map((item) => ({
     ...item,
     serialNo: item.serialNo.trim().toUpperCase(),
@@ -2186,28 +2519,53 @@ export async function apiBulkSaveChargerSerials(
       body: JSON.stringify(normalizedItems),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) {
-        if (Boolean(json.persistedToRemote) || json.storage === 'local_file') {
-          normalizedItems.forEach((it) => removePendingChargerSerialSyncKey(it.serialNo));
-          if (Array.isArray(json.data)) {
-            const refreshed = loadLocalChargerSerials();
-            json.data.forEach((savedItem: BatterySerialItem) => {
-              if (savedItem?.serialNo) {
-                refreshed[savedItem.serialNo.trim().toUpperCase()] = savedItem;
-              }
-            });
-            saveLocalChargerSerials(refreshed);
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, persistedToRemote, canClearPending } = evaluateServerPersistence(
+      res.ok,
+      json
+    );
+    if (persistedToServer && json?.data && canClearPending) {
+      normalizedItems.forEach((it) => removePendingChargerSerialSyncKey(it.serialNo));
+      if (Array.isArray(json.data)) {
+        const refreshed = loadLocalChargerSerials();
+        json.data.forEach((savedItem: BatterySerialItem) => {
+          if (savedItem?.serialNo) {
+            refreshed[savedItem.serialNo.trim().toUpperCase()] = savedItem;
           }
-        }
-        return json.data;
+        });
+        saveLocalChargerSerials(refreshed);
       }
+      return {
+        items: json.data,
+        persistedToServer: true,
+        persistedToRemote,
+        storage: json.storage,
+        error: json.remoteError,
+      };
     }
-  } catch (err) {
+    return {
+      items: normalizedItems,
+      persistedToServer: false,
+      persistedToRemote: false,
+      storage: json?.storage,
+      error: json?.error || json?.remoteError || `Database rejected bulk save (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
     console.warn('[API] Cloud bulk save charger serials deferred:', err);
+    return {
+      items: normalizedItems,
+      persistedToServer: false,
+      persistedToRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
   }
-  return normalizedItems;
+}
+
+export async function apiBulkSaveChargerSerials(
+  items: BatterySerialItem[]
+): Promise<BatterySerialItem[]> {
+  const res = await apiBulkSaveChargerSerialsWithMeta(items);
+  return res.items;
 }
 
 export async function flushPendingChargerSerialsToServer(
@@ -2231,12 +2589,11 @@ export async function flushPendingChargerSerialsToServer(
       body: JSON.stringify(items),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && (Boolean(json.persistedToRemote) || json.storage === 'local_file')) {
-        items.forEach((it) => removePendingChargerSerialSyncKey(it.serialNo));
-        return items.length;
-      }
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, canClearPending } = evaluateServerPersistence(res.ok, json);
+    if (persistedToServer && canClearPending) {
+      items.forEach((it) => removePendingChargerSerialSyncKey(it.serialNo));
+      return items.length;
     }
   } catch (err) {
     console.warn('[API] Pending charger serial flush deferred:', err);
@@ -2248,14 +2605,6 @@ export async function apiDeleteChargerSerial(serialNo: string): Promise<boolean>
   const clean = serialNo.trim().toUpperCase();
   if (!clean) return false;
 
-  const local = loadLocalChargerSerials();
-  if (local[clean] || local[serialNo]) {
-    delete local[clean];
-    delete local[serialNo];
-    saveLocalChargerSerials(local);
-  }
-  removePendingChargerSerialSyncKey(clean);
-
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/charger-serials/${encodeURIComponent(clean)}`, {
@@ -2263,9 +2612,16 @@ export async function apiDeleteChargerSerial(serialNo: string): Promise<boolean>
       headers: buildBranchHeaders(),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      return Boolean(json.success);
+    const json = await safeParseJsonResponse(res);
+    if (res.ok && json?.success) {
+      const local = loadLocalChargerSerials();
+      if (local[clean] || local[serialNo]) {
+        delete local[clean];
+        delete local[serialNo];
+        saveLocalChargerSerials(local);
+      }
+      removePendingChargerSerialSyncKey(clean);
+      return true;
     }
   } catch (err) {
     console.warn('[API] Cloud delete charger serial failed:', err);
@@ -2377,9 +2733,25 @@ export async function apiFetchVehicleLedgersWithMeta(
           fromRemote: true,
         };
       }
+      return {
+        records: local,
+        resetEpoch: localEpoch || undefined,
+        resetDateIST: localResetDate || undefined,
+        epochResetTriggered: false,
+        fromRemote: false,
+        error: `Database unavailable (HTTP ${res.status})`,
+      };
     }
-  } catch (err) {
+  } catch (err: any) {
     console.warn('[API] Could not fetch remote vehicle ledgers, using local cache:', err);
+    return {
+      records: local,
+      resetEpoch: localEpoch || undefined,
+      resetDateIST: localResetDate || undefined,
+      epochResetTriggered: false,
+      fromRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
   }
   return {
     records: local,
@@ -2387,6 +2759,7 @@ export async function apiFetchVehicleLedgersWithMeta(
     resetDateIST: localResetDate || undefined,
     epochResetTriggered: false,
     fromRemote: false,
+    error: 'Database unavailable',
   };
 }
 
@@ -2411,37 +2784,30 @@ export async function apiSaveVehicleLedgerWithMeta(record: DayRecord): Promise<S
       body: JSON.stringify(recordWithBranch),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) {
-        const persistedToRemote = Boolean(json.persistedToRemote);
-        const isIntentionalLocalMode = json.storage === 'local_file';
-        if (persistedToRemote || isIntentionalLocalMode) {
-          removePendingVehicleLedgerSyncKey(key);
-          const refreshedLocal = loadLocalVehicleLedgers();
-          refreshedLocal[key] = json.data;
-          saveLocalVehicleLedgers(refreshedLocal);
-        }
-        return {
-          record: json.data,
-          persistedToServer: true,
-          persistedToRemote,
-          storage: json.storage,
-          error: json.remoteError,
-        };
-      }
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, persistedToRemote, canClearPending } = evaluateServerPersistence(
+      res.ok,
+      json
+    );
+    if (persistedToServer && json?.data && canClearPending) {
+      removePendingVehicleLedgerSyncKey(key);
+      const refreshedLocal = loadLocalVehicleLedgers();
+      refreshedLocal[key] = json.data;
+      saveLocalVehicleLedgers(refreshedLocal);
       return {
-        record: recordWithBranch,
-        persistedToServer: false,
-        persistedToRemote: false,
-        error: json?.error || 'Server rejected save',
+        record: json.data,
+        persistedToServer: true,
+        persistedToRemote,
+        storage: json.storage,
+        error: json.remoteError,
       };
     }
     return {
-      record: recordWithBranch,
+      record: json?.data || recordWithBranch,
       persistedToServer: false,
       persistedToRemote: false,
-      error: `HTTP ${res.status}`,
+      storage: json?.storage,
+      error: json?.error || json?.remoteError || `Database rejected save (HTTP ${res.status})`,
     };
   } catch (err: any) {
     console.warn('[API] Cloud vehicle save deferred, record queued locally:', err);
@@ -2474,7 +2840,7 @@ export async function flushPendingVehicleLedgersToServer(
       continue;
     }
     const res = await apiSaveVehicleLedgerWithMeta(rec);
-    if (res.persistedToServer && (res.persistedToRemote || res.storage === 'local_file')) {
+    if (res.persistedToServer && (res.persistedToRemote || !getPendingVehicleLedgerSyncKeys().includes(key))) {
       flushed++;
     }
   }
@@ -2486,10 +2852,6 @@ export async function flushPendingVehicleLedgersToServer(
 }
 
 export async function apiDeleteVehicleLedger(recordKey: string): Promise<boolean> {
-  const local = loadLocalVehicleLedgers();
-  delete local[recordKey];
-  saveLocalVehicleLedgers(local);
-
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/vehicle-records/${encodeURIComponent(recordKey)}`, {
@@ -2497,7 +2859,15 @@ export async function apiDeleteVehicleLedger(recordKey: string): Promise<boolean
       headers: buildBranchHeaders(),
     });
     handleMaybeUnauthorized(res);
-    return res.ok;
+    const json = await safeParseJsonResponse(res);
+    if (res.ok && json?.success) {
+      const local = loadLocalVehicleLedgers();
+      delete local[recordKey];
+      saveLocalVehicleLedgers(local);
+      removePendingVehicleLedgerSyncKey(recordKey);
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -2514,8 +2884,10 @@ export async function apiFetchVehicleColumns(): Promise<BatteryColumn[]> {
     if (res.ok) {
       const json = await res.json();
       if (json.success && json.data) {
-        saveLocalVehicleColumns(json.data);
-        return json.data;
+        if (!getPendingMetadataSyncKeys().includes('vehicle_columns')) {
+          saveLocalVehicleColumns(json.data);
+          return json.data;
+        }
       }
     }
   } catch (err) {
@@ -2524,8 +2896,11 @@ export async function apiFetchVehicleColumns(): Promise<BatteryColumn[]> {
   return loadLocalVehicleColumns();
 }
 
-export async function apiSaveVehicleColumns(columns: BatteryColumn[]): Promise<BatteryColumn[]> {
+export async function apiSaveVehicleColumnsWithMeta(
+  columns: BatteryColumn[]
+): Promise<SaveMetadataResult<BatteryColumn[]>> {
   saveLocalVehicleColumns(columns);
+  addPendingMetadataSyncKey('vehicle_columns');
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/vehicle-columns`, {
@@ -2534,14 +2909,44 @@ export async function apiSaveVehicleColumns(columns: BatteryColumn[]): Promise<B
       body: JSON.stringify(columns),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) return json.data;
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, persistedToRemote, canClearPending } = evaluateServerPersistence(
+      res.ok,
+      json
+    );
+    if (persistedToServer && canClearPending) {
+      removePendingMetadataSyncKey('vehicle_columns');
+      const saved = json?.data || columns;
+      saveLocalVehicleColumns(saved);
+      return {
+        data: saved,
+        persistedToServer: true,
+        persistedToRemote,
+        storage: json?.storage,
+        error: json?.remoteError,
+      };
     }
-  } catch (err) {
+    return {
+      data: columns,
+      persistedToServer: false,
+      persistedToRemote: false,
+      storage: json?.storage,
+      error: json?.error || `Database rejected save (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
     console.warn('[API] Cloud vehicle columns save deferred:', err);
+    return {
+      data: columns,
+      persistedToServer: false,
+      persistedToRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
   }
-  return columns;
+}
+
+export async function apiSaveVehicleColumns(columns: BatteryColumn[]): Promise<BatteryColumn[]> {
+  const res = await apiSaveVehicleColumnsWithMeta(columns);
+  return res.data;
 }
 
 const STORAGE_KEY_VEHICLE_SERIALS = 'vehicle_serials_v1';
@@ -2655,7 +3060,9 @@ export async function apiFetchVehicleSerials(
   return local;
 }
 
-export async function apiSaveVehicleSerial(item: BatterySerialItem): Promise<BatterySerialItem> {
+export async function apiSaveVehicleSerialWithMeta(
+  item: BatterySerialItem
+): Promise<SaveSerialResult> {
   const normalized: BatterySerialItem = {
     ...item,
     serialNo: item.serialNo.trim().toUpperCase(),
@@ -2673,27 +3080,50 @@ export async function apiSaveVehicleSerial(item: BatterySerialItem): Promise<Bat
       body: JSON.stringify(normalized),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) {
-        if (Boolean(json.persistedToRemote) || json.storage === 'local_file') {
-          removePendingVehicleSerialSyncKey(normalized.serialNo);
-          const refreshed = loadLocalVehicleSerials();
-          refreshed[normalized.serialNo] = json.data;
-          saveLocalVehicleSerials(refreshed);
-        }
-        return json.data;
-      }
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, persistedToRemote, canClearPending } = evaluateServerPersistence(
+      res.ok,
+      json
+    );
+    if (persistedToServer && json?.data && canClearPending) {
+      removePendingVehicleSerialSyncKey(normalized.serialNo);
+      const refreshed = loadLocalVehicleSerials();
+      refreshed[normalized.serialNo] = json.data;
+      saveLocalVehicleSerials(refreshed);
+      return {
+        item: json.data,
+        persistedToServer: true,
+        persistedToRemote,
+        storage: json.storage,
+        error: json.remoteError,
+      };
     }
-  } catch (err) {
+    return {
+      item: normalized,
+      persistedToServer: false,
+      persistedToRemote: false,
+      storage: json?.storage,
+      error: json?.error || json?.remoteError || `Database rejected save (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
     console.warn('[API] Cloud save vehicle serial deferred:', err);
+    return {
+      item: normalized,
+      persistedToServer: false,
+      persistedToRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
   }
-  return normalized;
 }
 
-export async function apiBulkSaveVehicleSerials(
+export async function apiSaveVehicleSerial(item: BatterySerialItem): Promise<BatterySerialItem> {
+  const res = await apiSaveVehicleSerialWithMeta(item);
+  return res.item;
+}
+
+export async function apiBulkSaveVehicleSerialsWithMeta(
   items: BatterySerialItem[]
-): Promise<BatterySerialItem[]> {
+): Promise<BulkSaveSerialsResult> {
   const normalizedItems = items.map((item) => ({
     ...item,
     serialNo: item.serialNo.trim().toUpperCase(),
@@ -2713,28 +3143,53 @@ export async function apiBulkSaveVehicleSerials(
       body: JSON.stringify(normalizedItems),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) {
-        if (Boolean(json.persistedToRemote) || json.storage === 'local_file') {
-          normalizedItems.forEach((it) => removePendingVehicleSerialSyncKey(it.serialNo));
-          if (Array.isArray(json.data)) {
-            const refreshed = loadLocalVehicleSerials();
-            json.data.forEach((savedItem: BatterySerialItem) => {
-              if (savedItem?.serialNo) {
-                refreshed[savedItem.serialNo.trim().toUpperCase()] = savedItem;
-              }
-            });
-            saveLocalVehicleSerials(refreshed);
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, persistedToRemote, canClearPending } = evaluateServerPersistence(
+      res.ok,
+      json
+    );
+    if (persistedToServer && json?.data && canClearPending) {
+      normalizedItems.forEach((it) => removePendingVehicleSerialSyncKey(it.serialNo));
+      if (Array.isArray(json.data)) {
+        const refreshed = loadLocalVehicleSerials();
+        json.data.forEach((savedItem: BatterySerialItem) => {
+          if (savedItem?.serialNo) {
+            refreshed[savedItem.serialNo.trim().toUpperCase()] = savedItem;
           }
-        }
-        return json.data;
+        });
+        saveLocalVehicleSerials(refreshed);
       }
+      return {
+        items: json.data,
+        persistedToServer: true,
+        persistedToRemote,
+        storage: json.storage,
+        error: json.remoteError,
+      };
     }
-  } catch (err) {
+    return {
+      items: normalizedItems,
+      persistedToServer: false,
+      persistedToRemote: false,
+      storage: json?.storage,
+      error: json?.error || json?.remoteError || `Database rejected bulk save (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
     console.warn('[API] Cloud bulk save vehicle serials deferred:', err);
+    return {
+      items: normalizedItems,
+      persistedToServer: false,
+      persistedToRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
   }
-  return normalizedItems;
+}
+
+export async function apiBulkSaveVehicleSerials(
+  items: BatterySerialItem[]
+): Promise<BatterySerialItem[]> {
+  const res = await apiBulkSaveVehicleSerialsWithMeta(items);
+  return res.items;
 }
 
 export async function flushPendingVehicleSerialsToServer(
@@ -2758,12 +3213,11 @@ export async function flushPendingVehicleSerialsToServer(
       body: JSON.stringify(items),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && (Boolean(json.persistedToRemote) || json.storage === 'local_file')) {
-        items.forEach((it) => removePendingVehicleSerialSyncKey(it.serialNo));
-        return items.length;
-      }
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, canClearPending } = evaluateServerPersistence(res.ok, json);
+    if (persistedToServer && canClearPending) {
+      items.forEach((it) => removePendingVehicleSerialSyncKey(it.serialNo));
+      return items.length;
     }
   } catch (err) {
     console.warn('[API] Pending vehicle serial flush deferred:', err);
@@ -2775,14 +3229,6 @@ export async function apiDeleteVehicleSerial(serialNo: string): Promise<boolean>
   const clean = serialNo.trim().toUpperCase();
   if (!clean) return false;
 
-  const local = loadLocalVehicleSerials();
-  if (local[clean] || local[serialNo]) {
-    delete local[clean];
-    delete local[serialNo];
-    saveLocalVehicleSerials(local);
-  }
-  removePendingVehicleSerialSyncKey(clean);
-
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/vehicle-serials/${encodeURIComponent(clean)}`, {
@@ -2790,9 +3236,16 @@ export async function apiDeleteVehicleSerial(serialNo: string): Promise<boolean>
       headers: buildBranchHeaders(),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      return Boolean(json.success);
+    const json = await safeParseJsonResponse(res);
+    if (res.ok && json?.success) {
+      const local = loadLocalVehicleSerials();
+      if (local[clean] || local[serialNo]) {
+        delete local[clean];
+        delete local[serialNo];
+        saveLocalVehicleSerials(local);
+      }
+      removePendingVehicleSerialSyncKey(clean);
+      return true;
     }
   } catch (err) {
     console.warn('[API] Cloud delete vehicle serial failed:', err);
@@ -2905,36 +3358,49 @@ export async function apiSaveVehicleRecord(
       body: JSON.stringify({ branchId, date, record }),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) {
-        const persistedToRemote = Boolean(json.persistedToRemote);
-        const isIntentionalLocalMode = json.storage === 'local_file';
-        if (persistedToRemote || isIntentionalLocalMode) {
-          removePendingVehicleSyncKey(compositeKey);
-          const refreshed = loadLocalVehicles();
-          refreshed[json.data.key || compositeKey] = {
-            branchId: json.data.branchId || branchId,
-            date: json.data.date || date,
-            items: json.data.record || record,
-            updatedBy: json.data.updatedBy,
-            transactions: json.data.transactions,
-            updatedAt: json.data.updatedAt || new Date().toISOString(),
-          };
-          saveLocalVehicles(refreshed);
-        }
-        return {
-          ...json.data,
-          persistedToServer: true,
-          persistedToRemote,
-          storage: json.storage,
-        };
-      }
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, persistedToRemote, canClearPending } = evaluateServerPersistence(
+      res.ok,
+      json
+    );
+    if (persistedToServer && json?.data && canClearPending) {
+      removePendingVehicleSyncKey(compositeKey);
+      const refreshed = loadLocalVehicles();
+      refreshed[json.data.key || compositeKey] = {
+        branchId: json.data.branchId || branchId,
+        date: json.data.date || date,
+        items: json.data.record || record,
+        updatedBy: json.data.updatedBy,
+        transactions: json.data.transactions,
+        updatedAt: json.data.updatedAt || new Date().toISOString(),
+      };
+      saveLocalVehicles(refreshed);
+      return {
+        ...json.data,
+        persistedToServer: true,
+        persistedToRemote,
+        storage: json.storage,
+        error: json.remoteError,
+      };
     }
-  } catch (err) {
+    return {
+      key: compositeKey,
+      ...payload,
+      persistedToServer: false,
+      persistedToRemote: false,
+      storage: json?.storage,
+      error: json?.error || json?.remoteError || `Database rejected save (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
     console.warn('[API] Cloud vehicle save deferred:', err);
+    return {
+      key: compositeKey,
+      ...payload,
+      persistedToServer: false,
+      persistedToRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
   }
-  return { key: compositeKey, ...payload, persistedToServer: false, persistedToRemote: false };
 }
 
 export async function flushPendingVehiclesToServer(
@@ -2957,7 +3423,7 @@ export async function flushPendingVehiclesToServer(
       continue;
     }
     const res = await apiSaveVehicleRecord(entry.branchId, entry.date, entry.items);
-    if (res.persistedToServer && (res.persistedToRemote || res.storage === 'local_file')) {
+    if (res.persistedToServer && (res.persistedToRemote || !getPendingVehicleSyncKeys().includes(key))) {
       flushed++;
     }
   }
@@ -3013,6 +3479,7 @@ export async function apiFetchTransfers(): Promise<BranchTransfer[]> {
 }
 
 export async function apiCreateTransfer(payload: {
+  clientTransferId?: string;
   fromBranchId: string;
   toBranchId: string;
   date: string;
@@ -3026,32 +3493,73 @@ export async function apiCreateTransfer(payload: {
   }>;
   partner?: string;
   notes?: string;
-}): Promise<{ created: BranchTransfer | null; transfers: BranchTransfer[] }> {
+}): Promise<{
+  created: BranchTransfer | null;
+  transfers: BranchTransfer[];
+  persistedToServer: boolean;
+  persistedToRemote: boolean;
+  storage?: string;
+  error?: string;
+}> {
   const base = getApiBaseUrl();
+  const clientTransferId =
+    payload.clientTransferId ||
+    `xfr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   try {
     const res = await fetch(`${base}/api/transfers`, {
       method: 'POST',
       headers: buildBranchHeaders(true),
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ ...payload, clientTransferId }),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && Array.isArray(json.transfers)) {
-        saveLocalTransfers(json.transfers);
-        return { created: json.data || null, transfers: json.transfers };
-      }
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, persistedToRemote, canClearPending } = evaluateServerPersistence(
+      res.ok,
+      json
+    );
+    if (persistedToServer && canClearPending && Array.isArray(json?.transfers)) {
+      saveLocalTransfers(json.transfers);
+      return {
+        created: json.data || null,
+        transfers: json.transfers,
+        persistedToServer: true,
+        persistedToRemote,
+        storage: json.storage,
+        error: json.remoteError,
+      };
     }
-  } catch (err) {
+    return {
+      created: null,
+      transfers: loadLocalTransfers(),
+      persistedToServer: false,
+      persistedToRemote: false,
+      storage: json?.storage,
+      error: json?.error || json?.remoteError || `Database rejected transfer (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
     console.warn('[API] Create branch transfer failed:', err);
+    return {
+      created: null,
+      transfers: loadLocalTransfers(),
+      persistedToServer: false,
+      persistedToRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
   }
-  return { created: null, transfers: loadLocalTransfers() };
 }
 
-export async function apiReceiveTransfers(
+export interface ReceiveTransfersResult {
+  transfers: BranchTransfer[];
+  persistedToServer: boolean;
+  persistedToRemote: boolean;
+  storage?: string;
+  error?: string;
+}
+
+export async function apiReceiveTransfersWithMeta(
   selections: Array<{ transferId: string; itemIds?: string[] }>,
   receivedBy?: string
-): Promise<BranchTransfer[]> {
+): Promise<ReceiveTransfersResult> {
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/transfers/receive`, {
@@ -3060,17 +3568,45 @@ export async function apiReceiveTransfers(
       body: JSON.stringify({ selections, receivedBy }),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && Array.isArray(json.data)) {
-        saveLocalTransfers(json.data);
-        return json.data;
-      }
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, persistedToRemote, canClearPending } = evaluateServerPersistence(
+      res.ok,
+      json
+    );
+    if (persistedToServer && canClearPending && Array.isArray(json?.data)) {
+      saveLocalTransfers(json.data);
+      return {
+        transfers: json.data,
+        persistedToServer: true,
+        persistedToRemote,
+        storage: json.storage,
+        error: json.remoteError,
+      };
     }
-  } catch (err) {
+    return {
+      transfers: loadLocalTransfers(),
+      persistedToServer: false,
+      persistedToRemote: false,
+      storage: json?.storage,
+      error: json?.error || json?.remoteError || `Database rejected transfer receipt (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
     console.warn('[API] Receive transfers failed:', err);
+    return {
+      transfers: loadLocalTransfers(),
+      persistedToServer: false,
+      persistedToRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
   }
-  return loadLocalTransfers();
+}
+
+export async function apiReceiveTransfers(
+  selections: Array<{ transferId: string; itemIds?: string[] }>,
+  receivedBy?: string
+): Promise<BranchTransfer[]> {
+  const res = await apiReceiveTransfersWithMeta(selections, receivedBy);
+  return res.transfers;
 }
 
 // =========================================================================
@@ -3223,9 +3759,25 @@ export async function apiFetchComponentLedgersWithMeta(
           fromRemote: true,
         };
       }
+      return {
+        records: local,
+        resetEpoch: localEpoch || undefined,
+        resetDateIST: localResetDate || undefined,
+        epochResetTriggered: false,
+        fromRemote: false,
+        error: `Database unavailable (HTTP ${res.status})`,
+      };
     }
-  } catch (err) {
+  } catch (err: any) {
     console.warn(`[API] Could not fetch remote ${category} ledgers, using local cache:`, err);
+    return {
+      records: local,
+      resetEpoch: localEpoch || undefined,
+      resetDateIST: localResetDate || undefined,
+      epochResetTriggered: false,
+      fromRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
   }
   return {
     records: local,
@@ -3233,6 +3785,7 @@ export async function apiFetchComponentLedgersWithMeta(
     resetDateIST: localResetDate || undefined,
     epochResetTriggered: false,
     fromRemote: false,
+    error: 'Database unavailable',
   };
 }
 
@@ -3261,37 +3814,30 @@ export async function apiSaveComponentLedgerWithMeta(
       body: JSON.stringify(recordWithBranch),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) {
-        const persistedToRemote = Boolean(json.persistedToRemote);
-        const isIntentionalLocalMode = json.storage === 'local_file';
-        if (persistedToRemote || isIntentionalLocalMode) {
-          removePendingComponentLedgerSyncKey(category, key);
-          const refreshedLocal = cfg.loadLedgers();
-          refreshedLocal[key] = json.data;
-          cfg.saveLedgers(refreshedLocal);
-        }
-        return {
-          record: json.data,
-          persistedToServer: true,
-          persistedToRemote,
-          storage: json.storage,
-          error: json.remoteError,
-        };
-      }
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, persistedToRemote, canClearPending } = evaluateServerPersistence(
+      res.ok,
+      json
+    );
+    if (persistedToServer && json?.data && canClearPending) {
+      removePendingComponentLedgerSyncKey(category, key);
+      const refreshedLocal = cfg.loadLedgers();
+      refreshedLocal[key] = json.data;
+      cfg.saveLedgers(refreshedLocal);
       return {
-        record: recordWithBranch,
-        persistedToServer: false,
-        persistedToRemote: false,
-        error: json?.error || 'Server rejected save',
+        record: json.data,
+        persistedToServer: true,
+        persistedToRemote,
+        storage: json.storage,
+        error: json.remoteError,
       };
     }
     return {
-      record: recordWithBranch,
+      record: json?.data || recordWithBranch,
       persistedToServer: false,
       persistedToRemote: false,
-      error: `HTTP ${res.status}`,
+      storage: json?.storage,
+      error: json?.error || json?.remoteError || `Database rejected save (HTTP ${res.status})`,
     };
   } catch (err: any) {
     console.warn(`[API] Cloud ${category} save deferred, record queued locally:`, err);
@@ -3325,7 +3871,7 @@ export async function flushPendingComponentLedgersToServer(
       continue;
     }
     const res = await apiSaveComponentLedgerWithMeta(category, rec);
-    if (res.persistedToServer && (res.persistedToRemote || res.storage === 'local_file')) {
+    if (res.persistedToServer && (res.persistedToRemote || !getPendingComponentLedgerSyncKeys(category).includes(key))) {
       flushed++;
     }
   }
@@ -3340,6 +3886,7 @@ export async function apiFetchComponentColumns(
 ): Promise<BatteryColumn[]> {
   const cfg = COMPONENT_API_CFG[category];
   const base = getApiBaseUrl();
+  const metaKey = `${category}_columns` as PendingMetadataKey;
   try {
     const res = await fetch(`${base}/api/${category}-columns`, {
       cache: 'no-store',
@@ -3349,8 +3896,10 @@ export async function apiFetchComponentColumns(
     if (res.ok) {
       const json = await res.json();
       if (json.success && json.data) {
-        cfg.saveColumns(json.data);
-        return json.data;
+        if (!getPendingMetadataSyncKeys().includes(metaKey)) {
+          cfg.saveColumns(json.data);
+          return json.data;
+        }
       }
     }
   } catch (err) {
@@ -3359,12 +3908,14 @@ export async function apiFetchComponentColumns(
   return cfg.loadColumns();
 }
 
-export async function apiSaveComponentColumns(
+export async function apiSaveComponentColumnsWithMeta(
   category: FactoryComponentCategory,
   columns: BatteryColumn[]
-): Promise<BatteryColumn[]> {
+): Promise<SaveMetadataResult<BatteryColumn[]>> {
   const cfg = COMPONENT_API_CFG[category];
+  const metaKey = `${category}_columns` as PendingMetadataKey;
   cfg.saveColumns(columns);
+  addPendingMetadataSyncKey(metaKey);
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/${category}-columns`, {
@@ -3373,14 +3924,47 @@ export async function apiSaveComponentColumns(
       body: JSON.stringify(columns),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) return json.data;
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, persistedToRemote, canClearPending } = evaluateServerPersistence(
+      res.ok,
+      json
+    );
+    if (persistedToServer && canClearPending) {
+      removePendingMetadataSyncKey(metaKey);
+      const saved = json?.data || columns;
+      cfg.saveColumns(saved);
+      return {
+        data: saved,
+        persistedToServer: true,
+        persistedToRemote,
+        storage: json?.storage,
+        error: json?.remoteError,
+      };
     }
-  } catch (err) {
+    return {
+      data: columns,
+      persistedToServer: false,
+      persistedToRemote: false,
+      storage: json?.storage,
+      error: json?.error || `Database rejected save (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
     console.warn(`[API] Cloud ${category} columns save deferred:`, err);
+    return {
+      data: columns,
+      persistedToServer: false,
+      persistedToRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
   }
-  return columns;
+}
+
+export async function apiSaveComponentColumns(
+  category: FactoryComponentCategory,
+  columns: BatteryColumn[]
+): Promise<BatteryColumn[]> {
+  const res = await apiSaveComponentColumnsWithMeta(category, columns);
+  return res.data;
 }
 
 export function getPendingComponentSerialSyncKeys(category: FactoryComponentCategory): string[] {
@@ -3498,10 +4082,10 @@ export async function apiFetchComponentSerials(
   return local;
 }
 
-export async function apiSaveComponentSerial(
+export async function apiSaveComponentSerialWithMeta(
   category: FactoryComponentCategory,
   item: BatterySerialItem
-): Promise<BatterySerialItem> {
+): Promise<SaveSerialResult> {
   const normalized: BatterySerialItem = {
     ...item,
     branchId: FACTORY_BRANCH_ID,
@@ -3520,28 +4104,54 @@ export async function apiSaveComponentSerial(
       body: JSON.stringify(normalized),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) {
-        if (Boolean(json.persistedToRemote) || json.storage === 'local_file') {
-          removePendingComponentSerialSyncKey(category, normalized.serialNo);
-          const refreshed = loadLocalComponentSerials(category);
-          refreshed[normalized.serialNo] = json.data;
-          saveLocalComponentSerials(category, refreshed);
-        }
-        return json.data;
-      }
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, persistedToRemote, canClearPending } = evaluateServerPersistence(
+      res.ok,
+      json
+    );
+    if (persistedToServer && json?.data && canClearPending) {
+      removePendingComponentSerialSyncKey(category, normalized.serialNo);
+      const refreshed = loadLocalComponentSerials(category);
+      refreshed[normalized.serialNo] = json.data;
+      saveLocalComponentSerials(category, refreshed);
+      return {
+        item: json.data,
+        persistedToServer: true,
+        persistedToRemote,
+        storage: json.storage,
+        error: json.remoteError,
+      };
     }
-  } catch (err) {
+    return {
+      item: normalized,
+      persistedToServer: false,
+      persistedToRemote: false,
+      storage: json?.storage,
+      error: json?.error || json?.remoteError || `Database rejected save (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
     console.warn(`[API] Cloud save ${category} serial deferred:`, err);
+    return {
+      item: normalized,
+      persistedToServer: false,
+      persistedToRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
   }
-  return normalized;
 }
 
-export async function apiBulkSaveComponentSerials(
+export async function apiSaveComponentSerial(
+  category: FactoryComponentCategory,
+  item: BatterySerialItem
+): Promise<BatterySerialItem> {
+  const res = await apiSaveComponentSerialWithMeta(category, item);
+  return res.item;
+}
+
+export async function apiBulkSaveComponentSerialsWithMeta(
   category: FactoryComponentCategory,
   items: BatterySerialItem[]
-): Promise<BatterySerialItem[]> {
+): Promise<BulkSaveSerialsResult> {
   const normalizedItems = items.map((item) => ({
     ...item,
     branchId: FACTORY_BRANCH_ID,
@@ -3562,28 +4172,54 @@ export async function apiBulkSaveComponentSerials(
       body: JSON.stringify(normalizedItems),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && json.data) {
-        if (Boolean(json.persistedToRemote) || json.storage === 'local_file') {
-          normalizedItems.forEach((it) => removePendingComponentSerialSyncKey(category, it.serialNo));
-          if (Array.isArray(json.data)) {
-            const refreshed = loadLocalComponentSerials(category);
-            json.data.forEach((savedItem: BatterySerialItem) => {
-              if (savedItem?.serialNo) {
-                refreshed[savedItem.serialNo.trim().toUpperCase()] = savedItem;
-              }
-            });
-            saveLocalComponentSerials(category, refreshed);
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, persistedToRemote, canClearPending } = evaluateServerPersistence(
+      res.ok,
+      json
+    );
+    if (persistedToServer && json?.data && canClearPending) {
+      normalizedItems.forEach((it) => removePendingComponentSerialSyncKey(category, it.serialNo));
+      if (Array.isArray(json.data)) {
+        const refreshed = loadLocalComponentSerials(category);
+        json.data.forEach((savedItem: BatterySerialItem) => {
+          if (savedItem?.serialNo) {
+            refreshed[savedItem.serialNo.trim().toUpperCase()] = savedItem;
           }
-        }
-        return json.data;
+        });
+        saveLocalComponentSerials(category, refreshed);
       }
+      return {
+        items: json.data,
+        persistedToServer: true,
+        persistedToRemote,
+        storage: json.storage,
+        error: json.remoteError,
+      };
     }
-  } catch (err) {
+    return {
+      items: normalizedItems,
+      persistedToServer: false,
+      persistedToRemote: false,
+      storage: json?.storage,
+      error: json?.error || json?.remoteError || `Database rejected bulk save (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
     console.warn(`[API] Cloud bulk save ${category} serials deferred:`, err);
+    return {
+      items: normalizedItems,
+      persistedToServer: false,
+      persistedToRemote: false,
+      error: err?.message || 'Network unavailable',
+    };
   }
-  return normalizedItems;
+}
+
+export async function apiBulkSaveComponentSerials(
+  category: FactoryComponentCategory,
+  items: BatterySerialItem[]
+): Promise<BatterySerialItem[]> {
+  const res = await apiBulkSaveComponentSerialsWithMeta(category, items);
+  return res.items;
 }
 
 export async function flushPendingComponentSerialsToServer(
@@ -3607,12 +4243,11 @@ export async function flushPendingComponentSerialsToServer(
       body: JSON.stringify(items),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      if (json.success && (Boolean(json.persistedToRemote) || json.storage === 'local_file')) {
-        items.forEach((it) => removePendingComponentSerialSyncKey(category, it.serialNo));
-        return items.length;
-      }
+    const json = await safeParseJsonResponse(res);
+    const { persistedToServer, canClearPending } = evaluateServerPersistence(res.ok, json);
+    if (persistedToServer && canClearPending) {
+      items.forEach((it) => removePendingComponentSerialSyncKey(category, it.serialNo));
+      return items.length;
     }
   } catch (err) {
     console.warn(`[API] Pending ${category} serial flush deferred:`, err);
@@ -3626,13 +4261,6 @@ export async function apiDeleteComponentSerial(
 ): Promise<boolean> {
   const clean = serialNo.trim().toUpperCase();
   if (!clean) return false;
-  const local = loadLocalComponentSerials(category);
-  if (local[clean] || local[serialNo]) {
-    delete local[clean];
-    delete local[serialNo];
-    saveLocalComponentSerials(category, local);
-  }
-  removePendingComponentSerialSyncKey(category, clean);
 
   const base = getApiBaseUrl();
   try {
@@ -3641,14 +4269,72 @@ export async function apiDeleteComponentSerial(
       headers: buildBranchHeaders(),
     });
     handleMaybeUnauthorized(res);
-    if (res.ok) {
-      const json = await res.json();
-      return Boolean(json.success);
+    const json = await safeParseJsonResponse(res);
+    if (res.ok && json?.success) {
+      const local = loadLocalComponentSerials(category);
+      if (local[clean] || local[serialNo]) {
+        delete local[clean];
+        delete local[serialNo];
+        saveLocalComponentSerials(category, local);
+      }
+      removePendingComponentSerialSyncKey(category, clean);
+      return true;
     }
   } catch (err) {
     console.warn(`[API] Cloud delete ${category} serial failed:`, err);
   }
   return false;
+}
+
+export async function flushPendingMetadataToServer(sources?: {
+  columns?: BatteryColumn[];
+  chargerColumns?: BatteryColumn[];
+  vehicleColumns?: BatteryColumn[];
+  chassisColumns?: BatteryColumn[];
+  motorColumns?: BatteryColumn[];
+  controllerColumns?: BatteryColumn[];
+  team?: TeamMember[];
+}): Promise<{ flushed: number; remaining: number }> {
+  const pending = getPendingMetadataSyncKeys();
+  if (pending.length === 0) return { flushed: 0, remaining: 0 };
+
+  let flushed = 0;
+  for (const key of pending) {
+    if (key === 'battery_columns') {
+      const cols = sources?.columns || loadLocalColumns();
+      const res = await apiSaveColumnsWithMeta(cols);
+      if (res.persistedToServer) flushed++;
+    } else if (key === 'charger_columns') {
+      const cols = sources?.chargerColumns || loadLocalChargerColumns();
+      const res = await apiSaveChargerColumnsWithMeta(cols);
+      if (res.persistedToServer) flushed++;
+    } else if (key === 'vehicle_columns') {
+      const cols = sources?.vehicleColumns || loadLocalVehicleColumns();
+      const res = await apiSaveVehicleColumnsWithMeta(cols);
+      if (res.persistedToServer) flushed++;
+    } else if (key === 'chassis_columns') {
+      const cols = sources?.chassisColumns || loadLocalChassisColumns();
+      const res = await apiSaveComponentColumnsWithMeta('chassis', cols);
+      if (res.persistedToServer) flushed++;
+    } else if (key === 'motor_columns') {
+      const cols = sources?.motorColumns || loadLocalMotorColumns();
+      const res = await apiSaveComponentColumnsWithMeta('motor', cols);
+      if (res.persistedToServer) flushed++;
+    } else if (key === 'controller_columns') {
+      const cols = sources?.controllerColumns || loadLocalControllerColumns();
+      const res = await apiSaveComponentColumnsWithMeta('controller', cols);
+      if (res.persistedToServer) flushed++;
+    } else if (key === 'team') {
+      const team = sources?.team || loadLocalTeamMembers();
+      const res = await apiSaveTeamWithMeta(team);
+      if (res.persistedToServer) flushed++;
+    }
+  }
+
+  return {
+    flushed,
+    remaining: getPendingMetadataSyncKeys().length,
+  };
 }
 
 const STORAGE_KEY_MANUFACTURING_LOGS = 'factory_manufacturing_logs_v1';

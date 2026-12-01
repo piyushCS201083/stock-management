@@ -80,12 +80,12 @@ import {
   getPendingSyncKeys,
   apiTriggerCloudinaryBackup,
   apiFetchColumns,
-  apiSaveColumns,
+  apiSaveColumnsWithMeta,
   apiFetchTeam,
-  apiSaveTeam,
+  apiSaveTeamWithMeta,
   apiFetchSerials,
-  apiSaveSerial,
-  apiBulkSaveSerials,
+  apiSaveSerialWithMeta,
+  apiBulkSaveSerialsWithMeta,
   apiDeleteSerial,
   flushPendingSerialsToServer,
   getPendingSerialSyncKeys,
@@ -97,10 +97,10 @@ import {
   flushPendingChargerLedgersToServer,
   getPendingChargerSyncKeys,
   apiFetchChargerColumns,
-  apiSaveChargerColumns,
+  apiSaveChargerColumnsWithMeta,
   apiFetchChargerSerials,
-  apiSaveChargerSerial,
-  apiBulkSaveChargerSerials,
+  apiSaveChargerSerialWithMeta,
+  apiBulkSaveChargerSerialsWithMeta,
   apiDeleteChargerSerial,
   flushPendingChargerSerialsToServer,
   getPendingChargerSerialSyncKeys,
@@ -110,10 +110,10 @@ import {
   flushPendingVehicleLedgersToServer,
   getPendingVehicleLedgerSyncKeys,
   apiFetchVehicleColumns,
-  apiSaveVehicleColumns,
+  apiSaveVehicleColumnsWithMeta,
   apiFetchVehicleSerials,
-  apiSaveVehicleSerial,
-  apiBulkSaveVehicleSerials,
+  apiSaveVehicleSerialWithMeta,
+  apiBulkSaveVehicleSerialsWithMeta,
   apiDeleteVehicleSerial,
   flushPendingVehicleSerialsToServer,
   getPendingVehicleSerialSyncKeys,
@@ -128,10 +128,10 @@ import {
   flushPendingComponentLedgersToServer,
   getPendingComponentLedgerSyncKeys,
   apiFetchComponentColumns,
-  apiSaveComponentColumns,
+  apiSaveComponentColumnsWithMeta,
   apiFetchComponentSerials,
-  apiSaveComponentSerial,
-  apiBulkSaveComponentSerials,
+  apiSaveComponentSerialWithMeta,
+  apiBulkSaveComponentSerialsWithMeta,
   apiDeleteComponentSerial,
   flushPendingComponentSerialsToServer,
   getPendingComponentSerialSyncKeys,
@@ -142,9 +142,12 @@ import {
   ExecuteManufacturingResult,
   apiFetchTransfers,
   apiCreateTransfer,
-  apiReceiveTransfers,
+  apiReceiveTransfersWithMeta,
   saveLocalTransfers,
+  flushPendingMetadataToServer,
+  getPendingMetadataSyncKeys,
   checkBackendHealth,
+  retestBackendConnection,
   BackendStatus,
   AdminSessionInfo,
   subscribeRealtimeSync,
@@ -206,6 +209,8 @@ import {
   Shield,
   Cog,
   Cpu,
+  AlertTriangle,
+  RefreshCw,
 } from 'lucide-react';
 
 import {
@@ -376,11 +381,31 @@ export default function App() {
   const [transfers, setTransfers] = useState<BranchTransfer[]>([]);
   const [isReceivingGoods, setIsReceivingGoods] = useState<boolean>(false);
   const [backendStatus, setBackendStatus] = useState<BackendStatus | null>(null);
+  const [dbSyncError, setDbSyncError] = useState<string | null>(null);
+  const [isRetryingDbSync, setIsRetryingDbSync] = useState<boolean>(false);
+  const dbConnectionState: 'supabase_connected' | 'disconnected' | 'local_mode' = !backendStatus
+    ? 'disconnected'
+    : !backendStatus.online
+    ? 'disconnected'
+    : backendStatus.connectionState ||
+      (backendStatus.remoteConnected || backendStatus.supabaseReady || backendStatus.postgresConnected
+        ? 'supabase_connected'
+        : backendStatus.remoteRequired
+        ? 'disconnected'
+        : 'local_mode');
   const isCloudDbConnected = Boolean(
-    backendStatus?.supabaseReady ||
-      backendStatus?.postgresConnected ||
-      backendStatus?.remoteConnected
+    backendStatus?.online &&
+      dbConnectionState === 'supabase_connected' &&
+      backendStatus?.storage !== 'local_file'
   );
+  const backendStatusRef = useRef<BackendStatus | null>(backendStatus);
+  const dbConnectionStateRef = useRef<'supabase_connected' | 'disconnected' | 'local_mode'>(
+    dbConnectionState
+  );
+  useEffect(() => {
+    backendStatusRef.current = backendStatus;
+    dbConnectionStateRef.current = dbConnectionState;
+  }, [backendStatus, dbConnectionState]);
 
   // Current active date automatically defaults to today's date in Indian Standard Time (IST)
   const [currentDate, setCurrentDate] = useState<string>(() => getIndianTodayDate());
@@ -781,7 +806,7 @@ export default function App() {
     sessionStorage.setItem('has_selected_branch_session', 'true');
     setIsBranchPortalOpen(false);
     setDismissedPopupSignature(null);
-    const shouldPersist = Boolean(backendStatus?.online || isCloudDbConnected);
+    const shouldPersist = Boolean(backendStatus?.online && dbConnectionState !== 'disconnected');
     if (sessionCats.includes('battery')) {
       const protectedBat = new Set([
         ...getPendingSyncKeys(),
@@ -989,12 +1014,19 @@ export default function App() {
 
   const countAllPendingSyncKeys = () =>
     getPendingSyncKeys().length +
+    getPendingSerialSyncKeys().length +
     getPendingChargerSyncKeys().length +
+    getPendingChargerSerialSyncKeys().length +
     getPendingVehicleLedgerSyncKeys().length +
+    getPendingVehicleSerialSyncKeys().length +
     getPendingVehicleSyncKeys().length +
     getPendingComponentLedgerSyncKeys('chassis').length +
     getPendingComponentLedgerSyncKeys('motor').length +
-    getPendingComponentLedgerSyncKeys('controller').length;
+    getPendingComponentLedgerSyncKeys('controller').length +
+    getPendingComponentSerialSyncKeys('chassis').length +
+    getPendingComponentSerialSyncKeys('motor').length +
+    getPendingComponentSerialSyncKeys('controller').length +
+    getPendingMetadataSyncKeys().length;
 
   const [isRealtimeActive, setIsRealtimeActive] = useState<boolean>(true);
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'pending' | 'error'>('saved');
@@ -1058,10 +1090,15 @@ export default function App() {
   const controllerSerialsRef = useRef(controllerSerials);
 
   const vehicleRecordsRef = useRef(vehicleRecords);
+  const teamMembersRef = useRef(teamMembers);
 
   useEffect(() => {
     recordsRef.current = records;
   }, [records]);
+
+  useEffect(() => {
+    teamMembersRef.current = teamMembers;
+  }, [teamMembers]);
 
   useEffect(() => {
     columnsRef.current = columns;
@@ -1181,6 +1218,14 @@ export default function App() {
       const initialEpochBeforeSync = getLocalResetEpoch();
       const health = await checkBackendHealth();
       setBackendStatus(health);
+      const healthState: 'supabase_connected' | 'disconnected' | 'local_mode' = !health.online
+        ? 'disconnected'
+        : health.connectionState ||
+          (health.remoteConnected || health.supabaseReady || health.postgresConnected
+            ? 'supabase_connected'
+            : health.remoteRequired
+            ? 'disconnected'
+            : 'local_mode');
 
       // Detect an actual factory reset epoch change on the server vs an initial login or manual DB reload
       const isActualFactoryReset = Boolean(
@@ -1216,7 +1261,7 @@ export default function App() {
           setLocalResetEpoch(health.resetEpoch);
           if (health.resetDateIST) setLocalResetDateIST(health.resetDateIST);
         }
-        if (!isInitialUnsynced) {
+        if (!isInitialUnsynced && health.online && healthState !== 'disconnected') {
           const epochRef = health.resetEpoch || initialEpochBeforeSync;
           const dateRef = health.resetDateIST || getLocalResetDateIST();
           if (getPendingSyncKeys().length > 0) {
@@ -1266,6 +1311,17 @@ export default function App() {
                 prunePreResetSerials(hooks.serialsRef.current, epochRef, dateRef)
               );
             }
+          }
+          if (getPendingMetadataSyncKeys().length > 0) {
+            await flushPendingMetadataToServer({
+              columns: columnsRef.current,
+              chargerColumns: chargerColumnsRef.current,
+              vehicleColumns: vehicleColumnsRef.current,
+              chassisColumns: chassisColumnsRef.current,
+              motorColumns: motorColumnsRef.current,
+              controllerColumns: controllerColumnsRef.current,
+              team: teamMembersRef.current,
+            });
           }
         }
       }
@@ -1647,16 +1703,9 @@ export default function App() {
         recordsRef.current = withToday;
         setRecords(withToday);
 
-        if (localNewerKeys.length > 0 && health.online) {
+        if (localNewerKeys.length > 0 && health.online && healthState !== 'disconnected') {
           flushPendingRecordsToServer(withToday, localNewerKeys)
-            .then(() =>
-              setPendingSyncCount(
-                getPendingSyncKeys().length +
-                  getPendingChargerSyncKeys().length +
-                  getPendingVehicleLedgerSyncKeys().length +
-                  getPendingVehicleSyncKeys().length
-              )
-            )
+            .then(() => setPendingSyncCount(countAllPendingSyncKeys()))
             .catch(() => {});
         }
       }
@@ -1687,16 +1736,9 @@ export default function App() {
         chargerLedgersRef.current = withTodayCharger;
         setChargerLedgers(withTodayCharger);
 
-        if (localNewerChargerKeys.length > 0 && health.online) {
+        if (localNewerChargerKeys.length > 0 && health.online && healthState !== 'disconnected') {
           flushPendingChargerLedgersToServer(withTodayCharger, localNewerChargerKeys)
-            .then(() =>
-              setPendingSyncCount(
-                getPendingSyncKeys().length +
-                  getPendingChargerSyncKeys().length +
-                  getPendingVehicleLedgerSyncKeys().length +
-                  getPendingVehicleSyncKeys().length
-              )
-            )
+            .then(() => setPendingSyncCount(countAllPendingSyncKeys()))
             .catch(() => {});
         }
       }
@@ -1737,16 +1779,9 @@ export default function App() {
         vehicleLedgersRef.current = withTodayVehicle;
         setVehicleLedgers(withTodayVehicle);
 
-        if (localNewerVehicleKeys.length > 0 && health.online) {
+        if (localNewerVehicleKeys.length > 0 && health.online && healthState !== 'disconnected') {
           flushPendingVehicleLedgersToServer(withTodayVehicle, localNewerVehicleKeys)
-            .then(() =>
-              setPendingSyncCount(
-                getPendingSyncKeys().length +
-                  getPendingChargerSyncKeys().length +
-                  getPendingVehicleLedgerSyncKeys().length +
-                  getPendingVehicleSyncKeys().length
-              )
-            )
+            .then(() => setPendingSyncCount(countAllPendingSyncKeys()))
             .catch(() => {});
         }
       }
@@ -2017,8 +2052,23 @@ export default function App() {
 
       const remainingPending = countAllPendingSyncKeys();
       setPendingSyncCount(remainingPending);
+
+      const syncErrorMessage =
+        !health.online || healthState === 'disconnected'
+          ? health.remoteError ||
+            health.supabaseLastError ||
+            health.error ||
+            (!recordsMeta.fromRemote ? recordsMeta.error : undefined) ||
+            (!chargerLedgersMeta.fromRemote ? chargerLedgersMeta.error : undefined) ||
+            (!vehicleLedgersMeta.fromRemote ? vehicleLedgersMeta.error : undefined) ||
+            'Supabase database connection is currently unavailable.'
+          : null;
+      setDbSyncError(syncErrorMessage);
+
       if (remainingPending > 0) {
-        setSaveState('pending');
+        setSaveState(!health.online || healthState === 'disconnected' ? 'error' : 'pending');
+      } else if (!health.online || healthState === 'disconnected') {
+        setSaveState('error');
       } else if (
         inFlightRecordKeysRef.current.size === 0 &&
         inFlightChargerRecordKeysRef.current.size === 0 &&
@@ -2029,13 +2079,51 @@ export default function App() {
       ) {
         setSaveState('saved');
       }
-      if (health.online) {
-        setIsRealtimeActive(true);
-      }
-    } catch (e) {
+      setIsRealtimeActive(Boolean(health.online && healthState !== 'disconnected'));
+    } catch (e: any) {
       console.warn('Cloud sync error:', e);
+      setDbSyncError(e?.message || 'Unable to reach backend database.');
+      setSaveState('error');
     } finally {
       isSyncingRef.current = false;
+    }
+  };
+
+  const handleRetryDatabaseSync = async () => {
+    if (isRetryingDbSync) return;
+    setIsRetryingDbSync(true);
+    setSaveState('saving');
+    try {
+      const tested = await retestBackendConnection();
+      setBackendStatus(tested);
+      await syncWithCloudBackend(true);
+      const remaining = countAllPendingSyncKeys();
+      setPendingSyncCount(remaining);
+      const testedState = !tested.online
+        ? 'disconnected'
+        : tested.connectionState ||
+          (tested.remoteConnected || tested.supabaseReady || tested.postgresConnected
+            ? 'supabase_connected'
+            : tested.remoteRequired
+            ? 'disconnected'
+            : 'local_mode');
+      if (tested.online && testedState === 'supabase_connected' && remaining === 0) {
+        setDbSyncError(null);
+        showToast('✓ Supabase reconnected and all pending records synced!');
+      } else if (tested.online && testedState === 'local_mode' && remaining === 0) {
+        setDbSyncError(null);
+        showToast('⚠ Running in Local Mode (Dev) — Supabase remote is not configured.');
+      } else {
+        const msg =
+          tested.remoteError ||
+          tested.supabaseLastError ||
+          tested.error ||
+          'Supabase database is still disconnected.';
+        setDbSyncError(msg);
+        showToast(`❌ Database retry failed: ${msg}`);
+      }
+    } finally {
+      setIsRetryingDbSync(false);
     }
   };
 
@@ -2532,8 +2620,8 @@ export default function App() {
         apiSaveRecord: apiSaveChargerLedgerWithMeta,
         setSerialsState: setChargerSerials,
         saveSerialsLocal: saveLocalChargerSerials,
-        apiSaveSerial: apiSaveChargerSerial,
-        apiBulkSaveSerials: apiBulkSaveChargerSerials,
+        apiSaveSerial: apiSaveChargerSerialWithMeta,
+        apiBulkSaveSerials: apiBulkSaveChargerSerialsWithMeta,
         apiDeleteSerial: apiDeleteChargerSerial,
       };
     }
@@ -2550,8 +2638,8 @@ export default function App() {
         apiSaveRecord: apiSaveVehicleLedgerWithMeta,
         setSerialsState: setVehicleSerials,
         saveSerialsLocal: saveLocalVehicleSerials,
-        apiSaveSerial: apiSaveVehicleSerial,
-        apiBulkSaveSerials: apiBulkSaveVehicleSerials,
+        apiSaveSerial: apiSaveVehicleSerialWithMeta,
+        apiBulkSaveSerials: apiBulkSaveVehicleSerialsWithMeta,
         apiDeleteSerial: apiDeleteVehicleSerial,
       };
     }
@@ -2575,9 +2663,9 @@ export default function App() {
         setSerialsState: hooks.setSerials,
         saveSerialsLocal: (map: Record<string, BatterySerialItem>) =>
           saveLocalComponentSerials(compCat, map),
-        apiSaveSerial: (item: BatterySerialItem) => apiSaveComponentSerial(compCat, item),
+        apiSaveSerial: (item: BatterySerialItem) => apiSaveComponentSerialWithMeta(compCat, item),
         apiBulkSaveSerials: (items: BatterySerialItem[]) =>
-          apiBulkSaveComponentSerials(compCat, items),
+          apiBulkSaveComponentSerialsWithMeta(compCat, items),
         apiDeleteSerial: (sn: string) => apiDeleteComponentSerial(compCat, sn),
       };
     }
@@ -2593,8 +2681,8 @@ export default function App() {
       apiSaveRecord: apiSaveRecordWithMeta,
       setSerialsState: setSerials,
       saveSerialsLocal: saveLocalSerials,
-      apiSaveSerial,
-      apiBulkSaveSerials,
+      apiSaveSerial: apiSaveSerialWithMeta,
+      apiBulkSaveSerials: apiBulkSaveSerialsWithMeta,
       apiDeleteSerial,
     };
   };
@@ -2734,17 +2822,33 @@ export default function App() {
     bundle.serialsRef.current = updated;
     bundle.setSerialsState(updated);
     bundle.saveSerialsLocal(updated);
+    setSaveState('saving');
+    let bulkRes: Awaited<ReturnType<typeof bundle.apiBulkSaveSerials>> | null = null;
     try {
-      await bundle.apiBulkSaveSerials(stamped);
+      bulkRes = await bundle.apiBulkSaveSerials(stamped);
     } finally {
       stamped.forEach((item) => bundle.inFlightSerSet.delete(item.serialNo));
     }
+    const remaining = countAllPendingSyncKeys();
+    setPendingSyncCount(remaining);
     const catTag =
       targetCategory === 'battery' ? '' : `${getCategoryMeta(targetCategory).label.toLowerCase()} `;
+    const persisted = Boolean(
+      bulkRes?.persistedToServer && (bulkRes.persistedToRemote || bulkRes.storage === 'local_file')
+    );
+    if (!persisted) {
+      const errMsg = bulkRes?.error || 'Supabase database unavailable';
+      setDbSyncError(errMsg);
+      setSaveState('error');
+      showToast(`❌ Failed to save ${stamped.length} ${catTag}serial(s) to Supabase: ${errMsg}`);
+      return;
+    }
+    setDbSyncError(null);
+    setSaveState(remaining > 0 ? 'pending' : 'saved');
     showToast(
-      isCloudDbConnected
+      bulkRes?.persistedToRemote
         ? `✓ Assigned & saved ${stamped.length} ${catTag}serials to Supabase`
-        : `✓ Assigned & permanently registered ${stamped.length} ${catTag}serials in Cloud DBMS!`
+        : `⚠ Assigned ${stamped.length} ${catTag}serials in Local Mode (Dev — not Supabase)`
     );
   };
 
@@ -2787,20 +2891,41 @@ export default function App() {
     bundle.serialsRef.current = updated;
     bundle.setSerialsState(updated);
     bundle.saveSerialsLocal(updated);
+    setSaveState('saving');
+    let deleteOk = true;
+    let saveRes: Awaited<ReturnType<typeof bundle.apiSaveSerial>> | null = null;
     try {
       if (previousSerialNo && previousSerialNo.trim().toUpperCase() !== stamped.serialNo) {
-        await bundle.apiDeleteSerial(previousSerialNo);
+        deleteOk = await bundle.apiDeleteSerial(previousSerialNo);
       }
-      await bundle.apiSaveSerial(stamped);
+      saveRes = await bundle.apiSaveSerial(stamped);
     } finally {
       bundle.inFlightSerSet.delete(stamped.serialNo);
     }
+    const remaining = countAllPendingSyncKeys();
+    setPendingSyncCount(remaining);
     const catTag =
       targetCategory === 'battery' ? '' : `${getCategoryMeta(targetCategory).label.toLowerCase()} `;
+    const persisted = Boolean(
+      deleteOk &&
+        saveRes?.persistedToServer &&
+        (saveRes.persistedToRemote || saveRes.storage === 'local_file')
+    );
+    if (!persisted) {
+      const errMsg = !deleteOk
+        ? 'Failed to remove previous serial number from Supabase'
+        : saveRes?.error || 'Supabase database unavailable';
+      setDbSyncError(errMsg);
+      setSaveState('error');
+      showToast(`❌ Failed to update ${catTag}serial ${stamped.serialNo} in Supabase: ${errMsg}`);
+      return;
+    }
+    setDbSyncError(null);
+    setSaveState(remaining > 0 ? 'pending' : 'saved');
     showToast(
-      isCloudDbConnected
+      saveRes?.persistedToRemote
         ? `✓ Updated ${catTag}serial ${stamped.serialNo} in Supabase`
-        : `✓ Permanently updated ${catTag}serial: ${stamped.serialNo} in Cloud DBMS`
+        : `⚠ Updated ${catTag}serial ${stamped.serialNo} in Local Mode (Dev — not Supabase)`
     );
   };
 
@@ -3154,6 +3279,8 @@ export default function App() {
       });
     }
 
+    let serialsPersisted = true;
+    let serialSaveError: string | undefined;
     if (effectiveSerialEntries.length > 0) {
       effectiveSerialEntries.forEach((entry, idx) => {
         const cleanSerial = entry.serialNo.trim().toUpperCase();
@@ -3243,7 +3370,17 @@ export default function App() {
       setSerialsState(updatedSerials);
       saveSerialsLocal(updatedSerials);
       try {
-        await apiBulkSaveSerialsFn(savedList);
+        const bulkSerRes = await apiBulkSaveSerialsFn(savedList);
+        serialsPersisted = Boolean(
+          bulkSerRes.persistedToServer &&
+            (bulkSerRes.persistedToRemote || bulkSerRes.storage === 'local_file')
+        );
+        if (!serialsPersisted) {
+          serialSaveError = bulkSerRes.error || 'Serial numbers failed to save to Supabase';
+        }
+      } catch (err: any) {
+        serialsPersisted = false;
+        serialSaveError = err?.message || 'Serial numbers failed to save to Supabase';
       } finally {
         savedList.forEach((s) => inFlightSerSet.delete(s.serialNo));
       }
@@ -3294,8 +3431,10 @@ export default function App() {
       if (
         saveResult.persistedToServer &&
         (saveResult.persistedToRemote || saveResult.storage === 'local_file') &&
-        allCascadedPersisted
+        allCascadedPersisted &&
+        serialsPersisted
       ) {
+        setDbSyncError(null);
         setSaveState(remaining > 0 ? 'pending' : 'saved');
         const cascadeMsg =
           cascadedChanged.length > 0 ? ` + synced ${cascadedChanged.length} next day(s)` : '';
@@ -3307,21 +3446,35 @@ export default function App() {
           targetCategory === 'battery'
             ? 'Stock'
             : `${getCategoryMeta(targetCategory).label} stock`;
-        showToast(
-          savedList.length > 0
-            ? `✓ Saved ${savedList.length} ${catSerialTag}serials & stock directly to ${isCloudDbConnected ? 'Supabase' : 'Database'}${cascadeMsg}!`
-            : `✓ ${catStockTag} saved directly to ${isCloudDbConnected ? 'Supabase' : 'Database'}${cascadeMsg}!`
-        );
+        if (saveResult.persistedToRemote) {
+          showToast(
+            savedList.length > 0
+              ? `✓ Saved ${savedList.length} ${catSerialTag}serials & stock to Supabase${cascadeMsg}!`
+              : `✓ ${catStockTag} saved to Supabase${cascadeMsg}!`
+          );
+        } else {
+          showToast(
+            savedList.length > 0
+              ? `⚠ Saved ${savedList.length} ${catSerialTag}serials & stock in Local Mode (Dev — not Supabase)${cascadeMsg}`
+              : `⚠ ${catStockTag} saved in Local Mode (Dev — not Supabase)${cascadeMsg}`
+          );
+        }
       } else {
-        setSaveState('pending');
-        showToast(
-          `⚠ Saved locally (${saveResult.error || 'DB retry queued'}) — will sync automatically`
-        );
+        const errMsg =
+          saveResult.error ||
+          serialSaveError ||
+          (!allCascadedPersisted ? 'Follow-up day carryover failed to save to Supabase' : '') ||
+          'Supabase database unavailable';
+        setDbSyncError(errMsg);
+        setSaveState('error');
+        showToast(`❌ Not saved to Supabase — queued safely for retry (${errMsg})`);
       }
-    } catch {
+    } catch (err: any) {
+      const errMsg = err?.message || 'Network or Supabase database unavailable';
       setPendingSyncCount(countAllPendingSyncKeys());
-      setSaveState('pending');
-      showToast(`⚠ Saved locally (will sync when online)`);
+      setDbSyncError(errMsg);
+      setSaveState('error');
+      showToast(`❌ Not saved to Supabase — queued safely for retry (${errMsg})`);
     } finally {
       inFlightRecSet.delete(recordKey);
       cascadedChanged.forEach((rec) => {
@@ -3352,11 +3505,46 @@ export default function App() {
         await flushPendingComponentLedgersToServer(compCat, hooks.ledgersRef.current);
         await flushPendingComponentSerialsToServer(compCat, hooks.serialsRef.current);
       }
+      await flushPendingMetadataToServer({
+        columns: columnsRef.current,
+        chargerColumns: chargerColumnsRef.current,
+        vehicleColumns: vehicleColumnsRef.current,
+        chassisColumns: chassisColumnsRef.current,
+        motorColumns: motorColumnsRef.current,
+        controllerColumns: controllerColumnsRef.current,
+        team: teamMembersRef.current,
+      });
+
       const remaining = countAllPendingSyncKeys();
       setPendingSyncCount(remaining);
-      setSaveState(remaining > 0 ? 'pending' : 'saved');
-      const refreshedHealth = await checkBackendHealth();
+      const refreshedHealth = await retestBackendConnection();
       setBackendStatus(refreshedHealth);
+
+      const refreshedState: 'supabase_connected' | 'disconnected' | 'local_mode' = !refreshedHealth.online
+        ? 'disconnected'
+        : refreshedHealth.connectionState ||
+          (refreshedHealth.remoteConnected ||
+          refreshedHealth.supabaseReady ||
+          refreshedHealth.postgresConnected
+            ? 'supabase_connected'
+            : refreshedHealth.remoteRequired
+            ? 'disconnected'
+            : 'local_mode');
+
+      if (!refreshedHealth.online || refreshedState === 'disconnected' || remaining > 0) {
+        const errMsg =
+          refreshedHealth.remoteError ||
+          refreshedHealth.supabaseLastError ||
+          refreshedHealth.error ||
+          `${remaining} pending item(s) could not be saved to Supabase`;
+        setDbSyncError(errMsg);
+        setSaveState('error');
+        showToast(`❌ Could not confirm save to Supabase: ${errMsg}`);
+        return;
+      }
+
+      setDbSyncError(null);
+      setSaveState('saved');
 
       if (!adminToken) {
         if (requireCloudSpaceAdmin) {
@@ -3370,9 +3558,9 @@ export default function App() {
           return;
         }
         showToast(
-          isCloudDbConnected
-            ? '✓ Saved to Supabase & Cloud DBMS (Sign in as Admin to sync Cloud Space Excels)'
-            : '✓ Saved to Cloud DBMS (Sign in as Admin to sync Cloud Space Excels)'
+          refreshedState === 'supabase_connected'
+            ? '✓ All records verified & saved to Supabase (Sign in as Admin to sync Cloud Space Excels)'
+            : '⚠ Saved in Local Mode (Dev — Supabase remote not configured)'
         );
         return;
       }
@@ -3458,13 +3646,22 @@ export default function App() {
       partner: payload.partner,
       notes: payload.notes,
     });
+    if (!res.persistedToServer || !(res.persistedToRemote || res.storage === 'local_file')) {
+      const errMsg = res.error || 'Supabase database unavailable';
+      setDbSyncError(errMsg);
+      setSaveState('error');
+      showToast(`❌ Branch transfer was NOT saved to Supabase: ${errMsg}`);
+      return;
+    }
     if (res.transfers) {
       setTransfers(res.transfers);
     }
     const targetName = BRANCHES.find((b) => b.id === payload.toBranchId)?.name || payload.toBranchId;
     const totalUnits = payload.items.reduce((s, it) => s + (it.quantity || 0), 0);
     showToast(
-      `📦 Sent ${totalUnits} ${isChargerMode ? 'charger' : isVehicleMode ? 'vehicle' : 'unit'}(s) to ${targetName} — Receive Goods notification created!`
+      res.persistedToRemote
+        ? `📦 Sent ${totalUnits} ${isChargerMode ? 'charger' : isVehicleMode ? 'vehicle' : 'unit'}(s) to ${targetName} (Saved in Supabase)`
+        : `⚠ Sent ${totalUnits} unit(s) to ${targetName} in Local Mode (Dev — not Supabase)`
     );
   };
 
@@ -3515,8 +3712,18 @@ export default function App() {
       );
       const prefixTag = isChgTrf ? 'CHG' : isVehTrf ? 'VEH' : 'BAT';
 
-      const updatedTransfers = await apiReceiveTransfers(payload.selections, activeBranch.name);
-      setTransfers(updatedTransfers);
+      const receiveRes = await apiReceiveTransfersWithMeta(payload.selections, activeBranch.name);
+      if (
+        !receiveRes.persistedToServer ||
+        !(receiveRes.persistedToRemote || receiveRes.storage === 'local_file')
+      ) {
+        const errMsg = receiveRes.error || 'Supabase database unavailable';
+        setDbSyncError(errMsg);
+        setSaveState('error');
+        showToast(`❌ Could not confirm transfer receipt in Supabase: ${errMsg}`);
+        return;
+      }
+      setTransfers(receiveRes.transfers);
 
       const targetDate = payload.receivingDate || currentDate;
       let baseRecord = targetBranchRecords[targetDate];
@@ -3691,7 +3898,14 @@ export default function App() {
       hooks.columnsRef.current = updated;
       hooks.setColumns(updated);
       hooks.saveColumnsLocal(updated);
-      await apiSaveComponentColumns(compCat, updated);
+      const colRes = await apiSaveComponentColumnsWithMeta(compCat, updated);
+      setPendingSyncCount(countAllPendingSyncKeys());
+      if (!colRes.persistedToServer) {
+        setDbSyncError(colRes.error || 'Failed to save column to Supabase');
+        setSaveState('error');
+        showToast(`❌ Model "${name}" queued locally — failed to save to Supabase: ${colRes.error || 'DB error'}`);
+        return;
+      }
       showToast(`Added ${getCategoryMeta(compCat).label.toLowerCase()} model: ${name}`);
       return;
     }
@@ -3706,7 +3920,14 @@ export default function App() {
       chargerColumnsRef.current = updated;
       setChargerColumns(updated);
       saveChargerColumns(updated);
-      await apiSaveChargerColumns(updated);
+      const colRes = await apiSaveChargerColumnsWithMeta(updated);
+      setPendingSyncCount(countAllPendingSyncKeys());
+      if (!colRes.persistedToServer) {
+        setDbSyncError(colRes.error || 'Failed to save charger column to Supabase');
+        setSaveState('error');
+        showToast(`❌ Charger model "${name}" queued locally — failed to save to Supabase: ${colRes.error || 'DB error'}`);
+        return;
+      }
       showToast(`Added charger model: ${name}`);
       return;
     }
@@ -3721,7 +3942,14 @@ export default function App() {
       vehicleColumnsRef.current = updated;
       setVehicleColumns(updated);
       saveVehicleColumns(updated);
-      await apiSaveVehicleColumns(updated);
+      const colRes = await apiSaveVehicleColumnsWithMeta(updated);
+      setPendingSyncCount(countAllPendingSyncKeys());
+      if (!colRes.persistedToServer) {
+        setDbSyncError(colRes.error || 'Failed to save vehicle column to Supabase');
+        setSaveState('error');
+        showToast(`❌ Vehicle model "${name}" queued locally — failed to save to Supabase: ${colRes.error || 'DB error'}`);
+        return;
+      }
       showToast(`Added vehicle model: ${name}`);
       return;
     }
@@ -3735,7 +3963,14 @@ export default function App() {
     columnsRef.current = updated;
     setColumns(updated);
     saveColumns(updated);
-    await apiSaveColumns(updated);
+    const colRes = await apiSaveColumnsWithMeta(updated);
+    setPendingSyncCount(countAllPendingSyncKeys());
+    if (!colRes.persistedToServer) {
+      setDbSyncError(colRes.error || 'Failed to save battery column to Supabase');
+      setSaveState('error');
+      showToast(`❌ Battery model "${name}" queued locally — failed to save to Supabase: ${colRes.error || 'DB error'}`);
+      return;
+    }
     showToast(`Added battery model: ${name}`);
   };
 
@@ -3786,11 +4021,25 @@ export default function App() {
       saveRecsLocal(res.updatedRecordsMap);
       setRecsState(res.updatedRecordsMap);
       setCurrentDate(nextDate);
-      await apiSaveRecFn(updatedNext);
+      const primaryRes = await apiSaveRecFn(updatedNext);
+      let allSaved = Boolean(
+        primaryRes.persistedToServer &&
+          (primaryRes.persistedToRemote || primaryRes.storage === 'local_file')
+      );
       for (const rec of res.changedRecords) {
-        await apiSaveRecFn(rec);
+        const dRes = await apiSaveRecFn(rec);
+        if (!(dRes.persistedToServer && (dRes.persistedToRemote || dRes.storage === 'local_file'))) {
+          allSaved = false;
+        }
       }
-      showToast(`Synced opening balance into ${nextDate} while preserving existing transactions!`);
+      setPendingSyncCount(countAllPendingSyncKeys());
+      if (!allSaved) {
+        setDbSyncError(primaryRes.error || 'Supabase database unavailable');
+        setSaveState('error');
+        showToast(`❌ Synced ${nextDate} locally only — failed to confirm in Supabase`);
+      } else {
+        showToast(`Synced opening balance into ${nextDate} while preserving existing transactions!`);
+      }
       return;
     }
 
@@ -3807,8 +4056,18 @@ export default function App() {
     saveRecsLocal(nextMap);
     setRecsState(nextMap);
     setCurrentDate(nextDayRecord.date);
-    await apiSaveRecFn(nextDayRecord);
-    showToast(`Created new ledger for ${nextDayRecord.date} with closing balance carried over!`);
+    const createRes = await apiSaveRecFn(nextDayRecord);
+    setPendingSyncCount(countAllPendingSyncKeys());
+    if (
+      !createRes.persistedToServer ||
+      !(createRes.persistedToRemote || createRes.storage === 'local_file')
+    ) {
+      setDbSyncError(createRes.error || 'Supabase database unavailable');
+      setSaveState('error');
+      showToast(`❌ Created ${nextDayRecord.date} locally — failed to save to Supabase`);
+    } else {
+      showToast(`Created new ledger for ${nextDayRecord.date} with closing balance carried over!`);
+    }
   };
 
   // Switch to or create date record (strictly up to today in IST)
@@ -3853,11 +4112,25 @@ export default function App() {
     saveRecsLocal(res.updatedRecordsMap);
     setRecsState(res.updatedRecordsMap);
     setCurrentDate(targetDate);
-    await apiSaveRecFn(newDayRecord);
+    const createRes = await apiSaveRecFn(newDayRecord);
+    let allSaved = Boolean(
+      createRes.persistedToServer &&
+        (createRes.persistedToRemote || createRes.storage === 'local_file')
+    );
     for (const rec of res.changedRecords) {
-      await apiSaveRecFn(rec);
+      const dRes = await apiSaveRecFn(rec);
+      if (!(dRes.persistedToServer && (dRes.persistedToRemote || dRes.storage === 'local_file'))) {
+        allSaved = false;
+      }
     }
-    showToast(`Created ${targetDate} ledger carrying forward closing balance!`);
+    setPendingSyncCount(countAllPendingSyncKeys());
+    if (!allSaved) {
+      setDbSyncError(createRes.error || 'Supabase database unavailable');
+      setSaveState('error');
+      showToast(`❌ Created ${targetDate} locally — failed to confirm in Supabase`);
+    } else {
+      showToast(`Created ${targetDate} ledger carrying forward closing balance!`);
+    }
   };
 
   // Today in Indian Standard Time (IST)
@@ -3877,6 +4150,9 @@ export default function App() {
   useEffect(() => {
     const checkDayRollover = () => {
       if (!branchTokenRef.current || !hasCompletedInitialSyncRef.current) return;
+      const canPersistRollover = Boolean(
+        backendStatusRef.current?.online && dbConnectionStateRef.current !== 'disconnected'
+      );
       const liveToday = getIndianTodayDate();
       const bId = activeBranchRef.current;
       const key = getBatteryRecordKey(bId, liveToday);
@@ -3897,7 +4173,7 @@ export default function App() {
           const withToday = ensureTodayLedger(
             prev,
             columnsRef.current,
-            true,
+            canPersistRollover,
             bId,
             saveRecords,
             apiSaveRecordWithMeta,
@@ -3915,7 +4191,7 @@ export default function App() {
           const withToday = ensureTodayLedger(
             prev,
             chargerColumnsRef.current,
-            true,
+            canPersistRollover,
             bId,
             saveChargerRecords,
             apiSaveChargerLedgerWithMeta,
@@ -3933,7 +4209,7 @@ export default function App() {
           const withToday = ensureTodayLedger(
             prev,
             vehicleColumnsRef.current,
-            true,
+            canPersistRollover,
             bId,
             saveVehicleRecords,
             apiSaveVehicleLedgerWithMeta,
@@ -3959,7 +4235,7 @@ export default function App() {
               const withToday = ensureTodayLedger(
                 prev,
                 hooks.columnsRef.current,
-                true,
+                canPersistRollover,
                 FACTORY_BRANCH_ID,
                 hooks.saveLedgersLocal,
                 (rec) => apiSaveComponentLedgerWithMeta(compCat, rec),
@@ -4027,8 +4303,18 @@ export default function App() {
       setRecsState(newRecords);
       saveRecsLocal(newRecords);
       setCurrentDate(todayIST);
-      await apiSaveRecFn(newDayRecord);
-      showToast(`Created today's ledger (${todayIST} IST) with closing balance carried over!`);
+      const createRes = await apiSaveRecFn(newDayRecord);
+      setPendingSyncCount(countAllPendingSyncKeys());
+      if (
+        !createRes.persistedToServer ||
+        !(createRes.persistedToRemote || createRes.storage === 'local_file')
+      ) {
+        setDbSyncError(createRes.error || 'Supabase database unavailable');
+        setSaveState('error');
+        showToast(`❌ Created ${todayIST} locally — failed to confirm in Supabase`);
+      } else {
+        showToast(`Created today's ledger (${todayIST} IST) with closing balance carried over!`);
+      }
     }
   };
 
@@ -4415,7 +4701,50 @@ export default function App() {
 
       {/* Main Content Viewport */}
       {isBranchPortalOpen ? (
-        <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 pb-20 md:pb-6">
+        <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 pb-20 md:pb-6 space-y-4">
+          {backendStatus && (dbConnectionState === 'disconnected' || !backendStatus.online) && (
+            <div className="bg-rose-50 border-2 border-rose-300 rounded-xl p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-rose-950 shadow-xs">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                <div className="text-xs space-y-0.5">
+                  <div className="font-extrabold text-sm">
+                    Supabase Disconnected — Permanent Database Save Paused
+                  </div>
+                  <p className="text-rose-800">
+                    {dbSyncError ||
+                      backendStatus.remoteError ||
+                      backendStatus.supabaseLastError ||
+                      backendStatus.error ||
+                      'Cannot confirm remote PostgreSQL connection.'}{' '}
+                    {pendingSyncCount > 0 && (
+                      <strong className="font-bold">
+                        ({pendingSyncCount} pending item(s) safely queued for retry.)
+                      </strong>
+                    )}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleRetryDatabaseSync}
+                  disabled={isRetryingDbSync}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-60 rounded-lg cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isRetryingDbSync ? 'animate-spin' : ''}`} />
+                  <span>{isRetryingDbSync ? 'Retrying...' : 'Retry Supabase'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsCloudModalOpen(true)}
+                  className="px-3 py-2 text-xs font-bold text-rose-900 bg-white hover:bg-rose-100 border border-rose-300 rounded-lg cursor-pointer"
+                >
+                  DB Status
+                </button>
+              </div>
+            </div>
+          )}
+
           <BranchCategoryPortal
             currentBranchId={activeBranchId}
             currentCategoryId={activeCategory}
@@ -4431,6 +4760,70 @@ export default function App() {
         </main>
       ) : allowedCategories.includes(activeCategory) ? (
         <main className="flex-1 max-w-7xl w-full min-w-0 mx-auto p-2.5 sm:p-6 pb-24 md:pb-6 space-y-4 sm:space-y-6">
+          {/* Database Health & Recovery Alert Banner */}
+          {backendStatus && (dbConnectionState === 'disconnected' || !backendStatus.online) && (
+            <div className="bg-rose-50 border-2 border-rose-300 rounded-xl p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-rose-950 shadow-xs">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                <div className="text-xs space-y-0.5">
+                  <div className="font-extrabold text-sm">
+                    Supabase Disconnected — Entries Are Not Saved Permanently Yet
+                  </div>
+                  <p className="text-rose-800">
+                    {dbSyncError ||
+                      backendStatus.remoteError ||
+                      backendStatus.supabaseLastError ||
+                      backendStatus.error ||
+                      'Remote Supabase PostgreSQL is unreachable.'}{' '}
+                    {pendingSyncCount > 0 ? (
+                      <strong>
+                        {pendingSyncCount} pending change(s) queued safely and will sync once Supabase reconnects.
+                      </strong>
+                    ) : (
+                      <span>Check Render backend secrets (SUPABASE_URL, SUPABASE_SECRET_KEY) and click Retry.</span>
+                    )}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleRetryDatabaseSync}
+                  disabled={isRetryingDbSync}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-60 rounded-lg cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isRetryingDbSync ? 'animate-spin' : ''}`} />
+                  <span>{isRetryingDbSync ? 'Retrying...' : 'Retry Supabase & Sync'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsCloudModalOpen(true)}
+                  className="px-3 py-2 text-xs font-bold text-rose-900 bg-white hover:bg-rose-100 border border-rose-300 rounded-lg cursor-pointer"
+                >
+                  DB Health
+                </button>
+              </div>
+            </div>
+          )}
+
+          {backendStatus && backendStatus.online && dbConnectionState === 'local_mode' && (
+            <div className="bg-amber-50 border border-amber-300 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-amber-950 text-xs">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>
+                  <strong>Local Mode (Development):</strong> Saving to local JSON disk because Supabase remote credentials are not configured in this environment.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsCloudModalOpen(true)}
+                className="px-2.5 py-1 text-[11px] font-bold bg-white border border-amber-300 text-amber-900 rounded-lg hover:bg-amber-100 shrink-0 cursor-pointer"
+              >
+                Check Supabase Setup
+              </button>
+            </div>
+          )}
+
           {/* TOP: Incoming Goods Notification Banner for Active Branch */}
           <ReceiveGoodsBanner
             activeBranch={activeBranch}
@@ -4569,36 +4962,50 @@ export default function App() {
 
                   <button
                     onClick={() => setIsCloudModalOpen(true)}
-                    className="inline-flex items-center justify-center sm:justify-start gap-1.5 px-2.5 py-2 sm:py-1.5 text-[11px] sm:text-xs font-medium text-slate-600 bg-slate-50 hover:bg-slate-100 rounded-lg border border-slate-200 cursor-pointer"
+                    className={`inline-flex items-center justify-center sm:justify-start gap-1.5 px-2.5 py-2 sm:py-1.5 text-[11px] sm:text-xs font-medium rounded-lg border cursor-pointer ${
+                      dbConnectionState === 'disconnected' || !backendStatus?.online || saveState === 'error'
+                        ? 'text-rose-800 bg-rose-50 hover:bg-rose-100 border-rose-300'
+                        : dbConnectionState === 'local_mode'
+                        ? 'text-amber-900 bg-amber-50 hover:bg-amber-100 border-amber-300'
+                        : 'text-slate-600 bg-slate-50 hover:bg-slate-100 border-slate-200'
+                    }`}
                     title="View Cloud DBMS, Supabase & Cloudinary Cloud Space settings"
                   >
-                    <Database className="w-3 h-3 text-emerald-600 shrink-0" />
+                    <Database
+                      className={`w-3 h-3 shrink-0 ${
+                        dbConnectionState === 'disconnected' || !backendStatus?.online || saveState === 'error'
+                          ? 'text-rose-600'
+                          : dbConnectionState === 'local_mode'
+                          ? 'text-amber-600'
+                          : 'text-emerald-600'
+                      }`}
+                    />
                     <span
                       className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                         saveState === 'saving'
                           ? 'bg-amber-500 animate-ping'
-                          : pendingSyncCount > 0
+                          : dbConnectionState === 'disconnected' || !backendStatus?.online || saveState === 'error'
+                          ? 'bg-rose-500'
+                          : pendingSyncCount > 0 || dbConnectionState === 'local_mode'
                           ? 'bg-amber-500'
-                          : isRealtimeActive && backendStatus?.online
-                          ? 'bg-emerald-500 animate-pulse'
-                          : 'bg-slate-400'
+                          : 'bg-emerald-500 animate-pulse'
                       }`}
                     />
                     <span className="hidden sm:inline">DBMS:</span>
-                    <span className="font-semibold text-slate-800 truncate">
+                    <span className="font-semibold truncate">
                       {saveState === 'saving'
                         ? 'Saving to DB...'
+                        : dbConnectionState === 'disconnected' || !backendStatus?.online
+                        ? pendingSyncCount > 0
+                          ? `Disconnected (${pendingSyncCount})`
+                          : 'Supabase Disconnected'
                         : pendingSyncCount > 0
-                        ? `Pending (${pendingSyncCount})`
-                        : backendStatus?.supabaseReady
+                        ? `Pending Sync (${pendingSyncCount})`
+                        : dbConnectionState === 'supabase_connected'
                         ? isRealtimeActive
-                          ? 'Live · Supabase'
+                          ? 'Supabase Connected'
                           : 'Supabase Saved'
-                        : backendStatus?.online
-                        ? isRealtimeActive
-                          ? 'Live · Saved'
-                          : 'Saved'
-                        : 'Local Safe'}
+                        : 'Local Mode (Dev)'}
                     </span>
                   </button>
 
@@ -5190,8 +5597,22 @@ export default function App() {
 
       {/* Floating Notification Toast */}
       {notificationToast && (
-        <div className="fixed bottom-6 right-6 z-50 bg-slate-900 text-white px-4 py-2.5 rounded-lg shadow-lg text-xs font-medium flex items-center gap-2 animate-in fade-in slide-in-from-bottom-2">
-          <CheckCircle className="w-4 h-4 text-emerald-400" />
+        <div
+          className={`fixed bottom-6 right-6 z-50 px-4 py-2.5 rounded-lg shadow-lg text-xs font-medium flex items-center gap-2 border animate-in fade-in slide-in-from-bottom-2 ${
+            notificationToast.startsWith('❌')
+              ? 'bg-rose-950 text-rose-50 border-rose-700'
+              : notificationToast.startsWith('⚠')
+              ? 'bg-amber-950 text-amber-50 border-amber-700'
+              : 'bg-slate-900 text-white border-slate-700'
+          }`}
+        >
+          {notificationToast.startsWith('❌') ? (
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+          ) : notificationToast.startsWith('⚠') ? (
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+          ) : (
+            <CheckCircle className="w-4 h-4 text-emerald-400 shrink-0" />
+          )}
           <span>{notificationToast}</span>
         </div>
       )}
@@ -5256,8 +5677,22 @@ export default function App() {
         onSaveTeam={async (updated) => {
           setTeamMembers(updated);
           saveTeamMembers(updated);
-          await apiSaveTeam(updated);
-          showToast('Team members saved to Cloud DBMS');
+          const teamRes = await apiSaveTeamWithMeta(updated);
+          setPendingSyncCount(countAllPendingSyncKeys());
+          if (
+            !teamRes.persistedToServer ||
+            !(teamRes.persistedToRemote || teamRes.storage === 'local_file')
+          ) {
+            setDbSyncError(teamRes.error || 'Supabase database unavailable');
+            setSaveState('error');
+            showToast(`❌ Team list queued locally — failed to save to Supabase: ${teamRes.error || 'DB error'}`);
+            return;
+          }
+          showToast(
+            teamRes.persistedToRemote
+              ? '✓ Team members saved to Supabase'
+              : '⚠ Team members saved in Local Mode (Dev — not Supabase)'
+          );
         }}
       />
 
