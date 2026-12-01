@@ -92,6 +92,8 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
   >('all');
   const [copiedSerial, setCopiedSerial] = useState<string | null>(null);
   const [isBatchCardsExpanded, setIsBatchCardsExpanded] = useState(false);
+  const [isVehicleColourExpanded, setIsVehicleColourExpanded] = useState(false);
+  const [vehicleStockViewMode, setVehicleStockViewMode] = useState<'table' | 'serial_list'>('table');
   const [detailedViewMode, setDetailedViewMode] = useState<'batch' | 'serial_wise'>('batch');
   const [serialStockFilter, setSerialStockFilter] = useState<'in_stock' | 'all' | 'dispatched' | 'in_repair'>('in_stock');
 
@@ -586,36 +588,202 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
       </div>
 
       {/* =========================================================================
-          SECTION 1.5 (VEHICLE ONLY): MODEL × COLOUR MULTI-DATE STOCK TABLE
+          SECTION 1.5 (VEHICLE ONLY): MINIMISED BY DEFAULT — TABLE OR SERIAL LIST VIEW
          ========================================================================= */}
-      {isVehicle && (
-        <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
-          <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Palette className="w-4 h-4 text-emerald-700 shrink-0" />
+      {isVehicle && (() => {
+        const inStockVehicleSerials = branchSerialList.filter((s) => s.status === 'in_stock');
+        return (
+          <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
+            <div
+              role="button"
+              tabIndex={0}
+              onClick={() => setIsVehicleColourExpanded((prev) => !prev)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  setIsVehicleColourExpanded((prev) => !prev);
+                }
+              }}
+              className={`p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer hover:bg-slate-50/80 transition-colors select-none ${
+                isVehicleColourExpanded ? 'border-b border-slate-200 bg-slate-50/60' : ''
+              }`}
+            >
               <div>
-                <h2 className="text-xs sm:text-sm font-bold text-slate-900 uppercase tracking-wide">
-                  Vehicle Model &times; Colour Stock Table
-                </h2>
-                <p className="text-[11px] text-slate-500">
-                  Live colour-wise closing stock by model and date (read-only).
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Palette className="w-4 h-4 text-emerald-700 shrink-0" />
+                  <h2 className="text-xs sm:text-sm font-bold text-slate-900 uppercase tracking-wide">
+                    Vehicle Model &times; Colour &amp; Serial Stock
+                  </h2>
+                  <span className="text-[11px] px-2 py-0.5 rounded font-mono font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                    {inStockVehicleSerials.length} In-Stock Serials
+                  </span>
+                  <span className="text-[11px] px-2 py-0.5 rounded font-mono font-semibold bg-slate-100 text-slate-700 border border-slate-200">
+                    Date: {currentRecord.date}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {isVehicleColourExpanded
+                    ? 'Choose Table Format (Model × Colour) or Serial List Format (Chassis, Motor, Controller, Model & Colour).'
+                    : 'Minimised by default — click here to view Model × Colour Table or In-Stock Vehicle Serial List.'}
                 </p>
               </div>
-            </div>
-            <span className="text-[11px] px-2.5 py-0.5 rounded font-mono font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 self-start sm:self-auto">
-              Active Date: {currentRecord.date}
-            </span>
-          </div>
 
-          <VehicleColourClosingTable
-            currentRecord={currentRecord}
-            columns={columns}
-            activeBranchId={activeBranchId}
-            recordsMap={recordsMap}
-            variant="standalone"
-          />
-        </div>
-      )}
+              <div className="flex items-center gap-2 shrink-0 self-start sm:self-center">
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold text-slate-700 bg-slate-100 border border-slate-200">
+                  <span>{isVehicleColourExpanded ? 'Minimise' : 'Maximise'}</span>
+                  {isVehicleColourExpanded ? (
+                    <ChevronUp className="w-4 h-4" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4" />
+                  )}
+                </span>
+              </div>
+            </div>
+
+            {isVehicleColourExpanded && (
+              <div className="p-3 sm:p-5 space-y-4">
+                {/* Two View Choices: Table Format vs Serial List Format */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-100">
+                  <div className="grid grid-cols-2 sm:inline-flex items-center bg-slate-100 p-1 rounded-lg border border-slate-200 w-full sm:w-auto">
+                    <button
+                      type="button"
+                      onClick={() => setVehicleStockViewMode('table')}
+                      className={`inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-bold transition-all cursor-pointer ${
+                        vehicleStockViewMode === 'table'
+                          ? 'bg-white text-emerald-800 shadow-2xs border border-slate-200'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
+                      <span>Table Format (Model &times; Colour)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVehicleStockViewMode('serial_list')}
+                      className={`inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-bold transition-all cursor-pointer ${
+                        vehicleStockViewMode === 'serial_list'
+                          ? 'bg-white text-blue-700 shadow-2xs border border-slate-200'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <List className="w-3.5 h-3.5 shrink-0" />
+                      <span>Serial List ({inStockVehicleSerials.length})</span>
+                    </button>
+                  </div>
+
+                  <span className="text-[11px] text-slate-500 font-medium">
+                    {vehicleStockViewMode === 'table'
+                      ? 'Live colour-wise closing stock by model and date (read-only)'
+                      : 'All vehicles currently present in stock with serial numbers'}
+                  </span>
+                </div>
+
+                {vehicleStockViewMode === 'table' ? (
+                  <VehicleColourClosingTable
+                    currentRecord={currentRecord}
+                    columns={columns}
+                    activeBranchId={activeBranchId}
+                    recordsMap={recordsMap}
+                    variant="standalone"
+                  />
+                ) : inStockVehicleSerials.length === 0 ? (
+                  <div className="p-6 text-center bg-slate-50 rounded-xl border border-slate-200 space-y-2">
+                    <Barcode className="w-8 h-8 text-slate-300 mx-auto" />
+                    <div className="text-xs font-bold text-slate-700">
+                      No in-stock vehicle serial numbers found for this branch
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      Add vehicle stock with serial, chassis, motor, and controller numbers using the + IN button or Serial Tracker.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                    <table className="w-full text-left text-xs border-collapse">
+                      <thead>
+                        <tr className="bg-slate-900 text-white font-bold">
+                          <th className="py-2.5 px-3 w-10 text-center">#</th>
+                          <th className="py-2.5 px-3">Serial No.</th>
+                          <th className="py-2.5 px-3">Model</th>
+                          <th className="py-2.5 px-3">Colour</th>
+                          <th className="py-2.5 px-3">Chassis No.</th>
+                          <th className="py-2.5 px-3">Motor No.</th>
+                          <th className="py-2.5 px-3">Controller No.</th>
+                          <th className="py-2.5 px-3">Inward Date</th>
+                          <th className="py-2.5 px-3 text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 bg-white">
+                        {inStockVehicleSerials.map((item, idx) => {
+                          const colourText =
+                            item.batchNo && item.batchNo !== item.modelName ? item.batchNo : '—';
+                          return (
+                            <tr key={item.serialNo} className="hover:bg-slate-50 transition-colors">
+                              <td className="py-2.5 px-3 text-center font-mono text-slate-400">
+                                {idx + 1}
+                              </td>
+                              <td className="py-2.5 px-3 font-mono font-extrabold text-blue-800 whitespace-nowrap">
+                                <div className="flex items-center gap-1.5">
+                                  <span>{item.serialNo}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleCopySerial(item.serialNo)}
+                                    className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                                    title="Copy Serial Number"
+                                  >
+                                    {copiedSerial === item.serialNo ? (
+                                      <Check className="w-3 h-3 text-emerald-600" />
+                                    ) : (
+                                      <Copy className="w-3 h-3" />
+                                    )}
+                                  </button>
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 font-bold text-slate-900 whitespace-nowrap">
+                                {item.modelName}
+                              </td>
+                              <td className="py-2.5 px-3 whitespace-nowrap">
+                                {colourText !== '—' ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold text-[11px]">
+                                    {colourText}
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-400">—</span>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 font-mono font-semibold text-slate-800 whitespace-nowrap">
+                                {item.chassisNo || '—'}
+                              </td>
+                              <td className="py-2.5 px-3 font-mono font-semibold text-cyan-900 whitespace-nowrap">
+                                {item.motorNo || '—'}
+                              </td>
+                              <td className="py-2.5 px-3 font-mono font-semibold text-violet-900 whitespace-nowrap">
+                                {item.controllerNo || '—'}
+                              </td>
+                              <td className="py-2.5 px-3 font-mono text-slate-600 whitespace-nowrap">
+                                {item.inwardDate || '—'}
+                              </td>
+                              <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectSerialHistory(item)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md cursor-pointer"
+                                >
+                                  <History className="w-3 h-3" />
+                                  <span>History</span>
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* =========================================================================
           SECTION 2: DETAILED STOCK (MINIMISED BY DEFAULT — MODEL & SERIAL-WISE)

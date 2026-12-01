@@ -3037,6 +3037,13 @@ export default function App() {
             cause: inCause || undefined,
             partner: matchingSerials.map((s) => s.partner).filter(Boolean).join(', ') || undefined,
             serialNos: matchingSerials.map((s) => s.serialNo.trim().toUpperCase()),
+            ...(matchingSerials.length === 1 && matchingSerials[0].chassisNo
+              ? {
+                  chassisNo: matchingSerials[0].chassisNo.trim().toUpperCase(),
+                  motorNo: matchingSerials[0].motorNo?.trim().toUpperCase(),
+                  controllerNo: matchingSerials[0].controllerNo?.trim().toUpperCase(),
+                }
+              : {}),
             performedBy: actorLoginId,
           });
         }
@@ -3327,8 +3334,14 @@ export default function App() {
       effectiveSerialEntries.forEach((entry, idx) => {
         const cleanSerial = entry.serialNo.trim().toUpperCase();
         if (!cleanSerial) return;
+        const cleanChassis = entry.chassisNo?.trim().toUpperCase();
+        const cleanMotor = entry.motorNo?.trim().toUpperCase();
+        const cleanController = entry.controllerNo?.trim().toUpperCase();
         const existing: BatterySerialItem = updatedSerials[cleanSerial] || {
           serialNo: cleanSerial,
+          ...(cleanChassis ? { chassisNo: cleanChassis } : {}),
+          ...(cleanMotor ? { motorNo: cleanMotor } : {}),
+          ...(cleanController ? { controllerNo: cleanController } : {}),
           batchNo: entry.batchNo,
           modelId: entry.modelId,
           modelName: entry.modelName,
@@ -3403,6 +3416,9 @@ export default function App() {
         }
 
         if (entry.batchNo) existing.batchNo = entry.batchNo;
+        if (cleanChassis) existing.chassisNo = cleanChassis;
+        if (cleanMotor) existing.motorNo = cleanMotor;
+        if (cleanController) existing.controllerNo = cleanController;
 
         inFlightSerSet.add(cleanSerial);
         updatedSerials[cleanSerial] = existing;
