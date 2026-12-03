@@ -49,6 +49,7 @@ import {
   GitHubCommitOutcome,
   GitHubSyncStatusInfo,
   apiAdminDeleteMovement,
+  apiAdminDeleteTransaction,
   apiAdminDeleteTransfer,
   apiAdminLogin,
   apiAdminLogout,
@@ -82,9 +83,16 @@ import {
   BranchTransfer,
   BRANCHES,
   DayRecord,
+  DEFAULT_CHARGER_COLUMNS,
+  DEFAULT_CHASSIS_COLUMNS,
+  DEFAULT_CONTROLLER_COLUMNS,
+  DEFAULT_MOTOR_COLUMNS,
+  DEFAULT_VEHICLE_COLUMNS,
   FACTORY_BRANCH_ID,
   StockCategoryId,
   getCategoryMeta,
+  getSpecialModelLabel,
+  getVehicleColoursForModel,
 } from '../types/stock';
 import { exportRecordToExcel, exportSerialHistoryToExcel } from '../utils/excelExport';
 
@@ -172,16 +180,26 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
   const [movementSearch, setMovementSearch] = useState('');
   const [movementPage, setMovementPage] = useState(1);
   const [movementShowAll, setMovementShowAll] = useState(false);
+  const [txSearch, setTxSearch] = useState('');
+  const [txPage, setTxPage] = useState(1);
+  const [txShowAll, setTxShowAll] = useState(false);
   const [transferSearch, setTransferSearch] = useState('');
   const [transferPage, setTransferPage] = useState(1);
   const [transferShowAll, setTransferShowAll] = useState(false);
   const [auditFilter, setAuditFilter] = useState('');
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
 
-  // Admin Edit & Delete states for Serial Movements & Branch Transfers
+  // Admin Edit & Delete states for Serial Movements, Ledger Transactions & Branch Transfers
   type MovementEntry = BackendAnalyticsSnapshot['recentMovements'][number];
+  type LedgerTxEntry = NonNullable<BackendAnalyticsSnapshot['recentTransactions']>[number];
+  const [confirmDeleteTxKey, setConfirmDeleteTxKey] = useState<string | null>(null);
+  const [deletingTxKey, setDeletingTxKey] = useState<string | null>(null);
   const [editingMovement, setEditingMovement] = useState<MovementEntry | null>(null);
   const [movementDraft, setMovementDraft] = useState<{
+    serialNo: string;
+    modelId: string;
+    modelName: string;
+    batchNo: string;
     date: string;
     type: 'in' | 'out' | 'repair_in' | 'repair_out' | 'service';
     branchId: string;
@@ -189,6 +207,10 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     cause: string;
     performedBy: string;
   }>({
+    serialNo: '',
+    modelId: '',
+    modelName: '',
+    batchNo: '',
     date: '',
     type: 'in',
     branchId: BRANCHES[0].id,
@@ -196,6 +218,8 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     cause: '',
     performedBy: '',
   });
+  const [useCustomMovementColour, setUseCustomMovementColour] = useState(false);
+  const [movementEditError, setMovementEditError] = useState<string | null>(null);
   const [savingMovement, setSavingMovement] = useState(false);
   const [confirmDeleteMovementKey, setConfirmDeleteMovementKey] = useState<string | null>(null);
   const [deletingMovementKey, setDeletingMovementKey] = useState<string | null>(null);
@@ -1098,6 +1122,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
       (m) =>
         m.serialNo.toLowerCase().includes(q) ||
         m.modelName.toLowerCase().includes(q) ||
+        (m.batchNo && m.batchNo.toLowerCase().includes(q)) ||
         m.branchName.toLowerCase().includes(q) ||
         (m.category && m.category.toLowerCase().includes(q)) ||
         (m.partner && m.partner.toLowerCase().includes(q)) ||
@@ -1142,9 +1167,40 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     return filteredTransfers.slice(start, start + ENTRIES_PER_PAGE);
   }, [filteredTransfers, transferShowAll, safeTransferPage]);
 
+  const filteredTransactions = useMemo(() => {
+    const list = analytics?.recentTransactions || [];
+    const q = txSearch.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (tx) =>
+        tx.date.toLowerCase().includes(q) ||
+        tx.branchName.toLowerCase().includes(q) ||
+        tx.modelName.toLowerCase().includes(q) ||
+        tx.category.toLowerCase().includes(q) ||
+        tx.action.toLowerCase().includes(q) ||
+        (tx.colour && tx.colour.toLowerCase().includes(q)) ||
+        (tx.partner && tx.partner.toLowerCase().includes(q)) ||
+        (tx.cause && tx.cause.toLowerCase().includes(q)) ||
+        (tx.performedBy && tx.performedBy.toLowerCase().includes(q)) ||
+        (tx.serialNos || []).some((s) => s.toLowerCase().includes(q))
+    );
+  }, [analytics?.recentTransactions, txSearch]);
+
+  const txTotalPages = Math.max(1, Math.ceil(filteredTransactions.length / ENTRIES_PER_PAGE));
+  const safeTxPage = Math.min(Math.max(1, txPage), txTotalPages);
+  const paginatedTransactions = useMemo(() => {
+    if (txShowAll) return filteredTransactions;
+    const start = (safeTxPage - 1) * ENTRIES_PER_PAGE;
+    return filteredTransactions.slice(start, start + ENTRIES_PER_PAGE);
+  }, [filteredTransactions, txShowAll, safeTxPage]);
+
   useEffect(() => {
     setMovementPage(1);
   }, [movementSearch]);
+
+  useEffect(() => {
+    setTxPage(1);
+  }, [txSearch]);
 
   useEffect(() => {
     setTransferPage(1);
@@ -1153,12 +1209,61 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
   const getMovementRowKey = (m: MovementEntry, idx: number) =>
     `${m.category || 'battery'}_${m.serialNo}_${m.eventId || m.timestamp || idx}`;
 
+  const getTxRowKey = (tx: LedgerTxEntry, idx: number) =>
+    `${tx.category}_${tx.branchId}_${tx.date}_${tx.id}_${idx}`;
+
+  const getModelsForMovementCategory = (cat: StockCategoryId): Array<{ id: string; name: string }> => {
+    const fallbackByCategory: Record<StockCategoryId, BatteryColumn[]> = {
+      battery: analytics?.rawBackendSummary?.columns || [],
+      charger: DEFAULT_CHARGER_COLUMNS,
+      vehicle: DEFAULT_VEHICLE_COLUMNS,
+      chassis: DEFAULT_CHASSIS_COLUMNS,
+      motor: DEFAULT_MOTOR_COLUMNS,
+      controller: DEFAULT_CONTROLLER_COLUMNS,
+    };
+    const rawCols =
+      analytics?.rawBackendSummary?.categoryColumns?.[cat] || fallbackByCategory[cat] || [];
+    const baseOptions = rawCols.map((c) => ({ id: c.id, name: c.name }));
+    const specialOptions = [
+      { id: 'repair', name: getSpecialModelLabel('repair', cat) },
+      { id: 'service', name: getSpecialModelLabel('service', cat, 'short') },
+    ];
+    const combined = [...baseOptions];
+    specialOptions.forEach((sp) => {
+      if (!combined.some((c) => c.id.toLowerCase() === sp.id.toLowerCase())) {
+        combined.push(sp);
+      }
+    });
+    return combined;
+  };
+
   const openEditMovement = (m: MovementEntry) => {
-    setEditingMovement(m);
+    const cat = (m.category || 'battery') as StockCategoryId;
+    const modelOptions = getModelsForMovementCategory(cat);
+    const matchedModel = modelOptions.find(
+      (opt) =>
+        (m.modelId && opt.id.toLowerCase() === m.modelId.toLowerCase()) ||
+        (m.modelName && opt.name.toLowerCase() === m.modelName.toLowerCase())
+    );
+    const resolvedModelId = matchedModel?.id || m.modelId || modelOptions[0]?.id || '';
+    const resolvedModelName = matchedModel?.name || m.modelName || modelOptions[0]?.name || '';
     const validType = (['in', 'out', 'repair_in', 'repair_out', 'service'].includes(m.type)
       ? m.type
       : 'in') as 'in' | 'out' | 'repair_in' | 'repair_out' | 'service';
+    const initialBatch = m.batchNo || '';
+    const modelColours =
+      cat === 'vehicle' ? getVehicleColoursForModel(resolvedModelId, resolvedModelName) : [];
+    const isListedColour =
+      !initialBatch ||
+      modelColours.some((c) => c.toLowerCase() === initialBatch.trim().toLowerCase());
+    setUseCustomMovementColour(cat === 'vehicle' && Boolean(initialBatch) && !isListedColour);
+    setMovementEditError(null);
+    setEditingMovement(m);
     setMovementDraft({
+      serialNo: m.serialNo || '',
+      modelId: resolvedModelId,
+      modelName: resolvedModelName,
+      batchNo: initialBatch,
       date: m.date || '',
       type: validType,
       branchId: BRANCHES.some((b) => b.id === m.branchId) ? m.branchId : BRANCHES[0].id,
@@ -1171,7 +1276,13 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
   const handleSaveMovementEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!adminToken || !editingMovement) return;
+    const cleanSerial = movementDraft.serialNo.trim().toUpperCase();
+    if (!cleanSerial) {
+      setMovementEditError('Serial No. is required.');
+      return;
+    }
     setSavingMovement(true);
+    setMovementEditError(null);
     setActionMessage(null);
     const res = await apiAdminUpdateMovement(
       {
@@ -1181,7 +1292,11 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
         originalTimestamp: editingMovement.timestamp,
         originalType: editingMovement.type,
         originalDate: editingMovement.date,
-        updates: movementDraft,
+        updates: {
+          ...movementDraft,
+          serialNo: cleanSerial,
+          batchNo: movementDraft.batchNo.trim(),
+        },
       },
       adminToken
     );
@@ -1191,18 +1306,29 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
       return;
     }
     if (res.success) {
+      const displaySerial = cleanSerial;
+      const colourPart = movementDraft.batchNo.trim()
+        ? ` • ${movementDraft.batchNo.trim()}`
+        : '';
+      const syncNote =
+        res.updatedRecordsCount && res.updatedRecordsCount > 0
+          ? ` (${res.updatedRecordsCount} ledger record${res.updatedRecordsCount === 1 ? '' : 's'} synced)`
+          : '';
       setEditingMovement(null);
+      setMovementEditError(null);
       setActionMessage({
         type: 'ok',
-        text: `Updated movement entry for serial ${editingMovement.serialNo}.`,
+        text: `Updated entry ${displaySerial} (${movementDraft.modelName}${colourPart})${syncNote}.`,
       });
-      onShowToast(`Movement updated (${editingMovement.serialNo})`);
+      onShowToast(`Movement updated (${displaySerial})`);
       await loadAnalyticsAndBackups(adminToken);
       onDataReload();
     } else {
+      const errMsg = res.error || 'Could not update movement entry.';
+      setMovementEditError(errMsg);
       setActionMessage({
         type: 'err',
-        text: res.error || 'Could not update movement entry.',
+        text: errMsg,
       });
     }
   };
@@ -1232,16 +1358,52 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
       setActionMessage({
         type: 'ok',
         text: res.deletedSerial
-          ? `Deleted movement and removed serial ${m.serialNo} (no movements remaining).`
-          : `Deleted movement entry for serial ${m.serialNo}.`,
+          ? `Deleted movement, removed serial ${m.serialNo}, and undid its stock balance impact across ledgers.`
+          : `Deleted movement entry for serial ${m.serialNo} and undid its stock balance impact.`,
       });
-      onShowToast(`Deleted movement (${m.serialNo})`);
+      onShowToast(`Deleted movement & undid stock (${m.serialNo})`);
       await loadAnalyticsAndBackups(adminToken);
       onDataReload();
     } else {
       setActionMessage({
         type: 'err',
         text: res.error || 'Could not delete movement entry.',
+      });
+    }
+  };
+
+  const handleDeleteTransaction = async (tx: LedgerTxEntry, rowKey: string) => {
+    if (!adminToken) return;
+    setDeletingTxKey(rowKey);
+    setActionMessage(null);
+    const res = await apiAdminDeleteTransaction(
+      {
+        category: tx.category || 'battery',
+        branchId: tx.branchId,
+        date: tx.date,
+        txId: tx.id,
+      },
+      adminToken
+    );
+    setDeletingTxKey(null);
+    setConfirmDeleteTxKey(null);
+    if (res.unauthorized) {
+      onSignedOut();
+      return;
+    }
+    if (res.success) {
+      const signQty = tx.quantity > 0 ? `+${tx.quantity}` : `${tx.quantity}`;
+      setActionMessage({
+        type: 'ok',
+        text: `Deleted ledger entry (${tx.modelName} ${signQty} at ${tx.branchName} on ${tx.date}) and reversed stock totals across ${res.updatedRecordsCount || 1} day(s).`,
+      });
+      onShowToast(`Deleted entry & undid stock (${tx.modelName})`);
+      await loadAnalyticsAndBackups(adminToken);
+      onDataReload();
+    } else {
+      setActionMessage({
+        type: 'err',
+        text: res.error || 'Could not delete ledger entry.',
       });
     }
   };
@@ -1314,9 +1476,9 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     if (res.success) {
       setActionMessage({
         type: 'ok',
-        text: 'Deleted inter-branch transfer entry.',
+        text: `Deleted inter-branch transfer and undid stock movements across ${res.updatedRecordsCount || 0} branch ledger day(s).`,
       });
-      onShowToast('Transfer entry deleted');
+      onShowToast('Transfer deleted & branch stock updated');
       await loadAnalyticsAndBackups(adminToken);
       onDataReload();
     } else {
@@ -2717,7 +2879,12 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                     {m.serialNo}
                                   </td>
                                   <td className="py-2 px-3 text-slate-700 whitespace-nowrap">
-                                    {m.modelName}
+                                    <span>{m.modelName}</span>
+                                    {m.batchNo && (
+                                      <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                                        {m.batchNo}
+                                      </span>
+                                    )}
                                   </td>
                                   <td className="py-2 px-3 whitespace-nowrap font-semibold">
                                     {m.type === 'in' ? (
@@ -2848,6 +3015,235 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                             type="button"
                             disabled={safeMovementPage >= movementTotalPages}
                             onClick={() => setMovementPage(movementTotalPages)}
+                            className="px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer font-semibold"
+                          >
+                            Last
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Daily Stock Ledger Entries (All IN / OUT / Repair / Service Entries, 50/page + Delete & Undo Stock) */}
+                  <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                    <div className="px-4 py-3 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+                      <div>
+                        <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
+                          Daily Stock Ledger Entries — IN / OUT ({filteredTransactions.length})
+                        </h3>
+                        <p className="text-[11px] text-slate-500">
+                          All quantity &amp; serialized day-ledger entries across branches &amp; stock registers (deleting any row reverses branch stock &amp; closing balances) — showing{' '}
+                          {filteredTransactions.length === 0
+                            ? 0
+                            : txShowAll
+                            ? `all ${filteredTransactions.length}`
+                            : `${(safeTxPage - 1) * ENTRIES_PER_PAGE + 1}–${Math.min(
+                                safeTxPage * ENTRIES_PER_PAGE,
+                                filteredTransactions.length
+                              )} of ${filteredTransactions.length}`}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="relative w-full sm:w-64">
+                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+                          <input
+                            type="text"
+                            value={txSearch}
+                            onChange={(e) => setTxSearch(e.target.value)}
+                            placeholder="Filter date, branch, model, serial, user..."
+                            className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-slate-900 font-mono"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTxShowAll((v) => !v);
+                            setTxPage(1);
+                          }}
+                          className={`px-2.5 py-1.5 text-[11px] font-semibold rounded-lg border cursor-pointer whitespace-nowrap ${
+                            txShowAll
+                              ? 'bg-slate-900 text-white border-slate-900'
+                              : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                          }`}
+                        >
+                          {txShowAll ? 'Paginate (50 / page)' : `View All (${filteredTransactions.length})`}
+                        </button>
+                      </div>
+                    </div>
+
+                    {filteredTransactions.length === 0 ? (
+                      <div className="p-6 text-center text-xs text-slate-500">
+                        {(analytics.recentTransactions || []).length === 0
+                          ? 'No daily stock ledger entries recorded yet.'
+                          : 'No daily stock ledger entries match your filter.'}
+                      </div>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs border-collapse">
+                          <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                            <tr>
+                              <th className="py-2 px-3 text-left">#</th>
+                              <th className="py-2 px-3 text-left">Date</th>
+                              <th className="py-2 px-3 text-left">Branch</th>
+                              <th className="py-2 px-3 text-left">Category</th>
+                              <th className="py-2 px-3 text-left">Model / Colour</th>
+                              <th className="py-2 px-3 text-left">Type &amp; Qty</th>
+                              <th className="py-2 px-3 text-left">Serials</th>
+                              <th className="py-2 px-3 text-left">Partner / Cause</th>
+                              <th className="py-2 px-3 text-left">Done By</th>
+                              <th className="py-2 px-3 text-right">Actions</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 tabular-nums">
+                            {paginatedTransactions.map((tx, idx) => {
+                              const rowNumber = txShowAll
+                                ? idx + 1
+                                : (safeTxPage - 1) * ENTRIES_PER_PAGE + idx + 1;
+                              const rowKey = getTxRowKey(tx, rowNumber);
+                              const isConfirmingDelete = confirmDeleteTxKey === rowKey;
+                              const isDeleting = deletingTxKey === rowKey;
+                              const catMeta = getCategoryMeta(tx.category || 'battery');
+                              const isIn = tx.quantity > 0;
+                              return (
+                                <tr key={rowKey} className="hover:bg-slate-50">
+                                  <td className="py-2 px-3 font-mono text-[11px] text-slate-400 whitespace-nowrap">
+                                    {rowNumber}
+                                  </td>
+                                  <td className="py-2 px-3 font-mono text-slate-700 whitespace-nowrap">
+                                    {tx.date}
+                                  </td>
+                                  <td className="py-2 px-3 text-slate-800 whitespace-nowrap">
+                                    {tx.branchName}
+                                  </td>
+                                  <td className="py-2 px-3 whitespace-nowrap">
+                                    <span className="inline-block text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                                      {catMeta.label}
+                                    </span>
+                                  </td>
+                                  <td className="py-2 px-3 text-slate-800 whitespace-nowrap">
+                                    <span className="font-semibold">{tx.modelName}</span>
+                                    {tx.colour && (
+                                      <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                                        {tx.colour}
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="py-2 px-3 whitespace-nowrap font-mono font-bold">
+                                    {isIn ? (
+                                      <span className="text-emerald-700 inline-flex items-center gap-0.5">
+                                        <ArrowDownRight className="w-3 h-3" /> +{tx.quantity} ({tx.action.toUpperCase()})
+                                      </span>
+                                    ) : (
+                                      <span className="text-rose-700 inline-flex items-center gap-0.5">
+                                        <ArrowUpRight className="w-3 h-3" /> {tx.quantity} ({tx.action.toUpperCase()})
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="py-2 px-3 font-mono text-[11px] text-slate-600 max-w-[160px] truncate">
+                                    {tx.serialNos && tx.serialNos.length > 0
+                                      ? tx.serialNos.join(', ')
+                                      : '—'}
+                                  </td>
+                                  <td className="py-2 px-3 text-slate-600 max-w-[220px] truncate">
+                                    {[tx.partner, tx.cause].filter(Boolean).join(' • ') || '—'}
+                                  </td>
+                                  <td className="py-2 px-3 whitespace-nowrap">
+                                    {tx.performedBy ? (
+                                      <span className="font-mono font-bold text-[11px] px-1.5 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200">
+                                        {tx.performedBy}
+                                      </span>
+                                    ) : (
+                                      <span className="text-slate-400">—</span>
+                                    )}
+                                  </td>
+                                  <td className="py-2 px-3 text-right whitespace-nowrap">
+                                    {isConfirmingDelete ? (
+                                      <div className="inline-flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          disabled={isDeleting}
+                                          onClick={() => handleDeleteTransaction(tx, rowKey)}
+                                          className="px-2 py-1 text-[10px] font-bold rounded bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50 cursor-pointer"
+                                        >
+                                          {isDeleting ? 'Undoing...' : 'Confirm Undo'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={isDeleting}
+                                          onClick={() => setConfirmDeleteTxKey(null)}
+                                          className="px-2 py-1 text-[10px] font-semibold rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                                        >
+                                          Cancel
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeleteTxKey(rowKey)}
+                                        title="Delete entry and undo stock impact"
+                                        className="p-1.5 rounded border border-rose-200 text-rose-600 hover:text-rose-800 hover:bg-rose-50 cursor-pointer"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+
+                    {/* Ledger Entries Pagination Footer */}
+                    {!txShowAll && filteredTransactions.length > 0 && (
+                      <div className="px-4 py-2.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="text-slate-600 font-medium">
+                          Page <span className="font-bold text-slate-900">{safeTxPage}</span> of{' '}
+                          <span className="font-bold text-slate-900">{txTotalPages}</span> ({ENTRIES_PER_PAGE}{' '}
+                          entries/page • {filteredTransactions.length} total)
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={safeTxPage <= 1}
+                            onClick={() => setTxPage(1)}
+                            className="px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer font-semibold"
+                          >
+                            First
+                          </button>
+                          <button
+                            type="button"
+                            disabled={safeTxPage <= 1}
+                            onClick={() => setTxPage((p) => Math.max(1, p - 1))}
+                            className="inline-flex items-center gap-0.5 px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer font-semibold"
+                          >
+                            <ChevronLeft className="w-3.5 h-3.5" /> Prev
+                          </button>
+                          <select
+                            aria-label="Select ledger entries page"
+                            value={safeTxPage}
+                            onChange={(e) => setTxPage(Number(e.target.value))}
+                            className="px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 font-mono font-semibold"
+                          >
+                            {Array.from({ length: txTotalPages }, (_, i) => i + 1).map((pg) => (
+                              <option key={pg} value={pg}>
+                                Page {pg}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={safeTxPage >= txTotalPages}
+                            onClick={() => setTxPage((p) => Math.min(txTotalPages, p + 1))}
+                            className="inline-flex items-center gap-0.5 px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer font-semibold"
+                          >
+                            Next <ChevronRight className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={safeTxPage >= txTotalPages}
+                            onClick={() => setTxPage(txTotalPages)}
                             className="px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer font-semibold"
                           >
                             Last
@@ -3074,145 +3470,299 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
               )}
 
               {/* Edit Serial Movement Modal */}
-              {editingMovement && (
-                <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
-                  <div className="bg-white rounded-xl border border-slate-300 shadow-2xl w-full max-w-lg overflow-hidden">
-                    <div className="px-5 py-3.5 bg-slate-900 text-white flex items-center justify-between">
-                      <div>
-                        <h4 className="text-xs font-bold uppercase tracking-wider">
-                          Edit Serial Movement Entry
-                        </h4>
-                        <p className="text-[11px] text-slate-300 font-mono">
-                          {editingMovement.serialNo} • {editingMovement.modelName} (
-                          {getCategoryMeta(editingMovement.category || 'battery').label})
-                        </p>
+              {editingMovement && (() => {
+                const editCategory = (editingMovement.category || 'battery') as StockCategoryId;
+                const modelOptions = getModelsForMovementCategory(editCategory);
+                const hasCurrentModelOption = modelOptions.some(
+                  (opt) => opt.id.toLowerCase() === movementDraft.modelId.toLowerCase()
+                );
+                const effectiveModelOptions =
+                  !hasCurrentModelOption && (movementDraft.modelId || movementDraft.modelName)
+                    ? [
+                        ...modelOptions,
+                        {
+                          id: movementDraft.modelId || movementDraft.modelName,
+                          name: movementDraft.modelName || movementDraft.modelId,
+                        },
+                      ]
+                    : modelOptions;
+                const vehicleColours =
+                  editCategory === 'vehicle'
+                    ? getVehicleColoursForModel(movementDraft.modelId, movementDraft.modelName)
+                    : [];
+                const matchedListedColour = vehicleColours.find(
+                  (c) => c.toLowerCase() === movementDraft.batchNo.trim().toLowerCase()
+                );
+
+                return (
+                  <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+                    <div className="bg-white rounded-xl border border-slate-300 shadow-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto">
+                      <div className="px-5 py-3.5 bg-slate-900 text-white flex items-center justify-between sticky top-0 z-10">
+                        <div>
+                          <h4 className="text-xs font-bold uppercase tracking-wider">
+                            Edit Serial Movement Entry
+                          </h4>
+                          <p className="text-[11px] text-slate-300 font-mono">
+                            {editingMovement.serialNo} • {editingMovement.modelName}
+                            {editingMovement.batchNo ? ` (${editingMovement.batchNo})` : ''} •{' '}
+                            {getCategoryMeta(editCategory).label}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingMovement(null);
+                            setMovementEditError(null);
+                          }}
+                          className="p-1 text-slate-400 hover:text-white rounded cursor-pointer"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => setEditingMovement(null)}
-                        className="p-1 text-slate-400 hover:text-white rounded cursor-pointer"
-                      >
-                        <X className="w-4 h-4" />
-                      </button>
-                    </div>
-                    <form onSubmit={handleSaveMovementEdit} className="p-5 space-y-3 text-xs">
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <form onSubmit={handleSaveMovementEdit} className="p-5 space-y-3 text-xs">
+                        {movementEditError && (
+                          <div className="px-3 py-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 font-medium">
+                            {movementEditError}
+                          </div>
+                        )}
                         <div>
                           <label className="block font-semibold text-slate-700 mb-1">
-                            Date (DD-MM-YYYY)
+                            Serial No.
                           </label>
                           <input
                             type="text"
                             required
-                            value={movementDraft.date}
-                            onChange={(e) =>
-                              setMovementDraft((d) => ({ ...d, date: e.target.value }))
-                            }
-                            className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono focus:outline-none focus:ring-1 focus:ring-slate-900"
-                          />
-                        </div>
-                        <div>
-                          <label className="block font-semibold text-slate-700 mb-1">
-                            Movement Type
-                          </label>
-                          <select
-                            value={movementDraft.type}
+                            value={movementDraft.serialNo}
                             onChange={(e) =>
                               setMovementDraft((d) => ({
                                 ...d,
-                                type: e.target.value as any,
+                                serialNo: e.target.value.toUpperCase(),
                               }))
                             }
-                            className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-1 focus:ring-slate-900 font-semibold"
-                          >
-                            <option value="in">IN (Inward)</option>
-                            <option value="out">OUT (Dispatched)</option>
-                            <option value="repair_in">REPAIR IN</option>
-                            <option value="repair_out">REPAIR OUT</option>
-                            <option value="service">SERVICE</option>
-                          </select>
+                            placeholder="Enter serial number"
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono font-bold uppercase focus:outline-none focus:ring-1 focus:ring-slate-900"
+                          />
                         </div>
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div>
-                          <label className="block font-semibold text-slate-700 mb-1">Branch</label>
-                          <select
-                            value={movementDraft.branchId}
-                            onChange={(e) =>
-                              setMovementDraft((d) => ({ ...d, branchId: e.target.value }))
-                            }
-                            className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-1 focus:ring-slate-900"
-                          >
-                            {BRANCHES.map((b) => (
-                              <option key={b.id} value={b.id}>
-                                {b.name}
-                              </option>
-                            ))}
-                          </select>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block font-semibold text-slate-700 mb-1">
+                              Model ({getCategoryMeta(editCategory).label})
+                            </label>
+                            <select
+                              value={movementDraft.modelId}
+                              onChange={(e) => {
+                                const selected = effectiveModelOptions.find(
+                                  (opt) => opt.id === e.target.value
+                                );
+                                const nextId = selected?.id || e.target.value;
+                                const nextName = selected?.name || e.target.value;
+                                if (editCategory === 'vehicle') {
+                                  const nextColours = getVehicleColoursForModel(nextId, nextName);
+                                  const keepBatch = movementDraft.batchNo.trim();
+                                  const inNext = nextColours.some(
+                                    (c) => c.toLowerCase() === keepBatch.toLowerCase()
+                                  );
+                                  setUseCustomMovementColour(Boolean(keepBatch) && !inNext);
+                                }
+                                setMovementDraft((d) => ({
+                                  ...d,
+                                  modelId: nextId,
+                                  modelName: nextName,
+                                }));
+                              }}
+                              className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-1 focus:ring-slate-900 font-semibold"
+                            >
+                              {effectiveModelOptions.map((opt) => (
+                                <option key={opt.id} value={opt.id}>
+                                  {opt.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block font-semibold text-slate-700 mb-1">
+                              {editCategory === 'vehicle'
+                                ? 'Colour'
+                                : 'Batch No. / Variant (Optional)'}
+                            </label>
+                            {editCategory === 'vehicle' ? (
+                              <div className="space-y-1.5">
+                                <select
+                                  value={
+                                    useCustomMovementColour
+                                      ? '__custom__'
+                                      : matchedListedColour || ''
+                                  }
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    if (val === '__custom__') {
+                                      setUseCustomMovementColour(true);
+                                    } else {
+                                      setUseCustomMovementColour(false);
+                                      setMovementDraft((d) => ({ ...d, batchNo: val }));
+                                    }
+                                  }}
+                                  className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-1 focus:ring-slate-900 font-semibold"
+                                >
+                                  <option value="">No Colour / Unspecified</option>
+                                  {vehicleColours.map((c) => (
+                                    <option key={c} value={c}>
+                                      {c}
+                                    </option>
+                                  ))}
+                                  <option value="__custom__">Custom Colour...</option>
+                                </select>
+                                {useCustomMovementColour && (
+                                  <input
+                                    type="text"
+                                    value={movementDraft.batchNo}
+                                    onChange={(e) =>
+                                      setMovementDraft((d) => ({
+                                        ...d,
+                                        batchNo: e.target.value,
+                                      }))
+                                    }
+                                    placeholder="Enter custom colour"
+                                    className="w-full px-3 py-1.5 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-slate-900"
+                                  />
+                                )}
+                              </div>
+                            ) : (
+                              <input
+                                type="text"
+                                value={movementDraft.batchNo}
+                                onChange={(e) =>
+                                  setMovementDraft((d) => ({ ...d, batchNo: e.target.value }))
+                                }
+                                placeholder="Batch / variant"
+                                className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-slate-900"
+                              />
+                            )}
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block font-semibold text-slate-700 mb-1">
+                              Date (DD-MM-YYYY)
+                            </label>
+                            <input
+                              type="text"
+                              required
+                              value={movementDraft.date}
+                              onChange={(e) =>
+                                setMovementDraft((d) => ({ ...d, date: e.target.value }))
+                              }
+                              className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono focus:outline-none focus:ring-1 focus:ring-slate-900"
+                            />
+                          </div>
+                          <div>
+                            <label className="block font-semibold text-slate-700 mb-1">
+                              Movement Type
+                            </label>
+                            <select
+                              value={movementDraft.type}
+                              onChange={(e) =>
+                                setMovementDraft((d) => ({
+                                  ...d,
+                                  type: e.target.value as any,
+                                }))
+                              }
+                              className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-1 focus:ring-slate-900 font-semibold"
+                            >
+                              <option value="in">IN (Inward)</option>
+                              <option value="out">OUT (Dispatched)</option>
+                              <option value="repair_in">REPAIR IN</option>
+                              <option value="repair_out">REPAIR OUT</option>
+                              <option value="service">SERVICE</option>
+                            </select>
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block font-semibold text-slate-700 mb-1">
+                              Branch
+                            </label>
+                            <select
+                              value={movementDraft.branchId}
+                              onChange={(e) =>
+                                setMovementDraft((d) => ({ ...d, branchId: e.target.value }))
+                              }
+                              className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-1 focus:ring-slate-900"
+                            >
+                              {BRANCHES.map((b) => (
+                                <option key={b.id} value={b.id}>
+                                  {b.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block font-semibold text-slate-700 mb-1">
+                              Done By (Login ID)
+                            </label>
+                            <input
+                              type="text"
+                              value={movementDraft.performedBy}
+                              onChange={(e) =>
+                                setMovementDraft((d) => ({ ...d, performedBy: e.target.value }))
+                              }
+                              placeholder="e.g. yard, showroom, admin"
+                              className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono focus:outline-none focus:ring-1 focus:ring-slate-900"
+                            />
+                          </div>
                         </div>
                         <div>
                           <label className="block font-semibold text-slate-700 mb-1">
-                            Done By (Login ID)
+                            Partner / Vehicle / Location
                           </label>
                           <input
                             type="text"
-                            value={movementDraft.performedBy}
+                            value={movementDraft.partner}
                             onChange={(e) =>
-                              setMovementDraft((d) => ({ ...d, performedBy: e.target.value }))
+                              setMovementDraft((d) => ({ ...d, partner: e.target.value }))
                             }
-                            placeholder="e.g. yard, showroom, admin"
-                            className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono focus:outline-none focus:ring-1 focus:ring-slate-900"
+                            placeholder="Dealer, supplier, customer, or vehicle no."
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-slate-900"
                           />
                         </div>
-                      </div>
-                      <div>
-                        <label className="block font-semibold text-slate-700 mb-1">
-                          Partner / Vehicle / Location
-                        </label>
-                        <input
-                          type="text"
-                          value={movementDraft.partner}
-                          onChange={(e) =>
-                            setMovementDraft((d) => ({ ...d, partner: e.target.value }))
-                          }
-                          placeholder="Dealer, supplier, customer, or vehicle no."
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-slate-900"
-                        />
-                      </div>
-                      <div>
-                        <label className="block font-semibold text-slate-700 mb-1">
-                          Cause / Reason
-                        </label>
-                        <textarea
-                          rows={2}
-                          value={movementDraft.cause}
-                          onChange={(e) =>
-                            setMovementDraft((d) => ({ ...d, cause: e.target.value }))
-                          }
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-slate-900"
-                        />
-                      </div>
-                      <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200">
-                        <button
-                          type="button"
-                          onClick={() => setEditingMovement(null)}
-                          className="px-3 py-2 rounded-lg border border-slate-300 text-slate-700 font-semibold hover:bg-slate-50 cursor-pointer"
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="submit"
-                          disabled={savingMovement}
-                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
-                        >
-                          <Check className="w-3.5 h-3.5" />
-                          {savingMovement ? 'Saving...' : 'Save Changes'}
-                        </button>
-                      </div>
-                    </form>
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">
+                            Cause / Reason
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={movementDraft.cause}
+                            onChange={(e) =>
+                              setMovementDraft((d) => ({ ...d, cause: e.target.value }))
+                            }
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-slate-900"
+                          />
+                        </div>
+                        <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingMovement(null);
+                              setMovementEditError(null);
+                            }}
+                            className="px-3 py-2 rounded-lg border border-slate-300 text-slate-700 font-semibold hover:bg-slate-50 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={savingMovement}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            {savingMovement ? 'Saving...' : 'Save Changes'}
+                          </button>
+                        </div>
+                      </form>
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               {/* Edit Inter-Branch Transfer Modal */}
               {editingTransfer && (

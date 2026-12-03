@@ -5884,6 +5884,1004 @@ async function overwriteSerialExact(
   });
 }
 
+function formatIsoToIstDateServer(isoOrDate?: string): string {
+  if (!isoOrDate) return getIndianTodayDateServer();
+  const parsed = new Date(isoOrDate);
+  if (Number.isNaN(parsed.getTime())) return getIndianTodayDateServer();
+  const formatter = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  });
+  const parts = formatter.format(parsed).split('/');
+  return `${parts[0]}-${parts[1]}-${parts[2]}`;
+}
+
+async function getCategoryLedgersAndColumnsServer(category: StockCategoryId): Promise<{
+  ledgersMap: Record<string, DayRecord>;
+  columns: BatteryColumn[];
+}> {
+  if (category === 'battery') {
+    const [ledgersMap, columns] = await Promise.all([
+      getAllRecords(),
+      getColumns().catch(() => DEFAULT_BATTERY_COLUMNS),
+    ]);
+    return {
+      ledgersMap,
+      columns: columns.length > 0 ? columns : DEFAULT_BATTERY_COLUMNS,
+    };
+  }
+  if (category === 'charger') {
+    const [ledgersMap, columns] = await Promise.all([
+      getAllChargerLedgers(),
+      getChargerColumns().catch(() => DEFAULT_CHARGER_COLUMNS),
+    ]);
+    return {
+      ledgersMap,
+      columns: columns.length > 0 ? columns : DEFAULT_CHARGER_COLUMNS,
+    };
+  }
+  if (category === 'vehicle') {
+    const [ledgersMap, columns] = await Promise.all([
+      getAllVehicleLedgers(),
+      getVehicleColumns().catch(() => DEFAULT_VEHICLE_COLUMNS),
+    ]);
+    return {
+      ledgersMap,
+      columns: columns.length > 0 ? columns : DEFAULT_VEHICLE_COLUMNS,
+    };
+  }
+  const compCat: FactoryComponentCategoryId = isFactoryComponentCategory(category)
+    ? category
+    : 'chassis';
+  const cfg = COMPONENT_META_KEYS[compCat];
+  const [ledgersMap, columns] = await Promise.all([
+    getAllComponentLedgers(compCat),
+    getComponentColumns(compCat).catch(() => cfg.defaultColumns),
+  ]);
+  return {
+    ledgersMap,
+    columns: columns.length > 0 ? columns : cfg.defaultColumns,
+  };
+}
+
+function resolveCategoryColumnKeyServer(
+  columns: BatteryColumn[],
+  modelId?: string,
+  modelName?: string,
+  action?: string,
+  rec?: DayRecord
+): string {
+  const cleanId = String(modelId || '').trim();
+  const cleanName = String(modelName || '').trim();
+  const lowerId = cleanId.toLowerCase();
+  const lowerName = cleanName.toLowerCase();
+
+  if (action === 'repair_in' || action === 'repair_out' || lowerId === 'repair') {
+    return 'repair';
+  }
+  if (
+    lowerId === 'service' ||
+    (action === 'service' && (!cleanId || lowerName.includes('service')))
+  ) {
+    return 'service';
+  }
+
+  const exactId = columns.find((c) => c.id === cleanId);
+  if (exactId) return exactId.id;
+
+  const caseMatch = columns.find(
+    (c) =>
+      c.id.toLowerCase() === lowerId ||
+      (lowerName && c.name.toLowerCase() === lowerName) ||
+      (lowerId && c.name.toLowerCase() === lowerId)
+  );
+  if (caseMatch) return caseMatch.id;
+
+  if (
+    cleanId &&
+    rec &&
+    ((rec.inStock && Object.prototype.hasOwnProperty.call(rec.inStock, cleanId)) ||
+      (rec.outStock && Object.prototype.hasOwnProperty.call(rec.outStock, cleanId)) ||
+      (rec.stock && Object.prototype.hasOwnProperty.call(rec.stock, cleanId)))
+  ) {
+    return cleanId;
+  }
+
+  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const normId = norm(cleanId);
+  const normName = norm(cleanName);
+  const normMatch = columns.find(
+    (c) =>
+      (normId && norm(c.id) === normId) ||
+      (normName && norm(c.name) === normName) ||
+      (normId && norm(c.name) === normId)
+  );
+  if (normMatch) return normMatch.id;
+
+  return cleanId || columns[0]?.id || 'repair';
+}
+
+function cascadeBranchLedgerForwardServer(
+  ledgersMap: Record<string, DayRecord>,
+  branchId: string,
+  fromDate: string,
+  columns: BatteryColumn[],
+  carryColourLedger = false,
+  stampIso?: string
+): DayRecord[] {
+  const normalizedBranch = branchId && branchId.trim() ? branchId.trim() : DEFAULT_BRANCH_ID;
+  const fromIso = toIsoDateServer(fromDate);
+  const allCols = [...columns.map((c) => c.id), 'repair', 'service'];
+
+  const branchEntries = Object.entries(ledgersMap)
+    .filter(([k, rec]) => {
+      const bId = rec?.branchId || parseBatteryRecordKey(k).branchId || DEFAULT_BRANCH_ID;
+      return bId === normalizedBranch && rec?.date;
+    })
+    .sort(([, a], [, b]) => toIsoDateServer(a.date).localeCompare(toIsoDateServer(b.date)));
+
+  const startIdx = branchEntries.findIndex(([, r]) => toIsoDateServer(r.date) === fromIso);
+  if (startIdx === -1) return [];
+
+  const updatedList: DayRecord[] = [];
+  for (let i = startIdx + 1; i < branchEntries.length; i++) {
+    const [key, curr] = branchEntries[i];
+    if (curr.hasManualOpeningOverride) break;
+    const prev = branchEntries[i - 1][1];
+    const nextStock = { ...(curr.stock || {}) };
+    allCols.forEach((colId) => {
+      nextStock[colId] =
+        Number(prev.stock?.[colId] || 0) +
+        Number(prev.inStock?.[colId] || 0) +
+        Number(prev.outStock?.[colId] || 0);
+    });
+
+    let nextColourLedger = curr.colourLedger;
+    if (carryColourLedger && prev.colourLedger) {
+      nextColourLedger = curr.colourLedger ? JSON.parse(JSON.stringify(curr.colourLedger)) : {};
+      Object.entries(prev.colourLedger).forEach(([mId, prevColours]) => {
+        if (!prevColours) return;
+        if (!nextColourLedger![mId]) nextColourLedger![mId] = {};
+        Object.entries(prevColours).forEach(([cKey, pVals]) => {
+          const prevClosing =
+            Number(pVals?.opening || 0) + Number(pVals?.in || 0) + Number(pVals?.out || 0);
+          const curMatchKey =
+            Object.keys(nextColourLedger![mId]).find(
+              (k) => normalizeVehicleColourName(k) === normalizeVehicleColourName(cKey)
+            ) || cKey;
+          const existingCell = nextColourLedger![mId][curMatchKey] || {
+            opening: 0,
+            in: 0,
+            out: 0,
+          };
+          nextColourLedger![mId][curMatchKey] = {
+            opening: prevClosing,
+            in: Number(existingCell.in || 0),
+            out: Number(existingCell.out || 0),
+          };
+        });
+      });
+    }
+
+    const cascaded: DayRecord = {
+      ...curr,
+      branchId: normalizedBranch,
+      stock: nextStock,
+      ...(nextColourLedger ? { colourLedger: nextColourLedger } : {}),
+      ...(stampIso ? { lastModified: stampIso } : {}),
+    };
+    ledgersMap[key] = cascaded;
+    branchEntries[i] = [key, cascaded];
+    updatedList.push(cascaded);
+  }
+  return updatedList;
+}
+
+async function overwriteBatteryRecordsExact(
+  recordsToWrite: Array<{ key: string; record: DayRecord }>,
+  auditLabel: string
+): Promise<{ persistedToRemote: boolean; remoteError?: string }> {
+  if (recordsToWrite.length === 0) {
+    return { persistedToRemote: isRemoteDbConfigured() };
+  }
+  await assertRemoteDbReadyIfConfigured();
+
+  let anyPersisted = false;
+  let lastError: string | undefined;
+
+  for (const { key, record } of recordsToWrite) {
+    await withDbKeyLock(`record:${key}`, async () => {
+      let persistedOne = false;
+      if (isPostgresConnected && pgPool) {
+        try {
+          const pgRes = await pgQueryWithRetry(
+            `INSERT INTO stock_records (date, data, updated_at)
+             VALUES ($1, $2, NOW())
+             ON CONFLICT (date) DO UPDATE SET data = $2, updated_at = NOW()
+             RETURNING date`,
+            [key, JSON.stringify(record)]
+          );
+          if ((pgRes.rowCount || 0) < 1) {
+            throw new Error('PostgreSQL overwriteBatteryRecordsExact returned 0 rows');
+          }
+          persistedOne = true;
+          lastVerifiedAt = new Date().toISOString();
+          supabaseLastError = '';
+        } catch (err: any) {
+          lastError = markRemoteDbFailure('postgresql', err);
+        }
+      } else if (isSupabaseReady && supabaseClient) {
+        try {
+          const { data, error } = await supabaseClient
+            .from('stock_records')
+            .upsert(
+              {
+                date: key,
+                data: record,
+                updated_at: record.lastModified || new Date().toISOString(),
+              },
+              { onConflict: 'date' }
+            )
+            .select('date');
+          if (!error && Array.isArray(data) && data.length > 0) {
+            persistedOne = true;
+            lastVerifiedAt = new Date().toISOString();
+            supabaseLastError = '';
+          } else {
+            lastError = markRemoteDbFailure(
+              'supabase',
+              error || new Error('Supabase overwriteBatteryRecordsExact failed')
+            );
+          }
+        } catch (err: any) {
+          lastError = markRemoteDbFailure('supabase', err);
+        }
+      }
+
+      if (persistedOne) anyPersisted = true;
+
+      if (!isStrictRemoteRequired() || persistedOne) {
+        mirrorToLocalFile((local) => {
+          local.records[key] = record;
+        });
+      }
+    });
+  }
+
+  if (!isStrictRemoteRequired() || anyPersisted) {
+    scheduleCloudSpaceBackup(auditLabel);
+  }
+
+  return {
+    persistedToRemote: anyPersisted,
+    remoteError: lastError,
+  };
+}
+
+async function reverseBranchLedgerDeltaServer(input: {
+  category: StockCategoryId;
+  branchId: string;
+  date: string;
+  action: BatteryMovementEvent['type'] | string;
+  direction?: 'in' | 'out';
+  modelId?: string;
+  modelName?: string;
+  colour?: string;
+  quantity: number;
+  serialNo?: string;
+  txId?: string;
+  timestamp?: string;
+  cause?: string;
+}): Promise<{
+  updatedRecords: DayRecord[];
+  removedTx?: StockTransactionEntry;
+  didReverseDelta: boolean;
+  persistedToRemote: boolean;
+  remoteError?: string;
+}> {
+  const category: StockCategoryId = VALID_ADMIN_STOCK_CATEGORIES.includes(input.category)
+    ? input.category
+    : 'battery';
+  const branchId =
+    typeof input.branchId === 'string' && input.branchId.trim()
+      ? input.branchId.trim()
+      : DEFAULT_BRANCH_ID;
+  const date = typeof input.date === 'string' ? input.date.trim() : '';
+  if (!date) {
+    return { updatedRecords: [], didReverseDelta: false, persistedToRemote: isRemoteDbConfigured() };
+  }
+
+  const lockKey =
+    category === 'battery'
+      ? 'battery_ledgers:admin_undo'
+      : category === 'charger'
+      ? 'meta:charger_ledgers'
+      : category === 'vehicle'
+      ? 'meta:vehicle_ledgers'
+      : `meta:${COMPONENT_META_KEYS[isFactoryComponentCategory(category) ? category : 'chassis'].ledgersKey}`;
+
+  return withDbKeyLock(lockKey, async () => {
+    const { ledgersMap, columns } = await getCategoryLedgersAndColumnsServer(category);
+    const storageKey = getBatteryRecordKey(branchId, date);
+    const existing = ledgersMap[storageKey];
+    if (!existing) {
+      return { updatedRecords: [], didReverseDelta: false, persistedToRemote: isRemoteDbConfigured() };
+    }
+
+    const nowIso = new Date().toISOString();
+    const qty = Math.max(0, Math.floor(Number(input.quantity) || 0));
+    const normSn = input.serialNo ? input.serialNo.trim().toUpperCase() : '';
+
+    const nextTransactions: StockTransactionEntry[] = Array.isArray(existing.transactions)
+      ? existing.transactions.map((t) => ({
+          ...t,
+          serialNos: Array.isArray(t.serialNos) ? [...t.serialNos] : undefined,
+        }))
+      : [];
+
+    let matchedTxIdx = -1;
+    let removedTx: StockTransactionEntry | undefined;
+
+    if (input.txId) {
+      matchedTxIdx = nextTransactions.findIndex((t) => t.id === input.txId);
+    } else if (normSn) {
+      const wantOutHint =
+        input.direction === 'out' || input.action === 'out' || input.action === 'repair_out';
+      const wantInHint =
+        input.direction === 'in' || input.action === 'in' || input.action === 'repair_in';
+      matchedTxIdx = nextTransactions.findIndex((t) => {
+        const hasSn = (t.serialNos || []).some((s) => s.trim().toUpperCase() === normSn);
+        if (!hasSn) return false;
+        if (wantOutHint && t.quantity >= 0) return false;
+        if (wantInHint && t.quantity <= 0) return false;
+        return true;
+      });
+      if (matchedTxIdx < 0) {
+        matchedTxIdx = nextTransactions.findIndex((t) =>
+          (t.serialNos || []).some((s) => s.trim().toUpperCase() === normSn)
+        );
+      }
+    }
+
+    if (matchedTxIdx < 0 && !input.txId && input.timestamp) {
+      matchedTxIdx = nextTransactions.findIndex(
+        (t) => t.timestamp === input.timestamp && (!input.modelId || t.modelId === input.modelId)
+      );
+    }
+
+    const colKey = resolveCategoryColumnKeyServer(
+      columns,
+      input.modelId || nextTransactions[matchedTxIdx]?.modelId,
+      input.modelName || nextTransactions[matchedTxIdx]?.modelName,
+      input.action,
+      existing
+    );
+
+    let reverseDirection: 'in' | 'out';
+    if (input.direction === 'in' || input.direction === 'out') {
+      reverseDirection = input.direction;
+    } else if (input.action === 'in' || input.action === 'repair_in') {
+      reverseDirection = 'in';
+    } else if (input.action === 'out' || input.action === 'repair_out') {
+      reverseDirection = 'out';
+    } else if (matchedTxIdx >= 0) {
+      reverseDirection = nextTransactions[matchedTxIdx].quantity < 0 ? 'out' : 'in';
+    } else {
+      const hasOut = Number(existing.outStock?.[colKey] || 0) < 0;
+      const hasIn = Number(existing.inStock?.[colKey] || 0) > 0;
+      reverseDirection = hasOut && !hasIn ? 'out' : hasIn ? 'in' : 'out';
+    }
+
+    const nextInStock = { ...(existing.inStock || {}) };
+    const nextOutStock = { ...(existing.outStock || {}) };
+    const nextInCause = { ...(existing.inCause || {}) };
+    const nextOutCause = { ...(existing.outCause || {}) };
+    let nextRepairInCause = existing.repairInCause || '';
+    let nextRepairOutCause = existing.repairOutCause || '';
+    let nextTotalInCause = existing.totalInCause || '';
+    let nextTotalOutCause = existing.totalOutCause || '';
+    let nextColourLedger = existing.colourLedger
+      ? JSON.parse(JSON.stringify(existing.colourLedger))
+      : undefined;
+
+    let didReverseDelta = matchedTxIdx >= 0;
+    if (qty > 0) {
+      if (reverseDirection === 'in') {
+        const curIn = Number(nextInStock[colKey] || 0);
+        if (curIn > 0) didReverseDelta = true;
+        const updatedIn = Math.max(0, curIn - qty);
+        nextInStock[colKey] = updatedIn;
+        if (updatedIn === 0) {
+          if (colKey === 'repair') nextRepairInCause = '';
+          else delete nextInCause[colKey];
+        }
+        if (category === 'vehicle' && input.colour && nextColourLedger?.[colKey]) {
+          const normColour = normalizeVehicleColourName(input.colour);
+          const matchedKey = Object.keys(nextColourLedger[colKey]).find(
+            (k) => normalizeVehicleColourName(k) === normColour
+          );
+          if (matchedKey) {
+            const cell = nextColourLedger[colKey][matchedKey] || { opening: 0, in: 0, out: 0 };
+            nextColourLedger[colKey][matchedKey] = {
+              opening: Number(cell.opening || 0),
+              in: Math.max(0, Number(cell.in || 0) - qty),
+              out: Number(cell.out || 0),
+            };
+          }
+        }
+      } else {
+        const curOutAbs = Math.abs(Number(nextOutStock[colKey] || 0));
+        if (curOutAbs > 0) didReverseDelta = true;
+        const nextAbs = Math.max(0, curOutAbs - qty);
+        nextOutStock[colKey] = nextAbs === 0 ? 0 : -nextAbs;
+        if (nextAbs === 0) {
+          if (colKey === 'repair') nextRepairOutCause = '';
+          else delete nextOutCause[colKey];
+        }
+        if (category === 'vehicle' && input.colour && nextColourLedger?.[colKey]) {
+          const normColour = normalizeVehicleColourName(input.colour);
+          const matchedKey = Object.keys(nextColourLedger[colKey]).find(
+            (k) => normalizeVehicleColourName(k) === normColour
+          );
+          if (matchedKey) {
+            const cell = nextColourLedger[colKey][matchedKey] || { opening: 0, in: 0, out: 0 };
+            const curColOutAbs = Math.abs(Number(cell.out || 0));
+            const nextColOutAbs = Math.max(0, curColOutAbs - qty);
+            nextColourLedger[colKey][matchedKey] = {
+              opening: Number(cell.opening || 0),
+              in: Number(cell.in || 0),
+              out: nextColOutAbs === 0 ? 0 : -nextColOutAbs,
+            };
+          }
+        }
+      }
+    }
+
+    if (matchedTxIdx >= 0) {
+      const targetTx = nextTransactions[matchedTxIdx];
+      removedTx = targetTx;
+      if (input.txId) {
+        nextTransactions.splice(matchedTxIdx, 1);
+      } else {
+        const remainingSerials = (targetTx.serialNos || []).filter(
+          (s) => !normSn || s.trim().toUpperCase() !== normSn
+        );
+        const curMag = Math.abs(Number(targetTx.quantity) || 1);
+        const nextMag = Math.max(0, curMag - Math.max(1, qty || 1));
+        if (nextMag <= 0) {
+          nextTransactions.splice(matchedTxIdx, 1);
+        } else {
+          nextTransactions[matchedTxIdx] = {
+            ...targetTx,
+            quantity: targetTx.quantity < 0 ? -nextMag : nextMag,
+            ...(targetTx.serialNos ? { serialNos: remainingSerials } : {}),
+          };
+        }
+      }
+    }
+
+    const totalInRemaining = Object.entries(nextInStock)
+      .filter(([k]) => k !== 'repair' && k !== 'service')
+      .reduce((sum, [, v]) => sum + Number(v || 0), 0);
+    if (totalInRemaining === 0) nextTotalInCause = '';
+
+    const totalOutRemaining = Object.entries(nextOutStock)
+      .filter(([k]) => k !== 'repair' && k !== 'service')
+      .reduce((sum, [, v]) => sum + Math.abs(Number(v || 0)), 0);
+    if (totalOutRemaining === 0) nextTotalOutCause = '';
+
+    const updatedRecord: DayRecord = {
+      ...existing,
+      branchId,
+      inStock: nextInStock,
+      outStock: nextOutStock,
+      inCause: nextInCause,
+      outCause: nextOutCause,
+      repairInCause: nextRepairInCause,
+      repairOutCause: nextRepairOutCause,
+      totalInCause: nextTotalInCause,
+      totalOutCause: nextTotalOutCause,
+      ...(nextColourLedger ? { colourLedger: nextColourLedger } : {}),
+      transactions: nextTransactions,
+      isAutoGenerated: false,
+      lastModified: nowIso,
+      lastModifiedBy: 'admin',
+    };
+
+    const nextMap: Record<string, DayRecord> = {
+      ...ledgersMap,
+      [storageKey]: updatedRecord,
+    };
+
+    const cascaded = cascadeBranchLedgerForwardServer(
+      nextMap,
+      branchId,
+      date,
+      columns,
+      category === 'vehicle',
+      nowIso
+    );
+    const updatedRecords = [updatedRecord, ...cascaded];
+
+    if (category === 'battery') {
+      const writePayload = updatedRecords.map((rec) => ({
+        key: getBatteryRecordKey(rec.branchId || branchId, rec.date),
+        record: rec,
+      }));
+      const saveRes = await overwriteBatteryRecordsExact(
+        writePayload,
+        `adminLedgerUndo:battery:${storageKey}`
+      );
+      return {
+        updatedRecords,
+        removedTx,
+        didReverseDelta,
+        persistedToRemote: saveRes.persistedToRemote,
+        remoteError: saveRes.remoteError,
+      };
+    }
+
+    if (category === 'charger') {
+      const writeRes = await writeMetadataValue(
+        'charger_ledgers',
+        nextMap,
+        `adminLedgerUndo:charger:${storageKey}`
+      );
+      if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
+        mirrorToLocalFile((local) => {
+          local.chargerLedgers = nextMap;
+        });
+      }
+      return {
+        updatedRecords,
+        removedTx,
+        didReverseDelta,
+        persistedToRemote: writeRes.persistedToRemote,
+        remoteError: writeRes.remoteError,
+      };
+    }
+
+    if (category === 'vehicle') {
+      const writeRes = await writeMetadataValue(
+        'vehicle_ledgers',
+        nextMap,
+        `adminLedgerUndo:vehicle:${storageKey}`
+      );
+      if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
+        mirrorToLocalFile((local) => {
+          local.vehicleLedgers = nextMap;
+        });
+      }
+      return {
+        updatedRecords,
+        removedTx,
+        didReverseDelta,
+        persistedToRemote: writeRes.persistedToRemote,
+        remoteError: writeRes.remoteError,
+      };
+    }
+
+    const compCat: FactoryComponentCategoryId = isFactoryComponentCategory(category)
+      ? category
+      : 'chassis';
+    const cfg = COMPONENT_META_KEYS[compCat];
+    const writeRes = await writeMetadataValue(
+      cfg.ledgersKey,
+      nextMap,
+      `adminLedgerUndo:${compCat}:${storageKey}`
+    );
+    if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
+      mirrorToLocalFile((local) => {
+        local[cfg.localLedgersField] = nextMap;
+      });
+    }
+    return {
+      updatedRecords,
+      removedTx,
+      didReverseDelta,
+      persistedToRemote: writeRes.persistedToRemote,
+      remoteError: writeRes.remoteError,
+    };
+  });
+}
+
+async function applyBranchLedgerDeltaServer(input: {
+  category: StockCategoryId;
+  branchId: string;
+  date: string;
+  action: BatteryMovementEvent['type'] | string;
+  direction?: 'in' | 'out';
+  modelId?: string;
+  modelName?: string;
+  colour?: string;
+  quantity: number;
+  serialNo?: string;
+  partner?: string;
+  cause?: string;
+  performedBy?: string;
+  timestamp?: string;
+}): Promise<{
+  updatedRecords: DayRecord[];
+  persistedToRemote: boolean;
+  remoteError?: string;
+}> {
+  const category: StockCategoryId = VALID_ADMIN_STOCK_CATEGORIES.includes(input.category)
+    ? input.category
+    : 'battery';
+  const branchId =
+    typeof input.branchId === 'string' && input.branchId.trim()
+      ? input.branchId.trim()
+      : DEFAULT_BRANCH_ID;
+  const date = typeof input.date === 'string' ? input.date.trim() : '';
+  if (!date) {
+    return { updatedRecords: [], persistedToRemote: isRemoteDbConfigured() };
+  }
+
+  const lockKey =
+    category === 'battery'
+      ? 'battery_ledgers:admin_undo'
+      : category === 'charger'
+      ? 'meta:charger_ledgers'
+      : category === 'vehicle'
+      ? 'meta:vehicle_ledgers'
+      : `meta:${COMPONENT_META_KEYS[isFactoryComponentCategory(category) ? category : 'chassis'].ledgersKey}`;
+
+  return withDbKeyLock(lockKey, async () => {
+    const { ledgersMap, columns } = await getCategoryLedgersAndColumnsServer(category);
+    const storageKey = getBatteryRecordKey(branchId, date);
+    const nowIso = new Date().toISOString();
+    const targetIso = toIsoDateServer(date);
+
+    let existing = ledgersMap[storageKey];
+    if (!existing) {
+      const earlierEntries = Object.entries(ledgersMap)
+        .filter(([k, r]) => {
+          const bId = r?.branchId || parseBatteryRecordKey(k).branchId || DEFAULT_BRANCH_ID;
+          return bId === branchId && r?.date && toIsoDateServer(r.date) < targetIso;
+        })
+        .sort(([, a], [, b]) => toIsoDateServer(a.date).localeCompare(toIsoDateServer(b.date)));
+      const prev = earlierEntries[earlierEntries.length - 1]?.[1];
+      const openingStock: Record<string, number> = {};
+      [...columns.map((c) => c.id), 'repair', 'service'].forEach((colId) => {
+        openingStock[colId] = prev
+          ? Number(prev.stock?.[colId] || 0) +
+            Number(prev.inStock?.[colId] || 0) +
+            Number(prev.outStock?.[colId] || 0)
+          : 0;
+      });
+
+      let openingColourLedger: DayRecord['colourLedger'] | undefined;
+      if (category === 'vehicle' && prev?.colourLedger) {
+        openingColourLedger = {};
+        Object.entries(prev.colourLedger).forEach(([mId, cols]) => {
+          if (!cols) return;
+          openingColourLedger![mId] = {};
+          Object.entries(cols).forEach(([cKey, cell]) => {
+            const closing =
+              Number(cell?.opening || 0) + Number(cell?.in || 0) + Number(cell?.out || 0);
+            openingColourLedger![mId][cKey] = { opening: closing, in: 0, out: 0 };
+          });
+        });
+      }
+
+      existing = {
+        date,
+        branchId,
+        stock: openingStock,
+        inStock: {},
+        outStock: {},
+        inCause: {},
+        outCause: {},
+        ...(openingColourLedger ? { colourLedger: openingColourLedger } : {}),
+        transactions: [],
+        isAutoGenerated: false,
+        lastModified: nowIso,
+        lastModifiedBy: input.performedBy || 'admin',
+      };
+    }
+
+    const qty = Math.max(1, Math.floor(Number(input.quantity) || 1));
+    const normSn = input.serialNo ? input.serialNo.trim().toUpperCase() : '';
+    const colKey = resolveCategoryColumnKeyServer(
+      columns,
+      input.modelId,
+      input.modelName,
+      input.action,
+      existing
+    );
+
+    const applyDirection: 'in' | 'out' =
+      input.direction === 'in' || input.direction === 'out'
+        ? input.direction
+        : input.action === 'out' || input.action === 'repair_out'
+        ? 'out'
+        : 'in';
+
+    const nextInStock = { ...(existing.inStock || {}) };
+    const nextOutStock = { ...(existing.outStock || {}) };
+    const nextInCause = { ...(existing.inCause || {}) };
+    const nextOutCause = { ...(existing.outCause || {}) };
+    let nextRepairInCause = existing.repairInCause || '';
+    let nextRepairOutCause = existing.repairOutCause || '';
+    let nextColourLedger = existing.colourLedger
+      ? JSON.parse(JSON.stringify(existing.colourLedger))
+      : undefined;
+
+    if (applyDirection === 'in') {
+      nextInStock[colKey] = Number(nextInStock[colKey] || 0) + qty;
+      if (input.cause) {
+        if (colKey === 'repair') {
+          nextRepairInCause = nextRepairInCause || input.cause;
+        } else if (!nextInCause[colKey]) {
+          nextInCause[colKey] = input.cause;
+        }
+      }
+      if (category === 'vehicle' && input.colour) {
+        if (!nextColourLedger) nextColourLedger = {};
+        if (!nextColourLedger[colKey]) nextColourLedger[colKey] = {};
+        const cleanColour = input.colour.trim();
+        const normColour = normalizeVehicleColourName(cleanColour);
+        const matchedKey =
+          Object.keys(nextColourLedger[colKey]).find(
+            (k) => normalizeVehicleColourName(k) === normColour
+          ) || cleanColour;
+        const cell = nextColourLedger[colKey][matchedKey] || { opening: 0, in: 0, out: 0 };
+        nextColourLedger[colKey][matchedKey] = {
+          opening: Number(cell.opening || 0),
+          in: Number(cell.in || 0) + qty,
+          out: Number(cell.out || 0),
+        };
+      }
+    } else {
+      const curOutAbs = Math.abs(Number(nextOutStock[colKey] || 0));
+      nextOutStock[colKey] = -(curOutAbs + qty);
+      if (input.cause) {
+        if (colKey === 'repair') {
+          nextRepairOutCause = nextRepairOutCause || input.cause;
+        } else if (!nextOutCause[colKey]) {
+          nextOutCause[colKey] = input.cause;
+        }
+      }
+      if (category === 'vehicle' && input.colour) {
+        if (!nextColourLedger) nextColourLedger = {};
+        if (!nextColourLedger[colKey]) nextColourLedger[colKey] = {};
+        const cleanColour = input.colour.trim();
+        const normColour = normalizeVehicleColourName(cleanColour);
+        const matchedKey =
+          Object.keys(nextColourLedger[colKey]).find(
+            (k) => normalizeVehicleColourName(k) === normColour
+          ) || cleanColour;
+        const cell = nextColourLedger[colKey][matchedKey] || { opening: 0, in: 0, out: 0 };
+        const curColOutAbs = Math.abs(Number(cell.out || 0));
+        nextColourLedger[colKey][matchedKey] = {
+          opening: Number(cell.opening || 0),
+          in: Number(cell.in || 0),
+          out: -(curColOutAbs + qty),
+        };
+      }
+    }
+
+    const resolvedModelName =
+      input.modelName?.trim() ||
+      columns.find((c) => c.id === colKey)?.name ||
+      (colKey === 'repair' ? 'OLD / REPAIR' : colKey === 'service' ? 'SERVICE / OWN' : colKey);
+
+    const txAction: StockTransactionEntry['action'] =
+      colKey === 'repair'
+        ? applyDirection === 'in'
+          ? 'repair_in'
+          : 'repair_out'
+        : input.action === 'service' || colKey === 'service'
+        ? 'service'
+        : applyDirection;
+
+    const nextTransactions: StockTransactionEntry[] = Array.isArray(existing.transactions)
+      ? [...existing.transactions]
+      : [];
+
+    nextTransactions.push({
+      id: `tx_admin_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: input.timestamp || nowIso,
+      date,
+      branchId,
+      category,
+      action: txAction,
+      modelId: colKey,
+      modelName: resolvedModelName,
+      ...(input.colour ? { colour: input.colour } : {}),
+      quantity: applyDirection === 'out' ? -qty : qty,
+      ...(input.partner ? { partner: input.partner } : {}),
+      ...(input.cause ? { cause: input.cause } : {}),
+      ...(normSn ? { serialNos: [normSn] } : {}),
+      performedBy: input.performedBy || 'admin',
+    });
+
+    const updatedRecord: DayRecord = {
+      ...existing,
+      branchId,
+      inStock: nextInStock,
+      outStock: nextOutStock,
+      inCause: nextInCause,
+      outCause: nextOutCause,
+      repairInCause: nextRepairInCause,
+      repairOutCause: nextRepairOutCause,
+      ...(nextColourLedger ? { colourLedger: nextColourLedger } : {}),
+      transactions: nextTransactions,
+      isAutoGenerated: false,
+      lastModified: nowIso,
+      lastModifiedBy: input.performedBy || 'admin',
+    };
+
+    const nextMap: Record<string, DayRecord> = {
+      ...ledgersMap,
+      [storageKey]: updatedRecord,
+    };
+
+    const cascaded = cascadeBranchLedgerForwardServer(
+      nextMap,
+      branchId,
+      date,
+      columns,
+      category === 'vehicle',
+      nowIso
+    );
+    const updatedRecords = [updatedRecord, ...cascaded];
+
+    if (category === 'battery') {
+      const writePayload = updatedRecords.map((rec) => ({
+        key: getBatteryRecordKey(rec.branchId || branchId, rec.date),
+        record: rec,
+      }));
+      const saveRes = await overwriteBatteryRecordsExact(
+        writePayload,
+        `adminLedgerEditApply:battery:${storageKey}`
+      );
+      return {
+        updatedRecords,
+        persistedToRemote: saveRes.persistedToRemote,
+        remoteError: saveRes.remoteError,
+      };
+    }
+
+    if (category === 'charger') {
+      const writeRes = await writeMetadataValue(
+        'charger_ledgers',
+        nextMap,
+        `adminLedgerEditApply:charger:${storageKey}`
+      );
+      if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
+        mirrorToLocalFile((local) => {
+          local.chargerLedgers = nextMap;
+        });
+      }
+      return {
+        updatedRecords,
+        persistedToRemote: writeRes.persistedToRemote,
+        remoteError: writeRes.remoteError,
+      };
+    }
+
+    if (category === 'vehicle') {
+      const writeRes = await writeMetadataValue(
+        'vehicle_ledgers',
+        nextMap,
+        `adminLedgerEditApply:vehicle:${storageKey}`
+      );
+      if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
+        mirrorToLocalFile((local) => {
+          local.vehicleLedgers = nextMap;
+        });
+      }
+      return {
+        updatedRecords,
+        persistedToRemote: writeRes.persistedToRemote,
+        remoteError: writeRes.remoteError,
+      };
+    }
+
+    const compCat: FactoryComponentCategoryId = isFactoryComponentCategory(category)
+      ? category
+      : 'chassis';
+    const cfg = COMPONENT_META_KEYS[compCat];
+    const writeRes = await writeMetadataValue(
+      cfg.ledgersKey,
+      nextMap,
+      `adminLedgerEditApply:${compCat}:${storageKey}`
+    );
+    if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
+      mirrorToLocalFile((local) => {
+        local[cfg.localLedgersField] = nextMap;
+      });
+    }
+    return {
+      updatedRecords,
+      persistedToRemote: writeRes.persistedToRemote,
+      remoteError: writeRes.remoteError,
+    };
+  });
+}
+
+async function removeSerialMovementEventForUndo(
+  category: StockCategoryId,
+  serialNo: string,
+  matcher: {
+    date?: string;
+    branchId?: string;
+    types?: string[];
+  }
+): Promise<{
+  deletedSerialNo?: string;
+  updatedItem?: BatterySerialItem;
+  persistedToRemote: boolean;
+  remoteError?: string;
+}> {
+  const cleanSn = serialNo.trim().toUpperCase();
+  const existing =
+    (await getSerialByCategory(category, cleanSn)) ||
+    (await getSerialByCategory(category, serialNo.trim()));
+  if (!existing) {
+    return { persistedToRemote: true };
+  }
+
+  const history = Array.isArray(existing.history) ? [...existing.history] : [];
+  let idx = -1;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const evt = history[i];
+    if (!evt) continue;
+    const evtBranch = evt.branchId || DEFAULT_BRANCH_ID;
+    const dateOk = !matcher.date || evt.date === matcher.date;
+    const branchOk = !matcher.branchId || evtBranch === matcher.branchId;
+    const typeOk = !matcher.types || matcher.types.includes(evt.type);
+    if (dateOk && branchOk && typeOk) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx < 0 && matcher.types) {
+    for (let i = history.length - 1; i >= 0; i--) {
+      const evt = history[i];
+      if (!evt) continue;
+      const evtBranch = evt.branchId || DEFAULT_BRANCH_ID;
+      if ((!matcher.branchId || evtBranch === matcher.branchId) && matcher.types.includes(evt.type)) {
+        idx = i;
+        break;
+      }
+    }
+  }
+  if (idx < 0) {
+    return { persistedToRemote: true };
+  }
+
+  const nextHistory = history.filter((_, i) => i !== idx);
+  if (nextHistory.length === 0) {
+    let delRes: { success: boolean; persistedToRemote: boolean; remoteError?: string };
+    if (category === 'battery') delRes = await deleteSerial(existing.serialNo);
+    else if (category === 'charger') delRes = await deleteChargerSerial(existing.serialNo);
+    else if (category === 'vehicle') delRes = await deleteVehicleSerial(existing.serialNo);
+    else {
+      const compCat: FactoryComponentCategoryId = isFactoryComponentCategory(category)
+        ? category
+        : 'chassis';
+      delRes = await deleteComponentSerial(compCat, existing.serialNo);
+    }
+    return {
+      deletedSerialNo: existing.serialNo,
+      persistedToRemote: delRes.persistedToRemote,
+      remoteError: delRes.remoteError,
+    };
+  }
+
+  const recomputed = recomputeSerialFromHistory(existing, nextHistory, 'admin');
+  const saveRes = await overwriteSerialExact(category, recomputed);
+  return {
+    updatedItem: saveRes.item,
+    persistedToRemote: saveRes.persistedToRemote,
+    remoteError: saveRes.remoteError,
+  };
+}
+
 async function getSerialByCategory(
   category: StockCategoryId,
   serialNo: string
@@ -5927,6 +6925,10 @@ export async function adminUpdateSerialMovement(input: {
   originalType?: string;
   originalDate?: string;
   updates: {
+    serialNo?: string;
+    modelId?: string;
+    modelName?: string;
+    batchNo?: string;
     date: string;
     type: BatteryMovementEvent['type'];
     branchId: string;
@@ -5937,6 +6939,8 @@ export async function adminUpdateSerialMovement(input: {
 }): Promise<{
   category: StockCategoryId;
   item: BatterySerialItem;
+  renamedFromSerialNo?: string;
+  updatedRecords: DayRecord[];
   persistedToRemote: boolean;
   remoteError?: string;
 }> {
@@ -5977,7 +6981,69 @@ export async function adminUpdateSerialMovement(input: {
     throw new Error('Matching movement entry was not found');
   }
 
+  const oldSerialNo = existing.serialNo;
+  const requestedSerialNo =
+    typeof updates.serialNo === 'string' ? updates.serialNo.trim().toUpperCase() : oldSerialNo;
+  if (!requestedSerialNo) {
+    throw new Error('Serial No. cannot be empty');
+  }
+  const isRenamed = requestedSerialNo !== oldSerialNo;
+  if (isRenamed) {
+    const collision = await getSerialByCategory(category, requestedSerialNo);
+    if (collision && collision.serialNo.trim().toUpperCase() !== oldSerialNo.trim().toUpperCase()) {
+      throw new Error(`Serial "${requestedSerialNo}" already exists in ${category}`);
+    }
+    if (collision && collision.serialNo !== oldSerialNo) {
+      throw new Error(`Serial "${requestedSerialNo}" already exists in ${category}`);
+    }
+  }
+
+  const { columns: categoryColumns } = await getCategoryLedgersAndColumnsServer(category);
+  let nextModelId = existing.modelId;
+  let nextModelName = existing.modelName;
+  const reqModelId = typeof updates.modelId === 'string' ? updates.modelId.trim() : '';
+  const reqModelName = typeof updates.modelName === 'string' ? updates.modelName.trim() : '';
+
+  if (reqModelId || reqModelName) {
+    if (reqModelId.toLowerCase() === 'repair') {
+      nextModelId = 'repair';
+      nextModelName = reqModelName || 'OLD / REPAIR';
+    } else if (reqModelId.toLowerCase() === 'service') {
+      nextModelId = 'service';
+      nextModelName = reqModelName || 'SERVICE / OWN';
+    } else {
+      const matchedCol = categoryColumns.find(
+        (c) =>
+          (reqModelId && c.id.toLowerCase() === reqModelId.toLowerCase()) ||
+          (reqModelName && c.name.toLowerCase() === reqModelName.toLowerCase())
+      );
+      if (matchedCol) {
+        nextModelId = matchedCol.id;
+        nextModelName = reqModelName || matchedCol.name;
+      } else {
+        nextModelId = reqModelId || existing.modelId;
+        nextModelName = reqModelName || reqModelId || existing.modelName;
+      }
+    }
+  }
+
+  const nextBatchNo =
+    updates.batchNo !== undefined
+      ? updates.batchNo.trim() || undefined
+      : existing.batchNo;
+
   const targetEvt = history[idx];
+  const oldBranchId = targetEvt.branchId || existing.branchId || DEFAULT_BRANCH_ID;
+  const oldDate = targetEvt.date;
+  const oldType = targetEvt.type;
+  const oldModelId = existing.modelId;
+  const oldModelName = existing.modelName;
+  const oldBatchNo = existing.batchNo;
+  const oldTimestamp = targetEvt.timestamp;
+  const oldCause = targetEvt.cause;
+  const oldPartner = targetEvt.partner || targetEvt.vehicleOrLocation;
+  const oldPerformedBy = targetEvt.performedBy;
+
   const cleanPartner =
     typeof updates.partner === 'string' ? updates.partner.trim() : targetEvt.partner;
   const cleanCause =
@@ -5999,17 +7065,135 @@ export async function adminUpdateSerialMovement(input: {
     performedBy: cleanPerformedBy,
   };
 
-  const recomputed = recomputeSerialFromHistory(existing, history, 'admin');
+  const updatedBase: BatterySerialItem = {
+    ...existing,
+    serialNo: requestedSerialNo,
+    modelId: nextModelId,
+    modelName: nextModelName,
+    batchNo: nextBatchNo,
+  };
+  const recomputed = recomputeSerialFromHistory(updatedBase, history, 'admin');
   const saveRes = await overwriteSerialExact(category, recomputed);
 
-  if (!isStrictRemoteRequired() || saveRes.persistedToRemote) {
+  let deleteOldPersisted = true;
+  let deleteOldError: string | undefined;
+  if (isRenamed && (!isStrictRemoteRequired() || saveRes.persistedToRemote)) {
+    let delRes: { success: boolean; persistedToRemote: boolean; remoteError?: string };
+    if (category === 'battery') {
+      delRes = await deleteSerial(oldSerialNo);
+      if (!isStrictRemoteRequired() || delRes.persistedToRemote) {
+        mirrorToLocalFile((local) => {
+          if (local.serials && local.serials[oldSerialNo]) {
+            delete local.serials[oldSerialNo];
+          }
+        });
+      }
+    } else if (category === 'charger') {
+      delRes = await deleteChargerSerial(oldSerialNo);
+    } else if (category === 'vehicle') {
+      delRes = await deleteVehicleSerial(oldSerialNo);
+    } else {
+      const compCat: FactoryComponentCategoryId = isFactoryComponentCategory(category)
+        ? category
+        : 'chassis';
+      delRes = await deleteComponentSerial(compCat, oldSerialNo);
+    }
+    deleteOldPersisted = delRes.persistedToRemote;
+    deleteOldError = delRes.remoteError;
+  }
+
+  const ledgerNeedsSync =
+    isRenamed ||
+    oldDate !== cleanDate ||
+    oldType !== updates.type ||
+    oldBranchId !== cleanBranchId ||
+    oldModelId !== nextModelId ||
+    oldModelName !== nextModelName ||
+    (category === 'vehicle' && (oldBatchNo || '') !== (nextBatchNo || '')) ||
+    (oldPartner || '') !== (cleanPartner || '') ||
+    (oldCause || '') !== (cleanCause || '') ||
+    (oldPerformedBy || '') !== (cleanPerformedBy || '');
+
+  const updatedRecordMap = new Map<string, DayRecord>();
+  let ledgerPersisted = true;
+  let ledgerError: string | undefined;
+
+  if (ledgerNeedsSync && (!isStrictRemoteRequired() || saveRes.persistedToRemote)) {
+    const revRes = await reverseBranchLedgerDeltaServer({
+      category,
+      branchId: oldBranchId,
+      date: oldDate,
+      action: oldType,
+      modelId: oldModelId,
+      modelName: oldModelName,
+      colour: category === 'vehicle' ? oldBatchNo : undefined,
+      quantity: 1,
+      serialNo: oldSerialNo,
+      timestamp: oldTimestamp,
+      cause: oldCause,
+    });
+    revRes.updatedRecords.forEach((rec) => {
+      updatedRecordMap.set(`${rec.branchId || oldBranchId}__${rec.date}`, rec);
+    });
+    if (revRes.updatedRecords.length > 0 && !revRes.persistedToRemote) {
+      ledgerPersisted = false;
+      ledgerError = revRes.remoteError;
+    }
+
+    if (revRes.didReverseDelta) {
+      const newDirection: 'in' | 'out' =
+        updates.type === 'out' || updates.type === 'repair_out'
+          ? 'out'
+          : updates.type === 'in' || updates.type === 'repair_in'
+          ? 'in'
+          : revRes.removedTx && revRes.removedTx.quantity < 0
+          ? 'out'
+          : 'in';
+
+      const applyRes = await applyBranchLedgerDeltaServer({
+        category,
+        branchId: cleanBranchId,
+        date: cleanDate,
+        action: updates.type,
+        direction: newDirection,
+        modelId: nextModelId,
+        modelName: nextModelName,
+        colour: category === 'vehicle' ? nextBatchNo : undefined,
+        quantity: 1,
+        serialNo: requestedSerialNo,
+        partner: cleanPartner || undefined,
+        cause: cleanCause || undefined,
+        performedBy: cleanPerformedBy || 'admin',
+        timestamp: history[idx].timestamp,
+      });
+      applyRes.updatedRecords.forEach((rec) => {
+        updatedRecordMap.set(`${rec.branchId || cleanBranchId}__${rec.date}`, rec);
+      });
+      if (applyRes.updatedRecords.length > 0 && !applyRes.persistedToRemote) {
+        ledgerPersisted = false;
+        ledgerError = ledgerError || applyRes.remoteError;
+      }
+    }
+  }
+
+  const updatedRecords = Array.from(updatedRecordMap.values());
+  const overallPersisted =
+    saveRes.persistedToRemote && (!isRenamed || deleteOldPersisted) && ledgerPersisted;
+  const overallError = saveRes.remoteError || deleteOldError || ledgerError;
+
+  if (!isStrictRemoteRequired() || overallPersisted) {
     await logAudit('ADMIN_MOVEMENT_UPDATED', {
       category,
-      serialNo,
+      serialNo: requestedSerialNo,
+      ...(isRenamed ? { previousSerialNo: oldSerialNo } : {}),
+      modelId: nextModelId,
+      modelName: nextModelName,
+      ...(nextBatchNo ? { batchNo: nextBatchNo } : {}),
       eventId: history[idx].id,
       date: cleanDate,
       type: updates.type,
       branchId: cleanBranchId,
+      ledgerSyncedRecords: updatedRecords.length,
       performedBy: 'admin',
     });
   }
@@ -6017,8 +7201,10 @@ export async function adminUpdateSerialMovement(input: {
   return {
     category,
     item: saveRes.item,
-    persistedToRemote: saveRes.persistedToRemote,
-    remoteError: saveRes.remoteError,
+    ...(isRenamed ? { renamedFromSerialNo: oldSerialNo } : {}),
+    updatedRecords,
+    persistedToRemote: overallPersisted,
+    remoteError: overallError,
   };
 }
 
@@ -6034,6 +7220,7 @@ export async function adminDeleteSerialMovement(input: {
   serialNo: string;
   deletedSerial: boolean;
   item?: BatterySerialItem;
+  updatedRecords: DayRecord[];
   persistedToRemote: boolean;
   remoteError?: string;
 }> {
@@ -6062,6 +7249,12 @@ export async function adminDeleteSerialMovement(input: {
 
   const removed = history[idx];
   const nextHistory = history.filter((_, i) => i !== idx);
+  const removedBranchId = removed.branchId || existing.branchId || DEFAULT_BRANCH_ID;
+
+  let serialPersisted = false;
+  let serialRemoteError: string | undefined;
+  let deletedSerial = false;
+  let savedItem: BatterySerialItem | undefined;
 
   if (nextHistory.length === 0) {
     let delRes: { success: boolean; persistedToRemote: boolean; remoteError?: string };
@@ -6077,34 +7270,52 @@ export async function adminDeleteSerialMovement(input: {
         : 'chassis';
       delRes = await deleteComponentSerial(compCat, existing.serialNo);
     }
-
-    if (!isStrictRemoteRequired() || delRes.persistedToRemote) {
-      await logAudit('ADMIN_MOVEMENT_DELETED', {
-        category,
-        serialNo: existing.serialNo,
-        eventId: removed.id,
-        deletedSerial: true,
-        performedBy: 'admin',
-      });
-    }
-    return {
-      category,
-      serialNo: existing.serialNo,
-      deletedSerial: true,
-      persistedToRemote: delRes.persistedToRemote,
-      remoteError: delRes.remoteError,
-    };
+    deletedSerial = true;
+    serialPersisted = delRes.persistedToRemote;
+    serialRemoteError = delRes.remoteError;
+  } else {
+    const recomputed = recomputeSerialFromHistory(existing, nextHistory, 'admin');
+    const saveRes = await overwriteSerialExact(category, recomputed);
+    savedItem = saveRes.item;
+    serialPersisted = saveRes.persistedToRemote;
+    serialRemoteError = saveRes.remoteError;
   }
 
-  const recomputed = recomputeSerialFromHistory(existing, nextHistory, 'admin');
-  const saveRes = await overwriteSerialExact(category, recomputed);
+  let ledgerRes: {
+    updatedRecords: DayRecord[];
+    persistedToRemote: boolean;
+    remoteError?: string;
+  } = { updatedRecords: [], persistedToRemote: true };
 
-  if (!isStrictRemoteRequired() || saveRes.persistedToRemote) {
+  if (!isStrictRemoteRequired() || serialPersisted) {
+    ledgerRes = await reverseBranchLedgerDeltaServer({
+      category,
+      branchId: removedBranchId,
+      date: removed.date,
+      action: removed.type,
+      modelId: existing.modelId,
+      modelName: existing.modelName,
+      colour: category === 'vehicle' ? existing.batchNo : undefined,
+      quantity: 1,
+      serialNo: existing.serialNo,
+      timestamp: removed.timestamp,
+      cause: removed.cause,
+    });
+  }
+
+  const persistedToRemote =
+    serialPersisted && (ledgerRes.updatedRecords.length === 0 || ledgerRes.persistedToRemote);
+  const remoteError = serialRemoteError || ledgerRes.remoteError;
+
+  if (!isStrictRemoteRequired() || persistedToRemote) {
     await logAudit('ADMIN_MOVEMENT_DELETED', {
       category,
       serialNo: existing.serialNo,
       eventId: removed.id,
-      deletedSerial: false,
+      date: removed.date,
+      branchId: removedBranchId,
+      deletedSerial,
+      stockUndoneDays: ledgerRes.updatedRecords.length,
       performedBy: 'admin',
     });
   }
@@ -6112,10 +7323,351 @@ export async function adminDeleteSerialMovement(input: {
   return {
     category,
     serialNo: existing.serialNo,
-    deletedSerial: false,
-    item: saveRes.item,
-    persistedToRemote: saveRes.persistedToRemote,
-    remoteError: saveRes.remoteError,
+    deletedSerial,
+    ...(savedItem ? { item: savedItem } : {}),
+    updatedRecords: ledgerRes.updatedRecords,
+    persistedToRemote,
+    remoteError,
+  };
+}
+
+export async function adminDeleteLedgerTransaction(input: {
+  category?: StockCategoryId;
+  branchId: string;
+  date: string;
+  txId: string;
+}): Promise<{
+  category: StockCategoryId;
+  branchId: string;
+  date: string;
+  txId: string;
+  updatedRecords: DayRecord[];
+  serialUpdates: BatterySerialItem[];
+  serialDeletions: string[];
+  persistedToRemote: boolean;
+  remoteError?: string;
+}> {
+  const category: StockCategoryId = VALID_ADMIN_STOCK_CATEGORIES.includes(
+    input.category as StockCategoryId
+  )
+    ? (input.category as StockCategoryId)
+    : 'battery';
+  const branchId = typeof input.branchId === 'string' ? input.branchId.trim() : '';
+  const date = typeof input.date === 'string' ? input.date.trim() : '';
+  const txId = typeof input.txId === 'string' ? input.txId.trim() : '';
+  if (!branchId || !date || !txId) {
+    throw new Error('category, branchId, date, and txId are required');
+  }
+
+  const { ledgersMap } = await getCategoryLedgersAndColumnsServer(category);
+  const key = getBatteryRecordKey(branchId, date);
+  const targetRec = ledgersMap[key];
+  if (!targetRec) {
+    throw new Error(`Ledger record not found for ${branchId} on ${date}`);
+  }
+  const tx = (targetRec.transactions || []).find((t) => t.id === txId);
+  if (!tx) {
+    throw new Error('Matching ledger transaction entry was not found');
+  }
+
+  const ledgerRes = await reverseBranchLedgerDeltaServer({
+    category,
+    branchId,
+    date,
+    action: tx.action,
+    direction: tx.quantity < 0 ? 'out' : 'in',
+    modelId: tx.modelId,
+    modelName: tx.modelName,
+    colour: tx.colour,
+    quantity: Math.abs(Number(tx.quantity) || 0),
+    txId,
+    timestamp: tx.timestamp,
+    cause: tx.cause,
+  });
+
+  const serialUpdates: BatterySerialItem[] = [];
+  const serialDeletions: string[] = [];
+  let serialPersisted = true;
+  let serialError: string | undefined;
+
+  if (!isStrictRemoteRequired() || ledgerRes.persistedToRemote) {
+    const matchTypes =
+      tx.action === 'repair_in'
+        ? ['repair_in', 'in']
+        : tx.action === 'repair_out'
+        ? ['repair_out', 'out']
+        : tx.action === 'service'
+        ? ['service', 'in', 'out']
+        : tx.quantity < 0
+        ? ['out', 'repair_out', 'service']
+        : ['in', 'repair_in', 'service'];
+
+    for (const sn of tx.serialNos || []) {
+      const sRes = await removeSerialMovementEventForUndo(category, sn, {
+        date: tx.date,
+        branchId,
+        types: matchTypes,
+      });
+      if (!sRes.persistedToRemote) {
+        serialPersisted = false;
+        if (sRes.remoteError) serialError = sRes.remoteError;
+      }
+      if (sRes.deletedSerialNo) {
+        serialDeletions.push(sRes.deletedSerialNo);
+      } else if (sRes.updatedItem) {
+        serialUpdates.push(sRes.updatedItem);
+      }
+    }
+  }
+
+  const persistedToRemote = ledgerRes.persistedToRemote && serialPersisted;
+  const remoteError = ledgerRes.remoteError || serialError;
+
+  if (!isStrictRemoteRequired() || persistedToRemote) {
+    await logAudit('ADMIN_TRANSACTION_DELETED', {
+      category,
+      branchId,
+      date,
+      txId,
+      modelName: tx.modelName,
+      quantity: tx.quantity,
+      serialsAffected: (tx.serialNos || []).length,
+      performedBy: 'admin',
+    });
+  }
+
+  return {
+    category,
+    branchId,
+    date,
+    txId,
+    updatedRecords: ledgerRes.updatedRecords,
+    serialUpdates,
+    serialDeletions,
+    persistedToRemote,
+    remoteError,
+  };
+}
+
+export async function adminDeleteBranchTransferWithUndo(transferId: string): Promise<{
+  deleted: BranchTransfer;
+  category: StockCategoryId;
+  transfers: BranchTransfer[];
+  updatedRecords: DayRecord[];
+  serialUpdates: BatterySerialItem[];
+  serialDeletions: string[];
+  persistedToRemote: boolean;
+  remoteError?: string;
+}> {
+  const cleanId = typeof transferId === 'string' ? transferId.trim() : '';
+  if (!cleanId) throw new Error('Transfer ID is required');
+
+  const existing = await getBranchTransfers();
+  const target = existing.find((t) => t.id === cleanId);
+  if (!target) {
+    throw new Error('Transfer entry not found');
+  }
+
+  const category: StockCategoryId = VALID_ADMIN_STOCK_CATEGORIES.includes(
+    target.category as StockCategoryId
+  )
+    ? (target.category as StockCategoryId)
+    : 'battery';
+
+  const updatedMap = new Map<string, DayRecord>();
+  const serialUpdatesMap = new Map<string, BatterySerialItem>();
+  const serialDeletionsSet = new Set<string>();
+  let allRemoteOk = true;
+  let firstError: string | undefined;
+
+  const { ledgersMap } = await getCategoryLedgersAndColumnsServer(category);
+
+  for (const item of target.items || []) {
+    const qty = Math.max(0, Math.floor(Number(item.quantity) || 0));
+    if (qty <= 0) continue;
+
+    // 1. If item was received on destination branch (and NOT discarded), undo destination IN stock & serial IN event
+    if (item.received && !item.discarded && target.toBranchId) {
+      let receiverDate = '';
+
+      for (const sn of item.serialNos || []) {
+        const ser =
+          (await getSerialByCategory(category, sn.trim().toUpperCase())) ||
+          (await getSerialByCategory(category, sn.trim()));
+        const matchEvt = [...(ser?.history || [])]
+          .reverse()
+          .find(
+            (e) =>
+              (e.branchId || DEFAULT_BRANCH_ID) === target.toBranchId &&
+              (e.type === 'in' || e.type === 'repair_in' || e.type === 'service') &&
+              toIsoDateServer(e.date) >= toIsoDateServer(target.date)
+          );
+        if (matchEvt?.date) {
+          receiverDate = matchEvt.date;
+          break;
+        }
+      }
+
+      if (!receiverDate) {
+        const itemSerialSet = new Set((item.serialNos || []).map((s) => s.trim().toUpperCase()));
+        const fromIso = toIsoDateServer(target.date);
+        const branchCandidates = Object.values(ledgersMap)
+          .filter(
+            (r) =>
+              (r.branchId || DEFAULT_BRANCH_ID) === target.toBranchId &&
+              toIsoDateServer(r.date) >= fromIso
+          )
+          .sort((a, b) => toIsoDateServer(a.date).localeCompare(toIsoDateServer(b.date)));
+
+        for (const rec of branchCandidates) {
+          const hit = (rec.transactions || []).some((t) => {
+            if (t.quantity <= 0) return false;
+            if (itemSerialSet.size > 0 && (t.serialNos || []).some((s) => itemSerialSet.has(s.trim().toUpperCase()))) {
+              return true;
+            }
+            const sameModel = t.modelId === item.modelId || t.modelName === item.modelName;
+            const mentionsSource =
+              typeof t.cause === 'string' &&
+              target.fromBranchName &&
+              t.cause.toLowerCase().includes(target.fromBranchName.toLowerCase());
+            return sameModel && mentionsSource;
+          });
+          if (hit) {
+            receiverDate = rec.date;
+            break;
+          }
+        }
+      }
+
+      if (!receiverDate) {
+        receiverDate = item.receivedAt
+          ? formatIsoToIstDateServer(item.receivedAt)
+          : target.receivedAt
+          ? formatIsoToIstDateServer(target.receivedAt)
+          : target.date;
+      }
+
+      const rcvAction =
+        item.modelId === 'repair'
+          ? 'repair_in'
+          : item.modelId === 'service'
+          ? 'service'
+          : 'in';
+
+      const rcvUndo = await reverseBranchLedgerDeltaServer({
+        category,
+        branchId: target.toBranchId,
+        date: receiverDate,
+        action: rcvAction,
+        direction: 'in',
+        modelId: item.modelId,
+        modelName: item.modelName,
+        colour: category === 'vehicle' ? item.batchNo : undefined,
+        quantity: qty,
+        cause: target.fromBranchName,
+      });
+      if (!rcvUndo.persistedToRemote) {
+        allRemoteOk = false;
+        if (!firstError && rcvUndo.remoteError) firstError = rcvUndo.remoteError;
+      }
+      rcvUndo.updatedRecords.forEach((r) => {
+        updatedMap.set(getBatteryRecordKey(r.branchId || target.toBranchId, r.date), r);
+      });
+
+      for (const sn of item.serialNos || []) {
+        const sRes = await removeSerialMovementEventForUndo(category, sn, {
+          date: receiverDate,
+          branchId: target.toBranchId,
+          types: ['in', 'repair_in', 'service'],
+        });
+        if (!sRes.persistedToRemote) {
+          allRemoteOk = false;
+          if (!firstError && sRes.remoteError) firstError = sRes.remoteError;
+        }
+        if (sRes.deletedSerialNo) {
+          serialDeletionsSet.add(sRes.deletedSerialNo);
+          serialUpdatesMap.delete(sRes.deletedSerialNo);
+        } else if (sRes.updatedItem) {
+          serialUpdatesMap.set(sRes.updatedItem.serialNo, sRes.updatedItem);
+        }
+      }
+    }
+
+    // 2. For normal dispatches (not a discard-return), undo sender OUT stock & serial OUT event
+    if (!target.isDiscardReturn && target.fromBranchId) {
+      const sendAction =
+        item.modelId === 'repair'
+          ? 'repair_out'
+          : item.modelId === 'service'
+          ? 'service'
+          : 'out';
+
+      const sendUndo = await reverseBranchLedgerDeltaServer({
+        category,
+        branchId: target.fromBranchId,
+        date: target.date,
+        action: sendAction,
+        direction: 'out',
+        modelId: item.modelId,
+        modelName: item.modelName,
+        colour: category === 'vehicle' ? item.batchNo : undefined,
+        quantity: qty,
+        cause: target.toBranchName,
+      });
+      if (!sendUndo.persistedToRemote) {
+        allRemoteOk = false;
+        if (!firstError && sendUndo.remoteError) firstError = sendUndo.remoteError;
+      }
+      sendUndo.updatedRecords.forEach((r) => {
+        updatedMap.set(getBatteryRecordKey(r.branchId || target.fromBranchId, r.date), r);
+      });
+
+      for (const sn of item.serialNos || []) {
+        const sRes = await removeSerialMovementEventForUndo(category, sn, {
+          date: target.date,
+          branchId: target.fromBranchId,
+          types: ['out', 'repair_out', 'service'],
+        });
+        if (!sRes.persistedToRemote) {
+          allRemoteOk = false;
+          if (!firstError && sRes.remoteError) firstError = sRes.remoteError;
+        }
+        if (sRes.deletedSerialNo) {
+          serialDeletionsSet.add(sRes.deletedSerialNo);
+          serialUpdatesMap.delete(sRes.deletedSerialNo);
+        } else if (sRes.updatedItem) {
+          serialUpdatesMap.set(sRes.updatedItem.serialNo, sRes.updatedItem);
+        }
+      }
+    }
+  }
+
+  const delTransferRes = await deleteBranchTransfer(cleanId);
+  const persistedToRemote = delTransferRes.persistedToRemote && allRemoteOk;
+  const remoteError = delTransferRes.remoteError || firstError;
+  const updatedRecords = Array.from(updatedMap.values());
+
+  if (!isStrictRemoteRequired() || persistedToRemote) {
+    await logAudit('ADMIN_TRANSFER_DELETED_UNDO', {
+      transferId: cleanId,
+      category,
+      fromBranchId: target.fromBranchId,
+      toBranchId: target.toBranchId,
+      date: target.date,
+      updatedLedgerDays: updatedRecords.length,
+      performedBy: 'admin',
+    });
+  }
+
+  return {
+    deleted: target,
+    category,
+    transfers: delTransferRes.transfers,
+    updatedRecords,
+    serialUpdates: Array.from(serialUpdatesMap.values()),
+    serialDeletions: Array.from(serialDeletionsSet),
+    persistedToRemote,
+    remoteError,
   };
 }
 
@@ -8292,6 +9844,12 @@ export async function getBackendAnalyticsSnapshot() {
     vehicleColumns,
     chargerRecords,
     vehicleRecords,
+    chassisLedgers,
+    motorLedgers,
+    controllerLedgers,
+    chassisColumns,
+    motorColumns,
+    controllerColumns,
     branchTransfers,
     auditLogs,
     cloudBackups,
@@ -8311,6 +9869,12 @@ export async function getBackendAnalyticsSnapshot() {
     getVehicleColumns(),
     getChargerRecords(),
     getVehicleRecords(),
+    getAllComponentLedgers('chassis'),
+    getAllComponentLedgers('motor'),
+    getAllComponentLedgers('controller'),
+    getComponentColumns('chassis').catch(() => DEFAULT_CHASSIS_COLUMNS),
+    getComponentColumns('motor').catch(() => DEFAULT_MOTOR_COLUMNS),
+    getComponentColumns('controller').catch(() => DEFAULT_CONTROLLER_COLUMNS),
     getBranchTransfers(),
     getAuditLogs(50),
     listCloudSpaceBackups().catch(() => ({
@@ -8324,6 +9888,10 @@ export async function getBackendAnalyticsSnapshot() {
   const allCols = columns.length > 0 ? columns : DEFAULT_BATTERY_COLUMNS;
   const allChargerCols = chargerColumns.length > 0 ? chargerColumns : DEFAULT_CHARGER_COLUMNS;
   const allVehicleCols = vehicleColumns.length > 0 ? vehicleColumns : DEFAULT_VEHICLE_COLUMNS;
+  const allChassisCols = chassisColumns.length > 0 ? chassisColumns : DEFAULT_CHASSIS_COLUMNS;
+  const allMotorCols = motorColumns.length > 0 ? motorColumns : DEFAULT_MOTOR_COLUMNS;
+  const allControllerCols =
+    controllerColumns.length > 0 ? controllerColumns : DEFAULT_CONTROLLER_COLUMNS;
 
   let localDbBytes = 0;
   try {
@@ -8707,7 +10275,9 @@ export async function getBackendAnalyticsSnapshot() {
     eventId?: string;
     category: StockCategoryId;
     serialNo: string;
+    modelId: string;
     modelName: string;
+    batchNo?: string;
     type: string;
     date: string;
     branchId: string;
@@ -8743,7 +10313,9 @@ export async function getBackendAnalyticsSnapshot() {
           eventId: evt.id,
           category,
           serialNo: s.serialNo,
+          modelId: s.modelId,
           modelName: s.modelName,
+          batchNo: s.batchNo,
           type: evt.type,
           date: evt.date,
           branchId: evtBranchId,
@@ -8810,6 +10382,72 @@ export async function getBackendAnalyticsSnapshot() {
     0
   );
 
+  const recentTransactions: Array<{
+    id: string;
+    category: StockCategoryId;
+    branchId: string;
+    branchName: string;
+    date: string;
+    action: string;
+    modelId: string;
+    modelName: string;
+    colour?: string;
+    quantity: number;
+    partner?: string;
+    cause?: string;
+    serialNos?: string[];
+    performedBy?: string;
+    timestamp: string;
+  }> = [];
+
+  const categoryLedgerMaps: Array<{
+    category: StockCategoryId;
+    map: Record<string, DayRecord>;
+  }> = [
+    { category: 'battery', map: records || {} },
+    { category: 'charger', map: chargerLedgers || {} },
+    { category: 'vehicle', map: vehicleLedgers || {} },
+    { category: 'chassis', map: chassisLedgers || {} },
+    { category: 'motor', map: motorLedgers || {} },
+    { category: 'controller', map: controllerLedgers || {} },
+  ];
+
+  categoryLedgerMaps.forEach(({ category, map }) => {
+    Object.entries(map).forEach(([key, rec]) => {
+      if (!rec || !Array.isArray(rec.transactions) || rec.transactions.length === 0) return;
+      const parsed = parseBatteryRecordKey(key);
+      const bId = rec.branchId || parsed.branchId || DEFAULT_BRANCH_ID;
+      const bName = BRANCHES.find((b) => b.id === bId)?.shortName || bId;
+      rec.transactions.forEach((tx) => {
+        if (!tx || !tx.id) return;
+        recentTransactions.push({
+          id: tx.id,
+          category: (tx.category as StockCategoryId) || category,
+          branchId: tx.branchId || bId,
+          branchName:
+            BRANCHES.find((b) => b.id === (tx.branchId || bId))?.shortName || bName,
+          date: tx.date || rec.date,
+          action: tx.action,
+          modelId: tx.modelId,
+          modelName: tx.modelName,
+          colour: tx.colour,
+          quantity: Number(tx.quantity || 0),
+          partner: tx.partner,
+          cause: tx.cause,
+          serialNos: Array.isArray(tx.serialNos) ? tx.serialNos : undefined,
+          performedBy: tx.performedBy,
+          timestamp: tx.timestamp || rec.lastModified || '',
+        });
+      });
+    });
+  });
+
+  recentTransactions.sort((a, b) => {
+    const tsDiff = parseTs(b.timestamp) - parseTs(a.timestamp);
+    if (tsDiff !== 0) return tsDiff;
+    return toIsoDateServer(b.date).localeCompare(toIsoDateServer(a.date));
+  });
+
   return {
     generatedAt: new Date().toISOString(),
     todayIST: getIndianTodayDateServer(),
@@ -8838,6 +10476,7 @@ export async function getBackendAnalyticsSnapshot() {
     dailyTrend,
     topPartners,
     recentMovements,
+    recentTransactions,
     recentTransfers: branchTransfers,
     auditLogs,
     rawBackendSummary: {
@@ -8851,6 +10490,14 @@ export async function getBackendAnalyticsSnapshot() {
       localDbBytes,
       cloudinaryBackupsCount: cloudBackups.backups?.length || 0,
       columns: allCols,
+      categoryColumns: {
+        battery: allCols,
+        charger: allChargerCols,
+        vehicle: allVehicleCols,
+        chassis: allChassisCols,
+        motor: allMotorCols,
+        controller: allControllerCols,
+      },
       teamMembers,
     },
   };

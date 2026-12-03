@@ -422,7 +422,8 @@ export interface FetchRecordsWithMetaResult {
 }
 
 export async function apiFetchRecordsWithMeta(
-  protectedKeys?: Set<string>
+  protectedKeys?: Set<string>,
+  options?: { authoritativeServer?: boolean }
 ): Promise<FetchRecordsWithMetaResult> {
   const base = getApiBaseUrl();
   const localEpoch = getLocalResetEpoch();
@@ -480,7 +481,7 @@ export async function apiFetchRecordsWithMeta(
         ...(protectedKeys ? Array.from(protectedKeys) : []),
       ]);
       const { merged } = mergeRecordsByTimestamp(prunedLocal, json.data, combinedProtected, {
-        authoritativeRemote: isRemoteStorage,
+        authoritativeRemote: Boolean(options?.authoritativeServer || isRemoteStorage),
       });
       saveLocalRecords(merged);
       return {
@@ -954,7 +955,8 @@ export function saveLocalSerials(serials: Record<string, BatterySerialItem>) {
 
 // Fetch all serials safely merged with pending local edits
 export async function apiFetchSerials(
-  protectedKeys?: Set<string>
+  protectedKeys?: Set<string>,
+  options?: { authoritativeServer?: boolean }
 ): Promise<Record<string, BatterySerialItem>> {
   const base = getApiBaseUrl();
   const localEpoch = getLocalResetEpoch();
@@ -994,7 +996,7 @@ export async function apiFetchSerials(
           ...(protectedKeys ? Array.from(protectedKeys) : []),
         ]);
         const { merged } = mergeSerialsByHistory(prunedLocal, json.data, combinedProtected, {
-          authoritativeRemote: isRemoteStorage,
+          authoritativeRemote: Boolean(options?.authoritativeServer || isRemoteStorage),
         });
         saveLocalSerials(merged);
         return merged;
@@ -1624,7 +1626,9 @@ export interface BackendAnalyticsSnapshot {
     eventId?: string;
     category?: StockCategoryId;
     serialNo: string;
+    modelId?: string;
     modelName: string;
+    batchNo?: string;
     type: string;
     date: string;
     branchId: string;
@@ -1632,6 +1636,23 @@ export interface BackendAnalyticsSnapshot {
     partner?: string;
     vehicleOrLocation?: string;
     cause?: string;
+    performedBy?: string;
+    timestamp: string;
+  }>;
+  recentTransactions?: Array<{
+    id: string;
+    category: StockCategoryId;
+    branchId: string;
+    branchName: string;
+    date: string;
+    action: string;
+    modelId: string;
+    modelName: string;
+    colour?: string;
+    quantity: number;
+    partner?: string;
+    cause?: string;
+    serialNos?: string[];
     performedBy?: string;
     timestamp: string;
   }>;
@@ -1653,6 +1674,7 @@ export interface BackendAnalyticsSnapshot {
     localDbBytes: number;
     cloudinaryBackupsCount: number;
     columns: BatteryColumn[];
+    categoryColumns?: Record<StockCategoryId, BatteryColumn[]>;
     teamMembers: TeamMember[];
   };
 }
@@ -1796,6 +1818,10 @@ export async function apiAdminUpdateMovement(
     originalType?: string;
     originalDate?: string;
     updates: {
+      serialNo?: string;
+      modelId?: string;
+      modelName?: string;
+      batchNo?: string;
       date: string;
       type: 'in' | 'out' | 'repair_in' | 'repair_out' | 'service';
       branchId: string;
@@ -1805,7 +1831,13 @@ export async function apiAdminUpdateMovement(
     };
   },
   adminToken: string
-): Promise<{ success: boolean; error?: string; unauthorized?: boolean }> {
+): Promise<{
+  success: boolean;
+  renamedFromSerialNo?: string;
+  updatedRecordsCount?: number;
+  error?: string;
+  unauthorized?: boolean;
+}> {
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/admin/movements/update`, {
@@ -1834,7 +1866,13 @@ export async function apiAdminDeleteMovement(
     originalDate?: string;
   },
   adminToken: string
-): Promise<{ success: boolean; deletedSerial?: boolean; error?: string; unauthorized?: boolean }> {
+): Promise<{
+  success: boolean;
+  deletedSerial?: boolean;
+  updatedRecordsCount?: number;
+  error?: string;
+  unauthorized?: boolean;
+}> {
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/admin/movements/delete`, {
@@ -1850,6 +1888,39 @@ export async function apiAdminDeleteMovement(
     return { success: false, error: `Delete movement failed (HTTP ${res.status})` };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Delete movement failed' };
+  }
+}
+
+export async function apiAdminDeleteTransaction(
+  payload: {
+    category?: StockCategoryId;
+    branchId: string;
+    date: string;
+    txId: string;
+  },
+  adminToken: string
+): Promise<{
+  success: boolean;
+  updatedRecordsCount?: number;
+  serialsAffected?: number;
+  error?: string;
+  unauthorized?: boolean;
+}> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/admin/transactions/delete`, {
+      method: 'POST',
+      headers: buildAdminHeaders(adminToken, true),
+      body: JSON.stringify(payload),
+    });
+    const parsed = await safeParseJsonResponse(res);
+    if (res.status === 401) {
+      return { success: false, unauthorized: true, error: parsed?.error || 'Session expired' };
+    }
+    if (parsed) return parsed;
+    return { success: false, error: `Delete ledger entry failed (HTTP ${res.status})` };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Delete ledger entry failed' };
   }
 }
 
@@ -1888,7 +1959,12 @@ export async function apiAdminUpdateTransfer(
 export async function apiAdminDeleteTransfer(
   transferId: string,
   adminToken: string
-): Promise<{ success: boolean; error?: string; unauthorized?: boolean }> {
+): Promise<{
+  success: boolean;
+  updatedRecordsCount?: number;
+  error?: string;
+  unauthorized?: boolean;
+}> {
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/admin/transfers/${encodeURIComponent(transferId)}`, {
@@ -2343,7 +2419,8 @@ export function removePendingChargerSyncKey(key: string) {
 }
 
 export async function apiFetchChargerLedgersWithMeta(
-  protectedKeys?: Set<string>
+  protectedKeys?: Set<string>,
+  options?: { authoritativeServer?: boolean }
 ): Promise<FetchRecordsWithMetaResult> {
   const base = getApiBaseUrl();
   const localEpoch = getLocalResetEpoch();
@@ -2401,7 +2478,7 @@ export async function apiFetchChargerLedgersWithMeta(
         ...(protectedKeys ? Array.from(protectedKeys) : []),
       ]);
       const { merged } = mergeRecordsByTimestamp(prunedLocal, json.data, combinedProtected, {
-        authoritativeRemote: isRemoteStorage,
+        authoritativeRemote: Boolean(options?.authoritativeServer || isRemoteStorage),
       });
       saveLocalChargerLedgers(merged);
       return {
@@ -2708,7 +2785,8 @@ export function saveLocalChargerSerials(serials: Record<string, BatterySerialIte
 }
 
 export async function apiFetchChargerSerials(
-  protectedKeys?: Set<string>
+  protectedKeys?: Set<string>,
+  options?: { authoritativeServer?: boolean }
 ): Promise<Record<string, BatterySerialItem>> {
   const base = getApiBaseUrl();
   const localEpoch = getLocalResetEpoch();
@@ -2748,7 +2826,7 @@ export async function apiFetchChargerSerials(
           ...(protectedKeys ? Array.from(protectedKeys) : []),
         ]);
         const { merged } = mergeSerialsByHistory(prunedLocal, json.data, combinedProtected, {
-          authoritativeRemote: isRemoteStorage,
+          authoritativeRemote: Boolean(options?.authoritativeServer || isRemoteStorage),
         });
         saveLocalChargerSerials(merged);
         return merged;
@@ -3019,7 +3097,8 @@ export function removePendingVehicleLedgerSyncKey(key: string) {
 }
 
 export async function apiFetchVehicleLedgersWithMeta(
-  protectedKeys?: Set<string>
+  protectedKeys?: Set<string>,
+  options?: { authoritativeServer?: boolean }
 ): Promise<FetchRecordsWithMetaResult> {
   const base = getApiBaseUrl();
   const localEpoch = getLocalResetEpoch();
@@ -3078,7 +3157,7 @@ export async function apiFetchVehicleLedgersWithMeta(
           ...(protectedKeys ? Array.from(protectedKeys) : []),
         ]);
         const { merged } = mergeRecordsByTimestamp(prunedLocal, json.data, combinedProtected, {
-          authoritativeRemote: isRemoteStorage,
+          authoritativeRemote: Boolean(options?.authoritativeServer || isRemoteStorage),
         });
         saveLocalVehicleLedgers(merged);
         return {
@@ -3396,7 +3475,8 @@ export function saveLocalVehicleSerials(serials: Record<string, BatterySerialIte
 }
 
 export async function apiFetchVehicleSerials(
-  protectedKeys?: Set<string>
+  protectedKeys?: Set<string>,
+  options?: { authoritativeServer?: boolean }
 ): Promise<Record<string, BatterySerialItem>> {
   const base = getApiBaseUrl();
   const localEpoch = getLocalResetEpoch();
@@ -3436,7 +3516,7 @@ export async function apiFetchVehicleSerials(
           ...(protectedKeys ? Array.from(protectedKeys) : []),
         ]);
         const { merged } = mergeSerialsByHistory(prunedLocal, json.data, combinedProtected, {
-          authoritativeRemote: isRemoteStorage,
+          authoritativeRemote: Boolean(options?.authoritativeServer || isRemoteStorage),
         });
         saveLocalVehicleSerials(merged);
         return merged;
@@ -4198,7 +4278,8 @@ function removePendingComponentLedgerSyncKey(category: FactoryComponentCategory,
 
 export async function apiFetchComponentLedgersWithMeta(
   category: FactoryComponentCategory,
-  protectedKeys?: Set<string>
+  protectedKeys?: Set<string>,
+  options?: { authoritativeServer?: boolean }
 ): Promise<FetchRecordsWithMetaResult> {
   const cfg = COMPONENT_API_CFG[category];
   const base = getApiBaseUrl();
@@ -4258,7 +4339,7 @@ export async function apiFetchComponentLedgersWithMeta(
           ...(protectedKeys ? Array.from(protectedKeys) : []),
         ]);
         const { merged } = mergeRecordsByTimestamp(prunedLocal, json.data, combinedProtected, {
-          authoritativeRemote: isRemoteStorage,
+          authoritativeRemote: Boolean(options?.authoritativeServer || isRemoteStorage),
         });
         cfg.saveLedgers(merged);
         return {
@@ -4565,7 +4646,8 @@ export function saveLocalComponentSerials(
 
 export async function apiFetchComponentSerials(
   category: FactoryComponentCategory,
-  protectedKeys?: Set<string>
+  protectedKeys?: Set<string>,
+  options?: { authoritativeServer?: boolean }
 ): Promise<Record<string, BatterySerialItem>> {
   const base = getApiBaseUrl();
   const localEpoch = getLocalResetEpoch();
@@ -4609,7 +4691,7 @@ export async function apiFetchComponentSerials(
           ...(protectedKeys ? Array.from(protectedKeys) : []),
         ]);
         const { merged } = mergeSerialsByHistory(prunedLocal, json.data, combinedProtected, {
-          authoritativeRemote: isRemoteStorage,
+          authoritativeRemote: Boolean(options?.authoritativeServer || isRemoteStorage),
         });
         saveLocalComponentSerials(category, merged);
         return merged;

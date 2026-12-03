@@ -1328,7 +1328,10 @@ export default function App() {
   };
 
   // Sync data from Cloud DBMS / backend safely without overwriting local/in-flight edits
-  const syncWithCloudBackend = async (forceReplace = false) => {
+  const syncWithCloudBackend = async (
+    forceReplace = false,
+    authoritativeServerReload = false
+  ) => {
     if (!branchTokenRef.current) return;
     if (isSyncingRef.current && !forceReplace) return;
     isSyncingRef.current = true;
@@ -1555,43 +1558,71 @@ export default function App() {
         remoteControllerSerials,
         remoteMfgLogs,
       ] = await Promise.all([
-        canBattery ? apiFetchRecordsWithMeta(protectedKeys) : Promise.resolve(emptyMeta),
+        canBattery
+          ? apiFetchRecordsWithMeta(protectedKeys, { authoritativeServer: authoritativeServerReload })
+          : Promise.resolve(emptyMeta),
         apiFetchColumns(),
         apiFetchTeam(),
-        canBattery ? apiFetchSerials(protectedSerialKeys) : Promise.resolve({}),
+        canBattery
+          ? apiFetchSerials(protectedSerialKeys, { authoritativeServer: authoritativeServerReload })
+          : Promise.resolve({}),
         canCharger ? apiFetchChargers() : Promise.resolve({}),
         canVehicle ? apiFetchVehicles() : Promise.resolve({}),
         canBattery || canCharger || canVehicle ? apiFetchTransfers() : Promise.resolve([]),
         canCharger
-          ? apiFetchChargerLedgersWithMeta(protectedChargerKeys)
+          ? apiFetchChargerLedgersWithMeta(protectedChargerKeys, {
+              authoritativeServer: authoritativeServerReload,
+            })
           : Promise.resolve(emptyMeta),
         canCharger ? apiFetchChargerColumns() : Promise.resolve([]),
-        canCharger ? apiFetchChargerSerials(protectedChargerSerialKeys) : Promise.resolve({}),
+        canCharger
+          ? apiFetchChargerSerials(protectedChargerSerialKeys, {
+              authoritativeServer: authoritativeServerReload,
+            })
+          : Promise.resolve({}),
         canVehicle
-          ? apiFetchVehicleLedgersWithMeta(protectedVehicleKeys)
+          ? apiFetchVehicleLedgersWithMeta(protectedVehicleKeys, {
+              authoritativeServer: authoritativeServerReload,
+            })
           : Promise.resolve(emptyMeta),
         canVehicle ? apiFetchVehicleColumns() : Promise.resolve([]),
-        canVehicle ? apiFetchVehicleSerials(protectedVehicleSerialKeys) : Promise.resolve({}),
+        canVehicle
+          ? apiFetchVehicleSerials(protectedVehicleSerialKeys, {
+              authoritativeServer: authoritativeServerReload,
+            })
+          : Promise.resolve({}),
         canChassis
-          ? apiFetchComponentLedgersWithMeta('chassis', protectedCompKeys('chassis'))
+          ? apiFetchComponentLedgersWithMeta('chassis', protectedCompKeys('chassis'), {
+              authoritativeServer: authoritativeServerReload,
+            })
           : Promise.resolve(emptyMeta),
         canChassis ? apiFetchComponentColumns('chassis') : Promise.resolve([]),
         canChassis
-          ? apiFetchComponentSerials('chassis', protectedCompSerialKeys('chassis'))
+          ? apiFetchComponentSerials('chassis', protectedCompSerialKeys('chassis'), {
+              authoritativeServer: authoritativeServerReload,
+            })
           : Promise.resolve({}),
         canMotor
-          ? apiFetchComponentLedgersWithMeta('motor', protectedCompKeys('motor'))
+          ? apiFetchComponentLedgersWithMeta('motor', protectedCompKeys('motor'), {
+              authoritativeServer: authoritativeServerReload,
+            })
           : Promise.resolve(emptyMeta),
         canMotor ? apiFetchComponentColumns('motor') : Promise.resolve([]),
         canMotor
-          ? apiFetchComponentSerials('motor', protectedCompSerialKeys('motor'))
+          ? apiFetchComponentSerials('motor', protectedCompSerialKeys('motor'), {
+              authoritativeServer: authoritativeServerReload,
+            })
           : Promise.resolve({}),
         canController
-          ? apiFetchComponentLedgersWithMeta('controller', protectedCompKeys('controller'))
+          ? apiFetchComponentLedgersWithMeta('controller', protectedCompKeys('controller'), {
+              authoritativeServer: authoritativeServerReload,
+            })
           : Promise.resolve(emptyMeta),
         canController ? apiFetchComponentColumns('controller') : Promise.resolve([]),
         canController
-          ? apiFetchComponentSerials('controller', protectedCompSerialKeys('controller'))
+          ? apiFetchComponentSerials('controller', protectedCompSerialKeys('controller'), {
+              authoritativeServer: authoritativeServerReload,
+            })
           : Promise.resolve({}),
         canFactoryBranch ? apiFetchManufacturingLogs() : Promise.resolve({}),
       ]);
@@ -1806,12 +1837,12 @@ export default function App() {
           prunedCurrent,
           remoteRecords || {},
           latestProtected,
-          { authoritativeRemote: recordsMeta.fromRemote }
+          { authoritativeRemote: authoritativeServerReload || recordsMeta.fromRemote }
         );
         const withToday = ensureBranchesTodayLedgers(
           merged,
           activeCols,
-          recordsMeta.fromRemote,
+          authoritativeServerReload || recordsMeta.fromRemote,
           syncBranchIds,
           saveRecords,
           apiSaveRecordWithMeta,
@@ -1839,12 +1870,12 @@ export default function App() {
           : prunePreResetRecords(chargerLedgersRef.current, effectiveEpoch, effectiveDateIST);
         const { merged: mergedChargers, localNewerKeys: localNewerChargerKeys } =
           mergeRecordsByTimestamp(prunedCurrentCharger, remoteChargerLedgers || {}, latestProtectedCharger, {
-            authoritativeRemote: chargerLedgersMeta.fromRemote,
+            authoritativeRemote: authoritativeServerReload || chargerLedgersMeta.fromRemote,
           });
         const withTodayCharger = ensureBranchesTodayLedgers(
           mergedChargers,
           activeChargerCols,
-          chargerLedgersMeta.fromRemote,
+          authoritativeServerReload || chargerLedgersMeta.fromRemote,
           syncBranchIds,
           saveChargerRecords,
           apiSaveChargerLedgerWithMeta,
@@ -1881,13 +1912,13 @@ export default function App() {
             remoteVehicleLedgers || {},
             latestProtectedVehicle,
             {
-              authoritativeRemote: vehicleLedgersMeta.fromRemote,
+              authoritativeRemote: authoritativeServerReload || vehicleLedgersMeta.fromRemote,
             }
           );
         const withTodayVehicle = ensureBranchesTodayLedgers(
           mergedVehicles,
           activeVehicleCols,
-          vehicleLedgersMeta.fromRemote,
+          authoritativeServerReload || vehicleLedgersMeta.fromRemote,
           syncBranchIds,
           saveVehicleRecords,
           apiSaveVehicleLedgerWithMeta,
@@ -1953,7 +1984,12 @@ export default function App() {
           prunedSerials,
           remoteSerials || {},
           latestProtectedSerials,
-          { authoritativeRemote: healthState === 'supabase_connected' || recordsMeta.fromRemote }
+          {
+            authoritativeRemote:
+              authoritativeServerReload ||
+              healthState === 'supabase_connected' ||
+              recordsMeta.fromRemote,
+          }
         );
         saveLocalSerials(mergedSerials);
         serialsRef.current = mergedSerials;
@@ -1980,7 +2016,12 @@ export default function App() {
             prunedChargerSerials,
             remoteChargerSerials || {},
             latestProtectedChargerSerials,
-            { authoritativeRemote: healthState === 'supabase_connected' || chargerLedgersMeta.fromRemote }
+            {
+              authoritativeRemote:
+                authoritativeServerReload ||
+                healthState === 'supabase_connected' ||
+                chargerLedgersMeta.fromRemote,
+            }
           );
         saveLocalChargerSerials(mergedChargerSerials);
         chargerSerialsRef.current = mergedChargerSerials;
@@ -2012,7 +2053,12 @@ export default function App() {
             prunedVehicleSerials,
             remoteVehicleSerials || {},
             latestProtectedVehicleSerials,
-            { authoritativeRemote: healthState === 'supabase_connected' || vehicleLedgersMeta.fromRemote }
+            {
+              authoritativeRemote:
+                authoritativeServerReload ||
+                healthState === 'supabase_connected' ||
+                vehicleLedgersMeta.fromRemote,
+            }
           );
         saveLocalVehicleSerials(mergedVehicleSerials);
         vehicleSerialsRef.current = mergedVehicleSerials;
@@ -2107,12 +2153,12 @@ export default function App() {
             prunedComp,
             meta.records || {},
             latestProtectedComp,
-            { authoritativeRemote: meta.fromRemote }
+            { authoritativeRemote: authoritativeServerReload || meta.fromRemote }
           );
           const withTodayComp = ensureBranchesTodayLedgers(
             mergedComp,
             colsToUse,
-            meta.fromRemote,
+            authoritativeServerReload || meta.fromRemote,
             [FACTORY_BRANCH_ID],
             hooks.saveLedgersLocal,
             (rec) => apiSaveComponentLedgerWithMeta(cat, rec),
@@ -2145,7 +2191,12 @@ export default function App() {
             prunedCompSer,
             remoteSers || {},
             latestProtectedCompSer,
-            { authoritativeRemote: healthState === 'supabase_connected' || meta.fromRemote }
+            {
+              authoritativeRemote:
+                authoritativeServerReload ||
+                healthState === 'supabase_connected' ||
+                meta.fromRemote,
+            }
           );
           saveLocalComponentSerials(cat, mergedCompSer);
           hooks.serialsRef.current = mergedCompSer;
@@ -4866,7 +4917,7 @@ export default function App() {
       }}
       promptReason={adminPromptReason}
       initialTab={adminInitialTab}
-      onDataReload={syncWithCloudBackend}
+      onDataReload={() => syncWithCloudBackend(true, true)}
       currentRecord={currentRecord}
       columns={activeColumns}
       serials={activeSerialsMap}

@@ -85,6 +85,8 @@ import {
   deleteBranchTransfer,
   adminUpdateSerialMovement,
   adminDeleteSerialMovement,
+  adminDeleteLedgerTransaction,
+  adminDeleteBranchTransferWithUndo,
   adminUpdateBranchTransfer,
   backupPermanentCodebase,
   exportFullDatabaseSnapshot,
@@ -867,10 +869,18 @@ app.post('/api/admin/movements/update', requireAdmin, async (req, res) => {
       });
     }
     const prefix = getSerialEventPrefix(result.category);
+    if (result.renamedFromSerialNo) {
+      broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: result.renamedFromSerialNo });
+    }
     broadcastRealtime(`${prefix}SERIAL_UPDATED`, result.item);
+    (result.updatedRecords || []).forEach((rec) => {
+      broadcastRealtime(`${prefix}RECORD_UPDATED`, rec);
+    });
     res.json({
       success: true,
       data: result.item,
+      renamedFromSerialNo: result.renamedFromSerialNo,
+      updatedRecordsCount: result.updatedRecords?.length || 0,
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
     });
@@ -912,10 +922,67 @@ app.post('/api/admin/movements/delete', requireAdmin, async (req, res) => {
     } else if (result.item) {
       broadcastRealtime(`${prefix}SERIAL_UPDATED`, result.item);
     }
+    if (Array.isArray(result.updatedRecords)) {
+      result.updatedRecords.forEach((rec) => {
+        if (!rec?.date) return;
+        broadcastRealtime(
+          `${prefix}RECORD_UPDATED`,
+          rec,
+          [rec.branchId || DEFAULT_BRANCH_ID]
+        );
+      });
+    }
     res.json({
       success: true,
       deletedSerial: result.deletedSerial,
       data: result.item || null,
+      updatedRecordsCount: result.updatedRecords?.length || 0,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
+    });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/admin/transactions/delete', requireAdmin, async (req, res) => {
+  try {
+    const { category, branchId, date, txId } = req.body || {};
+    const result = await adminDeleteLedgerTransaction({
+      category,
+      branchId,
+      date,
+      txId,
+    });
+    const dbMeta = getDbResponseMeta();
+    if (isStrictRemoteRequired() && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        ...dbMeta,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database delete failed',
+      });
+    }
+    const prefix = getSerialEventPrefix(result.category);
+    (result.serialDeletions || []).forEach((sn) => {
+      broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: sn });
+    });
+    (result.serialUpdates || []).forEach((item) => {
+      broadcastRealtime(`${prefix}SERIAL_UPDATED`, item);
+    });
+    (result.updatedRecords || []).forEach((rec) => {
+      if (!rec?.date) return;
+      broadcastRealtime(
+        `${prefix}RECORD_UPDATED`,
+        rec,
+        [rec.branchId || result.branchId || DEFAULT_BRANCH_ID]
+      );
+    });
+    res.json({
+      success: true,
+      updatedRecordsCount: result.updatedRecords?.length || 0,
+      serialsAffected:
+        (result.serialDeletions?.length || 0) + (result.serialUpdates?.length || 0),
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
     });
@@ -968,12 +1035,7 @@ app.delete('/api/admin/transfers/:id', requireAdmin, async (req, res) => {
     if (!transferId) {
       return res.status(400).json({ success: false, error: 'Transfer ID is required' });
     }
-    const existing = await getBranchTransfers();
-    const target = existing.find((t) => t.id === transferId);
-    if (!target) {
-      return res.status(404).json({ success: false, error: 'Transfer entry not found' });
-    }
-    const delRes = await deleteBranchTransfer(transferId);
+    const delRes = await adminDeleteBranchTransferWithUndo(transferId);
     const dbMeta = getDbResponseMeta();
     if (isStrictRemoteRequired() && !delRes.persistedToRemote) {
       return res.status(503).json({
@@ -983,17 +1045,34 @@ app.delete('/api/admin/transfers/:id', requireAdmin, async (req, res) => {
         error: delRes.remoteError || 'Remote database delete failed',
       });
     }
+    const prefix = getSerialEventPrefix(delRes.category);
+    (delRes.serialDeletions || []).forEach((sn) => {
+      broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: sn });
+    });
+    (delRes.serialUpdates || []).forEach((item) => {
+      broadcastRealtime(`${prefix}SERIAL_UPDATED`, item);
+    });
+    (delRes.updatedRecords || []).forEach((rec) => {
+      if (!rec?.date) return;
+      broadcastRealtime(
+        `${prefix}RECORD_UPDATED`,
+        rec,
+        [rec.branchId || DEFAULT_BRANCH_ID]
+      );
+    });
     broadcastRealtime('TRANSFERS_UPDATED', delRes.transfers, [
-      target.fromBranchId,
-      target.toBranchId,
+      delRes.deleted.fromBranchId,
+      delRes.deleted.toBranchId,
     ]);
     res.json({
       success: true,
+      updatedRecordsCount: delRes.updatedRecords?.length || 0,
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : delRes.persistedToRemote,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    const status = /not found/i.test(err?.message || '') ? 404 : err?.statusCode === 503 ? 503 : 500;
+    res.status(status).json({ success: false, error: err.message });
   }
 });
 
