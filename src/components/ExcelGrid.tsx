@@ -485,14 +485,18 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
 
                 {/* Today's Repair Stock */}
                 {(() => {
-                  const repairSerialCount = serials
-                    ? Object.values(serials).filter(
-                        (s) =>
-                          (s.branchId || DEFAULT_BRANCH_ID) === activeBranchId &&
-                          (s.status === 'in_stock' || s.status === 'in_repair') &&
-                          s.modelId === 'repair'
-                      ).length
-                    : 0;
+                  const repairSerialCount =
+                    serials && totals.repair.closing > 0
+                      ? Math.min(
+                          totals.repair.closing,
+                          Object.values(serials).filter(
+                            (s) =>
+                              (s.branchId || DEFAULT_BRANCH_ID).trim() === activeBranchId &&
+                              (s.status === 'in_repair' ||
+                                (s.status === 'in_stock' && s.modelId === 'repair'))
+                          ).length
+                        )
+                      : 0;
                   const isInteractive = !isCapturing && Boolean(onInspectModelSerials);
                   return (
                     <td
@@ -525,14 +529,18 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
 
                 {/* Today's Service Stock */}
                 {(() => {
-                  const serviceSerialCount = serials
-                    ? Object.values(serials).filter(
-                        (s) =>
-                          (s.branchId || DEFAULT_BRANCH_ID) === activeBranchId &&
-                          (s.status === 'in_stock' || s.status === 'service_standby') &&
-                          s.modelId === 'service'
-                      ).length
-                    : 0;
+                  const serviceSerialCount =
+                    serials && totals.service.closing > 0
+                      ? Math.min(
+                          totals.service.closing,
+                          Object.values(serials).filter(
+                            (s) =>
+                              (s.branchId || DEFAULT_BRANCH_ID).trim() === activeBranchId &&
+                              (s.status === 'service_standby' ||
+                                (s.status === 'in_stock' && s.modelId === 'service'))
+                          ).length
+                        )
+                      : 0;
                   const isInteractive = !isCapturing && Boolean(onInspectModelSerials);
                   return (
                     <td

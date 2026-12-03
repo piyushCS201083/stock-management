@@ -11,6 +11,7 @@ import {
   isFactoryOnlyCategory,
 } from '../types/stock';
 import { VehicleColourClosingTable, getColourClosingForRecord } from './VehicleColourClosingTable';
+import { resolveSerialColumnIdClient } from '../utils/storage';
 import {
   Search,
   Barcode,
@@ -124,24 +125,30 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
   // Calculate batch-wise statistics (Stock count vs assigned in-stock serials)
   const batchStats = useMemo(() => {
     const branchSerials = serialList.filter(
-      (s) => (s.branchId || DEFAULT_BRANCH_ID) === activeBranchId
+      (s) => (s.branchId || DEFAULT_BRANCH_ID).trim() === activeBranchId
     );
     return allBatches.map((batch) => {
-      const stock = closingStock[batch.id] || 0;
-      // Find all serials belonging to this model/batch at the active branch
-      const matchingSerials = branchSerials.filter(
-        (s) =>
-          s.modelId === batch.id ||
-          s.modelName === batch.name ||
-          (!isVehicle && s.batchNo === batch.name)
-      );
-      const inStockSerials = matchingSerials.filter((s) =>
+      const stock = Math.max(0, Number(closingStock[batch.id] || 0));
+      // Find all serials belonging strictly to this model/pool at the active branch
+      const matchingSerials = branchSerials.filter((s) => {
+        if (s.status === 'dispatched') {
+          return (
+            s.modelId === batch.id ||
+            s.modelName === batch.name ||
+            (!isVehicle && s.batchNo === batch.name)
+          );
+        }
+        return resolveSerialColumnIdClient(s, columns, category) === batch.id;
+      });
+      const rawInStockSerials = matchingSerials.filter((s) =>
         batch.id === 'repair'
           ? s.status === 'in_repair' || s.status === 'in_stock'
           : batch.id === 'service'
           ? s.status === 'service_standby' || s.status === 'in_stock'
           : s.status === 'in_stock'
       );
+      // Serials can only be present in stock when stock quantity is present
+      const inStockSerials = stock > 0 ? rawInStockSerials.slice(0, stock) : [];
       const dispatchedSerials = matchingSerials.filter((s) => s.status === 'dispatched');
       const repairSerials = matchingSerials.filter((s) => s.status === 'in_repair');
 
@@ -155,12 +162,12 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
         totalSerials: matchingSerials.length,
         inStockCount: inStockSerials.length,
         dispatchedCount: dispatchedSerials.length,
-        repairCount: repairSerials.length,
+        repairCount: stock > 0 ? repairSerials.length : 0,
         missingCount,
         isFullySerialized: stock > 0 ? missingCount === 0 : true,
       };
     });
-  }, [allBatches, closingStock, serialList, activeBranchId, isVehicle]);
+  }, [allBatches, closingStock, serialList, activeBranchId, isVehicle, columns, category]);
 
   // Summary counts
   const totalStockSum = useMemo(() => {
@@ -172,10 +179,8 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
   }, [batchStats]);
 
   const branchInStockCount = useMemo(() => {
-    return branchSerialList.filter(
-      (s) => s.status === 'in_stock' || s.status === 'in_repair' || s.status === 'service_standby'
-    ).length;
-  }, [branchSerialList]);
+    return batchStats.reduce((sum, b) => sum + b.inStockCount, 0);
+  }, [batchStats]);
 
   // Search results across serial numbers, customer vehicle, dealer, model, and quick filter status
   const isFilterPanelOpen =

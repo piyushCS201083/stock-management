@@ -1290,18 +1290,36 @@ export function computeLatestBranchClosingStockMap(
   return result;
 }
 
-function resolveSerialColumnIdClient(
+export function resolveSerialColumnIdClient(
   item: BatterySerialItem,
   columns: BatteryColumn[],
   category: StockCategoryId
 ): string {
   const mId = String(item.modelId || '').trim();
-  if (mId === 'repair') return 'repair';
-  if (mId === 'service') return 'service';
+  const lowerId = mId.toLowerCase();
+  if (item.status === 'in_repair' || lowerId === 'repair') return 'repair';
+  if (item.status === 'service_standby' || lowerId === 'service') return 'service';
+
+  const mName = String(item.modelName || '').trim().toLowerCase();
+  const bNo = String(item.batchNo || '').trim().toLowerCase();
+  const isRepairText = (val: string) =>
+    val === 'repair' ||
+    val === 'old battery for repair' ||
+    val === 'old charger for repair' ||
+    val === 'old vehicle' ||
+    val === 'old for repair' ||
+    val.includes('for repair');
+  const isServiceText = (val: string) =>
+    val === 'service' ||
+    val === 'service battery' ||
+    val === 'service battery total' ||
+    val === 'service charger' ||
+    val === 'service charger total' ||
+    val === 'own vehicle' ||
+    val.startsWith('service ');
+
   const exact = columns.find((c) => c.id === mId);
   if (exact) return exact.id;
-  const lowerId = mId.toLowerCase();
-  const mName = String(item.modelName || '').trim().toLowerCase();
   const caseMatch = columns.find(
     (c) =>
       c.id.toLowerCase() === lowerId ||
@@ -1309,8 +1327,7 @@ function resolveSerialColumnIdClient(
       (lowerId && c.name.trim().toLowerCase() === lowerId)
   );
   if (caseMatch) return caseMatch.id;
-  if (category !== 'vehicle' && item.batchNo) {
-    const bNo = String(item.batchNo).trim().toLowerCase();
+  if (category !== 'vehicle' && bNo) {
     const byBatch = columns.find((c) => c.name.trim().toLowerCase() === bNo);
     if (byBatch) return byBatch.id;
   }
@@ -1323,7 +1340,14 @@ function resolveSerialColumnIdClient(
       (normName && norm(c.name) === normName) ||
       (normId && norm(c.name) === normId)
   );
-  return normMatch?.id || mId || columns[0]?.id || 'repair';
+  if (normMatch) return normMatch.id;
+  if (isRepairText(mName) || (category !== 'vehicle' && isRepairText(bNo))) {
+    return 'repair';
+  }
+  if (isServiceText(mName) || (category !== 'vehicle' && isServiceText(bNo))) {
+    return 'service';
+  }
+  return mId || columns[0]?.id || 'repair';
 }
 
 function getClientSerialKeepPriorityScore(item: BatterySerialItem): number {
@@ -1362,12 +1386,40 @@ export function reconcileBranchCategorySerials(options: {
     category === 'chassis' || category === 'motor' || category === 'controller';
   const closingByBranch = computeLatestBranchClosingStockMap(recordsMap, columns, branchFilter);
 
+  const healedMap: Record<string, BatterySerialItem> = { ...(serialsMap || {}) };
+  let didHealStatus = false;
+
+  Object.entries(healedMap).forEach(([key, item]) => {
+    if (!item || item.status === 'dispatched' || !Array.isArray(item.history) || item.history.length === 0) {
+      return;
+    }
+    const bId = (isComponent ? FACTORY_BRANCH_ID : item.branchId || DEFAULT_BRANCH_ID).trim();
+    if (branchFilter && bId !== branchFilter) return;
+    const sortedHist = [...item.history].sort((a, b) => {
+      const diff = parseTimestampMs(a?.timestamp) - parseTimestampMs(b?.timestamp);
+      if (diff !== 0) return diff;
+      return toISODateString(a?.date || '').localeCompare(toISODateString(b?.date || ''));
+    });
+    const latestEvt = sortedHist[sortedHist.length - 1];
+    if (latestEvt && (latestEvt.type === 'out' || latestEvt.type === 'repair_out')) {
+      healedMap[key] = {
+        ...item,
+        status: 'dispatched',
+        outwardDate: item.outwardDate || latestEvt.date,
+        outwardCause: item.outwardCause || latestEvt.cause,
+        outwardPartner: item.outwardPartner || latestEvt.partner || latestEvt.vehicleOrLocation,
+        outwardBy: item.outwardBy || latestEvt.performedBy,
+      };
+      didHealStatus = true;
+    }
+  });
+
   const grouped = new Map<
     string,
     Array<{ key: string; item: BatterySerialItem; branchId: string; colId: string }>
   >();
 
-  Object.entries(serialsMap || {}).forEach(([key, item]) => {
+  Object.entries(healedMap).forEach(([key, item]) => {
     if (!item || item.status === 'dispatched') return;
     const bId = (isComponent ? FACTORY_BRANCH_ID : item.branchId || DEFAULT_BRANCH_ID).trim();
     if (branchFilter && bId !== branchFilter) return;
@@ -1396,10 +1448,13 @@ export function reconcileBranchCategorySerials(options: {
   });
 
   if (keysToRemove.size === 0) {
-    return { reconciledSerials: serialsMap, removedSerialNos: [] };
+    return {
+      reconciledSerials: didHealStatus ? healedMap : serialsMap,
+      removedSerialNos: [],
+    };
   }
 
-  const nextSerials: Record<string, BatterySerialItem> = { ...serialsMap };
+  const nextSerials: Record<string, BatterySerialItem> = { ...healedMap };
   keysToRemove.forEach((k) => {
     delete nextSerials[k];
   });

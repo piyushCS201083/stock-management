@@ -99,26 +99,30 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
     if (isOpen) {
       setStatusFilter(initialStatusFilter);
       setAddSerialError(null);
-      if (
-        newModelId !== 'repair' &&
-        newModelId !== 'service' &&
-        !columns.some((c) => c.id === newModelId)
-      ) {
-        const nextId = defaultFallbackModelId;
-        setNewModelId(nextId);
-        if (isVehicle) {
-          setNewBatchNo(getVehicleColoursForModel(nextId)[0] || '');
-        }
-      } else if (isVehicle && !newBatchNo) {
-        setNewBatchNo(
-          getVehicleColoursForModel(
-            newModelId,
-            columns.find((c) => c.id === newModelId)?.name
-          )[0] || ''
-        );
-      }
     }
-  }, [isOpen, initialStatusFilter, columns, isCharger, isVehicle, newModelId, newBatchNo]);
+  }, [isOpen, initialStatusFilter]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (
+      newModelId !== 'repair' &&
+      newModelId !== 'service' &&
+      !columns.some((c) => c.id === newModelId)
+    ) {
+      const nextId = defaultFallbackModelId;
+      setNewModelId(nextId);
+      if (isVehicle) {
+        setNewBatchNo(getVehicleColoursForModel(nextId)[0] || '');
+      }
+    } else if (isVehicle && !newBatchNo) {
+      setNewBatchNo(
+        getVehicleColoursForModel(
+          newModelId,
+          columns.find((c) => c.id === newModelId)?.name
+        )[0] || ''
+      );
+    }
+  }, [isOpen, columns, isVehicle, newModelId, newBatchNo, defaultFallbackModelId]);
   const [newPartner, setNewPartner] = useState('');
   const [newCause, setNewCause] = useState('');
 
@@ -534,6 +538,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
             ].map((tab) => (
               <button
                 key={tab.id}
+                type="button"
                 onClick={() => setStatusFilter(tab.id as any)}
                 className={`px-3 py-1 text-xs rounded-md font-medium transition-colors cursor-pointer ${
                   statusFilter === tab.id

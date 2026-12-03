@@ -64,11 +64,16 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
   const modelColours = getVehicleColoursForModel(modelId, modelName);
   const defaultVehicleColour = modelColours[0] || modelName;
   // In-stock serials for this model (including repair / service pools for special models)
-  const inStockSerials = existingSerials.filter((s) => {
-    if (modelId === 'repair') return s.status === 'in_repair' || s.status === 'in_stock';
-    if (modelId === 'service') return s.status === 'service_standby' || s.status === 'in_stock';
+  const rawInStockSerials = existingSerials.filter((s) => {
+    if (modelId === 'repair') {
+      return s.status === 'in_repair' || (s.status === 'in_stock' && s.modelId === 'repair');
+    }
+    if (modelId === 'service') {
+      return s.status === 'service_standby' || (s.status === 'in_stock' && s.modelId === 'service');
+    }
     return s.status === 'in_stock';
   });
+  const inStockSerials = currentStock > 0 ? rawInStockSerials.slice(0, currentStock) : [];
   const missingCount = Math.max(0, currentStock - inStockSerials.length);
   const [formError, setFormError] = useState<string | null>(null);
 

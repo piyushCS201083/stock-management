@@ -1796,19 +1796,49 @@ export default function App() {
           hooks.ledgersRef.current = cleanMap;
           hooks.setLedgers(cleanMap);
           hooks.setColumns(colsToUse);
-          hooks.setSerials(remoteSers || {});
-          saveLocalComponentSerials(cat, remoteSers || {});
+          const { reconciledSerials: recCompReset } = reconcileBranchCategorySerials({
+            category: cat,
+            recordsMap: cleanMap,
+            serialsMap: remoteSers || {},
+            columns: colsToUse,
+          });
+          hooks.serialsRef.current = recCompReset;
+          hooks.setSerials(recCompReset);
+          saveLocalComponentSerials(cat, recCompReset);
         });
         setManufacturingLogs(remoteMfgLogs || {});
         saveLocalManufacturingLogs(remoteMfgLogs || {});
 
         setTeamMembers(remoteTeam && remoteTeam.length > 0 ? remoteTeam : loadTeamMembers());
-        setSerials(remoteSerials || {});
-        saveLocalSerials(remoteSerials || {});
-        setChargerSerials(remoteChargerSerials || {});
-        saveLocalChargerSerials(remoteChargerSerials || {});
-        setVehicleSerials(remoteVehicleSerials || {});
-        saveLocalVehicleSerials(remoteVehicleSerials || {});
+        const { reconciledSerials: recBatReset } = reconcileBranchCategorySerials({
+          category: 'battery',
+          recordsMap: cleanWithToday,
+          serialsMap: remoteSerials || {},
+          columns: activeCols,
+        });
+        serialsRef.current = recBatReset;
+        setSerials(recBatReset);
+        saveLocalSerials(recBatReset);
+
+        const { reconciledSerials: recChgReset } = reconcileBranchCategorySerials({
+          category: 'charger',
+          recordsMap: cleanChargerWithToday,
+          serialsMap: remoteChargerSerials || {},
+          columns: activeChargerCols,
+        });
+        chargerSerialsRef.current = recChgReset;
+        setChargerSerials(recChgReset);
+        saveLocalChargerSerials(recChgReset);
+
+        const { reconciledSerials: recVehReset } = reconcileBranchCategorySerials({
+          category: 'vehicle',
+          recordsMap: cleanVehicleWithToday,
+          serialsMap: remoteVehicleSerials || {},
+          columns: activeVehicleCols,
+        });
+        vehicleSerialsRef.current = recVehReset;
+        setVehicleSerials(recVehReset);
+        saveLocalVehicleSerials(recVehReset);
         setChargerRecords(remoteChargers || {});
         vehicleRecordsRef.current = remoteVehicles || {};
         setVehicleRecords(remoteVehicles || {});
@@ -2414,9 +2444,16 @@ export default function App() {
           return;
         }
         setSerials((prev) => {
-          const next = { ...prev, [cleanKey]: { ...updatedSerial, serialNo: cleanKey } };
-          saveLocalSerials(next);
-          return next;
+          const merged = { ...prev, [cleanKey]: { ...updatedSerial, serialNo: cleanKey } };
+          const { reconciledSerials } = reconcileBranchCategorySerials({
+            category: 'battery',
+            recordsMap: recordsRef.current,
+            serialsMap: merged,
+            columns: columnsRef.current,
+          });
+          serialsRef.current = reconciledSerials;
+          saveLocalSerials(reconciledSerials);
+          return reconciledSerials;
         });
         showToast(`⚡ Live DB Sync: Updated serial ${updatedSerial.serialNo}`);
       },
@@ -2426,15 +2463,22 @@ export default function App() {
           ...Array.from(inFlightSerialKeysRef.current),
         ]);
         setSerials((prev) => {
-          const next = { ...prev };
+          const merged = { ...prev };
           updatedList.forEach((s) => {
             const cleanKey = s.serialNo.trim().toUpperCase();
             if (!protectedSet.has(cleanKey)) {
-              next[cleanKey] = { ...s, serialNo: cleanKey };
+              merged[cleanKey] = { ...s, serialNo: cleanKey };
             }
           });
-          saveLocalSerials(next);
-          return next;
+          const { reconciledSerials } = reconcileBranchCategorySerials({
+            category: 'battery',
+            recordsMap: recordsRef.current,
+            serialsMap: merged,
+            columns: columnsRef.current,
+          });
+          serialsRef.current = reconciledSerials;
+          saveLocalSerials(reconciledSerials);
+          return reconciledSerials;
         });
         showToast(`⚡ Live DB Sync: ${updatedList.length} battery serials synchronized`);
       },
@@ -2529,9 +2573,16 @@ export default function App() {
           return;
         }
         setChargerSerials((prev) => {
-          const next = { ...prev, [cleanKey]: { ...updatedSerial, serialNo: cleanKey } };
-          saveLocalChargerSerials(next);
-          return next;
+          const merged = { ...prev, [cleanKey]: { ...updatedSerial, serialNo: cleanKey } };
+          const { reconciledSerials } = reconcileBranchCategorySerials({
+            category: 'charger',
+            recordsMap: chargerLedgersRef.current,
+            serialsMap: merged,
+            columns: chargerColumnsRef.current,
+          });
+          chargerSerialsRef.current = reconciledSerials;
+          saveLocalChargerSerials(reconciledSerials);
+          return reconciledSerials;
         });
         showToast(`⚡ Live DB Sync: Updated charger serial ${updatedSerial.serialNo}`);
       },
@@ -2541,15 +2592,22 @@ export default function App() {
           ...Array.from(inFlightChargerSerialKeysRef.current),
         ]);
         setChargerSerials((prev) => {
-          const next = { ...prev };
+          const merged = { ...prev };
           updatedList.forEach((s) => {
             const cleanKey = s.serialNo.trim().toUpperCase();
             if (!protectedSet.has(cleanKey)) {
-              next[cleanKey] = { ...s, serialNo: cleanKey };
+              merged[cleanKey] = { ...s, serialNo: cleanKey };
             }
           });
-          saveLocalChargerSerials(next);
-          return next;
+          const { reconciledSerials } = reconcileBranchCategorySerials({
+            category: 'charger',
+            recordsMap: chargerLedgersRef.current,
+            serialsMap: merged,
+            columns: chargerColumnsRef.current,
+          });
+          chargerSerialsRef.current = reconciledSerials;
+          saveLocalChargerSerials(reconciledSerials);
+          return reconciledSerials;
         });
         showToast(`⚡ Live DB Sync: ${updatedList.length} charger serials synchronized`);
       },
@@ -2644,9 +2702,16 @@ export default function App() {
           return;
         }
         setVehicleSerials((prev) => {
-          const next = { ...prev, [cleanKey]: { ...updatedSerial, serialNo: cleanKey } };
-          saveLocalVehicleSerials(next);
-          return next;
+          const merged = { ...prev, [cleanKey]: { ...updatedSerial, serialNo: cleanKey } };
+          const { reconciledSerials } = reconcileBranchCategorySerials({
+            category: 'vehicle',
+            recordsMap: vehicleLedgersRef.current,
+            serialsMap: merged,
+            columns: vehicleColumnsRef.current,
+          });
+          vehicleSerialsRef.current = reconciledSerials;
+          saveLocalVehicleSerials(reconciledSerials);
+          return reconciledSerials;
         });
         showToast(`⚡ Live DB Sync: Updated vehicle serial ${updatedSerial.serialNo}`);
       },
@@ -2656,15 +2721,22 @@ export default function App() {
           ...Array.from(inFlightVehicleSerialKeysRef.current),
         ]);
         setVehicleSerials((prev) => {
-          const next = { ...prev };
+          const merged = { ...prev };
           updatedList.forEach((s) => {
             const cleanKey = s.serialNo.trim().toUpperCase();
             if (!protectedSet.has(cleanKey)) {
-              next[cleanKey] = { ...s, serialNo: cleanKey };
+              merged[cleanKey] = { ...s, serialNo: cleanKey };
             }
           });
-          saveLocalVehicleSerials(next);
-          return next;
+          const { reconciledSerials } = reconcileBranchCategorySerials({
+            category: 'vehicle',
+            recordsMap: vehicleLedgersRef.current,
+            serialsMap: merged,
+            columns: vehicleColumnsRef.current,
+          });
+          vehicleSerialsRef.current = reconciledSerials;
+          saveLocalVehicleSerials(reconciledSerials);
+          return reconciledSerials;
         });
         showToast(`⚡ Live DB Sync: ${updatedList.length} vehicle serials synchronized`);
       },
@@ -2764,9 +2836,17 @@ export default function App() {
         }
         const hooks = getComponentHooks(compCat);
         hooks.setSerials((prev) => {
-          const next = { ...prev, [cleanKey]: { ...updatedSerial, serialNo: cleanKey } };
-          saveLocalComponentSerials(compCat, next);
-          return next;
+          const merged = { ...prev, [cleanKey]: { ...updatedSerial, serialNo: cleanKey } };
+          const { reconciledSerials } = reconcileBranchCategorySerials({
+            category: compCat,
+            recordsMap: hooks.ledgersRef.current,
+            serialsMap: merged,
+            columns: hooks.columnsRef.current,
+            branchId: FACTORY_BRANCH_ID,
+          });
+          hooks.serialsRef.current = reconciledSerials;
+          saveLocalComponentSerials(compCat, reconciledSerials);
+          return reconciledSerials;
         });
         showToast(
           `⚡ Live DB Sync: Updated ${getCategoryMeta(compCat).label.toLowerCase()} serial ${updatedSerial.serialNo}`
@@ -2779,15 +2859,23 @@ export default function App() {
         ]);
         const hooks = getComponentHooks(compCat);
         hooks.setSerials((prev) => {
-          const next = { ...prev };
+          const merged = { ...prev };
           updatedList.forEach((s) => {
             const cleanKey = s.serialNo.trim().toUpperCase();
             if (!protectedSet.has(cleanKey)) {
-              next[cleanKey] = { ...s, serialNo: cleanKey };
+              merged[cleanKey] = { ...s, serialNo: cleanKey };
             }
           });
-          saveLocalComponentSerials(compCat, next);
-          return next;
+          const { reconciledSerials } = reconcileBranchCategorySerials({
+            category: compCat,
+            recordsMap: hooks.ledgersRef.current,
+            serialsMap: merged,
+            columns: hooks.columnsRef.current,
+            branchId: FACTORY_BRANCH_ID,
+          });
+          hooks.serialsRef.current = reconciledSerials;
+          saveLocalComponentSerials(compCat, reconciledSerials);
+          return reconciledSerials;
         });
       },
       onComponentSerialDeleted: (compCat, deletedSerialNo) => {
@@ -6731,13 +6819,17 @@ export default function App() {
             : totals.closingStock[assignModal.modelId] ?? assignModal.currentStock
         }
         initialTab={assignModal.initialTab}
-        existingSerials={Object.values(activeSerialsMap).filter(
-          (s) =>
-            (s.branchId || DEFAULT_BRANCH_ID) === activeBranchId &&
-            (s.modelId === assignModal.modelId ||
+        existingSerials={Object.values(activeSerialsMap).filter((s) => {
+          if ((s.branchId || DEFAULT_BRANCH_ID).trim() !== activeBranchId) return false;
+          if (s.status === 'dispatched') {
+            return (
+              s.modelId === assignModal.modelId ||
               s.modelName === assignModal.modelName ||
-              (!isVehicleMode && s.batchNo === assignModal.modelName))
-        )}
+              (!isVehicleMode && s.batchNo === assignModal.modelName)
+            );
+          }
+          return resolveSerialColId(s, activeColumns, activeLedgerCategory) === assignModal.modelId;
+        })}
         allSerials={activeSerialsMap}
         activeDate={currentRecord.date}
         onSaveSerials={(items) => handleBulkSaveSerials(items, activeLedgerCategory)}

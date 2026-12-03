@@ -5941,8 +5941,8 @@ function recomputeSerialFromHistory(
   const latest = sorted[sorted.length - 1];
   let status: BatterySerialItem['status'] = item.status || 'in_stock';
   if (latest) {
-    if (latest.type === 'out') status = 'dispatched';
-    else if (latest.type === 'repair_out') status = 'in_repair';
+    if (latest.type === 'out' || latest.type === 'repair_out') status = 'dispatched';
+    else if (latest.type === 'repair_in') status = 'in_repair';
     else if (latest.type === 'service') status = 'service_standby';
     else status = 'in_stock';
   }
@@ -6212,6 +6212,26 @@ function resolveCategoryColumnKeyServer(
       (normId && norm(c.name) === normId)
   );
   if (normMatch) return normMatch.id;
+
+  if (
+    lowerName === 'old battery for repair' ||
+    lowerName === 'old charger for repair' ||
+    lowerName === 'old vehicle' ||
+    lowerName === 'old for repair' ||
+    lowerName.includes('for repair')
+  ) {
+    return 'repair';
+  }
+  if (
+    lowerName === 'service battery' ||
+    lowerName === 'service battery total' ||
+    lowerName === 'service charger' ||
+    lowerName === 'service charger total' ||
+    lowerName === 'own vehicle' ||
+    lowerName.startsWith('service ')
+  ) {
+    return 'service';
+  }
 
   return cleanId || columns[0]?.id || 'repair';
 }
@@ -7173,19 +7193,43 @@ function resolveSerialModelColumnForCapacity(
   category: StockCategoryId
 ): string {
   const mId = String(item.modelId || '').trim();
-  if (mId === 'repair') return 'repair';
-  if (mId === 'service') return 'service';
+  const lowerId = mId.toLowerCase();
+  if (item.status === 'in_repair' || lowerId === 'repair') return 'repair';
+  if (item.status === 'service_standby' || lowerId === 'service') return 'service';
+
+  const mName = String(item.modelName || '').trim().toLowerCase();
+  const bNo = String(item.batchNo || '').trim().toLowerCase();
+  const isRepairText = (val: string) =>
+    val === 'repair' ||
+    val === 'old battery for repair' ||
+    val === 'old charger for repair' ||
+    val === 'old vehicle' ||
+    val === 'old for repair' ||
+    val.includes('for repair');
+  const isServiceText = (val: string) =>
+    val === 'service' ||
+    val === 'service battery' ||
+    val === 'service battery total' ||
+    val === 'service charger' ||
+    val === 'service charger total' ||
+    val === 'own vehicle' ||
+    val.startsWith('service ');
+
   const exactId = columns.find((c) => c.id === mId);
   if (exactId) return exactId.id;
-  const mName = String(item.modelName || '').trim().toLowerCase();
   if (mName) {
     const byName = columns.find((c) => c.name.trim().toLowerCase() === mName);
     if (byName) return byName.id;
   }
-  if (category !== 'vehicle' && item.batchNo) {
-    const bNo = String(item.batchNo).trim().toLowerCase();
+  if (category !== 'vehicle' && bNo) {
     const byBatch = columns.find((c) => c.name.trim().toLowerCase() === bNo);
     if (byBatch) return byBatch.id;
+  }
+  if (isRepairText(mName) || (category !== 'vehicle' && isRepairText(bNo))) {
+    return 'repair';
+  }
+  if (isServiceText(mName) || (category !== 'vehicle' && isServiceText(bNo))) {
+    return 'service';
   }
   return resolveCategoryColumnKeyServer(columns, item.modelId, item.modelName);
 }
@@ -7331,13 +7375,46 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
 
       const closingByBranch = computeLatestClosingStockByBranchServer(ledgersMap, columns);
 
-      // Group all non-dispatched serials by branch + resolved column
+      // Heal any non-dispatched serial whose latest history movement is already an outward/repair_out dispatch
+      const healedItems: Array<{ key: string; item: BatterySerialItem }> = [];
+      const workingSerialsMap: Record<string, BatterySerialItem> = { ...(serialsMap || {}) };
+      Object.entries(workingSerialsMap).forEach(([key, item]) => {
+        if (!item || item.status === 'dispatched' || !Array.isArray(item.history) || item.history.length === 0) {
+          return;
+        }
+        const bId = (
+          isFactoryComponentCategory(category)
+            ? FACTORY_BRANCH_ID
+            : item.branchId || DEFAULT_BRANCH_ID
+        ).trim();
+        if (branchFilter && bId !== branchFilter) return;
+        const sortedHist = [...item.history].sort((a, b) => {
+          const diff = parseTs(a?.timestamp) - parseTs(b?.timestamp);
+          if (diff !== 0) return diff;
+          return toIsoDateServer(a?.date).localeCompare(toIsoDateServer(b?.date));
+        });
+        const latestEvt = sortedHist[sortedHist.length - 1];
+        if (latestEvt && (latestEvt.type === 'out' || latestEvt.type === 'repair_out')) {
+          const healed: BatterySerialItem = {
+            ...item,
+            status: 'dispatched',
+            outwardDate: item.outwardDate || latestEvt.date,
+            outwardCause: item.outwardCause || latestEvt.cause,
+            outwardPartner: item.outwardPartner || latestEvt.partner || latestEvt.vehicleOrLocation,
+            outwardBy: item.outwardBy || latestEvt.performedBy,
+          };
+          workingSerialsMap[key] = healed;
+          healedItems.push({ key, item: healed });
+        }
+      });
+
+      // Group all remaining non-dispatched serials by branch + resolved column
       const grouped = new Map<
         string,
         Array<{ key: string; item: BatterySerialItem; branchId: string; colId: string }>
       >();
 
-      Object.entries(serialsMap || {}).forEach(([key, item]) => {
+      Object.entries(workingSerialsMap).forEach(([key, item]) => {
         if (!item || item.status === 'dispatched') return;
         const bId = (
           isFactoryComponentCategory(category)
@@ -7381,42 +7458,63 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
         });
       });
 
-      if (keysToRemove.length === 0) {
+      if (keysToRemove.length === 0 && healedItems.length === 0) {
         return [];
       }
 
       if (category === 'battery') {
-        if (isPostgresConnected && pgPool) {
-          await pgQueryWithRetry('DELETE FROM battery_serials WHERE serial_no = ANY($1::text[])', [
-            keysToRemove,
-          ]);
-          lastVerifiedAt = new Date().toISOString();
-          supabaseLastError = '';
-        } else if (isSupabaseReady && supabaseClient) {
-          for (let i = 0; i < keysToRemove.length; i += 100) {
-            const chunk = keysToRemove.slice(i, i + 100);
-            const { error } = await supabaseClient
-              .from('battery_serials')
-              .delete()
-              .in('serial_no', chunk);
-            if (error) {
-              markRemoteDbFailure('supabase', error);
-              throw new Error(error.message || 'Failed to delete orphaned battery serials');
+        if (healedItems.length > 0) {
+          for (const { key, item } of healedItems) {
+            if (keysToRemove.includes(key)) continue;
+            if (isPostgresConnected && pgPool) {
+              await pgQueryWithRetry(
+                `UPDATE battery_serials SET data = $2, updated_at = NOW() WHERE serial_no = $1`,
+                [key, JSON.stringify(item)]
+              );
+            } else if (isSupabaseReady && supabaseClient) {
+              await supabaseClient
+                .from('battery_serials')
+                .update({ data: item, updated_at: new Date().toISOString() })
+                .eq('serial_no', key);
             }
           }
-          lastVerifiedAt = new Date().toISOString();
-          supabaseLastError = '';
+        }
+        if (keysToRemove.length > 0) {
+          if (isPostgresConnected && pgPool) {
+            await pgQueryWithRetry('DELETE FROM battery_serials WHERE serial_no = ANY($1::text[])', [
+              keysToRemove,
+            ]);
+            lastVerifiedAt = new Date().toISOString();
+            supabaseLastError = '';
+          } else if (isSupabaseReady && supabaseClient) {
+            for (let i = 0; i < keysToRemove.length; i += 100) {
+              const chunk = keysToRemove.slice(i, i + 100);
+              const { error } = await supabaseClient
+                .from('battery_serials')
+                .delete()
+                .in('serial_no', chunk);
+              if (error) {
+                markRemoteDbFailure('supabase', error);
+                throw new Error(error.message || 'Failed to delete orphaned battery serials');
+              }
+            }
+            lastVerifiedAt = new Date().toISOString();
+            supabaseLastError = '';
+          }
         }
         if (!isStrictRemoteRequired() || isPostgresConnected || isSupabaseReady) {
           mirrorToLocalFile((local) => {
             if (!local.serials) return;
+            healedItems.forEach(({ key, item }) => {
+              local.serials[key] = item;
+            });
             keysToRemove.forEach((k) => {
               delete local.serials[k];
             });
           });
         }
       } else {
-        const remaining = { ...serialsMap };
+        const remaining = { ...workingSerialsMap };
         keysToRemove.forEach((k) => {
           delete remaining[k];
         });
