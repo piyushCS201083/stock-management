@@ -27,6 +27,8 @@ import {
   Zap,
   ArrowRight,
   ChevronRight,
+  ChevronDown,
+  ChevronUp,
   Layers,
   MapPin,
   Phone,
@@ -573,6 +575,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
   const [serialSearchQuery, setSerialSearchQuery] = React.useState<string>('');
   const [branchSerialSearchQuery, setBranchSerialSearchQuery] = React.useState<string>('');
   const [insightFilter, setInsightFilter] = React.useState<'all' | 'battery' | 'charger' | 'vehicle'>('all');
+  const [isItemInsightsExpanded, setIsItemInsightsExpanded] = React.useState<boolean>(false);
   const visibleBranches = React.useMemo(() => {
     if (allowedBranchIds && allowedBranchIds.length > 0) {
       const filtered = BRANCHES.filter((b) => allowedBranchIds.includes(b.id));
@@ -702,11 +705,16 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
     }
   };
 
+  React.useEffect(() => {
+    setIsItemInsightsExpanded(false);
+  }, [selectedBranch.id, viewStep]);
+
   const handleBranchClick = (branchId: string) => {
     setSelectedBranchId(branchId);
     setViewStep('categories');
     setBranchSerialSearchQuery('');
     setInsightFilter('all');
+    setIsItemInsightsExpanded(false);
     onSelectBranch?.(branchId);
   };
 
@@ -1909,76 +1917,107 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                   </div>
                 )}
 
-              {/* BELOW TOTALS: BRANCH-ONLY ITEM INSIGHTS */}
+              {/* BELOW TOTALS: BRANCH-ONLY ITEM INSIGHTS (MINIMISED BY DEFAULT IN ALL BRANCHES) */}
               {selectedBranchInsights.primaryList.length > 0 && (
                 <div className="pt-4 border-t border-slate-200 space-y-4">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                    <div>
-                      <h3 className="text-xs font-black text-slate-900 uppercase tracking-wider flex items-center gap-2">
-                        <BarChart3 className="w-4 h-4 text-blue-600" />
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    aria-expanded={isItemInsightsExpanded}
+                    onClick={() => setIsItemInsightsExpanded((prev) => !prev)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setIsItemInsightsExpanded((prev) => !prev);
+                      }
+                    }}
+                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-3 rounded-xl bg-slate-50/80 hover:bg-slate-100/80 border border-slate-200 cursor-pointer transition-colors select-none"
+                  >
+                    <div className="min-w-0">
+                      <h3 className="text-xs font-black text-slate-900 uppercase tracking-wider flex items-center gap-2 flex-wrap">
+                        <BarChart3 className="w-4 h-4 text-blue-600 shrink-0" />
                         <span>Item Insights — {selectedBranch.shortName}</span>
                       </h3>
                       <p className="text-[11px] text-slate-500 mt-0.5">
-                        Model breakdown, colour distribution, movement summary &amp; stock alerts for this branch
+                        {isItemInsightsExpanded
+                          ? 'Model breakdown, colour distribution, movement summary & stock alerts for this branch'
+                          : 'Minimised by default — click Maximise to view model breakdown, colour distribution & stock alerts'}
                       </p>
                     </div>
 
-                    {selectedBranchInsights.primaryList.length > 1 && (
-                      <div className="inline-flex items-center gap-1 bg-slate-100 p-1 rounded-lg border border-slate-200 self-start sm:self-auto flex-wrap">
-                        <button
-                          type="button"
-                          onClick={() => setInsightFilter('all')}
-                          className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
-                            insightFilter === 'all'
-                              ? 'bg-slate-900 text-white shadow-2xs'
-                              : 'text-slate-600 hover:text-slate-900'
-                          }`}
+                    <div className="flex items-center gap-2 flex-wrap shrink-0 self-start sm:self-center">
+                      {isItemInsightsExpanded && selectedBranchInsights.primaryList.length > 1 && (
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          onKeyDown={(e) => e.stopPropagation()}
+                          className="inline-flex items-center gap-1 bg-white p-1 rounded-lg border border-slate-200 flex-wrap"
                         >
-                          All Items
-                        </button>
-                        {selectedBranchInsights.battery && (
                           <button
                             type="button"
-                            onClick={() => setInsightFilter('battery')}
+                            onClick={() => setInsightFilter('all')}
                             className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
-                              insightFilter === 'battery'
-                                ? 'bg-blue-600 text-white shadow-2xs'
+                              insightFilter === 'all'
+                                ? 'bg-slate-900 text-white shadow-2xs'
                                 : 'text-slate-600 hover:text-slate-900'
                             }`}
                           >
-                            Batteries
+                            All Items
                           </button>
+                          {selectedBranchInsights.battery && (
+                            <button
+                              type="button"
+                              onClick={() => setInsightFilter('battery')}
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                                insightFilter === 'battery'
+                                  ? 'bg-blue-600 text-white shadow-2xs'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              Batteries
+                            </button>
+                          )}
+                          {selectedBranchInsights.charger && (
+                            <button
+                              type="button"
+                              onClick={() => setInsightFilter('charger')}
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                                insightFilter === 'charger'
+                                  ? 'bg-amber-600 text-white shadow-2xs'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              Chargers
+                            </button>
+                          )}
+                          {selectedBranchInsights.vehicle && (
+                            <button
+                              type="button"
+                              onClick={() => setInsightFilter('vehicle')}
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                                insightFilter === 'vehicle'
+                                  ? 'bg-emerald-600 text-white shadow-2xs'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              Vehicles
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold text-slate-700 bg-white border border-slate-200 shadow-2xs">
+                        <span>{isItemInsightsExpanded ? 'Minimise' : 'Maximise'}</span>
+                        {isItemInsightsExpanded ? (
+                          <ChevronUp className="w-4 h-4" />
+                        ) : (
+                          <ChevronDown className="w-4 h-4" />
                         )}
-                        {selectedBranchInsights.charger && (
-                          <button
-                            type="button"
-                            onClick={() => setInsightFilter('charger')}
-                            className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
-                              insightFilter === 'charger'
-                                ? 'bg-amber-600 text-white shadow-2xs'
-                                : 'text-slate-600 hover:text-slate-900'
-                            }`}
-                          >
-                            Chargers
-                          </button>
-                        )}
-                        {selectedBranchInsights.vehicle && (
-                          <button
-                            type="button"
-                            onClick={() => setInsightFilter('vehicle')}
-                            className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
-                              insightFilter === 'vehicle'
-                                ? 'bg-emerald-600 text-white shadow-2xs'
-                                : 'text-slate-600 hover:text-slate-900'
-                            }`}
-                          >
-                            Vehicles
-                          </button>
-                        )}
-                      </div>
-                    )}
+                      </span>
+                    </div>
                   </div>
 
+                  {isItemInsightsExpanded && (
+                    <>
                   {/* Quick Highlight Summary Strip */}
                   <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
                     <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
@@ -2248,6 +2287,8 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                         );
                       })}
                   </div>
+                    </>
+                  )}
                 </div>
               )}
             </div>
