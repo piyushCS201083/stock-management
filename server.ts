@@ -82,6 +82,9 @@ import {
   createBranchTransfer,
   receiveBranchTransfers,
   deleteBranchTransfer,
+  adminUpdateSerialMovement,
+  adminDeleteSerialMovement,
+  adminUpdateBranchTransfer,
   backupPermanentCodebase,
   exportFullDatabaseSnapshot,
   exportFullDatabaseExcelBuffer,
@@ -91,6 +94,8 @@ import {
   getResetEpoch,
   getResetDateIST,
   factoryResetAllData,
+  factoryResetBranchData,
+  factoryResetCategoryData,
   getAdminConfigStatus,
   claimFirstRunAdminPassword,
   verifyAdminPassword,
@@ -822,6 +827,175 @@ app.get('/api/admin/analytics', requireAdmin, async (req, res) => {
   }
 });
 
+function getSerialEventPrefix(category: StockCategoryId): string {
+  if (category === 'charger') return 'CHARGER_';
+  if (category === 'vehicle') return 'VEHICLE_';
+  if (category === 'chassis') return 'CHASSIS_';
+  if (category === 'motor') return 'MOTOR_';
+  if (category === 'controller') return 'CONTROLLER_';
+  return '';
+}
+
+app.post('/api/admin/movements/update', requireAdmin, async (req, res) => {
+  try {
+    const {
+      category,
+      serialNo,
+      eventId,
+      originalTimestamp,
+      originalType,
+      originalDate,
+      updates,
+    } = req.body || {};
+    const result = await adminUpdateSerialMovement({
+      category,
+      serialNo,
+      eventId,
+      originalTimestamp,
+      originalType,
+      originalDate,
+      updates,
+    });
+    const dbMeta = getDbResponseMeta();
+    if (isStrictRemoteRequired() && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        ...dbMeta,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database write failed',
+      });
+    }
+    const prefix = getSerialEventPrefix(result.category);
+    broadcastRealtime(`${prefix}SERIAL_UPDATED`, result.item);
+    res.json({
+      success: true,
+      data: result.item,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
+    });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/admin/movements/delete', requireAdmin, async (req, res) => {
+  try {
+    const {
+      category,
+      serialNo,
+      eventId,
+      originalTimestamp,
+      originalType,
+      originalDate,
+    } = req.body || {};
+    const result = await adminDeleteSerialMovement({
+      category,
+      serialNo,
+      eventId,
+      originalTimestamp,
+      originalType,
+      originalDate,
+    });
+    const dbMeta = getDbResponseMeta();
+    if (isStrictRemoteRequired() && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        ...dbMeta,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database delete failed',
+      });
+    }
+    const prefix = getSerialEventPrefix(result.category);
+    if (result.deletedSerial) {
+      broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: result.serialNo });
+    } else if (result.item) {
+      broadcastRealtime(`${prefix}SERIAL_UPDATED`, result.item);
+    }
+    res.json({
+      success: true,
+      deletedSerial: result.deletedSerial,
+      data: result.item || null,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
+    });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/admin/transfers/update', requireAdmin, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const result = await adminUpdateBranchTransfer({
+      transferId: body.transferId,
+      date: body.date,
+      fromBranchId: body.fromBranchId,
+      toBranchId: body.toBranchId,
+      status: body.status,
+      category: body.category,
+      partner: body.partner,
+      notes: body.notes,
+      items: body.items,
+    });
+    const dbMeta = getDbResponseMeta();
+    if (isStrictRemoteRequired() && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        ...dbMeta,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database write failed',
+      });
+    }
+    broadcastRealtime('TRANSFERS_UPDATED', result.transfers, [
+      result.updated.fromBranchId,
+      result.updated.toBranchId,
+    ]);
+    res.json({
+      success: true,
+      data: result.updated,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
+    });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+  }
+});
+
+app.delete('/api/admin/transfers/:id', requireAdmin, async (req, res) => {
+  try {
+    const transferId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    if (!transferId) {
+      return res.status(400).json({ success: false, error: 'Transfer ID is required' });
+    }
+    const existing = await getBranchTransfers();
+    const target = existing.find((t) => t.id === transferId);
+    if (!target) {
+      return res.status(404).json({ success: false, error: 'Transfer entry not found' });
+    }
+    const delRes = await deleteBranchTransfer(transferId);
+    const dbMeta = getDbResponseMeta();
+    if (isStrictRemoteRequired() && !delRes.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        ...dbMeta,
+        persistedToRemote: false,
+        error: delRes.remoteError || 'Remote database delete failed',
+      });
+    }
+    broadcastRealtime('TRANSFERS_UPDATED', delRes.transfers, [
+      target.fromBranchId,
+      target.toBranchId,
+    ]);
+    res.json({
+      success: true,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : delRes.persistedToRemote,
+    });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+  }
+});
+
 // =========================================================================
 // Branch & Master Access Authentication + Password Manager Routes
 // =========================================================================
@@ -973,10 +1147,11 @@ app.post('/api/admin/branch-credentials/bulk-update', requireAdmin, async (req, 
 
 app.post('/api/admin/branch-credentials/create', requireAdmin, async (req, res) => {
   try {
-    const { loginId, branchId, label, password, allowedCategories } = req.body || {};
+    const { loginId, branchId, allowedBranchIds, label, password, allowedCategories } = req.body || {};
     const result = await createBranchLoginUser({
       loginId,
       branchId,
+      allowedBranchIds,
       label,
       password,
       allowedCategories,
@@ -998,9 +1173,10 @@ app.post('/api/admin/branch-credentials/create', requireAdmin, async (req, res) 
 
 app.post('/api/admin/branch-credentials/permissions', requireAdmin, async (req, res) => {
   try {
-    const { loginId, allowedCategories, label } = req.body || {};
+    const { loginId, allowedBranchIds, allowedCategories, label } = req.body || {};
     const result = await updateBranchUserPermissions({
       loginId,
+      allowedBranchIds,
       allowedCategories,
       label,
     });
@@ -2773,6 +2949,48 @@ app.post('/api/system/factory-reset', requireAdmin, async (req, res) => {
     res.json(result);
   } catch (err: any) {
     res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+  }
+});
+
+// Factory Reset Specific Branch Only (Admin Only)
+app.post('/api/system/factory-reset/branch', requireAdmin, async (req, res) => {
+  try {
+    const { branchId } = req.body || {};
+    if (typeof branchId !== 'string' || !branchId.trim()) {
+      return res.status(400).json({ success: false, error: 'Valid branchId is required' });
+    }
+    const result = await factoryResetBranchData(branchId.trim());
+    broadcastRealtime('FACTORY_RESET', {
+      scope: 'branch',
+      branchId: result.branchId,
+      resetEpoch: result.resetEpoch,
+      todayIST: result.todayIST,
+      summary: result.summary,
+    });
+    res.json(result);
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+  }
+});
+
+// Factory Reset Specific Item Stock Category Only (Admin Only)
+app.post('/api/system/factory-reset/category', requireAdmin, async (req, res) => {
+  try {
+    const { category } = req.body || {};
+    if (typeof category !== 'string' || !category.trim()) {
+      return res.status(400).json({ success: false, error: 'Valid item stock category is required' });
+    }
+    const result = await factoryResetCategoryData(category.trim() as StockCategoryId);
+    broadcastRealtime('FACTORY_RESET', {
+      scope: 'category',
+      category: result.category,
+      resetEpoch: result.resetEpoch,
+      todayIST: result.todayIST,
+      summary: result.summary,
+    });
+    res.json(result);
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
   }
 });
 

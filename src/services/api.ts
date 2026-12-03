@@ -1429,6 +1429,71 @@ export async function apiFactoryReset(adminToken?: string | null): Promise<{
   }
 }
 
+export async function apiFactoryResetBranch(
+  branchId: string,
+  adminToken?: string | null
+): Promise<{
+  success: boolean;
+  branchId?: string;
+  branchName?: string;
+  todayIST?: string;
+  resetEpoch?: string;
+  summary?: string;
+  error?: string;
+  unauthorized?: boolean;
+}> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/system/factory-reset/branch`, {
+      method: 'POST',
+      headers: buildAdminHeaders(adminToken, true),
+      body: JSON.stringify({ branchId }),
+    });
+    const json = await res.json();
+    if (res.status === 401) {
+      return { success: false, unauthorized: true, error: json?.error || 'Admin authentication required' };
+    }
+    if (res.ok && json.success) {
+      clearAllLocalStockStorage(json.resetEpoch, json.todayIST);
+    }
+    return json;
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Branch factory reset failed' };
+  }
+}
+
+export async function apiFactoryResetCategory(
+  category: StockCategoryId,
+  adminToken?: string | null
+): Promise<{
+  success: boolean;
+  category?: StockCategoryId;
+  todayIST?: string;
+  resetEpoch?: string;
+  summary?: string;
+  error?: string;
+  unauthorized?: boolean;
+}> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/system/factory-reset/category`, {
+      method: 'POST',
+      headers: buildAdminHeaders(adminToken, true),
+      body: JSON.stringify({ category }),
+    });
+    const json = await res.json();
+    if (res.status === 401) {
+      return { success: false, unauthorized: true, error: json?.error || 'Admin authentication required' };
+    }
+    if (res.ok && json.success) {
+      clearAllLocalStockStorage(json.resetEpoch, json.todayIST);
+    }
+    return json;
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Item stock factory reset failed' };
+  }
+}
+
 // =========================================================================
 // Admin Authentication, Analytics & Privileged Downloads
 // =========================================================================
@@ -1556,6 +1621,8 @@ export interface BackendAnalyticsSnapshot {
     totalMovements: number;
   }>;
   recentMovements: Array<{
+    eventId?: string;
+    category?: StockCategoryId;
     serialNo: string;
     modelName: string;
     type: string;
@@ -1563,6 +1630,7 @@ export interface BackendAnalyticsSnapshot {
     branchId: string;
     branchName: string;
     partner?: string;
+    vehicleOrLocation?: string;
     cause?: string;
     performedBy?: string;
     timestamp: string;
@@ -1716,6 +1784,125 @@ export async function apiFetchAdminAnalytics(adminToken: string): Promise<{
     return json;
   } catch (err: any) {
     return { success: false, error: err?.message || 'Failed to load backend analytics' };
+  }
+}
+
+export async function apiAdminUpdateMovement(
+  payload: {
+    category?: StockCategoryId;
+    serialNo: string;
+    eventId?: string;
+    originalTimestamp?: string;
+    originalType?: string;
+    originalDate?: string;
+    updates: {
+      date: string;
+      type: 'in' | 'out' | 'repair_in' | 'repair_out' | 'service';
+      branchId: string;
+      partner?: string;
+      cause?: string;
+      performedBy?: string;
+    };
+  },
+  adminToken: string
+): Promise<{ success: boolean; error?: string; unauthorized?: boolean }> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/admin/movements/update`, {
+      method: 'POST',
+      headers: buildAdminHeaders(adminToken, true),
+      body: JSON.stringify(payload),
+    });
+    const parsed = await safeParseJsonResponse(res);
+    if (res.status === 401) {
+      return { success: false, unauthorized: true, error: parsed?.error || 'Session expired' };
+    }
+    if (parsed) return parsed;
+    return { success: false, error: `Update movement failed (HTTP ${res.status})` };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Update movement failed' };
+  }
+}
+
+export async function apiAdminDeleteMovement(
+  payload: {
+    category?: StockCategoryId;
+    serialNo: string;
+    eventId?: string;
+    originalTimestamp?: string;
+    originalType?: string;
+    originalDate?: string;
+  },
+  adminToken: string
+): Promise<{ success: boolean; deletedSerial?: boolean; error?: string; unauthorized?: boolean }> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/admin/movements/delete`, {
+      method: 'POST',
+      headers: buildAdminHeaders(adminToken, true),
+      body: JSON.stringify(payload),
+    });
+    const parsed = await safeParseJsonResponse(res);
+    if (res.status === 401) {
+      return { success: false, unauthorized: true, error: parsed?.error || 'Session expired' };
+    }
+    if (parsed) return parsed;
+    return { success: false, error: `Delete movement failed (HTTP ${res.status})` };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Delete movement failed' };
+  }
+}
+
+export async function apiAdminUpdateTransfer(
+  payload: {
+    transferId: string;
+    date: string;
+    fromBranchId: string;
+    toBranchId: string;
+    status: 'pending' | 'partial' | 'received';
+    category?: StockCategoryId;
+    partner?: string;
+    notes?: string;
+    items?: Array<{ id?: string; modelId: string; modelName: string; quantity: number; received?: boolean }>;
+  },
+  adminToken: string
+): Promise<{ success: boolean; error?: string; unauthorized?: boolean }> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/admin/transfers/update`, {
+      method: 'POST',
+      headers: buildAdminHeaders(adminToken, true),
+      body: JSON.stringify(payload),
+    });
+    const parsed = await safeParseJsonResponse(res);
+    if (res.status === 401) {
+      return { success: false, unauthorized: true, error: parsed?.error || 'Session expired' };
+    }
+    if (parsed) return parsed;
+    return { success: false, error: `Update transfer failed (HTTP ${res.status})` };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Update transfer failed' };
+  }
+}
+
+export async function apiAdminDeleteTransfer(
+  transferId: string,
+  adminToken: string
+): Promise<{ success: boolean; error?: string; unauthorized?: boolean }> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/admin/transfers/${encodeURIComponent(transferId)}`, {
+      method: 'DELETE',
+      headers: buildAdminHeaders(adminToken),
+    });
+    const parsed = await safeParseJsonResponse(res);
+    if (res.status === 401) {
+      return { success: false, unauthorized: true, error: parsed?.error || 'Session expired' };
+    }
+    if (parsed) return parsed;
+    return { success: false, error: `Delete transfer failed (HTTP ${res.status})` };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Delete transfer failed' };
   }
 }
 
@@ -1928,7 +2115,8 @@ export async function apiBulkUpdateBranchPasswords(
 export async function apiCreateBranchUser(
   payload: {
     loginId: string;
-    branchId: string;
+    branchId?: string;
+    allowedBranchIds?: string[];
     label?: string;
     password: string;
     allowedCategories: StockCategoryId[];
@@ -1962,6 +2150,7 @@ export async function apiCreateBranchUser(
 export async function apiUpdateBranchUserPermissions(
   payload: {
     loginId: string;
+    allowedBranchIds?: string[];
     allowedCategories: StockCategoryId[];
     label?: string;
   },
@@ -4849,7 +5038,14 @@ export interface RealtimeSyncCallbacks {
   onVehicleUpdated?: (payload: { key: string; branchId: string; date: string; record: Record<string, any>; updatedBy?: string; transactions?: any[]; updatedAt: string }) => void;
   onTransfersUpdated?: (transfers: BranchTransfer[]) => void;
   onBranchCredentialsUpdated?: (payload: { loginId: string; version: number }) => void;
-  onFactoryReset?: (payload: { resetEpoch?: string; todayIST?: string }) => void;
+  onFactoryReset?: (payload: {
+    resetEpoch?: string;
+    todayIST?: string;
+    scope?: 'branch' | 'category';
+    branchId?: string;
+    category?: StockCategoryId;
+    summary?: string;
+  }) => void;
   onConnectionChange?: (connected: boolean) => void;
   onReconnected?: () => void;
 }

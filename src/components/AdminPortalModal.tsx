@@ -35,6 +35,10 @@ import {
   Shield,
   Cog,
   Cpu,
+  Pencil,
+  ChevronLeft,
+  ChevronRight,
+  Check,
 } from 'lucide-react';
 import {
   AdminSessionInfo,
@@ -44,8 +48,12 @@ import {
   CloudBackupSnapshotMeta,
   GitHubCommitOutcome,
   GitHubSyncStatusInfo,
+  apiAdminDeleteMovement,
+  apiAdminDeleteTransfer,
   apiAdminLogin,
   apiAdminLogout,
+  apiAdminUpdateMovement,
+  apiAdminUpdateTransfer,
   apiBulkUpdateBranchPasswords,
   apiChangeAdminPassword,
   apiClaimAdminPassword,
@@ -53,6 +61,8 @@ import {
   apiDeleteBranchUser,
   apiDownloadAdminFile,
   apiFactoryReset,
+  apiFactoryResetBranch,
+  apiFactoryResetCategory,
   apiFetchAdminAnalytics,
   apiFetchBranchCredentials,
   apiGetAdminStatus,
@@ -157,14 +167,72 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
   const [isRestoring, setIsRestoring] = useState(false);
   const [actionMessage, setActionMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Search/Filter states in Backend Data / Audit Logs
+  // Search/Filter & Pagination states in Backend Data / Audit Logs
+  const ENTRIES_PER_PAGE = 50;
   const [movementSearch, setMovementSearch] = useState('');
+  const [movementPage, setMovementPage] = useState(1);
+  const [movementShowAll, setMovementShowAll] = useState(false);
+  const [transferSearch, setTransferSearch] = useState('');
+  const [transferPage, setTransferPage] = useState(1);
+  const [transferShowAll, setTransferShowAll] = useState(false);
   const [auditFilter, setAuditFilter] = useState('');
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
 
-  // Two-step inline Factory Reset state
+  // Admin Edit & Delete states for Serial Movements & Branch Transfers
+  type MovementEntry = BackendAnalyticsSnapshot['recentMovements'][number];
+  const [editingMovement, setEditingMovement] = useState<MovementEntry | null>(null);
+  const [movementDraft, setMovementDraft] = useState<{
+    date: string;
+    type: 'in' | 'out' | 'repair_in' | 'repair_out' | 'service';
+    branchId: string;
+    partner: string;
+    cause: string;
+    performedBy: string;
+  }>({
+    date: '',
+    type: 'in',
+    branchId: BRANCHES[0].id,
+    partner: '',
+    cause: '',
+    performedBy: '',
+  });
+  const [savingMovement, setSavingMovement] = useState(false);
+  const [confirmDeleteMovementKey, setConfirmDeleteMovementKey] = useState<string | null>(null);
+  const [deletingMovementKey, setDeletingMovementKey] = useState<string | null>(null);
+
+  const [editingTransfer, setEditingTransfer] = useState<BranchTransfer | null>(null);
+  const [transferDraft, setTransferDraft] = useState<{
+    date: string;
+    fromBranchId: string;
+    toBranchId: string;
+    status: 'pending' | 'partial' | 'received';
+    category: StockCategoryId;
+    partner: string;
+    notes: string;
+    items: Array<{ id?: string; modelId: string; modelName: string; quantity: number; received?: boolean }>;
+  }>({
+    date: '',
+    fromBranchId: BRANCHES[0].id,
+    toBranchId: BRANCHES[1]?.id || BRANCHES[0].id,
+    status: 'pending',
+    category: 'battery',
+    partner: '',
+    notes: '',
+    items: [],
+  });
+  const [savingTransfer, setSavingTransfer] = useState(false);
+  const [confirmDeleteTransferId, setConfirmDeleteTransferId] = useState<string | null>(null);
+  const [deletingTransferId, setDeletingTransferId] = useState<string | null>(null);
+
+  // Two-step inline Factory Reset state (Global, Branch-Only & Item-Stock-Only)
   const [resetConfirmText, setResetConfirmText] = useState('');
   const [isResetting, setIsResetting] = useState(false);
+  const [branchResetId, setBranchResetId] = useState(BRANCHES[0].id);
+  const [branchResetConfirmText, setBranchResetConfirmText] = useState('');
+  const [isBranchResetting, setIsBranchResetting] = useState(false);
+  const [categoryResetId, setCategoryResetId] = useState<StockCategoryId>('battery');
+  const [categoryResetConfirmText, setCategoryResetConfirmText] = useState('');
+  const [isCategoryResetting, setIsCategoryResetting] = useState(false);
 
   // Change password state (only in claimed mode)
   const [curPwd, setCurPwd] = useState('');
@@ -182,8 +250,9 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
   const [masterBulkPwd, setMasterBulkPwd] = useState('');
   const [savingLoginId, setSavingLoginId] = useState<string | null>(null);
   const [permDrafts, setPermDrafts] = useState<Record<string, StockCategoryId[]>>({});
+  const [branchPermDrafts, setBranchPermDrafts] = useState<Record<string, string[]>>({});
   const [savingPermsId, setSavingPermsId] = useState<string | null>(null);
-  const [newUserBranchId, setNewUserBranchId] = useState<string>(BRANCHES[0].id);
+  const [newUserBranchIds, setNewUserBranchIds] = useState<string[]>([BRANCHES[0].id]);
   const [newUserLoginId, setNewUserLoginId] = useState('');
   const [newUserLabel, setNewUserLabel] = useState('');
   const [newUserPassword, setNewUserPassword] = useState('');
@@ -202,6 +271,8 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     setActionMessage(null);
     setConfirmRestoreSnap(null);
     setResetConfirmText('');
+    setBranchResetConfirmText('');
+    setCategoryResetConfirmText('');
 
     const loadStatus = async () => {
       setStatusLoading(true);
@@ -242,6 +313,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
       if (credsRes.success && credsRes.credentials) {
         setBranchCreds(credsRes.credentials);
         const drafts: Record<string, StockCategoryId[]> = {};
+        const branchDrafts: Record<string, string[]> = {};
         credsRes.credentials.forEach((c) => {
           const fallbackCats = c.allowedBranchIds.includes(FACTORY_BRANCH_ID)
             ? [...ALL_FACTORY_CATEGORIES]
@@ -250,8 +322,15 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
             c.allowedCategories && c.allowedCategories.length > 0
               ? [...c.allowedCategories]
               : fallbackCats;
+          branchDrafts[c.loginId] =
+            c.allowedBranchIds && c.allowedBranchIds.length > 0
+              ? [...c.allowedBranchIds]
+              : c.branchId
+              ? [c.branchId]
+              : [BRANCHES[0].id];
         });
         setPermDrafts(drafts);
+        setBranchPermDrafts(branchDrafts);
         if (credsRes.githubStatus) {
           setGithubStatus(credsRes.githubStatus);
         }
@@ -494,6 +573,53 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     }
   };
 
+  const handleConfirmBranchFactoryReset = async () => {
+    if (!adminToken || branchResetConfirmText.trim().toUpperCase() !== 'RESET') return;
+    setIsBranchResetting(true);
+    setActionMessage(null);
+    const res = await apiFactoryResetBranch(branchResetId, adminToken);
+    setIsBranchResetting(false);
+    setBranchResetConfirmText('');
+    if (res.unauthorized) {
+      onSignedOut();
+      return;
+    }
+    if (res.success) {
+      const msg =
+        res.summary || `Branch "${branchResetId}" factory reset complete (${res.todayIST}).`;
+      setActionMessage({ type: 'ok', text: msg });
+      onShowToast(msg);
+      onDataReload();
+      await loadAnalyticsAndBackups(adminToken);
+    } else {
+      setActionMessage({ type: 'err', text: res.error || 'Branch factory reset failed' });
+    }
+  };
+
+  const handleConfirmCategoryFactoryReset = async () => {
+    if (!adminToken || categoryResetConfirmText.trim().toUpperCase() !== 'RESET') return;
+    setIsCategoryResetting(true);
+    setActionMessage(null);
+    const res = await apiFactoryResetCategory(categoryResetId, adminToken);
+    setIsCategoryResetting(false);
+    setCategoryResetConfirmText('');
+    if (res.unauthorized) {
+      onSignedOut();
+      return;
+    }
+    if (res.success) {
+      const msg =
+        res.summary ||
+        `${getCategoryMeta(categoryResetId).label} stock factory reset complete (${res.todayIST}).`;
+      setActionMessage({ type: 'ok', text: msg });
+      onShowToast(msg);
+      onDataReload();
+      await loadAnalyticsAndBackups(adminToken);
+    } else {
+      setActionMessage({ type: 'err', text: res.error || 'Item stock factory reset failed' });
+    }
+  };
+
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!adminToken) return;
@@ -645,6 +771,34 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     await handleBulkUpdatePasswords(updates);
   };
 
+  const handleToggleNewUserBranch = (branchId: string) => {
+    setNewUserBranchIds((prev) => {
+      const exists = prev.includes(branchId);
+      if (exists && prev.length === 1) {
+        setActionMessage({
+          type: 'err',
+          text: 'Select at least one branch for the new user.',
+        });
+        return prev;
+      }
+      const nextSet = new Set(prev);
+      if (exists) {
+        nextSet.delete(branchId);
+      } else {
+        nextSet.add(branchId);
+      }
+      const nextBranches = BRANCHES.filter((b) => nextSet.has(b.id)).map((b) => b.id);
+      const hasFactory = nextBranches.includes(FACTORY_BRANCH_ID);
+      if (!hasFactory) {
+        setNewUserCategories((cats) => {
+          const filtered = cats.filter((c) => ALL_STOCK_CATEGORIES.includes(c));
+          return filtered.length > 0 ? filtered : [...ALL_STOCK_CATEGORIES];
+        });
+      }
+      return nextBranches;
+    });
+  };
+
   const handleToggleNewUserCategory = (cat: StockCategoryId) => {
     setNewUserCategories((prev) => {
       if (prev.includes(cat)) {
@@ -666,6 +820,13 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     if (!adminToken) return;
     const cleanLoginId = newUserLoginId.trim().toLowerCase();
     const cleanPwd = newUserPassword.trim();
+    if (newUserBranchIds.length === 0) {
+      setActionMessage({
+        type: 'err',
+        text: 'Select at least one branch for the new user.',
+      });
+      return;
+    }
     if (!/^[a-z0-9._-]{2,40}$/.test(cleanLoginId)) {
       setActionMessage({
         type: 'err',
@@ -683,10 +844,9 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     if (newUserCategories.length === 0) {
       setActionMessage({
         type: 'err',
-        text:
-          newUserBranchId === FACTORY_BRANCH_ID
-            ? 'Select at least one factory stock category.'
-            : 'Select at least one stock category (Battery, Charger, or Vehicle).',
+        text: newUserBranchIds.includes(FACTORY_BRANCH_ID)
+          ? 'Select at least one stock category.'
+          : 'Select at least one stock category (Battery, Charger, or Vehicle).',
       });
       return;
     }
@@ -696,7 +856,8 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     const res = await apiCreateBranchUser(
       {
         loginId: cleanLoginId,
-        branchId: newUserBranchId,
+        branchId: newUserBranchIds[0],
+        allowedBranchIds: newUserBranchIds,
         label: newUserLabel.trim() || undefined,
         password: cleanPwd,
         allowedCategories: newUserCategories,
@@ -716,11 +877,15 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
         ...prev,
         [created.loginId]: [...created.allowedCategories],
       }));
+      setBranchPermDrafts((prev) => ({
+        ...prev,
+        [created.loginId]: [...created.allowedBranchIds],
+      }));
       setNewUserLoginId('');
       setNewUserLabel('');
       setNewUserPassword('');
       setNewUserCategories(
-        newUserBranchId === FACTORY_BRANCH_ID
+        newUserBranchIds.includes(FACTORY_BRANCH_ID)
           ? [...ALL_FACTORY_CATEGORIES]
           : [...ALL_STOCK_CATEGORIES]
       );
@@ -730,9 +895,12 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
       const ghSuffix = res.githubSync?.synced
         ? ` GitHub committed (${res.githubSync.commitSha?.slice(0, 7)}).`
         : '';
+      const assignedNames = created.allowedBranchIds
+        .map((id) => BRANCHES.find((b) => b.id === id)?.shortName || id)
+        .join(' + ');
       setActionMessage({
         type: 'ok',
-        text: `Created branch user "${created.loginId}" for ${created.allowedBranchIds[0]} with access to ${created.allowedCategories.join(', ')}.${ghSuffix}`,
+        text: `Created user "${created.loginId}" for ${assignedNames} with access to ${created.allowedCategories.join(', ')}.${ghSuffix}`,
       });
       onShowToast(`Created login "${created.loginId}"!`);
     } else {
@@ -743,9 +911,44 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     }
   };
 
+  const handleTogglePermBranch = (loginId: string, branchId: string) => {
+    const targetCred = branchCreds.find((c) => c.loginId === loginId);
+    if (!targetCred || targetCred.isBuiltIn !== false) return;
+    setBranchPermDrafts((prev) => {
+      const existing = prev[loginId] || [...targetCred.allowedBranchIds];
+      const exists = existing.includes(branchId);
+      if (exists && existing.length <= 1) {
+        setActionMessage({
+          type: 'err',
+          text: `Account "${loginId}" must stay assigned to at least 1 branch.`,
+        });
+        return prev;
+      }
+      const nextSet = new Set(existing);
+      if (exists) {
+        nextSet.delete(branchId);
+      } else {
+        nextSet.add(branchId);
+      }
+      const orderedBranches = BRANCHES.filter((b) => nextSet.has(b.id)).map((b) => b.id);
+      if (!orderedBranches.includes(FACTORY_BRANCH_ID)) {
+        setPermDrafts((catPrev) => {
+          const curCats = catPrev[loginId] || [...targetCred.allowedCategories];
+          const filtered = curCats.filter((c) => ALL_STOCK_CATEGORIES.includes(c));
+          return {
+            ...catPrev,
+            [loginId]: filtered.length > 0 ? filtered : [...ALL_STOCK_CATEGORIES],
+          };
+        });
+      }
+      return { ...prev, [loginId]: orderedBranches };
+    });
+  };
+
   const handleTogglePermCategory = (loginId: string, cat: StockCategoryId) => {
     const targetCred = branchCreds.find((c) => c.loginId === loginId);
-    const validForCred = targetCred?.allowedBranchIds.includes(FACTORY_BRANCH_ID)
+    const activeBranches = branchPermDrafts[loginId] || targetCred?.allowedBranchIds || [];
+    const validForCred = activeBranches.includes(FACTORY_BRANCH_ID)
       ? ALL_FACTORY_CATEGORIES
       : ALL_STOCK_CATEGORIES;
     setPermDrafts((prev) => {
@@ -767,7 +970,19 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
 
   const handleSaveUserPermissions = async (loginId: string) => {
     if (!adminToken) return;
+    const targetCred = branchCreds.find((c) => c.loginId === loginId);
     const targetCats = permDrafts[loginId] || [];
+    const targetBranches =
+      targetCred?.isBuiltIn === false
+        ? branchPermDrafts[loginId] || targetCred.allowedBranchIds
+        : undefined;
+    if (targetBranches && targetBranches.length === 0) {
+      setActionMessage({
+        type: 'err',
+        text: `Select at least one branch for "${loginId}".`,
+      });
+      return;
+    }
     if (targetCats.length === 0) {
       setActionMessage({
         type: 'err',
@@ -779,7 +994,11 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     setSavingPermsId(loginId);
     setActionMessage(null);
     const res = await apiUpdateBranchUserPermissions(
-      { loginId, allowedCategories: targetCats },
+      {
+        loginId,
+        ...(targetBranches ? { allowedBranchIds: targetBranches } : {}),
+        allowedCategories: targetCats,
+      },
       adminToken
     );
     setSavingPermsId(null);
@@ -797,17 +1016,24 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
         ...prev,
         [updated.loginId]: [...updated.allowedCategories],
       }));
+      setBranchPermDrafts((prev) => ({
+        ...prev,
+        [updated.loginId]: [...updated.allowedBranchIds],
+      }));
       if (res.githubSync) {
         setLastGithubSync(res.githubSync);
       }
       const ghSuffix = res.githubSync?.synced
         ? ` GitHub committed (${res.githubSync.commitSha?.slice(0, 7)}).`
         : '';
+      const branchNames = updated.allowedBranchIds
+        .map((id) => BRANCHES.find((b) => b.id === id)?.shortName || id)
+        .join(' + ');
       setActionMessage({
         type: 'ok',
-        text: `Updated stock permissions for "${loginId}" (${updated.allowedCategories.join(', ')}). Active sessions refreshed.${ghSuffix}`,
+        text: `Updated access for "${loginId}" (${branchNames} · ${updated.allowedCategories.join(', ')}). Active sessions refreshed.${ghSuffix}`,
       });
-      onShowToast(`Saved stock access for "${loginId}"!`);
+      onShowToast(`Saved access for "${loginId}"!`);
     } else {
       setActionMessage({
         type: 'err',
@@ -831,6 +1057,11 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     if (res.success) {
       setBranchCreds((prev) => prev.filter((c) => c.loginId !== loginId));
       setPermDrafts((prev) => {
+        const next = { ...prev };
+        delete next[loginId];
+        return next;
+      });
+      setBranchPermDrafts((prev) => {
         const next = { ...prev };
         delete next[loginId];
         return next;
@@ -868,12 +1099,233 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
         m.serialNo.toLowerCase().includes(q) ||
         m.modelName.toLowerCase().includes(q) ||
         m.branchName.toLowerCase().includes(q) ||
+        (m.category && m.category.toLowerCase().includes(q)) ||
         (m.partner && m.partner.toLowerCase().includes(q)) ||
         (m.cause && m.cause.toLowerCase().includes(q)) ||
         (m.performedBy && m.performedBy.toLowerCase().includes(q)) ||
         m.date.toLowerCase().includes(q)
     );
   }, [analytics?.recentMovements, movementSearch]);
+
+  const movementTotalPages = Math.max(1, Math.ceil(filteredMovements.length / ENTRIES_PER_PAGE));
+  const safeMovementPage = Math.min(Math.max(1, movementPage), movementTotalPages);
+  const paginatedMovements = useMemo(() => {
+    if (movementShowAll) return filteredMovements;
+    const start = (safeMovementPage - 1) * ENTRIES_PER_PAGE;
+    return filteredMovements.slice(start, start + ENTRIES_PER_PAGE);
+  }, [filteredMovements, movementShowAll, safeMovementPage]);
+
+  const filteredTransfers = useMemo(() => {
+    const list = analytics?.recentTransfers || [];
+    const q = transferSearch.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (t) =>
+        t.date.toLowerCase().includes(q) ||
+        t.fromBranchName.toLowerCase().includes(q) ||
+        t.toBranchName.toLowerCase().includes(q) ||
+        t.status.toLowerCase().includes(q) ||
+        (t.category && t.category.toLowerCase().includes(q)) ||
+        (t.partner && t.partner.toLowerCase().includes(q)) ||
+        (t.createdBy && t.createdBy.toLowerCase().includes(q)) ||
+        (t.receivedByLoginId && t.receivedByLoginId.toLowerCase().includes(q)) ||
+        (t.receivedBy && t.receivedBy.toLowerCase().includes(q)) ||
+        (t.items || []).some((it) => it.modelName.toLowerCase().includes(q))
+    );
+  }, [analytics?.recentTransfers, transferSearch]);
+
+  const transferTotalPages = Math.max(1, Math.ceil(filteredTransfers.length / ENTRIES_PER_PAGE));
+  const safeTransferPage = Math.min(Math.max(1, transferPage), transferTotalPages);
+  const paginatedTransfers = useMemo(() => {
+    if (transferShowAll) return filteredTransfers;
+    const start = (safeTransferPage - 1) * ENTRIES_PER_PAGE;
+    return filteredTransfers.slice(start, start + ENTRIES_PER_PAGE);
+  }, [filteredTransfers, transferShowAll, safeTransferPage]);
+
+  useEffect(() => {
+    setMovementPage(1);
+  }, [movementSearch]);
+
+  useEffect(() => {
+    setTransferPage(1);
+  }, [transferSearch]);
+
+  const getMovementRowKey = (m: MovementEntry, idx: number) =>
+    `${m.category || 'battery'}_${m.serialNo}_${m.eventId || m.timestamp || idx}`;
+
+  const openEditMovement = (m: MovementEntry) => {
+    setEditingMovement(m);
+    const validType = (['in', 'out', 'repair_in', 'repair_out', 'service'].includes(m.type)
+      ? m.type
+      : 'in') as 'in' | 'out' | 'repair_in' | 'repair_out' | 'service';
+    setMovementDraft({
+      date: m.date || '',
+      type: validType,
+      branchId: BRANCHES.some((b) => b.id === m.branchId) ? m.branchId : BRANCHES[0].id,
+      partner: m.partner || m.vehicleOrLocation || '',
+      cause: m.cause || '',
+      performedBy: m.performedBy || '',
+    });
+  };
+
+  const handleSaveMovementEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminToken || !editingMovement) return;
+    setSavingMovement(true);
+    setActionMessage(null);
+    const res = await apiAdminUpdateMovement(
+      {
+        category: editingMovement.category || 'battery',
+        serialNo: editingMovement.serialNo,
+        eventId: editingMovement.eventId,
+        originalTimestamp: editingMovement.timestamp,
+        originalType: editingMovement.type,
+        originalDate: editingMovement.date,
+        updates: movementDraft,
+      },
+      adminToken
+    );
+    setSavingMovement(false);
+    if (res.unauthorized) {
+      onSignedOut();
+      return;
+    }
+    if (res.success) {
+      setEditingMovement(null);
+      setActionMessage({
+        type: 'ok',
+        text: `Updated movement entry for serial ${editingMovement.serialNo}.`,
+      });
+      onShowToast(`Movement updated (${editingMovement.serialNo})`);
+      await loadAnalyticsAndBackups(adminToken);
+      onDataReload();
+    } else {
+      setActionMessage({
+        type: 'err',
+        text: res.error || 'Could not update movement entry.',
+      });
+    }
+  };
+
+  const handleDeleteMovement = async (m: MovementEntry, rowKey: string) => {
+    if (!adminToken) return;
+    setDeletingMovementKey(rowKey);
+    setActionMessage(null);
+    const res = await apiAdminDeleteMovement(
+      {
+        category: m.category || 'battery',
+        serialNo: m.serialNo,
+        eventId: m.eventId,
+        originalTimestamp: m.timestamp,
+        originalType: m.type,
+        originalDate: m.date,
+      },
+      adminToken
+    );
+    setDeletingMovementKey(null);
+    setConfirmDeleteMovementKey(null);
+    if (res.unauthorized) {
+      onSignedOut();
+      return;
+    }
+    if (res.success) {
+      setActionMessage({
+        type: 'ok',
+        text: res.deletedSerial
+          ? `Deleted movement and removed serial ${m.serialNo} (no movements remaining).`
+          : `Deleted movement entry for serial ${m.serialNo}.`,
+      });
+      onShowToast(`Deleted movement (${m.serialNo})`);
+      await loadAnalyticsAndBackups(adminToken);
+      onDataReload();
+    } else {
+      setActionMessage({
+        type: 'err',
+        text: res.error || 'Could not delete movement entry.',
+      });
+    }
+  };
+
+  const openEditTransfer = (t: BranchTransfer) => {
+    setEditingTransfer(t);
+    setTransferDraft({
+      date: t.date || '',
+      fromBranchId: t.fromBranchId,
+      toBranchId: t.toBranchId,
+      status: t.status,
+      category: t.category || 'battery',
+      partner: t.partner || '',
+      notes: t.notes || '',
+      items: (t.items || []).map((it) => ({
+        id: it.id,
+        modelId: it.modelId,
+        modelName: it.modelName,
+        quantity: Number(it.quantity) || 1,
+        received: Boolean(it.received),
+      })),
+    });
+  };
+
+  const handleSaveTransferEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminToken || !editingTransfer) return;
+    setSavingTransfer(true);
+    setActionMessage(null);
+    const res = await apiAdminUpdateTransfer(
+      {
+        transferId: editingTransfer.id,
+        ...transferDraft,
+      },
+      adminToken
+    );
+    setSavingTransfer(false);
+    if (res.unauthorized) {
+      onSignedOut();
+      return;
+    }
+    if (res.success) {
+      setEditingTransfer(null);
+      setActionMessage({
+        type: 'ok',
+        text: `Updated inter-branch transfer (${editingTransfer.date}).`,
+      });
+      onShowToast('Inter-branch transfer updated');
+      await loadAnalyticsAndBackups(adminToken);
+      onDataReload();
+    } else {
+      setActionMessage({
+        type: 'err',
+        text: res.error || 'Could not update transfer entry.',
+      });
+    }
+  };
+
+  const handleDeleteTransfer = async (transferId: string) => {
+    if (!adminToken) return;
+    setDeletingTransferId(transferId);
+    setActionMessage(null);
+    const res = await apiAdminDeleteTransfer(transferId, adminToken);
+    setDeletingTransferId(null);
+    setConfirmDeleteTransferId(null);
+    if (res.unauthorized) {
+      onSignedOut();
+      return;
+    }
+    if (res.success) {
+      setActionMessage({
+        type: 'ok',
+        text: 'Deleted inter-branch transfer entry.',
+      });
+      onShowToast('Transfer entry deleted');
+      await loadAnalyticsAndBackups(adminToken);
+      onDataReload();
+    } else {
+      setActionMessage({
+        type: 'err',
+        text: res.error || 'Could not delete transfer entry.',
+      });
+    }
+  };
 
   const filteredAuditLogs = useMemo(() => {
     const list = analytics?.auditLogs || [];
@@ -2170,26 +2622,50 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                     </div>
                   </div>
 
-                  {/* Recent Serial Movements Table */}
+                  {/* Complete Serial Movements Table (All Historical Entries, 50/page + Edit/Delete) */}
                   <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-                    <div className="px-4 py-3 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="px-4 py-3 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
                       <div>
                         <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
                           Backend Serial Movement History ({filteredMovements.length})
                         </h3>
                         <p className="text-[11px] text-slate-500">
-                          Every tracked serial movement stored in the backend across all branches
+                          All tracked serial movements across all branches &amp; stock categories — showing{' '}
+                          {filteredMovements.length === 0
+                            ? 0
+                            : movementShowAll
+                            ? `all ${filteredMovements.length}`
+                            : `${(safeMovementPage - 1) * ENTRIES_PER_PAGE + 1}–${Math.min(
+                                safeMovementPage * ENTRIES_PER_PAGE,
+                                filteredMovements.length
+                              )} of ${filteredMovements.length}`}
                         </p>
                       </div>
-                      <div className="relative w-full sm:w-64">
-                        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
-                        <input
-                          type="text"
-                          value={movementSearch}
-                          onChange={(e) => setMovementSearch(e.target.value)}
-                          placeholder="Filter serial, model, partner..."
-                          className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-slate-900 font-mono"
-                        />
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="relative w-full sm:w-64">
+                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+                          <input
+                            type="text"
+                            value={movementSearch}
+                            onChange={(e) => setMovementSearch(e.target.value)}
+                            placeholder="Filter serial, model, category, partner..."
+                            className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-slate-900 font-mono"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMovementShowAll((v) => !v);
+                            setMovementPage(1);
+                          }}
+                          className={`px-2.5 py-1.5 text-[11px] font-semibold rounded-lg border cursor-pointer whitespace-nowrap ${
+                            movementShowAll
+                              ? 'bg-slate-900 text-white border-slate-900'
+                              : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                          }`}
+                        >
+                          {movementShowAll ? 'Paginate (50 / page)' : `View All (${filteredMovements.length})`}
+                        </button>
                       </div>
                     </div>
 
@@ -2198,11 +2674,13 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                         No serial movements match your filter.
                       </div>
                     ) : (
-                      <div className="overflow-x-auto max-h-80">
+                      <div className="overflow-x-auto">
                         <table className="w-full text-xs border-collapse">
                           <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
                             <tr>
+                              <th className="py-2 px-3 text-left">#</th>
                               <th className="py-2 px-3 text-left">Date</th>
+                              <th className="py-2 px-3 text-left">Category</th>
                               <th className="py-2 px-3 text-left">Serial No.</th>
                               <th className="py-2 px-3 text-left">Model</th>
                               <th className="py-2 px-3 text-left">Type</th>
@@ -2210,119 +2688,746 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                               <th className="py-2 px-3 text-left">Partner / Vehicle</th>
                               <th className="py-2 px-3 text-left">Cause</th>
                               <th className="py-2 px-3 text-left">Done By (Login ID)</th>
+                              <th className="py-2 px-3 text-right">Actions</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100 tabular-nums">
-                            {filteredMovements.map((m, idx) => (
-                              <tr key={`${m.serialNo}_${idx}`} className="hover:bg-slate-50">
-                                <td className="py-2 px-3 font-mono text-slate-700 whitespace-nowrap">
-                                  {m.date}
-                                </td>
-                                <td className="py-2 px-3 font-mono font-bold text-slate-900 whitespace-nowrap">
-                                  {m.serialNo}
-                                </td>
-                                <td className="py-2 px-3 text-slate-700 whitespace-nowrap">
-                                  {m.modelName}
-                                </td>
-                                <td className="py-2 px-3 whitespace-nowrap font-semibold">
-                                  {m.type === 'in' ? (
-                                    <span className="text-emerald-700 inline-flex items-center gap-0.5">
-                                      <ArrowDownRight className="w-3 h-3" /> IN
+                            {paginatedMovements.map((m, idx) => {
+                              const rowNumber = movementShowAll
+                                ? idx + 1
+                                : (safeMovementPage - 1) * ENTRIES_PER_PAGE + idx + 1;
+                              const rowKey = getMovementRowKey(m, rowNumber);
+                              const isConfirmingDelete = confirmDeleteMovementKey === rowKey;
+                              const isDeleting = deletingMovementKey === rowKey;
+                              const catMeta = getCategoryMeta(m.category || 'battery');
+                              return (
+                                <tr key={rowKey} className="hover:bg-slate-50">
+                                  <td className="py-2 px-3 font-mono text-[11px] text-slate-400 whitespace-nowrap">
+                                    {rowNumber}
+                                  </td>
+                                  <td className="py-2 px-3 font-mono text-slate-700 whitespace-nowrap">
+                                    {m.date}
+                                  </td>
+                                  <td className="py-2 px-3 whitespace-nowrap">
+                                    <span className="inline-block text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                                      {catMeta.label}
                                     </span>
-                                  ) : m.type === 'out' || m.type === 'repair_out' ? (
-                                    <span className="text-rose-700 inline-flex items-center gap-0.5">
-                                      <ArrowUpRight className="w-3 h-3" /> {m.type.toUpperCase()}
-                                    </span>
-                                  ) : (
-                                    <span className="text-amber-700 uppercase">{m.type}</span>
-                                  )}
-                                </td>
-                                <td className="py-2 px-3 text-slate-700 whitespace-nowrap">
-                                  {m.branchName}
-                                </td>
-                                <td className="py-2 px-3 text-slate-800 max-w-[180px] truncate">
-                                  {m.partner || '—'}
-                                </td>
-                                <td className="py-2 px-3 text-slate-600 max-w-[220px] truncate">
-                                  {m.cause || '—'}
-                                </td>
-                                <td className="py-2 px-3 whitespace-nowrap">
-                                  {m.performedBy ? (
-                                    <span className="font-mono font-bold text-[11px] px-1.5 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200">
-                                      {m.performedBy}
-                                    </span>
-                                  ) : (
-                                    <span className="text-slate-400">—</span>
-                                  )}
-                                </td>
-                              </tr>
-                            ))}
+                                  </td>
+                                  <td className="py-2 px-3 font-mono font-bold text-slate-900 whitespace-nowrap">
+                                    {m.serialNo}
+                                  </td>
+                                  <td className="py-2 px-3 text-slate-700 whitespace-nowrap">
+                                    {m.modelName}
+                                  </td>
+                                  <td className="py-2 px-3 whitespace-nowrap font-semibold">
+                                    {m.type === 'in' ? (
+                                      <span className="text-emerald-700 inline-flex items-center gap-0.5">
+                                        <ArrowDownRight className="w-3 h-3" /> IN
+                                      </span>
+                                    ) : m.type === 'out' || m.type === 'repair_out' ? (
+                                      <span className="text-rose-700 inline-flex items-center gap-0.5">
+                                        <ArrowUpRight className="w-3 h-3" /> {m.type.toUpperCase()}
+                                      </span>
+                                    ) : (
+                                      <span className="text-amber-700 uppercase">{m.type}</span>
+                                    )}
+                                  </td>
+                                  <td className="py-2 px-3 text-slate-700 whitespace-nowrap">
+                                    {m.branchName}
+                                  </td>
+                                  <td className="py-2 px-3 text-slate-800 max-w-[180px] truncate">
+                                    {m.partner || '—'}
+                                  </td>
+                                  <td className="py-2 px-3 text-slate-600 max-w-[220px] truncate">
+                                    {m.cause || '—'}
+                                  </td>
+                                  <td className="py-2 px-3 whitespace-nowrap">
+                                    {m.performedBy ? (
+                                      <span className="font-mono font-bold text-[11px] px-1.5 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200">
+                                        {m.performedBy}
+                                      </span>
+                                    ) : (
+                                      <span className="text-slate-400">—</span>
+                                    )}
+                                  </td>
+                                  <td className="py-2 px-3 text-right whitespace-nowrap">
+                                    {isConfirmingDelete ? (
+                                      <div className="inline-flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          disabled={isDeleting}
+                                          onClick={() => handleDeleteMovement(m, rowKey)}
+                                          className="px-2 py-1 text-[10px] font-bold rounded bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50 cursor-pointer"
+                                        >
+                                          {isDeleting ? 'Deleting...' : 'Confirm'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={isDeleting}
+                                          onClick={() => setConfirmDeleteMovementKey(null)}
+                                          className="px-2 py-1 text-[10px] font-semibold rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                                        >
+                                          Cancel
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <div className="inline-flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          onClick={() => openEditMovement(m)}
+                                          title="Edit movement entry"
+                                          className="p-1.5 rounded border border-slate-200 text-slate-600 hover:text-slate-900 hover:bg-slate-100 cursor-pointer"
+                                        >
+                                          <Pencil className="w-3.5 h-3.5" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setConfirmDeleteMovementKey(rowKey)}
+                                          title="Delete movement entry"
+                                          className="p-1.5 rounded border border-rose-200 text-rose-600 hover:text-rose-800 hover:bg-rose-50 cursor-pointer"
+                                        >
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                        </button>
+                                      </div>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </table>
                       </div>
                     )}
+
+                    {/* Movement Pagination Footer */}
+                    {!movementShowAll && filteredMovements.length > 0 && (
+                      <div className="px-4 py-2.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="text-slate-600 font-medium">
+                          Page <span className="font-bold text-slate-900">{safeMovementPage}</span> of{' '}
+                          <span className="font-bold text-slate-900">{movementTotalPages}</span> ({ENTRIES_PER_PAGE}{' '}
+                          entries/page • {filteredMovements.length} total)
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={safeMovementPage <= 1}
+                            onClick={() => setMovementPage(1)}
+                            className="px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer font-semibold"
+                          >
+                            First
+                          </button>
+                          <button
+                            type="button"
+                            disabled={safeMovementPage <= 1}
+                            onClick={() => setMovementPage((p) => Math.max(1, p - 1))}
+                            className="inline-flex items-center gap-0.5 px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer font-semibold"
+                          >
+                            <ChevronLeft className="w-3.5 h-3.5" /> Prev
+                          </button>
+                          <select
+                            aria-label="Select serial movements page"
+                            value={safeMovementPage}
+                            onChange={(e) => setMovementPage(Number(e.target.value))}
+                            className="px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 font-mono font-semibold"
+                          >
+                            {Array.from({ length: movementTotalPages }, (_, i) => i + 1).map((pg) => (
+                              <option key={pg} value={pg}>
+                                Page {pg}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={safeMovementPage >= movementTotalPages}
+                            onClick={() => setMovementPage((p) => Math.min(movementTotalPages, p + 1))}
+                            className="inline-flex items-center gap-0.5 px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer font-semibold"
+                          >
+                            Next <ChevronRight className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={safeMovementPage >= movementTotalPages}
+                            onClick={() => setMovementPage(movementTotalPages)}
+                            className="px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer font-semibold"
+                          >
+                            Last
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
 
-                  {/* Inter-Branch Transfers Backend Ledger */}
+                  {/* Inter-Branch Transfers Backend Ledger (All Historical Entries, 50/page + Edit/Delete) */}
                   <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-                    <div className="px-4 py-3 border-b border-slate-200">
-                      <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
-                        Inter-Branch Stock Transfers ({analytics.recentTransfers.length})
-                      </h3>
+                    <div className="px-4 py-3 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+                      <div>
+                        <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
+                          Inter-Branch Stock Transfers ({filteredTransfers.length})
+                        </h3>
+                        <p className="text-[11px] text-slate-500">
+                          All inter-branch transfers recorded in the backend — showing{' '}
+                          {filteredTransfers.length === 0
+                            ? 0
+                            : transferShowAll
+                            ? `all ${filteredTransfers.length}`
+                            : `${(safeTransferPage - 1) * ENTRIES_PER_PAGE + 1}–${Math.min(
+                                safeTransferPage * ENTRIES_PER_PAGE,
+                                filteredTransfers.length
+                              )} of ${filteredTransfers.length}`}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="relative w-full sm:w-64">
+                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+                          <input
+                            type="text"
+                            value={transferSearch}
+                            onChange={(e) => setTransferSearch(e.target.value)}
+                            placeholder="Filter branch, model, status, user..."
+                            className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-slate-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-slate-900 font-mono"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTransferShowAll((v) => !v);
+                            setTransferPage(1);
+                          }}
+                          className={`px-2.5 py-1.5 text-[11px] font-semibold rounded-lg border cursor-pointer whitespace-nowrap ${
+                            transferShowAll
+                              ? 'bg-slate-900 text-white border-slate-900'
+                              : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                          }`}
+                        >
+                          {transferShowAll ? 'Paginate (50 / page)' : `View All (${filteredTransfers.length})`}
+                        </button>
+                      </div>
                     </div>
-                    {analytics.recentTransfers.length === 0 ? (
+
+                    {filteredTransfers.length === 0 ? (
                       <div className="p-6 text-center text-xs text-slate-500">
-                        No inter-branch transfers recorded yet.
+                        {analytics.recentTransfers.length === 0
+                          ? 'No inter-branch transfers recorded yet.'
+                          : 'No inter-branch transfers match your filter.'}
                       </div>
                     ) : (
-                      <div className="overflow-x-auto max-h-64">
+                      <div className="overflow-x-auto">
                         <table className="w-full text-xs border-collapse">
-                          <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                          <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
                             <tr>
+                              <th className="py-2 px-3 text-left">#</th>
                               <th className="py-2 px-3 text-left">Date</th>
                               <th className="py-2 px-3 text-left">From Branch</th>
                               <th className="py-2 px-3 text-left">To Branch</th>
                               <th className="py-2 px-3 text-left">Items</th>
                               <th className="py-2 px-3 text-left">Done By (Login ID)</th>
                               <th className="py-2 px-3 text-left">Status</th>
+                              <th className="py-2 px-3 text-right">Actions</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100 tabular-nums">
-                            {analytics.recentTransfers.map((t) => (
-                              <tr key={t.id} className="hover:bg-slate-50">
-                                <td className="py-2 px-3 font-mono text-slate-700 whitespace-nowrap">
-                                  {t.date}
-                                </td>
-                                <td className="py-2 px-3 text-slate-800">{t.fromBranchName}</td>
-                                <td className="py-2 px-3 text-slate-800">{t.toBranchName}</td>
-                                <td className="py-2 px-3 text-slate-700">
-                                  {(t.items || [])
-                                    .map((it) => `${it.quantity}x ${it.modelName}`)
-                                    .join(', ')}
-                                </td>
-                                <td className="py-2 px-3 text-[11px] font-mono text-slate-700 whitespace-nowrap">
-                                  <div>Sent: {t.createdBy || '—'}</div>
-                                  {(t.receivedByLoginId || t.receivedBy) && (
-                                    <div className="text-emerald-700">
-                                      Rcvd: {t.receivedByLoginId || t.receivedBy}
-                                    </div>
-                                  )}
-                                </td>
-                                <td className="py-2 px-3 font-semibold uppercase text-[11px]">
-                                  {t.status === 'received' ? (
-                                    <span className="text-emerald-700">Received</span>
-                                  ) : t.status === 'partial' ? (
-                                    <span className="text-amber-700">Partial</span>
-                                  ) : (
-                                    <span className="text-rose-700">Pending</span>
-                                  )}
-                                </td>
-                              </tr>
-                            ))}
+                            {paginatedTransfers.map((t, idx) => {
+                              const rowNumber = transferShowAll
+                                ? idx + 1
+                                : (safeTransferPage - 1) * ENTRIES_PER_PAGE + idx + 1;
+                              const isConfirmingDelete = confirmDeleteTransferId === t.id;
+                              const isDeleting = deletingTransferId === t.id;
+                              return (
+                                <tr key={t.id} className="hover:bg-slate-50">
+                                  <td className="py-2 px-3 font-mono text-[11px] text-slate-400 whitespace-nowrap">
+                                    {rowNumber}
+                                  </td>
+                                  <td className="py-2 px-3 font-mono text-slate-700 whitespace-nowrap">
+                                    {t.date}
+                                  </td>
+                                  <td className="py-2 px-3 text-slate-800">{t.fromBranchName}</td>
+                                  <td className="py-2 px-3 text-slate-800">{t.toBranchName}</td>
+                                  <td className="py-2 px-3 text-slate-700">
+                                    {(t.items || [])
+                                      .map((it) => `${it.quantity}x ${it.modelName}`)
+                                      .join(', ')}
+                                  </td>
+                                  <td className="py-2 px-3 text-[11px] font-mono text-slate-700 whitespace-nowrap">
+                                    <div>Sent: {t.createdBy || '—'}</div>
+                                    {(t.receivedByLoginId || t.receivedBy) && (
+                                      <div className="text-emerald-700">
+                                        Rcvd: {t.receivedByLoginId || t.receivedBy}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td className="py-2 px-3 font-semibold uppercase text-[11px]">
+                                    {t.status === 'received' ? (
+                                      <span className="text-emerald-700">Received</span>
+                                    ) : t.status === 'partial' ? (
+                                      <span className="text-amber-700">Partial</span>
+                                    ) : (
+                                      <span className="text-rose-700">Pending</span>
+                                    )}
+                                  </td>
+                                  <td className="py-2 px-3 text-right whitespace-nowrap">
+                                    {isConfirmingDelete ? (
+                                      <div className="inline-flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          disabled={isDeleting}
+                                          onClick={() => handleDeleteTransfer(t.id)}
+                                          className="px-2 py-1 text-[10px] font-bold rounded bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50 cursor-pointer"
+                                        >
+                                          {isDeleting ? 'Deleting...' : 'Confirm'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={isDeleting}
+                                          onClick={() => setConfirmDeleteTransferId(null)}
+                                          className="px-2 py-1 text-[10px] font-semibold rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                                        >
+                                          Cancel
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <div className="inline-flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          onClick={() => openEditTransfer(t)}
+                                          title="Edit transfer entry"
+                                          className="p-1.5 rounded border border-slate-200 text-slate-600 hover:text-slate-900 hover:bg-slate-100 cursor-pointer"
+                                        >
+                                          <Pencil className="w-3.5 h-3.5" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setConfirmDeleteTransferId(t.id)}
+                                          title="Delete transfer entry"
+                                          className="p-1.5 rounded border border-rose-200 text-rose-600 hover:text-rose-800 hover:bg-rose-50 cursor-pointer"
+                                        >
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                        </button>
+                                      </div>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </table>
                       </div>
                     )}
+
+                    {/* Transfers Pagination Footer */}
+                    {!transferShowAll && filteredTransfers.length > 0 && (
+                      <div className="px-4 py-2.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="text-slate-600 font-medium">
+                          Page <span className="font-bold text-slate-900">{safeTransferPage}</span> of{' '}
+                          <span className="font-bold text-slate-900">{transferTotalPages}</span> ({ENTRIES_PER_PAGE}{' '}
+                          entries/page • {filteredTransfers.length} total)
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={safeTransferPage <= 1}
+                            onClick={() => setTransferPage(1)}
+                            className="px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer font-semibold"
+                          >
+                            First
+                          </button>
+                          <button
+                            type="button"
+                            disabled={safeTransferPage <= 1}
+                            onClick={() => setTransferPage((p) => Math.max(1, p - 1))}
+                            className="inline-flex items-center gap-0.5 px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer font-semibold"
+                          >
+                            <ChevronLeft className="w-3.5 h-3.5" /> Prev
+                          </button>
+                          <select
+                            aria-label="Select transfers page"
+                            value={safeTransferPage}
+                            onChange={(e) => setTransferPage(Number(e.target.value))}
+                            className="px-2 py-1 rounded border border-slate-300 bg-white text-slate-900 font-mono font-semibold"
+                          >
+                            {Array.from({ length: transferTotalPages }, (_, i) => i + 1).map((pg) => (
+                              <option key={pg} value={pg}>
+                                Page {pg}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={safeTransferPage >= transferTotalPages}
+                            onClick={() => setTransferPage((p) => Math.min(transferTotalPages, p + 1))}
+                            className="inline-flex items-center gap-0.5 px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer font-semibold"
+                          >
+                            Next <ChevronRight className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={safeTransferPage >= transferTotalPages}
+                            onClick={() => setTransferPage(transferTotalPages)}
+                            className="px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer font-semibold"
+                          >
+                            Last
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Edit Serial Movement Modal */}
+              {editingMovement && (
+                <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+                  <div className="bg-white rounded-xl border border-slate-300 shadow-2xl w-full max-w-lg overflow-hidden">
+                    <div className="px-5 py-3.5 bg-slate-900 text-white flex items-center justify-between">
+                      <div>
+                        <h4 className="text-xs font-bold uppercase tracking-wider">
+                          Edit Serial Movement Entry
+                        </h4>
+                        <p className="text-[11px] text-slate-300 font-mono">
+                          {editingMovement.serialNo} • {editingMovement.modelName} (
+                          {getCategoryMeta(editingMovement.category || 'battery').label})
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setEditingMovement(null)}
+                        className="p-1 text-slate-400 hover:text-white rounded cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                    <form onSubmit={handleSaveMovementEdit} className="p-5 space-y-3 text-xs">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">
+                            Date (DD-MM-YYYY)
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={movementDraft.date}
+                            onChange={(e) =>
+                              setMovementDraft((d) => ({ ...d, date: e.target.value }))
+                            }
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono focus:outline-none focus:ring-1 focus:ring-slate-900"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">
+                            Movement Type
+                          </label>
+                          <select
+                            value={movementDraft.type}
+                            onChange={(e) =>
+                              setMovementDraft((d) => ({
+                                ...d,
+                                type: e.target.value as any,
+                              }))
+                            }
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-1 focus:ring-slate-900 font-semibold"
+                          >
+                            <option value="in">IN (Inward)</option>
+                            <option value="out">OUT (Dispatched)</option>
+                            <option value="repair_in">REPAIR IN</option>
+                            <option value="repair_out">REPAIR OUT</option>
+                            <option value="service">SERVICE</option>
+                          </select>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">Branch</label>
+                          <select
+                            value={movementDraft.branchId}
+                            onChange={(e) =>
+                              setMovementDraft((d) => ({ ...d, branchId: e.target.value }))
+                            }
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-1 focus:ring-slate-900"
+                          >
+                            {BRANCHES.map((b) => (
+                              <option key={b.id} value={b.id}>
+                                {b.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">
+                            Done By (Login ID)
+                          </label>
+                          <input
+                            type="text"
+                            value={movementDraft.performedBy}
+                            onChange={(e) =>
+                              setMovementDraft((d) => ({ ...d, performedBy: e.target.value }))
+                            }
+                            placeholder="e.g. yard, showroom, admin"
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono focus:outline-none focus:ring-1 focus:ring-slate-900"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block font-semibold text-slate-700 mb-1">
+                          Partner / Vehicle / Location
+                        </label>
+                        <input
+                          type="text"
+                          value={movementDraft.partner}
+                          onChange={(e) =>
+                            setMovementDraft((d) => ({ ...d, partner: e.target.value }))
+                          }
+                          placeholder="Dealer, supplier, customer, or vehicle no."
+                          className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-slate-900"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-semibold text-slate-700 mb-1">
+                          Cause / Reason
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={movementDraft.cause}
+                          onChange={(e) =>
+                            setMovementDraft((d) => ({ ...d, cause: e.target.value }))
+                          }
+                          className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-slate-900"
+                        />
+                      </div>
+                      <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200">
+                        <button
+                          type="button"
+                          onClick={() => setEditingMovement(null)}
+                          className="px-3 py-2 rounded-lg border border-slate-300 text-slate-700 font-semibold hover:bg-slate-50 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={savingMovement}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          {savingMovement ? 'Saving...' : 'Save Changes'}
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                </div>
+              )}
+
+              {/* Edit Inter-Branch Transfer Modal */}
+              {editingTransfer && (
+                <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+                  <div className="bg-white rounded-xl border border-slate-300 shadow-2xl w-full max-w-xl max-h-[90vh] overflow-y-auto">
+                    <div className="px-5 py-3.5 bg-slate-900 text-white flex items-center justify-between sticky top-0">
+                      <div>
+                        <h4 className="text-xs font-bold uppercase tracking-wider">
+                          Edit Inter-Branch Stock Transfer
+                        </h4>
+                        <p className="text-[11px] text-slate-300 font-mono">
+                          ID: {editingTransfer.id}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setEditingTransfer(null)}
+                        className="p-1 text-slate-400 hover:text-white rounded cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                    <form onSubmit={handleSaveTransferEdit} className="p-5 space-y-3 text-xs">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">
+                            Date (DD-MM-YYYY)
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={transferDraft.date}
+                            onChange={(e) =>
+                              setTransferDraft((d) => ({ ...d, date: e.target.value }))
+                            }
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono focus:outline-none focus:ring-1 focus:ring-slate-900"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">Category</label>
+                          <select
+                            value={transferDraft.category}
+                            onChange={(e) =>
+                              setTransferDraft((d) => ({
+                                ...d,
+                                category: e.target.value as StockCategoryId,
+                              }))
+                            }
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-1 focus:ring-slate-900"
+                          >
+                            {ALL_FACTORY_CATEGORIES.map((catId) => (
+                              <option key={catId} value={catId}>
+                                {getCategoryMeta(catId).label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">Status</label>
+                          <select
+                            value={transferDraft.status}
+                            onChange={(e) =>
+                              setTransferDraft((d) => ({
+                                ...d,
+                                status: e.target.value as 'pending' | 'partial' | 'received',
+                              }))
+                            }
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white font-semibold focus:outline-none focus:ring-1 focus:ring-slate-900"
+                          >
+                            <option value="pending">Pending</option>
+                            <option value="partial">Partial</option>
+                            <option value="received">Received</option>
+                          </select>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">
+                            From Branch
+                          </label>
+                          <select
+                            value={transferDraft.fromBranchId}
+                            onChange={(e) =>
+                              setTransferDraft((d) => ({ ...d, fromBranchId: e.target.value }))
+                            }
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-1 focus:ring-slate-900"
+                          >
+                            {BRANCHES.map((b) => (
+                              <option key={b.id} value={b.id}>
+                                {b.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">
+                            To Branch
+                          </label>
+                          <select
+                            value={transferDraft.toBranchId}
+                            onChange={(e) =>
+                              setTransferDraft((d) => ({ ...d, toBranchId: e.target.value }))
+                            }
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-1 focus:ring-slate-900"
+                          >
+                            {BRANCHES.map((b) => (
+                              <option key={b.id} value={b.id}>
+                                {b.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block font-semibold text-slate-700 mb-1">
+                          Transfer Items
+                        </label>
+                        <div className="space-y-2 border border-slate-200 rounded-lg p-2.5 bg-slate-50">
+                          {transferDraft.items.map((it, i) => (
+                            <div key={it.id || i} className="grid grid-cols-12 gap-2 items-center">
+                              <input
+                                type="text"
+                                required
+                                value={it.modelName}
+                                onChange={(e) =>
+                                  setTransferDraft((d) => ({
+                                    ...d,
+                                    items: d.items.map((x, xi) =>
+                                      xi === i ? { ...x, modelName: e.target.value } : x
+                                    ),
+                                  }))
+                                }
+                                placeholder="Model name"
+                                className="col-span-7 px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                              />
+                              <input
+                                type="number"
+                                min={1}
+                                required
+                                value={it.quantity}
+                                onChange={(e) =>
+                                  setTransferDraft((d) => ({
+                                    ...d,
+                                    items: d.items.map((x, xi) =>
+                                      xi === i
+                                        ? { ...x, quantity: Math.max(1, Number(e.target.value) || 1) }
+                                        : x
+                                    ),
+                                  }))
+                                }
+                                className="col-span-3 px-2.5 py-1.5 border border-slate-300 rounded bg-white font-mono"
+                              />
+                              <label className="col-span-2 flex items-center gap-1 text-[11px] text-slate-700">
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(it.received)}
+                                  onChange={(e) =>
+                                    setTransferDraft((d) => ({
+                                      ...d,
+                                      items: d.items.map((x, xi) =>
+                                        xi === i ? { ...x, received: e.target.checked } : x
+                                      ),
+                                    }))
+                                  }
+                                />
+                                Rcvd
+                              </label>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">
+                            Partner / Driver
+                          </label>
+                          <input
+                            type="text"
+                            value={transferDraft.partner}
+                            onChange={(e) =>
+                              setTransferDraft((d) => ({ ...d, partner: e.target.value }))
+                            }
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-slate-900"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">Notes</label>
+                          <input
+                            type="text"
+                            value={transferDraft.notes}
+                            onChange={(e) =>
+                              setTransferDraft((d) => ({ ...d, notes: e.target.value }))
+                            }
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-slate-900"
+                          />
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200">
+                        <button
+                          type="button"
+                          onClick={() => setEditingTransfer(null)}
+                          className="px-3 py-2 rounded-lg border border-slate-300 text-slate-700 font-semibold hover:bg-slate-50 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={savingTransfer}
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          {savingTransfer ? 'Saving...' : 'Save Transfer'}
+                        </button>
+                      </div>
+                    </form>
                   </div>
                 </div>
               )}
@@ -2568,7 +3673,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                     )}
                   </div>
 
-                  {/* Create New Branch User & Assign Stock Permissions */}
+                  {/* Create New Branch User & Assign Multi-Branch + Stock Permissions */}
                   <form
                     onSubmit={handleCreateBranchUser}
                     className="bg-white border border-blue-200 rounded-xl p-4 sm:p-5 space-y-4 text-xs shadow-2xs"
@@ -2580,48 +3685,86 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                         </div>
                         <div>
                           <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
-                            Create New User Credential for a Branch
+                            Create New User Credential (Single or Multi-Branch)
                           </h4>
                           <p className="text-[11px] text-slate-500">
-                            Add multiple staff logins for the same branch and restrict which stock categories they can open.
+                            Assign one or multiple branches (e.g. Yard + Vehicle Manufacturing Factory) and restrict which stock categories they can open.
                           </p>
                         </div>
                       </div>
+                      <span className="px-2.5 py-1 rounded-md bg-blue-50 border border-blue-200 text-blue-900 font-bold text-[11px]">
+                        {newUserBranchIds.length} {newUserBranchIds.length === 1 ? 'Branch' : 'Branches'} Selected
+                      </span>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                      <div>
-                        <label className="block font-bold text-slate-700 mb-1">
-                          Assign to Branch
-                        </label>
-                        <select
-                          value={newUserBranchId}
-                          onChange={(e) => {
-                            const nextBranchId = e.target.value;
-                            setNewUserBranchId(nextBranchId);
-                            if (nextBranchId === FACTORY_BRANCH_ID) {
-                              setNewUserCategories([...ALL_FACTORY_CATEGORIES]);
-                            } else {
-                              setNewUserCategories((prev) => {
-                                const filtered = prev.filter((c) =>
-                                  ALL_STOCK_CATEGORIES.includes(c)
-                                );
-                                return filtered.length > 0
-                                  ? filtered
-                                  : [...ALL_STOCK_CATEGORIES];
-                              });
-                            }
-                          }}
-                          className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900 font-semibold focus:outline-none focus:ring-2 focus:ring-blue-600"
-                        >
-                          {BRANCHES.map((b) => (
-                            <option key={b.id} value={b.id}>
-                              {b.name}
-                            </option>
-                          ))}
-                        </select>
+                    {/* Multi-Branch Picker */}
+                    <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="font-bold text-slate-800 flex items-center gap-1.5">
+                          <Building2 className="w-3.5 h-3.5 text-blue-600" />
+                          <span>Assign to Branch(es) (Click to select 1 or more):</span>
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setNewUserBranchIds(BRANCHES.map((b) => b.id))}
+                            className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-semibold text-[11px] cursor-pointer"
+                          >
+                            Select All (5)
+                          </button>
+                          {newUserBranchIds.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const firstOnly = [newUserBranchIds[0]];
+                                setNewUserBranchIds(firstOnly);
+                                if (!firstOnly.includes(FACTORY_BRANCH_ID)) {
+                                  setNewUserCategories((cats) => {
+                                    const filtered = cats.filter((c) => ALL_STOCK_CATEGORIES.includes(c));
+                                    return filtered.length > 0 ? filtered : [...ALL_STOCK_CATEGORIES];
+                                  });
+                                }
+                              }}
+                              className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-600 font-semibold text-[11px] cursor-pointer"
+                            >
+                              Keep Only First
+                            </button>
+                          )}
+                        </div>
                       </div>
 
+                      <div className="flex flex-wrap gap-2">
+                        {BRANCHES.map((b) => {
+                          const selected = newUserBranchIds.includes(b.id);
+                          return (
+                            <button
+                              key={b.id}
+                              type="button"
+                              onClick={() => handleToggleNewUserBranch(b.id)}
+                              aria-pressed={selected}
+                              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border font-bold transition-colors cursor-pointer ${
+                                selected
+                                  ? 'bg-blue-600 text-white border-blue-600 shadow-2xs'
+                                  : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-100'
+                              }`}
+                            >
+                              <span
+                                className={`w-3.5 h-3.5 rounded flex items-center justify-center text-[10px] font-black border ${
+                                  selected
+                                    ? 'bg-white text-blue-600 border-white'
+                                    : 'bg-slate-50 text-transparent border-slate-300'
+                                }`}
+                              >
+                                ✓
+                              </span>
+                              <span>{b.name}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                       <div>
                         <label className="block font-bold text-slate-700 mb-1">
                           New Login ID
@@ -2630,7 +3773,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                           type="text"
                           value={newUserLoginId}
                           onChange={(e) => setNewUserLoginId(e.target.value.toLowerCase())}
-                          placeholder="e.g. c2, m_charger, y_staff"
+                          placeholder="e.g. yard_factory, c2, staff1"
                           required
                           minLength={2}
                           maxLength={40}
@@ -2647,7 +3790,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                           type="text"
                           value={newUserLabel}
                           onChange={(e) => setNewUserLabel(e.target.value)}
-                          placeholder="e.g. Chandravadni Charger Staff"
+                          placeholder="e.g. Yard + Factory Supervisor"
                           maxLength={80}
                           className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
                         />
@@ -2709,7 +3852,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                               icon: <Car className="w-3.5 h-3.5" />,
                               activeCls: 'bg-emerald-600 text-white border-emerald-600',
                             },
-                            ...(newUserBranchId === FACTORY_BRANCH_ID
+                            ...(newUserBranchIds.includes(FACTORY_BRANCH_ID)
                               ? [
                                   {
                                     id: 'chassis' as StockCategoryId,
@@ -2756,13 +3899,20 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                         type="submit"
                         disabled={
                           creatingUser ||
+                          newUserBranchIds.length === 0 ||
                           newUserLoginId.trim().length < 2 ||
                           newUserPassword.trim().length < 4
                         }
                         className="inline-flex items-center justify-center gap-1.5 px-4 py-2 font-bold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg cursor-pointer shrink-0"
                       >
                         <UserPlus className="w-3.5 h-3.5" />
-                        <span>{creatingUser ? 'Creating User...' : 'Create Branch User'}</span>
+                        <span>
+                          {creatingUser
+                            ? 'Creating User...'
+                            : newUserBranchIds.length > 1
+                            ? `Create Multi-Branch User (${newUserBranchIds.length})`
+                            : 'Create Branch User'}
+                        </span>
                       </button>
                     </div>
                   </form>
@@ -2846,7 +3996,17 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                               const isVis = Boolean(pwdVisibleMap[cred.loginId]);
                               const isSavingThis =
                                 savingLoginId === cred.loginId || savingLoginId === '__ALL__';
-                              const availableCatsForCred = cred.allowedBranchIds.includes(
+                              const savedBranches =
+                                cred.allowedBranchIds && cred.allowedBranchIds.length > 0
+                                  ? cred.allowedBranchIds
+                                  : cred.branchId
+                                  ? [cred.branchId]
+                                  : [];
+                              const draftBranches =
+                                cred.isBuiltIn === false
+                                  ? branchPermDrafts[cred.loginId] || savedBranches
+                                  : savedBranches;
+                              const availableCatsForCred = draftBranches.includes(
                                 FACTORY_BRANCH_ID
                               )
                                 ? ALL_FACTORY_CATEGORIES
@@ -2856,10 +4016,17 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                 cred.allowedCategories || [...availableCatsForCred];
                               const savedCats =
                                 cred.allowedCategories || [...availableCatsForCred];
-                              const isPermDirty =
-                                availableCatsForCred.some(
-                                  (c) => draftCats.includes(c) !== savedCats.includes(c)
+                              const isBranchesDirty =
+                                cred.isBuiltIn === false &&
+                                BRANCHES.some(
+                                  (b) =>
+                                    draftBranches.includes(b.id) !==
+                                    savedBranches.includes(b.id)
                                 );
+                              const isCatsDirty = availableCatsForCred.some(
+                                (c) => draftCats.includes(c) !== savedCats.includes(c)
+                              );
+                              const isPermDirty = isBranchesDirty || isCatsDirty;
                               const isSavingPerms = savingPermsId === cred.loginId;
                               const isConfirmingDelete = confirmDeleteLoginId === cred.loginId;
                               const isDeleting = deletingLoginId === cred.loginId;
@@ -2888,13 +4055,47 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                       </span>
                                     </div>
                                   </td>
-                                  <td className="py-2.5 px-3 font-semibold text-slate-900">
+                                  <td className="py-2.5 px-3 font-semibold text-slate-900 min-w-[230px]">
                                     <div>{cred.label}</div>
-                                    <div className="text-[10px] font-normal text-slate-500">
-                                      {cred.role === 'master'
-                                        ? 'Unrestricted access to all 5 branches'
-                                        : `Locked strictly to ${cred.allowedBranchIds.join(', ')}`}
-                                    </div>
+                                    {cred.role === 'master' ? (
+                                      <div className="text-[10px] font-normal text-slate-500">
+                                        Unrestricted access to all 5 branches
+                                      </div>
+                                    ) : cred.isBuiltIn === false ? (
+                                      <div className="mt-1.5 flex flex-wrap gap-1">
+                                        {BRANCHES.map((b) => {
+                                          const enabled = draftBranches.includes(b.id);
+                                          return (
+                                            <button
+                                              key={b.id}
+                                              type="button"
+                                              disabled={isSavingPerms}
+                                              onClick={() =>
+                                                handleTogglePermBranch(cred.loginId, b.id)
+                                              }
+                                              className={`px-1.5 py-0.5 rounded border text-[10px] font-bold transition-colors cursor-pointer ${
+                                                enabled
+                                                  ? 'bg-blue-600 text-white border-blue-600'
+                                                  : 'bg-white text-slate-400 border-slate-200 hover:text-slate-600'
+                                              }`}
+                                              title={`Toggle ${b.name} access for ${cred.loginId}`}
+                                            >
+                                              {b.number}. {b.shortName}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    ) : (
+                                      <div className="text-[10px] font-normal text-slate-500">
+                                        Locked strictly to{' '}
+                                        {savedBranches
+                                          .map(
+                                            (id) =>
+                                              BRANCHES.find((b) => b.id === id)?.shortName || id
+                                          )
+                                          .join(' + ')}
+                                      </div>
+                                    )}
                                   </td>
                                   <td className="py-2.5 px-3">
                                     {cred.role === 'master' ? (
@@ -2920,7 +4121,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                               label: 'Vehicle',
                                               activeCls: 'bg-emerald-600 text-white border-emerald-600',
                                             },
-                                            ...(cred.allowedBranchIds.includes(FACTORY_BRANCH_ID)
+                                            ...(draftBranches.includes(FACTORY_BRANCH_ID)
                                               ? [
                                                   {
                                                     id: 'chassis' as StockCategoryId,
@@ -2966,7 +4167,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                             type="button"
                                             disabled={isSavingPerms}
                                             onClick={() => handleSaveUserPermissions(cred.loginId)}
-                                            className="ml-1 px-2 py-1 rounded-md bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                                            className="ml-1 px-2.5 py-1 rounded-md bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
                                           >
                                             {isSavingPerms ? 'Saving...' : 'Save Access'}
                                           </button>
@@ -3129,6 +4330,157 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                           <RotateCcw className={`w-3.5 h-3.5 ${isResetting ? 'animate-spin' : ''}`} />
                           <span>{isResetting ? 'Resetting...' : 'Execute Factory Reset'}</span>
                         </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Branch-Only Factory Reset Card */}
+                  <div className="bg-white border border-amber-300 rounded-lg p-5 space-y-4">
+                    <div className="flex items-start gap-3">
+                      <div className="w-9 h-9 rounded-lg bg-amber-50 border border-amber-200 text-amber-700 flex items-center justify-center shrink-0">
+                        <Building2 className="w-5 h-5" />
+                      </div>
+                      <div>
+                        <h3 className="text-sm font-bold text-slate-900">
+                          Factory Reset Particular Branch Only
+                        </h3>
+                        <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                          Clears all ledgers, tracked serials at that branch, and transfers involving the selected branch only, starting fresh from today ({analytics?.todayIST || 'IST'}). All other branches remain untouched.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="p-3.5 bg-amber-50/60 border border-amber-200 rounded-lg space-y-3 text-xs">
+                      <div>
+                        <label className="block font-semibold text-slate-800 mb-1">
+                          Select Branch to Reset
+                        </label>
+                        <select
+                          value={branchResetId}
+                          onChange={(e) => setBranchResetId(e.target.value)}
+                          className="w-full px-3 py-2 border border-amber-300 rounded-lg bg-white text-slate-900 font-semibold focus:outline-none focus:ring-2 focus:ring-amber-600"
+                        >
+                          {BRANCHES.map((b) => (
+                            <option key={b.id} value={b.id}>
+                              {b.name} ({b.code})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block font-semibold text-amber-950 mb-1">
+                          Type{' '}
+                          <code className="font-mono bg-white px-1.5 py-0.5 rounded border border-amber-200">
+                            RESET
+                          </code>{' '}
+                          to confirm resetting{' '}
+                          <span className="font-bold">
+                            {BRANCHES.find((b) => b.id === branchResetId)?.name || branchResetId}
+                          </span>
+                          :
+                        </label>
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <input
+                            type="text"
+                            value={branchResetConfirmText}
+                            onChange={(e) => setBranchResetConfirmText(e.target.value)}
+                            placeholder="Type RESET"
+                            className="flex-1 px-3 py-2 border border-amber-300 rounded-lg bg-white font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-600"
+                          />
+                          <button
+                            type="button"
+                            onClick={handleConfirmBranchFactoryReset}
+                            disabled={
+                              isBranchResetting ||
+                              branchResetConfirmText.trim().toUpperCase() !== 'RESET'
+                            }
+                            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-45 rounded-lg cursor-pointer shrink-0"
+                          >
+                            <RotateCcw
+                              className={`w-3.5 h-3.5 ${isBranchResetting ? 'animate-spin' : ''}`}
+                            />
+                            <span>
+                              {isBranchResetting ? 'Resetting...' : 'Reset Branch Only'}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Item-Stock-Only Factory Reset Card */}
+                  <div className="bg-white border border-orange-300 rounded-lg p-5 space-y-4">
+                    <div className="flex items-start gap-3">
+                      <div className="w-9 h-9 rounded-lg bg-orange-50 border border-orange-200 text-orange-700 flex items-center justify-center shrink-0">
+                        <Database className="w-5 h-5" />
+                      </div>
+                      <div>
+                        <h3 className="text-sm font-bold text-slate-900">
+                          Factory Reset Particular Item Stock Only
+                        </h3>
+                        <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                          Clears all ledgers, tracked serials, and transfers for one specific stock category across branches, initializing a zero baseline from today ({analytics?.todayIST || 'IST'}). All other item stock categories remain untouched.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="p-3.5 bg-orange-50/60 border border-orange-200 rounded-lg space-y-3 text-xs">
+                      <div>
+                        <label className="block font-semibold text-slate-800 mb-1">
+                          Select Item Stock Category to Reset
+                        </label>
+                        <select
+                          value={categoryResetId}
+                          onChange={(e) => setCategoryResetId(e.target.value as StockCategoryId)}
+                          className="w-full px-3 py-2 border border-orange-300 rounded-lg bg-white text-slate-900 font-semibold focus:outline-none focus:ring-2 focus:ring-orange-600"
+                        >
+                          {ALL_FACTORY_CATEGORIES.map((catId) => {
+                            const meta = getCategoryMeta(catId);
+                            return (
+                              <option key={catId} value={catId}>
+                                {meta.label} ({meta.tagline})
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block font-semibold text-orange-950 mb-1">
+                          Type{' '}
+                          <code className="font-mono bg-white px-1.5 py-0.5 rounded border border-orange-200">
+                            RESET
+                          </code>{' '}
+                          to confirm resetting{' '}
+                          <span className="font-bold">
+                            {getCategoryMeta(categoryResetId).label}
+                          </span>{' '}
+                          stock:
+                        </label>
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <input
+                            type="text"
+                            value={categoryResetConfirmText}
+                            onChange={(e) => setCategoryResetConfirmText(e.target.value)}
+                            placeholder="Type RESET"
+                            className="flex-1 px-3 py-2 border border-orange-300 rounded-lg bg-white font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-orange-600"
+                          />
+                          <button
+                            type="button"
+                            onClick={handleConfirmCategoryFactoryReset}
+                            disabled={
+                              isCategoryResetting ||
+                              categoryResetConfirmText.trim().toUpperCase() !== 'RESET'
+                            }
+                            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-orange-600 hover:bg-orange-700 disabled:opacity-45 rounded-lg cursor-pointer shrink-0"
+                          >
+                            <RotateCcw
+                              className={`w-3.5 h-3.5 ${isCategoryResetting ? 'animate-spin' : ''}`}
+                            />
+                            <span>
+                              {isCategoryResetting ? 'Resetting...' : 'Reset Item Stock Only'}
+                            </span>
+                          </button>
+                        </div>
                       </div>
                     </div>
                   </div>

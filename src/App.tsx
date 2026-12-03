@@ -350,6 +350,7 @@ export default function App() {
 
   const isMasterSession = branchSession?.role === 'master';
   const allowedBranchIds = branchSession?.allowedBranchIds || [];
+  const canSwitchBranches = isMasterSession || allowedBranchIds.length > 1;
   const sessionCategories = useMemo<StockCategoryId[]>(() => {
     if (!branchSession || isMasterSession) return ALL_FACTORY_CATEGORIES;
     return branchSession.allowedCategories && branchSession.allowedCategories.length > 0
@@ -480,12 +481,18 @@ export default function App() {
     setBranchToken(token);
     setBranchSession(session);
 
-    const targetBranch =
-      session.role === 'branch' && session.branchId
-        ? session.branchId
-        : session.allowedBranchIds.includes(localStorage.getItem('active_branch_id') || '')
-        ? (localStorage.getItem('active_branch_id') as string)
-        : DEFAULT_BRANCH_ID;
+    const sessionAllowedBranches =
+      session.allowedBranchIds && session.allowedBranchIds.length > 0
+        ? session.allowedBranchIds
+        : session.branchId
+        ? [session.branchId]
+        : [DEFAULT_BRANCH_ID];
+    const savedBranch = localStorage.getItem('active_branch_id') || '';
+    const targetBranch = sessionAllowedBranches.includes(savedBranch)
+      ? savedBranch
+      : session.branchId && sessionAllowedBranches.includes(session.branchId)
+      ? session.branchId
+      : sessionAllowedBranches[0] || DEFAULT_BRANCH_ID;
 
     const rawSessionCats: StockCategoryId[] =
       session.role === 'master'
@@ -616,7 +623,7 @@ export default function App() {
     setPendingSyncCount(countAllPendingSyncKeys());
     setCurrentDate(getIndianTodayDate());
 
-    if (session.role === 'master') {
+    if (session.role === 'master' || sessionAllowedBranches.length > 1) {
       sessionStorage.removeItem('has_selected_branch_session');
       setIsBranchPortalOpen(true);
     } else {
@@ -2591,7 +2598,7 @@ export default function App() {
           showToast(`📦 Receive Goods Notification: ${pendingForHere.length} incoming transfer(s) ready!`);
         }
       },
-      onFactoryReset: () => {
+      onFactoryReset: (payload) => {
         inFlightRecordKeysRef.current.clear();
         inFlightSerialKeysRef.current.clear();
         inFlightChargerRecordKeysRef.current.clear();
@@ -2610,7 +2617,11 @@ export default function App() {
         setPendingSyncCount(0);
         setSaveState('saved');
         syncWithCloudBackend(true);
-        showToast('✓ All stock data & history factory reset — starting fresh from today!');
+        showToast(
+          payload?.summary
+            ? `✓ ${payload.summary}`
+            : '✓ All stock data & history factory reset — starting fresh from today!'
+        );
       },
       onConnectionChange: (connected) => {
         setIsRealtimeActive(connected);
@@ -4615,6 +4626,11 @@ export default function App() {
       );
     };
 
+    const permittedBranches = isMasterSession
+      ? BRANCHES
+      : BRANCHES.filter((b) => allowedBranchIds.includes(b.id));
+    const hasFactoryAccess = permittedBranches.some((b) => b.id === FACTORY_BRANCH_ID);
+
     const byBranch: Record<string, BranchStockOverviewItem> = {};
     const combined = {
       batteriesStd: 0,
@@ -4623,13 +4639,13 @@ export default function App() {
       batteries: 0,
       chargers: 0,
       vehicles: 0,
-      chassis: getComponentTotal(chassisLedgers, chassisColumns),
-      motors: getComponentTotal(motorLedgers, motorColumns),
-      controllers: getComponentTotal(controllerLedgers, controllerColumns),
+      chassis: hasFactoryAccess ? getComponentTotal(chassisLedgers, chassisColumns) : 0,
+      motors: hasFactoryAccess ? getComponentTotal(motorLedgers, motorColumns) : 0,
+      controllers: hasFactoryAccess ? getComponentTotal(controllerLedgers, controllerColumns) : 0,
       totalUnits: 0,
     };
 
-    BRANCHES.forEach((branch) => {
+    (permittedBranches.length > 0 ? permittedBranches : BRANCHES).forEach((branch) => {
       const latestBatteryRec = getLatestBranchRecord(records, branch.id);
       const batteryTotals = latestBatteryRec
         ? calculateRecordTotals(latestBatteryRec, columns)
@@ -4694,6 +4710,8 @@ export default function App() {
 
     return { byBranch, combined };
   }, [
+    isMasterSession,
+    allowedBranchIds,
     records,
     columns,
     chargerLedgers,
@@ -4803,7 +4821,7 @@ export default function App() {
         onOpenAdminPortal={() => openAdminPortal(null, 'analytics')}
         branchLoginId={branchSession.loginId}
         branchRole={branchSession.role}
-        canSwitchBranch={isMasterSession}
+        canSwitchBranch={canSwitchBranches}
         onBranchLogout={() => handleBranchLogout()}
         onBack={() => {
           if (isBranchPortalOpen) {
@@ -4817,17 +4835,28 @@ export default function App() {
       {/* Branch & Category Navigation Bar */}
       <div className="bg-slate-900 text-white px-3 sm:px-6 py-2 sm:py-2.5 border-b border-slate-800 shadow-xs flex items-center justify-between text-xs flex-wrap gap-2">
         <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto min-w-0">
-          {isMasterSession ? (
+          {canSwitchBranches ? (
             <button
               onClick={() => setIsBranchPortalOpen(true)}
               className="inline-flex items-center flex-wrap gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg bg-blue-900/60 hover:bg-blue-800 border border-blue-500/40 text-blue-200 font-bold transition-all cursor-pointer shadow-2xs text-xs max-w-full min-w-0"
-              title="Click to view all 5 branches: 1-Chandravadni Naka, 2-Morar Battery Factory, 3-Yard City Center, 4-Service Center, 5-Vehicle Manufacturing Factory"
+              title={
+                isMasterSession
+                  ? 'Click to view all 5 branches: 1-Chandravadni Naka, 2-Morar Battery Factory, 3-Yard City Center, 4-Service Center, 5-Vehicle Manufacturing Factory'
+                  : `Click to switch between your ${allowedBranchIds.length} assigned branches`
+              }
             >
               <Building2 className="w-3.5 h-3.5 text-blue-400 shrink-0" />
               <span className="truncate">{activeBranch.name}</span>
               <span className="text-[10px] bg-blue-500/30 text-blue-300 px-1.5 py-0.5 rounded font-normal shrink-0">
-                Switch Branch (1-5)
+                {isMasterSession
+                  ? 'Switch Branch (1-5)'
+                  : `Switch Branch (${allowedBranchIds.length})`}
               </span>
+              {!isMasterSession && (
+                <span className="text-[10px] bg-slate-800 text-slate-300 px-1.5 py-0.5 rounded font-mono shrink-0">
+                  ID: {branchSession.loginId}
+                </span>
+              )}
               {allowedCategories.length > 0 &&
                 (pendingTransfersByBranch[activeBranchId] || 0) > 0 && (
                   <span className="inline-flex items-center gap-1 text-[10px] bg-amber-400 text-slate-950 px-2 py-0.5 rounded-full font-extrabold animate-pulse shrink-0">
@@ -4942,12 +4971,16 @@ export default function App() {
           <span className="text-[11px] text-slate-400 hidden lg:inline">
             📍 {activeBranch.address}
           </span>
-          {isMasterSession ? (
+          {canSwitchBranches ? (
             <button
               onClick={() => setIsBranchPortalOpen(true)}
               className="text-xs text-blue-400 hover:text-blue-300 font-bold cursor-pointer flex items-center gap-1"
             >
-              <span>All 5 Branches & Categories</span>
+              <span>
+                {isMasterSession
+                  ? 'All 5 Branches & Categories'
+                  : `${allowedBranchIds.length} Permitted Branches & Categories`}
+              </span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           ) : (
@@ -5070,7 +5103,7 @@ export default function App() {
             onClose={() => setIsBranchPortalOpen(false)}
             isModal={false}
             isMasterView={isMasterSession}
-            stockSummary={isMasterSession ? allBranchesStockSummary : undefined}
+            stockSummary={canSwitchBranches ? allBranchesStockSummary : undefined}
             columns={columns}
             chargerColumns={chargerColumns}
             vehicleColumns={vehicleColumns}
@@ -5904,7 +5937,7 @@ export default function App() {
             onClose={() => setIsBranchPortalOpen(false)}
             isModal={false}
             isMasterView={isMasterSession}
-            stockSummary={isMasterSession ? allBranchesStockSummary : undefined}
+            stockSummary={canSwitchBranches ? allBranchesStockSummary : undefined}
             columns={columns}
             chargerColumns={chargerColumns}
             vehicleColumns={vehicleColumns}

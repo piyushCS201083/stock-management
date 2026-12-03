@@ -683,21 +683,23 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
               <span>
                 {isMasterView
                   ? 'Administrator Overview · All 5 Branches'
-                  : 'Multi-Location Warehouse Inventory System'}
+                  : visibleBranches.length > 1
+                  ? `Multi-Branch Access · ${visibleBranches.length} Branches`
+                  : `${visibleBranches[0]?.shortName || 'Branch'} Inventory Register`}
               </span>
             </div>
             <h1 className="text-xl sm:text-2xl font-black text-white tracking-tight">
               {viewStep === 'branches'
                 ? isMasterView
                   ? 'Administrator — Combined Stock & Branches'
-                  : 'Select Branch Location'
+                  : `Combined Stock & Branches (${visibleBranches.length} Locations)`
                 : `Select Stock Category for ${selectedBranch.shortName}`}
             </h1>
             <p className="text-xs sm:text-sm text-slate-300 mt-1 max-w-xl">
               {viewStep === 'branches'
                 ? isMasterView
                   ? 'Combined stock totals across all 5 branches for Batteries, Chargers, and Vehicles. Select any branch below to open its registers.'
-                  : 'Manage and maintain verified daily stock across 5 branches, factories, and storage depots.'
+                  : `Combined stock totals across your ${visibleBranches.length} assigned branches. Select any branch below to open its registers.`
                 : `Showing ${visibleCategories.length} of ${baseCategoriesForSelected.length} permitted stock register${visibleCategories.length === 1 ? '' : 's'} for ${selectedBranch.shortName}.`}
             </p>
           </div>
@@ -724,10 +726,13 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                   <div>
                     <h2 className="text-sm font-black text-slate-900 uppercase tracking-wider flex items-center gap-2">
                       <ShieldCheck className="w-4 h-4 text-blue-600" />
-                      <span>Total Stock Combinedly Present in All {visibleBranches.length} Branches</span>
+                      <span>
+                        Total Stock Combinedly Present in {isMasterView ? 'All' : 'Your'}{' '}
+                        {visibleBranches.length} Branches
+                      </span>
                     </h2>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Live combined closing inventory across all branches for Batteries, Chargers, and Vehicles
+                      Live combined closing inventory across your {visibleBranches.length} accessible branches for Batteries, Chargers, and Vehicles
                     </p>
                   </div>
                   <div className="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-bold font-mono tabular-nums">
@@ -986,74 +991,89 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                   </div>
                 </div>
 
-                {/* Small-Size Factory Component Stock Strip: Chassis, Motor, Controller */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  <div
-                    onClick={() => onSelectBranchAndCategory(FACTORY_BRANCH_ID, 'chassis')}
-                    className="px-3 py-2.5 rounded-lg border border-cyan-200 bg-cyan-50/40 hover:border-cyan-400 transition-colors cursor-pointer flex items-center justify-between gap-2"
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <div className="w-6 h-6 rounded-md bg-cyan-100 text-cyan-700 border border-cyan-200 flex items-center justify-center shrink-0">
-                        <Shield className="w-3.5 h-3.5" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="text-[11px] font-bold text-cyan-950 uppercase tracking-wide truncate">
-                          Chassis Stock
+                {/* Small-Size Factory Component Stock Strip: Chassis, Motor, Controller (only if Factory branch + categories permitted) */}
+                {visibleBranchIdSet.has(FACTORY_BRANCH_ID) && (() => {
+                  const factoryCats = getCategoriesForBranch(FACTORY_BRANCH_ID);
+                  const showChassis = factoryCats.includes('chassis');
+                  const showMotor = factoryCats.includes('motor');
+                  const showController = factoryCats.includes('controller');
+                  if (!showChassis && !showMotor && !showController) return null;
+                  return (
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      {showChassis && (
+                        <div
+                          onClick={() => onSelectBranchAndCategory(FACTORY_BRANCH_ID, 'chassis')}
+                          className="px-3 py-2.5 rounded-lg border border-cyan-200 bg-cyan-50/40 hover:border-cyan-400 transition-colors cursor-pointer flex items-center justify-between gap-2"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <div className="w-6 h-6 rounded-md bg-cyan-100 text-cyan-700 border border-cyan-200 flex items-center justify-center shrink-0">
+                              <Shield className="w-3.5 h-3.5" />
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-[11px] font-bold text-cyan-950 uppercase tracking-wide truncate">
+                                Chassis Stock
+                              </div>
+                              <div className="text-[10px] text-slate-500 truncate">
+                                Factory (Branch 5)
+                              </div>
+                            </div>
+                          </div>
+                          <span className="text-lg font-extrabold text-slate-900 font-mono tabular-nums shrink-0">
+                            {stockSummary.combined.chassis}
+                          </span>
                         </div>
-                        <div className="text-[10px] text-slate-500 truncate">
-                          Factory (Branch 5)
-                        </div>
-                      </div>
-                    </div>
-                    <span className="text-lg font-extrabold text-slate-900 font-mono tabular-nums shrink-0">
-                      {stockSummary.combined.chassis}
-                    </span>
-                  </div>
+                      )}
 
-                  <div
-                    onClick={() => onSelectBranchAndCategory(FACTORY_BRANCH_ID, 'motor')}
-                    className="px-3 py-2.5 rounded-lg border border-purple-200 bg-purple-50/40 hover:border-purple-400 transition-colors cursor-pointer flex items-center justify-between gap-2"
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <div className="w-6 h-6 rounded-md bg-purple-100 text-purple-700 border border-purple-200 flex items-center justify-center shrink-0">
-                        <Cog className="w-3.5 h-3.5" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="text-[11px] font-bold text-purple-950 uppercase tracking-wide truncate">
-                          Motor Stock
+                      {showMotor && (
+                        <div
+                          onClick={() => onSelectBranchAndCategory(FACTORY_BRANCH_ID, 'motor')}
+                          className="px-3 py-2.5 rounded-lg border border-purple-200 bg-purple-50/40 hover:border-purple-400 transition-colors cursor-pointer flex items-center justify-between gap-2"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <div className="w-6 h-6 rounded-md bg-purple-100 text-purple-700 border border-purple-200 flex items-center justify-center shrink-0">
+                              <Cog className="w-3.5 h-3.5" />
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-[11px] font-bold text-purple-950 uppercase tracking-wide truncate">
+                                Motor Stock
+                              </div>
+                              <div className="text-[10px] text-slate-500 truncate">
+                                Factory (Branch 5)
+                              </div>
+                            </div>
+                          </div>
+                          <span className="text-lg font-extrabold text-slate-900 font-mono tabular-nums shrink-0">
+                            {stockSummary.combined.motors}
+                          </span>
                         </div>
-                        <div className="text-[10px] text-slate-500 truncate">
-                          Factory (Branch 5)
-                        </div>
-                      </div>
-                    </div>
-                    <span className="text-lg font-extrabold text-slate-900 font-mono tabular-nums shrink-0">
-                      {stockSummary.combined.motors}
-                    </span>
-                  </div>
+                      )}
 
-                  <div
-                    onClick={() => onSelectBranchAndCategory(FACTORY_BRANCH_ID, 'controller')}
-                    className="px-3 py-2.5 rounded-lg border border-orange-200 bg-orange-50/40 hover:border-orange-400 transition-colors cursor-pointer flex items-center justify-between gap-2"
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <div className="w-6 h-6 rounded-md bg-orange-100 text-orange-700 border border-orange-200 flex items-center justify-center shrink-0">
-                        <Cpu className="w-3.5 h-3.5" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="text-[11px] font-bold text-orange-950 uppercase tracking-wide truncate">
-                          Controller Stock
+                      {showController && (
+                        <div
+                          onClick={() => onSelectBranchAndCategory(FACTORY_BRANCH_ID, 'controller')}
+                          className="px-3 py-2.5 rounded-lg border border-orange-200 bg-orange-50/40 hover:border-orange-400 transition-colors cursor-pointer flex items-center justify-between gap-2"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <div className="w-6 h-6 rounded-md bg-orange-100 text-orange-700 border border-orange-200 flex items-center justify-center shrink-0">
+                              <Cpu className="w-3.5 h-3.5" />
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-[11px] font-bold text-orange-950 uppercase tracking-wide truncate">
+                                Controller Stock
+                              </div>
+                              <div className="text-[10px] text-slate-500 truncate">
+                                Factory (Branch 5)
+                              </div>
+                            </div>
+                          </div>
+                          <span className="text-lg font-extrabold text-slate-900 font-mono tabular-nums shrink-0">
+                            {stockSummary.combined.controllers}
+                          </span>
                         </div>
-                        <div className="text-[10px] text-slate-500 truncate">
-                          Factory (Branch 5)
-                        </div>
-                      </div>
+                      )}
                     </div>
-                    <span className="text-lg font-extrabold text-slate-900 font-mono tabular-nums shrink-0">
-                      {stockSummary.combined.controllers}
-                    </span>
-                  </div>
-                </div>
+                  );
+                })()}
 
                 {/* Branch-by-Branch Stock Breakdown Table */}
                 <div className="border border-slate-200 rounded-xl overflow-hidden">
