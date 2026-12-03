@@ -33,8 +33,11 @@ interface AssignSerialModalProps {
   allSerials?: Record<string, BatterySerialItem>;
   activeDate: string;
   initialTab?: 'assign_missing' | 'manage_existing';
-  onSaveSerials: (items: BatterySerialItem[]) => void;
-  onUpdateSerial: (item: BatterySerialItem, previousSerialNo?: string) => void;
+  onSaveSerials: (items: BatterySerialItem[]) => Promise<boolean> | boolean | void;
+  onUpdateSerial: (
+    item: BatterySerialItem,
+    previousSerialNo?: string
+  ) => Promise<boolean> | boolean | void;
   category?: StockCategoryId;
 }
 
@@ -106,6 +109,8 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
   const [activeTab, setActiveTab] = useState<'assign_missing' | 'manage_existing'>('assign_missing');
   const [isScannerOpen, setIsScannerOpen] = useState(false);
 
+  const maxNewAssignable = Math.max(0, currentStock - inStockSerials.length);
+
   const handleScanComplete = (scannedSerial: string) => {
     const trimmed = scannedSerial.trim();
     if (!trimmed) return;
@@ -116,7 +121,23 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
       }
       // If first row is empty, fill it
       if (prev.length === 1 && !prev[0].serialNo.trim()) {
+        if (maxNewAssignable <= 0) {
+          setFormError(
+            currentStock <= 0
+              ? `Cannot assign serial numbers for ${modelName} because stock quantity is 0.`
+              : `All ${currentStock} stock unit(s) already have active serial numbers assigned.`
+          );
+          return prev;
+        }
         return [{ ...prev[0], serialNo: trimmed }];
+      }
+      if (prev.length >= maxNewAssignable) {
+        setFormError(
+          currentStock <= 0
+            ? `Cannot assign serial numbers for ${modelName} because stock quantity is 0.`
+            : `Cannot assign more than ${maxNewAssignable} additional serial(s) (stock quantity: ${currentStock}).`
+        );
+        return prev;
       }
       return [
         ...prev,
@@ -159,6 +180,18 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
 
   const handleAddRow = () => {
     setFormError(null);
+    if (currentStock <= 0) {
+      setFormError(
+        `Cannot assign serial numbers for ${modelName} because current stock quantity is 0.`
+      );
+      return;
+    }
+    if (newSerials.length >= maxNewAssignable) {
+      setFormError(
+        `Cannot exceed available stock quantity (${currentStock}). Currently ${inStockSerials.length} active serial(s) exist.`
+      );
+      return;
+    }
     const cleanPrefix = modelName
       .replace(/[×x\s]/g, '')
       .replace(/[^A-Za-z0-9]/g, '')
@@ -203,11 +236,24 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
     return existingSerials.some((s) => s.serialNo.trim().toUpperCase() === cleanSerial);
   };
 
-  const handleSaveNewSerials = (e: React.FormEvent) => {
+  const handleSaveNewSerials = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
     const validRows = newSerials.filter((r) => r.serialNo.trim().length > 0);
     if (validRows.length === 0) return;
+
+    if (currentStock <= 0) {
+      setFormError(
+        `Cannot assign serial numbers for ${modelName} because current stock quantity is 0.`
+      );
+      return;
+    }
+    if (inStockSerials.length + validRows.length > currentStock) {
+      setFormError(
+        `Cannot have ${inStockSerials.length + validRows.length} active serial(s) for ${modelName} when stock quantity is ${currentStock}.`
+      );
+      return;
+    }
 
     const seenInBatch = new Set<string>();
     for (const r of validRows) {
@@ -258,7 +304,13 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
       };
     });
 
-    onSaveSerials(itemsToSave);
+    const ok = await onSaveSerials(itemsToSave);
+    if (ok === false) {
+      setFormError(
+        `Could not save serial(s) for ${modelName}: stock quantity (${currentStock}) capacity exceeded.`
+      );
+      return;
+    }
     onClose();
   };
 
@@ -278,7 +330,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
     });
   };
 
-  const handleSaveEdit = (e: React.FormEvent) => {
+  const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingSerial) return;
     setFormError(null);
@@ -293,6 +345,21 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
     if (isVehicle && editForm.batchNo.trim() === '__custom__') {
       setFormError('Please enter a valid custom colour.');
       return;
+    }
+    if (editForm.status !== 'dispatched') {
+      const wasActive = editingSerial.status !== 'dispatched';
+      const projectedActiveCount = existingSerials.filter(
+        (s) => s.status !== 'dispatched' && s.serialNo !== editingSerial.serialNo
+      ).length + 1;
+      const effectiveMax = Math.max(0, currentStock);
+      if (effectiveMax <= 0 || (!wasActive && projectedActiveCount > effectiveMax) || projectedActiveCount > effectiveMax) {
+        setFormError(
+          effectiveMax <= 0
+            ? `Cannot keep active serial "${finalSerialNo}" for ${modelName} because stock quantity is 0.`
+            : `Cannot have ${projectedActiveCount} active serial(s) for ${modelName} when stock quantity is ${effectiveMax}.`
+        );
+        return;
+      }
     }
 
     const nowIso = new Date().toISOString();
@@ -335,7 +402,13 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
       history: updatedHistory,
     };
 
-    onUpdateSerial(updatedItem, previousSerialNo);
+    const ok = await onUpdateSerial(updatedItem, previousSerialNo);
+    if (ok === false) {
+      setFormError(
+        `Could not update serial "${finalSerialNo}": stock quantity (${currentStock}) capacity exceeded.`
+      );
+      return;
+    }
     setEditingSerial(null);
   };
 
@@ -497,7 +570,8 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
                     <button
                       type="button"
                       onClick={handleAddRow}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs text-blue-700 hover:text-blue-900 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md font-semibold cursor-pointer"
+                      disabled={currentStock <= 0 || newSerials.length >= maxNewAssignable}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs text-blue-700 hover:text-blue-900 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                     >
                       <Plus className="w-3.5 h-3.5" />
                       <span>Add Row</span>

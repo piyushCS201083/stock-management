@@ -528,6 +528,7 @@ export interface SaveRecordResponse {
   isLocalMode?: boolean;
   storage?: string;
   connectionState?: 'supabase_connected' | 'disconnected' | 'local_mode';
+  reconciledDeletedSerials?: string[];
   error?: string;
 }
 
@@ -536,6 +537,7 @@ export interface SaveSerialResult {
   persistedToServer: boolean;
   persistedToRemote: boolean;
   isLocalMode?: boolean;
+  rejected4xx?: boolean;
   storage?: string;
   connectionState?: 'supabase_connected' | 'disconnected' | 'local_mode';
   error?: string;
@@ -546,6 +548,7 @@ export interface BulkSaveSerialsResult {
   persistedToServer: boolean;
   persistedToRemote: boolean;
   isLocalMode?: boolean;
+  rejected4xx?: boolean;
   storage?: string;
   connectionState?: 'supabase_connected' | 'disconnected' | 'local_mode';
   error?: string;
@@ -606,6 +609,9 @@ export async function apiSaveRecordWithMeta(record: DayRecord): Promise<SaveReco
         isLocalMode,
         storage: json.storage,
         connectionState,
+        reconciledDeletedSerials: Array.isArray(json.reconciledDeletedSerials)
+          ? json.reconciledDeletedSerials
+          : undefined,
         error: json.remoteError,
       };
     }
@@ -1014,6 +1020,7 @@ export async function apiSaveSerialWithMeta(item: BatterySerialItem): Promise<Sa
     serialNo: item.serialNo.trim().toUpperCase(),
   };
   const local = loadLocalSerials();
+  const prevEntry = local[normalized.serialNo];
   local[normalized.serialNo] = normalized;
   saveLocalSerials(local);
   addPendingSerialSyncKey(normalized.serialNo);
@@ -1051,13 +1058,25 @@ export async function apiSaveSerialWithMeta(item: BatterySerialItem): Promise<Sa
         error: json.remoteError,
       };
     }
+    const isRejected4xx = !res.ok && res.status >= 400 && res.status < 500;
+    if (isRejected4xx) {
+      const rolledBack = loadLocalSerials();
+      if (prevEntry) {
+        rolledBack[normalized.serialNo] = prevEntry;
+      } else {
+        delete rolledBack[normalized.serialNo];
+      }
+      saveLocalSerials(rolledBack);
+      removePendingSerialSyncKey(normalized.serialNo);
+    }
     return {
-      item: normalized,
+      item: isRejected4xx && prevEntry ? prevEntry : normalized,
       persistedToServer: false,
       persistedToRemote: false,
       isLocalMode: false,
+      rejected4xx: isRejected4xx,
       storage: json?.storage,
-      connectionState: 'disconnected',
+      connectionState: isRejected4xx ? json?.connectionState || 'disconnected' : 'disconnected',
       error: json?.error || json?.remoteError || `Database rejected save (HTTP ${res.status})`,
     };
   } catch (err: any) {
@@ -1087,7 +1106,9 @@ export async function apiBulkSaveSerialsWithMeta(
     serialNo: item.serialNo.trim().toUpperCase(),
   }));
   const local = loadLocalSerials();
+  const prevSnapshot: Record<string, BatterySerialItem | undefined> = {};
   normalizedItems.forEach((item) => {
+    prevSnapshot[item.serialNo] = local[item.serialNo];
     local[item.serialNo] = item;
     addPendingSerialSyncKey(item.serialNo);
   });
@@ -1132,13 +1153,28 @@ export async function apiBulkSaveSerialsWithMeta(
         error: json.remoteError,
       };
     }
+    const isRejected4xx = !res.ok && res.status >= 400 && res.status < 500;
+    if (isRejected4xx) {
+      const rolledBack = loadLocalSerials();
+      normalizedItems.forEach((it) => {
+        const prev = prevSnapshot[it.serialNo];
+        if (prev) {
+          rolledBack[it.serialNo] = prev;
+        } else {
+          delete rolledBack[it.serialNo];
+        }
+        removePendingSerialSyncKey(it.serialNo);
+      });
+      saveLocalSerials(rolledBack);
+    }
     return {
       items: normalizedItems,
       persistedToServer: false,
       persistedToRemote: false,
       isLocalMode: false,
+      rejected4xx: isRejected4xx,
       storage: json?.storage,
-      connectionState: 'disconnected',
+      connectionState: isRejected4xx ? json?.connectionState || 'disconnected' : 'disconnected',
       error: json?.error || json?.remoteError || `Database rejected bulk save (HTTP ${res.status})`,
     };
   } catch (err: any) {
@@ -1184,6 +1220,35 @@ export async function flushPendingSerialsToServer(
     if (persistedToServer && canClearPending) {
       items.forEach((it) => removePendingSerialSyncKey(it.serialNo));
       return items.length;
+    }
+    if (!res.ok && res.status >= 400 && res.status < 500) {
+      let flushed = 0;
+      for (const it of items) {
+        const clean = it.serialNo.trim().toUpperCase();
+        try {
+          const singleRes = await fetch(`${base}/api/serials`, {
+            method: 'POST',
+            headers: buildBranchHeaders(true),
+            body: JSON.stringify({ ...it, serialNo: clean }),
+          });
+          handleMaybeUnauthorized(singleRes);
+          const singleJson = await safeParseJsonResponse(singleRes);
+          const singleEval = evaluateServerPersistence(singleRes.ok, singleJson);
+          if (singleEval.persistedToServer && singleEval.canClearPending) {
+            removePendingSerialSyncKey(clean);
+            flushed += 1;
+          } else if (!singleRes.ok && singleRes.status >= 400 && singleRes.status < 500) {
+            removePendingSerialSyncKey(clean);
+            const cur = loadLocalSerials();
+            if (cur[clean] || cur[it.serialNo]) {
+              delete cur[clean];
+              delete cur[it.serialNo];
+              saveLocalSerials(cur);
+            }
+          }
+        } catch {}
+      }
+      return flushed;
     }
   } catch (err) {
     console.warn('[API] Pending serial flush deferred:', err);
@@ -2566,6 +2631,9 @@ export async function apiSaveChargerLedgerWithMeta(record: DayRecord): Promise<S
         isLocalMode,
         storage: json.storage,
         connectionState,
+        reconciledDeletedSerials: Array.isArray(json.reconciledDeletedSerials)
+          ? json.reconciledDeletedSerials
+          : undefined,
         error: json.remoteError,
       };
     }
@@ -2857,6 +2925,7 @@ export async function apiSaveChargerSerialWithMeta(
     serialNo: item.serialNo.trim().toUpperCase(),
   };
   const local = loadLocalChargerSerials();
+  const prevEntry = local[normalized.serialNo];
   local[normalized.serialNo] = normalized;
   saveLocalChargerSerials(local);
   addPendingChargerSerialSyncKey(normalized.serialNo);
@@ -2894,13 +2963,25 @@ export async function apiSaveChargerSerialWithMeta(
         error: json.remoteError,
       };
     }
+    const isRejected4xx = !res.ok && res.status >= 400 && res.status < 500;
+    if (isRejected4xx) {
+      const rolledBack = loadLocalChargerSerials();
+      if (prevEntry) {
+        rolledBack[normalized.serialNo] = prevEntry;
+      } else {
+        delete rolledBack[normalized.serialNo];
+      }
+      saveLocalChargerSerials(rolledBack);
+      removePendingChargerSerialSyncKey(normalized.serialNo);
+    }
     return {
-      item: normalized,
+      item: isRejected4xx && prevEntry ? prevEntry : normalized,
       persistedToServer: false,
       persistedToRemote: false,
       isLocalMode: false,
+      rejected4xx: isRejected4xx,
       storage: json?.storage,
-      connectionState: 'disconnected',
+      connectionState: isRejected4xx ? json?.connectionState || 'disconnected' : 'disconnected',
       error: json?.error || json?.remoteError || `Database rejected save (HTTP ${res.status})`,
     };
   } catch (err: any) {
@@ -2929,7 +3010,9 @@ export async function apiBulkSaveChargerSerialsWithMeta(
     serialNo: item.serialNo.trim().toUpperCase(),
   }));
   const local = loadLocalChargerSerials();
+  const prevSnapshot: Record<string, BatterySerialItem | undefined> = {};
   normalizedItems.forEach((item) => {
+    prevSnapshot[item.serialNo] = local[item.serialNo];
     local[item.serialNo] = item;
     addPendingChargerSerialSyncKey(item.serialNo);
   });
@@ -2974,13 +3057,28 @@ export async function apiBulkSaveChargerSerialsWithMeta(
         error: json.remoteError,
       };
     }
+    const isRejected4xx = !res.ok && res.status >= 400 && res.status < 500;
+    if (isRejected4xx) {
+      const rolledBack = loadLocalChargerSerials();
+      normalizedItems.forEach((it) => {
+        const prev = prevSnapshot[it.serialNo];
+        if (prev) {
+          rolledBack[it.serialNo] = prev;
+        } else {
+          delete rolledBack[it.serialNo];
+        }
+        removePendingChargerSerialSyncKey(it.serialNo);
+      });
+      saveLocalChargerSerials(rolledBack);
+    }
     return {
       items: normalizedItems,
       persistedToServer: false,
       persistedToRemote: false,
       isLocalMode: false,
+      rejected4xx: isRejected4xx,
       storage: json?.storage,
-      connectionState: 'disconnected',
+      connectionState: isRejected4xx ? json?.connectionState || 'disconnected' : 'disconnected',
       error: json?.error || json?.remoteError || `Database rejected bulk save (HTTP ${res.status})`,
     };
   } catch (err: any) {
@@ -3029,6 +3127,35 @@ export async function flushPendingChargerSerialsToServer(
     if (persistedToServer && canClearPending) {
       items.forEach((it) => removePendingChargerSerialSyncKey(it.serialNo));
       return items.length;
+    }
+    if (!res.ok && res.status >= 400 && res.status < 500) {
+      let flushed = 0;
+      for (const it of items) {
+        const clean = it.serialNo.trim().toUpperCase();
+        try {
+          const singleRes = await fetch(`${base}/api/charger-serials`, {
+            method: 'POST',
+            headers: buildBranchHeaders(true),
+            body: JSON.stringify({ ...it, serialNo: clean }),
+          });
+          handleMaybeUnauthorized(singleRes);
+          const singleJson = await safeParseJsonResponse(singleRes);
+          const singleEval = evaluateServerPersistence(singleRes.ok, singleJson);
+          if (singleEval.persistedToServer && singleEval.canClearPending) {
+            removePendingChargerSerialSyncKey(clean);
+            flushed += 1;
+          } else if (!singleRes.ok && singleRes.status >= 400 && singleRes.status < 500) {
+            removePendingChargerSerialSyncKey(clean);
+            const cur = loadLocalChargerSerials();
+            if (cur[clean] || cur[it.serialNo]) {
+              delete cur[clean];
+              delete cur[it.serialNo];
+              saveLocalChargerSerials(cur);
+            }
+          }
+        } catch {}
+      }
+      return flushed;
     }
   } catch (err) {
     console.warn('[API] Pending charger serial flush deferred:', err);
@@ -3254,6 +3381,9 @@ export async function apiSaveVehicleLedgerWithMeta(record: DayRecord): Promise<S
         isLocalMode,
         storage: json.storage,
         connectionState,
+        reconciledDeletedSerials: Array.isArray(json.reconciledDeletedSerials)
+          ? json.reconciledDeletedSerials
+          : undefined,
         error: json.remoteError,
       };
     }
@@ -3547,6 +3677,7 @@ export async function apiSaveVehicleSerialWithMeta(
     serialNo: item.serialNo.trim().toUpperCase(),
   };
   const local = loadLocalVehicleSerials();
+  const prevEntry = local[normalized.serialNo];
   local[normalized.serialNo] = normalized;
   saveLocalVehicleSerials(local);
   addPendingVehicleSerialSyncKey(normalized.serialNo);
@@ -3584,13 +3715,25 @@ export async function apiSaveVehicleSerialWithMeta(
         error: json.remoteError,
       };
     }
+    const isRejected4xx = !res.ok && res.status >= 400 && res.status < 500;
+    if (isRejected4xx) {
+      const rolledBack = loadLocalVehicleSerials();
+      if (prevEntry) {
+        rolledBack[normalized.serialNo] = prevEntry;
+      } else {
+        delete rolledBack[normalized.serialNo];
+      }
+      saveLocalVehicleSerials(rolledBack);
+      removePendingVehicleSerialSyncKey(normalized.serialNo);
+    }
     return {
-      item: normalized,
+      item: isRejected4xx && prevEntry ? prevEntry : normalized,
       persistedToServer: false,
       persistedToRemote: false,
       isLocalMode: false,
+      rejected4xx: isRejected4xx,
       storage: json?.storage,
-      connectionState: 'disconnected',
+      connectionState: isRejected4xx ? json?.connectionState || 'disconnected' : 'disconnected',
       error: json?.error || json?.remoteError || `Database rejected save (HTTP ${res.status})`,
     };
   } catch (err: any) {
@@ -3619,7 +3762,9 @@ export async function apiBulkSaveVehicleSerialsWithMeta(
     serialNo: item.serialNo.trim().toUpperCase(),
   }));
   const local = loadLocalVehicleSerials();
+  const prevSnapshot: Record<string, BatterySerialItem | undefined> = {};
   normalizedItems.forEach((item) => {
+    prevSnapshot[item.serialNo] = local[item.serialNo];
     local[item.serialNo] = item;
     addPendingVehicleSerialSyncKey(item.serialNo);
   });
@@ -3664,13 +3809,28 @@ export async function apiBulkSaveVehicleSerialsWithMeta(
         error: json.remoteError,
       };
     }
+    const isRejected4xx = !res.ok && res.status >= 400 && res.status < 500;
+    if (isRejected4xx) {
+      const rolledBack = loadLocalVehicleSerials();
+      normalizedItems.forEach((it) => {
+        const prev = prevSnapshot[it.serialNo];
+        if (prev) {
+          rolledBack[it.serialNo] = prev;
+        } else {
+          delete rolledBack[it.serialNo];
+        }
+        removePendingVehicleSerialSyncKey(it.serialNo);
+      });
+      saveLocalVehicleSerials(rolledBack);
+    }
     return {
       items: normalizedItems,
       persistedToServer: false,
       persistedToRemote: false,
       isLocalMode: false,
+      rejected4xx: isRejected4xx,
       storage: json?.storage,
-      connectionState: 'disconnected',
+      connectionState: isRejected4xx ? json?.connectionState || 'disconnected' : 'disconnected',
       error: json?.error || json?.remoteError || `Database rejected bulk save (HTTP ${res.status})`,
     };
   } catch (err: any) {
@@ -3719,6 +3879,35 @@ export async function flushPendingVehicleSerialsToServer(
     if (persistedToServer && canClearPending) {
       items.forEach((it) => removePendingVehicleSerialSyncKey(it.serialNo));
       return items.length;
+    }
+    if (!res.ok && res.status >= 400 && res.status < 500) {
+      let flushed = 0;
+      for (const it of items) {
+        const clean = it.serialNo.trim().toUpperCase();
+        try {
+          const singleRes = await fetch(`${base}/api/vehicle-serials`, {
+            method: 'POST',
+            headers: buildBranchHeaders(true),
+            body: JSON.stringify({ ...it, serialNo: clean }),
+          });
+          handleMaybeUnauthorized(singleRes);
+          const singleJson = await safeParseJsonResponse(singleRes);
+          const singleEval = evaluateServerPersistence(singleRes.ok, singleJson);
+          if (singleEval.persistedToServer && singleEval.canClearPending) {
+            removePendingVehicleSerialSyncKey(clean);
+            flushed += 1;
+          } else if (!singleRes.ok && singleRes.status >= 400 && singleRes.status < 500) {
+            removePendingVehicleSerialSyncKey(clean);
+            const cur = loadLocalVehicleSerials();
+            if (cur[clean] || cur[it.serialNo]) {
+              delete cur[clean];
+              delete cur[it.serialNo];
+              saveLocalVehicleSerials(cur);
+            }
+          }
+        } catch {}
+      }
+      return flushed;
     }
   } catch (err) {
     console.warn('[API] Pending vehicle serial flush deferred:', err);
@@ -4440,6 +4629,9 @@ export async function apiSaveComponentLedgerWithMeta(
         isLocalMode,
         storage: json.storage,
         connectionState,
+        reconciledDeletedSerials: Array.isArray(json.reconciledDeletedSerials)
+          ? json.reconciledDeletedSerials
+          : undefined,
         error: json.remoteError,
       };
     }
@@ -4724,6 +4916,7 @@ export async function apiSaveComponentSerialWithMeta(
     serialNo: item.serialNo.trim().toUpperCase(),
   };
   const local = loadLocalComponentSerials(category);
+  const prevEntry = local[normalized.serialNo];
   local[normalized.serialNo] = normalized;
   saveLocalComponentSerials(category, local);
   addPendingComponentSerialSyncKey(category, normalized.serialNo);
@@ -4761,13 +4954,25 @@ export async function apiSaveComponentSerialWithMeta(
         error: json.remoteError,
       };
     }
+    const isRejected4xx = !res.ok && res.status >= 400 && res.status < 500;
+    if (isRejected4xx) {
+      const rolledBack = loadLocalComponentSerials(category);
+      if (prevEntry) {
+        rolledBack[normalized.serialNo] = prevEntry;
+      } else {
+        delete rolledBack[normalized.serialNo];
+      }
+      saveLocalComponentSerials(category, rolledBack);
+      removePendingComponentSerialSyncKey(category, normalized.serialNo);
+    }
     return {
-      item: normalized,
+      item: isRejected4xx && prevEntry ? prevEntry : normalized,
       persistedToServer: false,
       persistedToRemote: false,
       isLocalMode: false,
+      rejected4xx: isRejected4xx,
       storage: json?.storage,
-      connectionState: 'disconnected',
+      connectionState: isRejected4xx ? json?.connectionState || 'disconnected' : 'disconnected',
       error: json?.error || json?.remoteError || `Database rejected save (HTTP ${res.status})`,
     };
   } catch (err: any) {
@@ -4801,7 +5006,9 @@ export async function apiBulkSaveComponentSerialsWithMeta(
     serialNo: item.serialNo.trim().toUpperCase(),
   }));
   const local = loadLocalComponentSerials(category);
+  const prevSnapshot: Record<string, BatterySerialItem | undefined> = {};
   normalizedItems.forEach((item) => {
+    prevSnapshot[item.serialNo] = local[item.serialNo];
     local[item.serialNo] = item;
     addPendingComponentSerialSyncKey(category, item.serialNo);
   });
@@ -4846,13 +5053,28 @@ export async function apiBulkSaveComponentSerialsWithMeta(
         error: json.remoteError,
       };
     }
+    const isRejected4xx = !res.ok && res.status >= 400 && res.status < 500;
+    if (isRejected4xx) {
+      const rolledBack = loadLocalComponentSerials(category);
+      normalizedItems.forEach((it) => {
+        const prev = prevSnapshot[it.serialNo];
+        if (prev) {
+          rolledBack[it.serialNo] = prev;
+        } else {
+          delete rolledBack[it.serialNo];
+        }
+        removePendingComponentSerialSyncKey(category, it.serialNo);
+      });
+      saveLocalComponentSerials(category, rolledBack);
+    }
     return {
       items: normalizedItems,
       persistedToServer: false,
       persistedToRemote: false,
       isLocalMode: false,
+      rejected4xx: isRejected4xx,
       storage: json?.storage,
-      connectionState: 'disconnected',
+      connectionState: isRejected4xx ? json?.connectionState || 'disconnected' : 'disconnected',
       error: json?.error || json?.remoteError || `Database rejected bulk save (HTTP ${res.status})`,
     };
   } catch (err: any) {
@@ -4902,6 +5124,35 @@ export async function flushPendingComponentSerialsToServer(
     if (persistedToServer && canClearPending) {
       items.forEach((it) => removePendingComponentSerialSyncKey(category, it.serialNo));
       return items.length;
+    }
+    if (!res.ok && res.status >= 400 && res.status < 500) {
+      let flushed = 0;
+      for (const it of items) {
+        const clean = it.serialNo.trim().toUpperCase();
+        try {
+          const singleRes = await fetch(`${base}/api/${category}-serials`, {
+            method: 'POST',
+            headers: buildBranchHeaders(true),
+            body: JSON.stringify({ ...it, serialNo: clean }),
+          });
+          handleMaybeUnauthorized(singleRes);
+          const singleJson = await safeParseJsonResponse(singleRes);
+          const singleEval = evaluateServerPersistence(singleRes.ok, singleJson);
+          if (singleEval.persistedToServer && singleEval.canClearPending) {
+            removePendingComponentSerialSyncKey(category, clean);
+            flushed += 1;
+          } else if (!singleRes.ok && singleRes.status >= 400 && singleRes.status < 500) {
+            removePendingComponentSerialSyncKey(category, clean);
+            const cur = loadLocalComponentSerials(category);
+            if (cur[clean] || cur[it.serialNo]) {
+              delete cur[clean];
+              delete cur[it.serialNo];
+              saveLocalComponentSerials(category, cur);
+            }
+          }
+        } catch {}
+      }
+      return flushed;
     }
   } catch (err) {
     console.warn(`[API] Pending ${category} serial flush deferred:`, err);
@@ -5060,6 +5311,7 @@ export interface ExecuteManufacturingResult {
   controllerRecord: DayRecord;
   controllerCascadedRecords: DayRecord[];
   controllerSerial: BatterySerialItem;
+  reconciledDeletedSerialsByCategory?: Partial<Record<StockCategoryId, string[]>>;
   persistedToRemote: boolean;
   remoteError?: string;
 }
@@ -5140,6 +5392,29 @@ export async function apiExecuteVehicleManufacturing(
     const logs = loadLocalManufacturingLogs();
     logs[result.manufacturingRecord.id] = result.manufacturingRecord;
     saveLocalManufacturingLogs(logs);
+
+    if (result.reconciledDeletedSerialsByCategory) {
+      const delVeh = result.reconciledDeletedSerialsByCategory.vehicle;
+      if (Array.isArray(delVeh) && delVeh.length > 0) {
+        const curVeh = loadLocalVehicleSerials();
+        delVeh.forEach((sn) => {
+          delete curVeh[sn];
+          delete curVeh[sn.trim().toUpperCase()];
+        });
+        saveLocalVehicleSerials(curVeh);
+      }
+      (['chassis', 'motor', 'controller'] as FactoryComponentCategory[]).forEach((compCat) => {
+        const delComp = result.reconciledDeletedSerialsByCategory?.[compCat];
+        if (Array.isArray(delComp) && delComp.length > 0) {
+          const curComp = loadLocalComponentSerials(compCat);
+          delComp.forEach((sn) => {
+            delete curComp[sn];
+            delete curComp[sn.trim().toUpperCase()];
+          });
+          saveLocalComponentSerials(compCat, curComp);
+        }
+      });
+    }
 
     return {
       success: true,

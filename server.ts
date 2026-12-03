@@ -869,10 +869,18 @@ app.post('/api/admin/movements/update', requireAdmin, async (req, res) => {
       });
     }
     const prefix = getSerialEventPrefix(result.category);
+    const deletedSet = new Set(result.reconciledDeletedSerials || []);
     if (result.renamedFromSerialNo) {
       broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: result.renamedFromSerialNo });
     }
-    broadcastRealtime(`${prefix}SERIAL_UPDATED`, result.item);
+    deletedSet.forEach((sn) => {
+      if (sn !== result.renamedFromSerialNo) {
+        broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: sn });
+      }
+    });
+    if (!deletedSet.has(result.item.serialNo)) {
+      broadcastRealtime(`${prefix}SERIAL_UPDATED`, result.item);
+    }
     (result.updatedRecords || []).forEach((rec) => {
       broadcastRealtime(`${prefix}RECORD_UPDATED`, rec);
     });
@@ -880,6 +888,7 @@ app.post('/api/admin/movements/update', requireAdmin, async (req, res) => {
       success: true,
       data: result.item,
       renamedFromSerialNo: result.renamedFromSerialNo,
+      reconciledDeletedSerials: result.reconciledDeletedSerials,
       updatedRecordsCount: result.updatedRecords?.length || 0,
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
@@ -917,9 +926,15 @@ app.post('/api/admin/movements/delete', requireAdmin, async (req, res) => {
       });
     }
     const prefix = getSerialEventPrefix(result.category);
+    const extraDeleted = new Set(result.reconciledDeletedSerials || []);
     if (result.deletedSerial) {
       broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: result.serialNo });
-    } else if (result.item) {
+      extraDeleted.delete(result.serialNo);
+    }
+    extraDeleted.forEach((sn) => {
+      broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: sn });
+    });
+    if (result.item && !result.deletedSerial && !(result.reconciledDeletedSerials || []).includes(result.item.serialNo)) {
       broadcastRealtime(`${prefix}SERIAL_UPDATED`, result.item);
     }
     if (Array.isArray(result.updatedRecords)) {
@@ -935,6 +950,7 @@ app.post('/api/admin/movements/delete', requireAdmin, async (req, res) => {
     res.json({
       success: true,
       deletedSerial: result.deletedSerial,
+      reconciledDeletedSerials: result.reconciledDeletedSerials,
       data: result.item || null,
       updatedRecordsCount: result.updatedRecords?.length || 0,
       ...dbMeta,
@@ -1354,9 +1370,13 @@ app.post('/api/records', requireBranchAccess, requireBranchCategory('battery'), 
       });
     }
     broadcastRealtime('RECORD_UPDATED', result.record, [targetBranch]);
+    (result.reconciledDeletedSerials || []).forEach((sn) => {
+      broadcastRealtime('SERIAL_DELETED', { serialNo: sn }, [targetBranch]);
+    });
     res.json({
       success: true,
       data: result.record,
+      reconciledDeletedSerials: result.reconciledDeletedSerials,
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
@@ -1384,9 +1404,13 @@ app.delete('/api/records/:date', requireBranchAccess, requireBranchCategory('bat
     }
     if (delRes.success) {
       broadcastRealtime('RECORD_DELETED', { date: req.params.date }, [targetBranch]);
+      (delRes.reconciledDeletedSerials || []).forEach((sn) => {
+        broadcastRealtime('SERIAL_DELETED', { serialNo: sn }, [targetBranch]);
+      });
     }
     res.json({
       success: delRes.success,
+      reconciledDeletedSerials: delRes.reconciledDeletedSerials,
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : delRes.persistedToRemote,
       remoteError: delRes.remoteError,
@@ -1526,7 +1550,9 @@ app.post('/api/serials', requireBranchAccess, requireBranchCategory('battery'), 
     if (!isBranchAllowed(req.branchAccess, targetBranch)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
-    const result = await saveSerialWithStatus(item, req.branchAccess?.loginId);
+    const result = await saveSerialWithStatus(item, req.branchAccess?.loginId, {
+      enforceStockCapacity: true,
+    });
     const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
@@ -1547,7 +1573,7 @@ app.post('/api/serials', requireBranchAccess, requireBranchCategory('battery'), 
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1565,7 +1591,9 @@ app.post('/api/serials/bulk', requireBranchAccess, requireBranchCategory('batter
       }
       targetBranches.add(bId);
     }
-    const result = await bulkSaveSerialsWithStatus(items, req.branchAccess?.loginId);
+    const result = await bulkSaveSerialsWithStatus(items, req.branchAccess?.loginId, {
+      enforceStockCapacity: true,
+    });
     const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
@@ -1586,7 +1614,7 @@ app.post('/api/serials/bulk', requireBranchAccess, requireBranchCategory('batter
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1686,9 +1714,13 @@ app.post('/api/charger-records', requireBranchAccess, requireBranchCategory('cha
       });
     }
     broadcastRealtime('CHARGER_RECORD_UPDATED', result.record, [targetBranch]);
+    (result.reconciledDeletedSerials || []).forEach((sn) => {
+      broadcastRealtime('CHARGER_SERIAL_DELETED', { serialNo: sn }, [targetBranch]);
+    });
     res.json({
       success: true,
       data: result.record,
+      reconciledDeletedSerials: result.reconciledDeletedSerials,
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
@@ -1716,9 +1748,13 @@ app.delete('/api/charger-records/:date', requireBranchAccess, requireBranchCateg
     }
     if (delRes.success) {
       broadcastRealtime('CHARGER_RECORD_DELETED', { date: req.params.date }, [targetBranch]);
+      (delRes.reconciledDeletedSerials || []).forEach((sn) => {
+        broadcastRealtime('CHARGER_SERIAL_DELETED', { serialNo: sn }, [targetBranch]);
+      });
     }
     res.json({
       success: delRes.success,
+      reconciledDeletedSerials: delRes.reconciledDeletedSerials,
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : delRes.persistedToRemote,
       remoteError: delRes.remoteError,
@@ -1815,7 +1851,9 @@ app.post('/api/charger-serials', requireBranchAccess, requireBranchCategory('cha
     if (!isBranchAllowed(req.branchAccess, targetBranch)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
-    const result = await saveChargerSerialWithStatus(item, req.branchAccess?.loginId);
+    const result = await saveChargerSerialWithStatus(item, req.branchAccess?.loginId, {
+      enforceStockCapacity: true,
+    });
     const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
@@ -1836,7 +1874,7 @@ app.post('/api/charger-serials', requireBranchAccess, requireBranchCategory('cha
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1854,7 +1892,9 @@ app.post('/api/charger-serials/bulk', requireBranchAccess, requireBranchCategory
       }
       targetBranches.add(bId);
     }
-    const result = await bulkSaveChargerSerialsWithStatus(items, req.branchAccess?.loginId);
+    const result = await bulkSaveChargerSerialsWithStatus(items, req.branchAccess?.loginId, {
+      enforceStockCapacity: true,
+    });
     const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
@@ -1875,7 +1915,7 @@ app.post('/api/charger-serials/bulk', requireBranchAccess, requireBranchCategory
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1975,9 +2015,13 @@ app.post('/api/vehicle-records', requireBranchAccess, requireBranchCategory('veh
       });
     }
     broadcastRealtime('VEHICLE_RECORD_UPDATED', result.record, [targetBranch]);
+    (result.reconciledDeletedSerials || []).forEach((sn) => {
+      broadcastRealtime('VEHICLE_SERIAL_DELETED', { serialNo: sn }, [targetBranch]);
+    });
     res.json({
       success: true,
       data: result.record,
+      reconciledDeletedSerials: result.reconciledDeletedSerials,
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
@@ -2005,9 +2049,13 @@ app.delete('/api/vehicle-records/:date', requireBranchAccess, requireBranchCateg
     }
     if (delRes.success) {
       broadcastRealtime('VEHICLE_RECORD_DELETED', { date: req.params.date }, [targetBranch]);
+      (delRes.reconciledDeletedSerials || []).forEach((sn) => {
+        broadcastRealtime('VEHICLE_SERIAL_DELETED', { serialNo: sn }, [targetBranch]);
+      });
     }
     res.json({
       success: delRes.success,
+      reconciledDeletedSerials: delRes.reconciledDeletedSerials,
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : delRes.persistedToRemote,
       remoteError: delRes.remoteError,
@@ -2104,7 +2152,9 @@ app.post('/api/vehicle-serials', requireBranchAccess, requireBranchCategory('veh
     if (!isBranchAllowed(req.branchAccess, targetBranch)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
-    const result = await saveVehicleSerialWithStatus(item, req.branchAccess?.loginId);
+    const result = await saveVehicleSerialWithStatus(item, req.branchAccess?.loginId, {
+      enforceStockCapacity: true,
+    });
     const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
@@ -2125,7 +2175,7 @@ app.post('/api/vehicle-serials', requireBranchAccess, requireBranchCategory('veh
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2143,7 +2193,9 @@ app.post('/api/vehicle-serials/bulk', requireBranchAccess, requireBranchCategory
       }
       targetBranches.add(bId);
     }
-    const result = await bulkSaveVehicleSerialsWithStatus(items, req.branchAccess?.loginId);
+    const result = await bulkSaveVehicleSerialsWithStatus(items, req.branchAccess?.loginId, {
+      enforceStockCapacity: true,
+    });
     const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
@@ -2164,7 +2216,7 @@ app.post('/api/vehicle-serials/bulk', requireBranchAccess, requireBranchCategory
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2396,9 +2448,13 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           });
         }
         broadcastRealtime(`${upperPrefix}_RECORD_UPDATED`, result.record, [FACTORY_BRANCH_ID]);
+        (result.reconciledDeletedSerials || []).forEach((sn) => {
+          broadcastRealtime(`${upperPrefix}_SERIAL_DELETED`, { serialNo: sn }, [FACTORY_BRANCH_ID]);
+        });
         res.json({
           success: true,
           data: result.record,
+          reconciledDeletedSerials: result.reconciledDeletedSerials,
           ...dbMeta,
           persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
           remoteError: result.remoteError,
@@ -2430,9 +2486,13 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
         }
         if (delRes.success) {
           broadcastRealtime(`${upperPrefix}_RECORD_DELETED`, { date: req.params.date }, [FACTORY_BRANCH_ID]);
+          (delRes.reconciledDeletedSerials || []).forEach((sn) => {
+            broadcastRealtime(`${upperPrefix}_SERIAL_DELETED`, { serialNo: sn }, [FACTORY_BRANCH_ID]);
+          });
         }
         res.json({
           success: delRes.success,
+          reconciledDeletedSerials: delRes.reconciledDeletedSerials,
           ...dbMeta,
           persistedToRemote: dbMeta.storage === 'local_file' ? false : delRes.persistedToRemote,
           remoteError: delRes.remoteError,
@@ -2560,7 +2620,8 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
         const result = await saveComponentSerialWithStatus(
           componentCategory,
           { ...item, branchId: FACTORY_BRANCH_ID },
-          req.branchAccess?.loginId
+          req.branchAccess?.loginId,
+          { enforceStockCapacity: true }
         );
         const dbMeta = getDbResponseMeta();
         const remoteRequired = isStrictRemoteRequired();
@@ -2582,7 +2643,7 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           remoteError: result.remoteError,
         });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+        res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -2604,7 +2665,8 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
         const result = await bulkSaveComponentSerialsWithStatus(
           componentCategory,
           normalized,
-          req.branchAccess?.loginId
+          req.branchAccess?.loginId,
+          { enforceStockCapacity: true }
         );
         const dbMeta = getDbResponseMeta();
         const remoteRequired = isStrictRemoteRequired();
@@ -2626,7 +2688,7 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           remoteError: result.remoteError,
         });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+        res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -2743,6 +2805,15 @@ app.post(
       broadcastRealtime('CONTROLLER_SERIAL_UPDATED', result.controllerSerial, [FACTORY_BRANCH_ID]);
 
       broadcastRealtime('VEHICLE_MANUFACTURED', result.manufacturingRecord, [FACTORY_BRANCH_ID]);
+
+      if (result.reconciledDeletedSerialsByCategory) {
+        Object.entries(result.reconciledDeletedSerialsByCategory).forEach(([cat, serialList]) => {
+          const prefix = getSerialEventPrefix(cat as StockCategoryId);
+          (serialList || []).forEach((sn) => {
+            broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: sn }, [FACTORY_BRANCH_ID]);
+          });
+        });
+      }
 
       res.json({
         success: true,

@@ -40,11 +40,12 @@ interface SerialTrackerModalProps {
   serials: Record<string, BatterySerialItem>;
   columns: BatteryColumn[];
   activeBranchId?: string;
-  onSaveSerial: (item: BatterySerialItem) => void;
+  onSaveSerial: (item: BatterySerialItem) => Promise<boolean> | boolean | void;
   initialStatusFilter?: 'all' | 'in_stock' | 'dispatched' | 'in_repair' | 'service_standby';
   onDownloadSerialExcel?: () => void;
   isAdminAuthenticated?: boolean;
   category?: StockCategoryId;
+  latestClosingStockByModel?: Record<string, number>;
 }
 
 export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
@@ -58,6 +59,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
   onDownloadSerialExcel,
   isAdminAuthenticated = false,
   category = 'battery',
+  latestClosingStockByModel,
 }) => {
   const catMeta = getCategoryMeta(category);
   const isCharger = category === 'charger';
@@ -223,7 +225,31 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
     setTimeout(() => setCopiedSerial(null), 2000);
   };
 
-  const handleCreateNewSerial = (e: React.FormEvent) => {
+  const selectedModelClosingStock = latestClosingStockByModel
+    ? Math.max(0, Number(latestClosingStockByModel[newModelId] ?? 0))
+    : undefined;
+
+  const selectedModelActiveCount = useMemo(() => {
+    const branch = activeBranchId || DEFAULT_BRANCH_ID;
+    const colName =
+      newModelId === 'repair'
+        ? getSpecialModelLabel('repair', category)
+        : newModelId === 'service'
+        ? getSpecialModelLabel('service', category, 'short')
+        : columns.find((c) => c.id === newModelId)?.name || newModelId;
+    return serialList.filter((s) => {
+      if (!s || s.status === 'dispatched') return false;
+      const sBranch = s.branchId || DEFAULT_BRANCH_ID;
+      if (sBranch !== branch) return false;
+      return (
+        s.modelId === newModelId ||
+        s.modelName === colName ||
+        (!isVehicle && s.batchNo === colName)
+      );
+    }).length;
+  }, [serialList, activeBranchId, newModelId, columns, category, isVehicle]);
+
+  const handleCreateNewSerial = async (e: React.FormEvent) => {
     e.preventDefault();
     setAddSerialError(null);
     const cleanSerial = newSerialNo.trim().toUpperCase();
@@ -245,6 +271,22 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
         : newModelId === 'service'
         ? { id: 'service', name: getSpecialModelLabel('service', category, 'short') }
         : columns.find((c) => c.id === newModelId) || { id: newModelId, name: newModelId };
+
+    if (newStatus !== 'dispatched' && selectedModelClosingStock !== undefined) {
+      if (selectedModelClosingStock <= 0) {
+        setAddSerialError(
+          `Cannot register active serial for "${col.name}" because stock quantity is 0. Add inward stock in the ledger first.`
+        );
+        return;
+      }
+      if (selectedModelActiveCount >= selectedModelClosingStock) {
+        setAddSerialError(
+          `Cannot register more active serials for "${col.name}": all ${selectedModelClosingStock} unit(s) in stock already have active serials (${selectedModelActiveCount}/${selectedModelClosingStock}).`
+        );
+        return;
+      }
+    }
+
     const defaultClr = isVehicle ? getVehicleColoursForModel(col.id, col.name)[0] || col.name : col.name;
     const nowIso = new Date().toISOString();
     const today = getIndianTodayDate();
@@ -285,7 +327,13 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
       history: [event],
     };
 
-    onSaveSerial(newItem);
+    const savedOk = await onSaveSerial(newItem);
+    if (savedOk === false) {
+      setAddSerialError(
+        `Could not save serial "${cleanSerial}": stock quantity limit reached for "${col.name}".`
+      );
+      return;
+    }
     setNewSerialNo('');
     setNewBatchNo(isVehicle ? defaultClr : '');
     setNewPartner('');
@@ -1049,12 +1097,30 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
               </div>
 
               <div>
-                <label className="block font-medium text-slate-700 mb-1">
-                  Current Status
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block font-medium text-slate-700">
+                    Current Status
+                  </label>
+                  {selectedModelClosingStock !== undefined && newStatus !== 'dispatched' && (
+                    <span
+                      className={`text-[11px] font-semibold ${
+                        selectedModelClosingStock <= 0 ||
+                        selectedModelActiveCount >= selectedModelClosingStock
+                          ? 'text-rose-600'
+                          : 'text-emerald-700'
+                      }`}
+                    >
+                      Stock: {selectedModelClosingStock} · Active Serials: {selectedModelActiveCount}/
+                      {selectedModelClosingStock}
+                    </span>
+                  )}
+                </div>
                 <select
                   value={newStatus}
-                  onChange={(e) => setNewStatus(e.target.value as any)}
+                  onChange={(e) => {
+                    setAddSerialError(null);
+                    setNewStatus(e.target.value as any);
+                  }}
                   className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white font-medium"
                 >
                   <option value="in_stock">In Stock (Currently in store)</option>

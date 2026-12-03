@@ -78,6 +78,8 @@ import {
   clearAllLocalStockStorage,
   prunePreResetRecords,
   prunePreResetSerials,
+  computeLatestBranchClosingStockMap,
+  reconcileBranchCategorySerials,
 } from './utils/storage';
 import {
   FetchRecordsWithMetaResult,
@@ -1991,14 +1993,22 @@ export default function App() {
               recordsMeta.fromRemote,
           }
         );
-        saveLocalSerials(mergedSerials);
-        serialsRef.current = mergedSerials;
-        setSerials(mergedSerials);
+        const { reconciledSerials: recBatterySerials } = reconcileBranchCategorySerials({
+          category: 'battery',
+          recordsMap: recordsRef.current,
+          serialsMap: mergedSerials,
+          columns: activeCols,
+        });
+        saveLocalSerials(recBatterySerials);
+        serialsRef.current = recBatterySerials;
+        setSerials(recBatterySerials);
         if (localNewerSerials.length > 0 && health.online && healthState === 'supabase_connected') {
-          flushPendingSerialsToServer(
-            mergedSerials,
-            localNewerSerials.map((s) => s.serialNo)
-          ).catch(() => {});
+          const validFlushKeys = localNewerSerials
+            .map((s) => s.serialNo)
+            .filter((sn) => Boolean(recBatterySerials[sn] || recBatterySerials[sn.trim().toUpperCase()]));
+          if (validFlushKeys.length > 0) {
+            flushPendingSerialsToServer(recBatterySerials, validFlushKeys).catch(() => {});
+          }
         }
       }
       if (canCharger && (health.online || Object.keys(remoteChargerSerials || {}).length > 0 || Object.keys(chargerSerialsRef.current).length > 0)) {
@@ -2023,14 +2033,22 @@ export default function App() {
                 chargerLedgersMeta.fromRemote,
             }
           );
-        saveLocalChargerSerials(mergedChargerSerials);
-        chargerSerialsRef.current = mergedChargerSerials;
-        setChargerSerials(mergedChargerSerials);
+        const { reconciledSerials: recChargerSerials } = reconcileBranchCategorySerials({
+          category: 'charger',
+          recordsMap: chargerLedgersRef.current,
+          serialsMap: mergedChargerSerials,
+          columns: activeChargerCols,
+        });
+        saveLocalChargerSerials(recChargerSerials);
+        chargerSerialsRef.current = recChargerSerials;
+        setChargerSerials(recChargerSerials);
         if (localNewerChargerSerials.length > 0 && health.online && healthState === 'supabase_connected') {
-          flushPendingChargerSerialsToServer(
-            mergedChargerSerials,
-            localNewerChargerSerials.map((s) => s.serialNo)
-          ).catch(() => {});
+          const validFlushKeys = localNewerChargerSerials
+            .map((s) => s.serialNo)
+            .filter((sn) => Boolean(recChargerSerials[sn] || recChargerSerials[sn.trim().toUpperCase()]));
+          if (validFlushKeys.length > 0) {
+            flushPendingChargerSerialsToServer(recChargerSerials, validFlushKeys).catch(() => {});
+          }
         }
       }
       if (
@@ -2060,14 +2078,22 @@ export default function App() {
                 vehicleLedgersMeta.fromRemote,
             }
           );
-        saveLocalVehicleSerials(mergedVehicleSerials);
-        vehicleSerialsRef.current = mergedVehicleSerials;
-        setVehicleSerials(mergedVehicleSerials);
+        const { reconciledSerials: recVehicleSerials } = reconcileBranchCategorySerials({
+          category: 'vehicle',
+          recordsMap: vehicleLedgersRef.current,
+          serialsMap: mergedVehicleSerials,
+          columns: activeVehicleCols,
+        });
+        saveLocalVehicleSerials(recVehicleSerials);
+        vehicleSerialsRef.current = recVehicleSerials;
+        setVehicleSerials(recVehicleSerials);
         if (localNewerVehicleSerials.length > 0 && health.online && healthState === 'supabase_connected') {
-          flushPendingVehicleSerialsToServer(
-            mergedVehicleSerials,
-            localNewerVehicleSerials.map((s) => s.serialNo)
-          ).catch(() => {});
+          const validFlushKeys = localNewerVehicleSerials
+            .map((s) => s.serialNo)
+            .filter((sn) => Boolean(recVehicleSerials[sn] || recVehicleSerials[sn.trim().toUpperCase()]));
+          if (validFlushKeys.length > 0) {
+            flushPendingVehicleSerialsToServer(recVehicleSerials, validFlushKeys).catch(() => {});
+          }
         }
       }
       if (health.online && remoteChargers) {
@@ -2198,15 +2224,22 @@ export default function App() {
                 meta.fromRemote,
             }
           );
-          saveLocalComponentSerials(cat, mergedCompSer);
-          hooks.serialsRef.current = mergedCompSer;
-          hooks.setSerials(mergedCompSer);
+          const { reconciledSerials: recCompSer } = reconcileBranchCategorySerials({
+            category: cat,
+            recordsMap: hooks.ledgersRef.current,
+            serialsMap: mergedCompSer,
+            columns: colsToUse,
+          });
+          saveLocalComponentSerials(cat, recCompSer);
+          hooks.serialsRef.current = recCompSer;
+          hooks.setSerials(recCompSer);
           if (localNewerCompSer.length > 0 && health.online && healthState === 'supabase_connected') {
-            flushPendingComponentSerialsToServer(
-              cat,
-              mergedCompSer,
-              localNewerCompSer.map((s) => s.serialNo)
-            ).catch(() => {});
+            const validFlushKeys = localNewerCompSer
+              .map((s) => s.serialNo)
+              .filter((sn) => Boolean(recCompSer[sn] || recCompSer[sn.trim().toUpperCase()]));
+            if (validFlushKeys.length > 0) {
+              flushPendingComponentSerialsToServer(cat, recCompSer, validFlushKeys).catch(() => {});
+            }
           }
         }
       });
@@ -2335,7 +2368,21 @@ export default function App() {
             updatedRecord.date,
             columnsRef.current
           );
+          recordsRef.current = updatedRecordsMap;
           saveRecords(updatedRecordsMap);
+          setSerials((prevSers) => {
+            const { reconciledSerials, removedSerialNos } = reconcileBranchCategorySerials({
+              category: 'battery',
+              recordsMap: updatedRecordsMap,
+              serialsMap: prevSers,
+              columns: columnsRef.current,
+              branchId,
+            });
+            if (removedSerialNos.length === 0) return prevSers;
+            serialsRef.current = reconciledSerials;
+            saveLocalSerials(reconciledSerials);
+            return reconciledSerials;
+          });
           return updatedRecordsMap;
         });
         showToast(`⚡ Live DB Sync: Updated ledger for ${updatedRecord.date}`);
@@ -2344,7 +2391,20 @@ export default function App() {
         setRecords((prev) => {
           const copy = { ...prev };
           delete copy[deletedKey];
+          recordsRef.current = copy;
           saveRecords(copy);
+          setSerials((prevSers) => {
+            const { reconciledSerials, removedSerialNos } = reconcileBranchCategorySerials({
+              category: 'battery',
+              recordsMap: copy,
+              serialsMap: prevSers,
+              columns: columnsRef.current,
+            });
+            if (removedSerialNos.length === 0) return prevSers;
+            serialsRef.current = reconciledSerials;
+            saveLocalSerials(reconciledSerials);
+            return reconciledSerials;
+          });
           return copy;
         });
       },
@@ -2417,7 +2477,21 @@ export default function App() {
             updatedRecord.date,
             chargerColumnsRef.current
           );
+          chargerLedgersRef.current = updatedRecordsMap;
           saveChargerRecords(updatedRecordsMap);
+          setChargerSerials((prevSers) => {
+            const { reconciledSerials, removedSerialNos } = reconcileBranchCategorySerials({
+              category: 'charger',
+              recordsMap: updatedRecordsMap,
+              serialsMap: prevSers,
+              columns: chargerColumnsRef.current,
+              branchId,
+            });
+            if (removedSerialNos.length === 0) return prevSers;
+            chargerSerialsRef.current = reconciledSerials;
+            saveLocalChargerSerials(reconciledSerials);
+            return reconciledSerials;
+          });
           return updatedRecordsMap;
         });
         showToast(`⚡ Live DB Sync: Updated charger ledger for ${updatedRecord.date}`);
@@ -2426,7 +2500,20 @@ export default function App() {
         setChargerLedgers((prev) => {
           const copy = { ...prev };
           delete copy[deletedKey];
+          chargerLedgersRef.current = copy;
           saveChargerRecords(copy);
+          setChargerSerials((prevSers) => {
+            const { reconciledSerials, removedSerialNos } = reconcileBranchCategorySerials({
+              category: 'charger',
+              recordsMap: copy,
+              serialsMap: prevSers,
+              columns: chargerColumnsRef.current,
+            });
+            if (removedSerialNos.length === 0) return prevSers;
+            chargerSerialsRef.current = reconciledSerials;
+            saveLocalChargerSerials(reconciledSerials);
+            return reconciledSerials;
+          });
           return copy;
         });
       },
@@ -2505,7 +2592,21 @@ export default function App() {
             updatedRecord.date,
             vehicleColumnsRef.current
           );
+          vehicleLedgersRef.current = updatedRecordsMap;
           saveVehicleRecords(updatedRecordsMap);
+          setVehicleSerials((prevSers) => {
+            const { reconciledSerials, removedSerialNos } = reconcileBranchCategorySerials({
+              category: 'vehicle',
+              recordsMap: updatedRecordsMap,
+              serialsMap: prevSers,
+              columns: vehicleColumnsRef.current,
+              branchId,
+            });
+            if (removedSerialNos.length === 0) return prevSers;
+            vehicleSerialsRef.current = reconciledSerials;
+            saveLocalVehicleSerials(reconciledSerials);
+            return reconciledSerials;
+          });
           return updatedRecordsMap;
         });
         showToast(`⚡ Live DB Sync: Updated vehicle ledger for ${updatedRecord.date}`);
@@ -2514,7 +2615,20 @@ export default function App() {
         setVehicleLedgers((prev) => {
           const copy = { ...prev };
           delete copy[deletedKey];
+          vehicleLedgersRef.current = copy;
           saveVehicleRecords(copy);
+          setVehicleSerials((prevSers) => {
+            const { reconciledSerials, removedSerialNos } = reconcileBranchCategorySerials({
+              category: 'vehicle',
+              recordsMap: copy,
+              serialsMap: prevSers,
+              columns: vehicleColumnsRef.current,
+            });
+            if (removedSerialNos.length === 0) return prevSers;
+            vehicleSerialsRef.current = reconciledSerials;
+            saveLocalVehicleSerials(reconciledSerials);
+            return reconciledSerials;
+          });
           return copy;
         });
       },
@@ -2593,7 +2707,21 @@ export default function App() {
             updatedRecord.date,
             hooks.columnsRef.current
           );
+          hooks.ledgersRef.current = updatedRecordsMap;
           hooks.saveLedgersLocal(updatedRecordsMap);
+          hooks.setSerials((prevSers) => {
+            const { reconciledSerials, removedSerialNos } = reconcileBranchCategorySerials({
+              category: compCat,
+              recordsMap: updatedRecordsMap,
+              serialsMap: prevSers,
+              columns: hooks.columnsRef.current,
+              branchId: FACTORY_BRANCH_ID,
+            });
+            if (removedSerialNos.length === 0) return prevSers;
+            hooks.serialsRef.current = reconciledSerials;
+            saveLocalComponentSerials(compCat, reconciledSerials);
+            return reconciledSerials;
+          });
           return updatedRecordsMap;
         });
         showToast(
@@ -2605,7 +2733,21 @@ export default function App() {
         hooks.setLedgers((prev) => {
           const copy = { ...prev };
           delete copy[deletedKey];
+          hooks.ledgersRef.current = copy;
           hooks.saveLedgersLocal(copy);
+          hooks.setSerials((prevSers) => {
+            const { reconciledSerials, removedSerialNos } = reconcileBranchCategorySerials({
+              category: compCat,
+              recordsMap: copy,
+              serialsMap: prevSers,
+              columns: hooks.columnsRef.current,
+              branchId: FACTORY_BRANCH_ID,
+            });
+            if (removedSerialNos.length === 0) return prevSers;
+            hooks.serialsRef.current = reconciledSerials;
+            saveLocalComponentSerials(compCat, reconciledSerials);
+            return reconciledSerials;
+          });
           return copy;
         });
       },
@@ -2975,11 +3117,38 @@ export default function App() {
     isVehicleMode,
   ]);
 
+  const resolveSerialColId = (
+    item: BatterySerialItem,
+    cols: BatteryColumn[],
+    cat: StockCategoryId
+  ): string => {
+    const mId = String(item.modelId || '').trim();
+    if (mId === 'repair') return 'repair';
+    if (mId === 'service') return 'service';
+    const exact = cols.find((c) => c.id === mId);
+    if (exact) return exact.id;
+    const lowerId = mId.toLowerCase();
+    const mName = String(item.modelName || '').trim().toLowerCase();
+    const caseMatch = cols.find(
+      (c) =>
+        c.id.toLowerCase() === lowerId ||
+        (mName && c.name.trim().toLowerCase() === mName) ||
+        (lowerId && c.name.trim().toLowerCase() === lowerId)
+    );
+    if (caseMatch) return caseMatch.id;
+    if (cat !== 'vehicle' && item.batchNo) {
+      const bNo = String(item.batchNo).trim().toLowerCase();
+      const byBatch = cols.find((c) => c.name.trim().toLowerCase() === bNo);
+      if (byBatch) return byBatch.id;
+    }
+    return mId || cols[0]?.id || 'repair';
+  };
+
   // Bulk save serials from AssignSerialModal
   const handleBulkSaveSerials = async (
     newItems: BatterySerialItem[],
     targetCategory: StockCategoryId = activeLedgerCategory
-  ) => {
+  ): Promise<boolean> => {
     const bundle = getCategoryBundle(targetCategory);
     const actorLoginId = branchSessionRef.current?.loginId || '';
     const stamped = newItems.map((it) => ({
@@ -2993,7 +3162,48 @@ export default function App() {
         performedBy: evt.performedBy || actorLoginId || undefined,
       })),
     }));
-    const updated = { ...bundle.serialsRef.current };
+
+    // Client capacity check against latest branch closing stock before optimistic state write
+    const prevSerialsSnapshot = { ...bundle.serialsRef.current };
+    const projectedMap: Record<string, BatterySerialItem> = { ...prevSerialsSnapshot };
+    stamped.forEach((item) => {
+      projectedMap[item.serialNo] = item;
+    });
+    const cols = bundle.columnsRef.current;
+    const closingByBranch = computeLatestBranchClosingStockMap(bundle.recordsRef.current, cols);
+    const affectedSlots = new Map<string, { branchId: string; colId: string; modelName: string }>();
+    stamped.forEach((item) => {
+      if (item.status === 'dispatched') return;
+      const bId = (isFactoryOnlyCategory(targetCategory) ? FACTORY_BRANCH_ID : item.branchId || activeBranchId).trim();
+      const colId = resolveSerialColId(item, cols, targetCategory);
+      affectedSlots.set(`${bId}::${colId}`, {
+        branchId: bId,
+        colId,
+        modelName: item.modelName || colId,
+      });
+    });
+    for (const slot of affectedSlots.values()) {
+      const closingQty = Math.max(0, Number(closingByBranch.get(slot.branchId)?.[slot.colId] ?? 0));
+      let activeCount = 0;
+      Object.values(projectedMap).forEach((s) => {
+        if (!s || s.status === 'dispatched') return;
+        const sBranch = (isFactoryOnlyCategory(targetCategory) ? FACTORY_BRANCH_ID : s.branchId || DEFAULT_BRANCH_ID).trim();
+        if (sBranch !== slot.branchId) return;
+        if (resolveSerialColId(s, cols, targetCategory) === slot.colId) {
+          activeCount += 1;
+        }
+      });
+      if (activeCount > closingQty) {
+        const msg =
+          closingQty <= 0
+            ? `Cannot add active serial for "${slot.modelName}" because stock quantity is 0.`
+            : `Cannot assign ${activeCount} active serial(s) for "${slot.modelName}" when stock quantity is ${closingQty}.`;
+        showToast(`❌ ${msg}`);
+        return false;
+      }
+    }
+
+    const updated = { ...prevSerialsSnapshot };
     stamped.forEach((item) => {
       bundle.inFlightSerSet.add(item.serialNo);
       updated[item.serialNo] = item;
@@ -3015,10 +3225,19 @@ export default function App() {
     const persisted = Boolean(bulkRes?.persistedToServer);
     if (!persisted) {
       const errMsg = bulkRes?.error || 'Supabase database unavailable';
+      if (bulkRes?.rejected4xx) {
+        bundle.serialsRef.current = prevSerialsSnapshot;
+        bundle.setSerialsState(prevSerialsSnapshot);
+        bundle.saveSerialsLocal(prevSerialsSnapshot);
+        setDbSyncError(null);
+        setSaveState(remaining > 0 ? 'pending' : 'saved');
+        showToast(`❌ ${errMsg}`);
+        return false;
+      }
       setDbSyncError(errMsg);
       setSaveState('error');
       showToast(`❌ Failed to save ${stamped.length} ${catTag}serial(s) to Supabase: ${errMsg}`);
-      return;
+      return false;
     }
     const isLocalMode = Boolean(bulkRes?.isLocalMode || !bulkRes?.persistedToRemote);
     setDbSyncError(null);
@@ -3028,6 +3247,7 @@ export default function App() {
         ? `✓ Assigned & saved ${stamped.length} ${catTag}serials to Supabase`
         : `⚠ Assigned ${stamped.length} ${catTag}serials in Local Mode (Dev — NOT Supabase)`
     );
+    return true;
   };
 
   // Update single serial from edit form (supports rename cleanly without leaving orphan keys)
@@ -3035,10 +3255,11 @@ export default function App() {
     updatedItem: BatterySerialItem,
     previousSerialNo?: string,
     targetCategory: StockCategoryId = activeLedgerCategory
-  ) => {
+  ): Promise<boolean> => {
     const bundle = getCategoryBundle(targetCategory);
     const actorLoginId = branchSessionRef.current?.loginId || '';
     const currentMap = bundle.serialsRef.current;
+    const prevSerialsSnapshot = { ...currentMap };
     const prevExisting =
       currentMap[updatedItem.serialNo.trim().toUpperCase()] ||
       (previousSerialNo ? currentMap[previousSerialNo.trim().toUpperCase()] : undefined);
@@ -3064,8 +3285,35 @@ export default function App() {
       delete updated[previousSerialNo];
       delete updated[previousSerialNo.trim().toUpperCase()];
     }
-    bundle.inFlightSerSet.add(stamped.serialNo);
     updated[stamped.serialNo] = stamped;
+
+    // Client capacity check against latest branch closing stock before mutating state or deleting old key
+    if (stamped.status !== 'dispatched') {
+      const cols = bundle.columnsRef.current;
+      const closingByBranch = computeLatestBranchClosingStockMap(bundle.recordsRef.current, cols);
+      const bId = (isFactoryOnlyCategory(targetCategory) ? FACTORY_BRANCH_ID : stamped.branchId || activeBranchId).trim();
+      const colId = resolveSerialColId(stamped, cols, targetCategory);
+      const closingQty = Math.max(0, Number(closingByBranch.get(bId)?.[colId] ?? 0));
+      let activeCount = 0;
+      Object.values(updated).forEach((s) => {
+        if (!s || s.status === 'dispatched') return;
+        const sBranch = (isFactoryOnlyCategory(targetCategory) ? FACTORY_BRANCH_ID : s.branchId || DEFAULT_BRANCH_ID).trim();
+        if (sBranch !== bId) return;
+        if (resolveSerialColId(s, cols, targetCategory) === colId) {
+          activeCount += 1;
+        }
+      });
+      if (activeCount > closingQty) {
+        const msg =
+          closingQty <= 0
+            ? `Cannot keep active serial "${stamped.serialNo}" for "${stamped.modelName || colId}" because stock quantity is 0.`
+            : `Cannot have ${activeCount} active serial(s) for "${stamped.modelName || colId}" when stock quantity is ${closingQty}.`;
+        showToast(`❌ ${msg}`);
+        return false;
+      }
+    }
+
+    bundle.inFlightSerSet.add(stamped.serialNo);
     bundle.serialsRef.current = updated;
     bundle.setSerialsState(updated);
     bundle.saveSerialsLocal(updated);
@@ -3089,10 +3337,19 @@ export default function App() {
       const errMsg = !deleteOk
         ? 'Failed to remove previous serial number from Supabase'
         : saveRes?.error || 'Supabase database unavailable';
+      if (saveRes?.rejected4xx) {
+        bundle.serialsRef.current = prevSerialsSnapshot;
+        bundle.setSerialsState(prevSerialsSnapshot);
+        bundle.saveSerialsLocal(prevSerialsSnapshot);
+        setDbSyncError(null);
+        setSaveState(remaining > 0 ? 'pending' : 'saved');
+        showToast(`❌ ${errMsg}`);
+        return false;
+      }
       setDbSyncError(errMsg);
       setSaveState('error');
       showToast(`❌ Failed to update ${catTag}serial ${stamped.serialNo} in Supabase: ${errMsg}`);
-      return;
+      return false;
     }
     const isLocalMode = Boolean(saveRes?.isLocalMode || !saveRes?.persistedToRemote);
     setDbSyncError(null);
@@ -3102,6 +3359,7 @@ export default function App() {
         ? `✓ Updated ${catTag}serial ${stamped.serialNo} in Supabase`
         : `⚠ Updated ${catTag}serial ${stamped.serialNo} in Local Mode (Dev — NOT Supabase)`
     );
+    return true;
   };
 
   // Update records in state, localStorage, cascade closing stock forward, and persist to Cloud DBMS
@@ -3461,6 +3719,7 @@ export default function App() {
       });
     }
 
+    const prevSerialsSnapshot = { ...currentSerialsMap };
     let serialsPersisted = true;
     let serialsLocalMode = false;
     let serialSaveError: string | undefined;
@@ -3554,25 +3813,47 @@ export default function App() {
         if (cleanMotor) existing.motorNo = cleanMotor;
         if (cleanController) existing.controllerNo = cleanController;
 
-        inFlightSerSet.add(cleanSerial);
         updatedSerials[cleanSerial] = existing;
         savedList.push(existing);
       });
+    }
 
-      setSerialsState(updatedSerials);
-      saveSerialsLocal(updatedSerials);
+    // Reconcile active serials immediately against the updated closing stock before display/sync
+    const { reconciledSerials: preReconciledSerials } = reconcileBranchCategorySerials({
+      category: targetCategory,
+      recordsMap: updatedRecordsMap,
+      serialsMap: updatedSerials,
+      columns: targetCols,
+      branchId: targetBranch,
+    });
+    updatedSerials = preReconciledSerials;
+    const dispatchedUpdates = savedList.filter((s) => s.status === 'dispatched');
+    const activeSerialUpdates = savedList.filter(
+      (s) => s.status !== 'dispatched' && Boolean(updatedSerials[s.serialNo])
+    );
+    const activeSentList = [...dispatchedUpdates, ...activeSerialUpdates];
+
+    updatedSerials && (bundle.serialsRef.current = updatedSerials);
+    setSerialsState(updatedSerials);
+    saveSerialsLocal(updatedSerials);
+
+    // Step 1: Save dispatched serials first so their active slots are freed on server before ledger reconcile & inward checks
+    if (dispatchedUpdates.length > 0) {
+      dispatchedUpdates.forEach((s) => inFlightSerSet.add(s.serialNo));
       try {
-        const bulkSerRes = await apiBulkSaveSerialsFn(savedList);
-        serialsPersisted = Boolean(bulkSerRes.persistedToServer);
-        serialsLocalMode = Boolean(bulkSerRes.isLocalMode || !bulkSerRes.persistedToRemote);
-        if (!serialsPersisted) {
-          serialSaveError = bulkSerRes.error || 'Serial numbers failed to save to Supabase';
+        const bulkDispRes = await apiBulkSaveSerialsFn(dispatchedUpdates);
+        if (!bulkDispRes.persistedToServer) {
+          serialsPersisted = false;
+          serialSaveError = bulkDispRes.error || 'Dispatched serials failed to save to Supabase';
+        }
+        if (bulkDispRes.isLocalMode || !bulkDispRes.persistedToRemote) {
+          serialsLocalMode = true;
         }
       } catch (err: any) {
         serialsPersisted = false;
-        serialSaveError = err?.message || 'Serial numbers failed to save to Supabase';
+        serialSaveError = err?.message || 'Dispatched serials failed to save to Supabase';
       } finally {
-        savedList.forEach((s) => inFlightSerSet.delete(s.serialNo));
+        dispatchedUpdates.forEach((s) => inFlightSerSet.delete(s.serialNo));
       }
     }
 
@@ -3584,9 +3865,13 @@ export default function App() {
     } = { ok: false, persistedToRemote: false, isLocalMode: false };
 
     try {
+      // Step 2: Save primary ledger and cascaded follow-up ledgers first (which auto-reconcile excess/0-stock serials on server)
       const saveResult = await apiSaveRecFn(updated);
       const saved = saveResult.record;
       const savedKey = getBatteryRecordKey(saved.branchId || targetBranch, saved.date);
+      const serverReconciledDeleted = new Set<string>(
+        (saveResult.reconciledDeletedSerials || []).map((sn) => sn.trim().toUpperCase())
+      );
 
       if ((editSeqMap[savedKey] || 0) === sentEditSeq) {
         setRecsState((prev) => {
@@ -3605,6 +3890,9 @@ export default function App() {
         try {
           const dRes = await apiSaveRecFn(downstreamRec);
           const dSaved = dRes.record;
+          (dRes.reconciledDeletedSerials || []).forEach((sn) =>
+            serverReconciledDeleted.add(sn.trim().toUpperCase())
+          );
           if (!dRes.persistedToServer) {
             allCascadedPersisted = false;
             allCascadedRemote = false;
@@ -3626,6 +3914,53 @@ export default function App() {
           inFlightRecSet.delete(dKey);
         }
       }
+
+      // Step 3: Save new/updated active inward serials now that server ledgers reflect updated closing stock
+      const activeToSave = activeSerialUpdates.filter(
+        (s) => !serverReconciledDeleted.has(s.serialNo)
+      );
+      if (activeToSave.length > 0) {
+        activeToSave.forEach((s) => inFlightSerSet.add(s.serialNo));
+        try {
+          const bulkActRes = await apiBulkSaveSerialsFn(activeToSave);
+          if (!bulkActRes.persistedToServer) {
+            serialsPersisted = false;
+            serialSaveError = bulkActRes.error || 'Serial numbers failed to save to Supabase';
+            if (bulkActRes.rejected4xx) {
+              const rolled = { ...bundle.serialsRef.current };
+              activeToSave.forEach((s) => {
+                const prevS = prevSerialsSnapshot[s.serialNo];
+                if (prevS) rolled[s.serialNo] = prevS;
+                else delete rolled[s.serialNo];
+              });
+              updatedSerials = rolled;
+            }
+          } else if (bulkActRes.isLocalMode || !bulkActRes.persistedToRemote) {
+            serialsLocalMode = true;
+          }
+        } catch (err: any) {
+          serialsPersisted = false;
+          serialSaveError = err?.message || 'Serial numbers failed to save to Supabase';
+        } finally {
+          activeToSave.forEach((s) => inFlightSerSet.delete(s.serialNo));
+        }
+      }
+
+      // Final client reconciliation pass using latest recordsRef + serverReconciledDeleted
+      const finalSerialBase = { ...updatedSerials };
+      serverReconciledDeleted.forEach((sn) => {
+        delete finalSerialBase[sn];
+      });
+      const { reconciledSerials: finalReconciledSerials } = reconcileBranchCategorySerials({
+        category: targetCategory,
+        recordsMap: bundle.recordsRef.current,
+        serialsMap: finalSerialBase,
+        columns: targetCols,
+        branchId: targetBranch,
+      });
+      bundle.serialsRef.current = finalReconciledSerials;
+      saveSerialsLocal(finalReconciledSerials);
+      setSerialsState(finalReconciledSerials);
 
       const remaining = countAllPendingSyncKeys();
       setPendingSyncCount(remaining);
@@ -3651,14 +3986,14 @@ export default function App() {
             : `${getCategoryMeta(targetCategory).label} stock`;
         if (isRemoteConfirmed) {
           showToast(
-            savedList.length > 0
-              ? `✓ Saved ${savedList.length} ${catSerialTag}serials & stock to Supabase${cascadeMsg}!`
+            activeSentList.length > 0
+              ? `✓ Saved ${activeSentList.length} ${catSerialTag}serials & stock to Supabase${cascadeMsg}!`
               : `✓ ${catStockTag} saved to Supabase${cascadeMsg}!`
           );
         } else {
           showToast(
-            savedList.length > 0
-              ? `⚠ Saved ${savedList.length} ${catSerialTag}serials & stock in Local Mode (Dev — NOT Supabase)${cascadeMsg}`
+            activeSentList.length > 0
+              ? `⚠ Saved ${activeSentList.length} ${catSerialTag}serials & stock in Local Mode (Dev — NOT Supabase)${cascadeMsg}`
               : `⚠ ${catStockTag} saved in Local Mode (Dev — NOT Supabase)${cascadeMsg}`
           );
         }
@@ -4632,10 +4967,15 @@ export default function App() {
       return next;
     });
     setVehicleSerials((prev) => {
-      const next = {
+      const next: Record<string, BatterySerialItem> = {
         ...prev,
         [result.vehicleSerial.serialNo]: result.vehicleSerial,
       };
+      const delVeh = result.reconciledDeletedSerialsByCategory?.vehicle || [];
+      delVeh.forEach((sn) => {
+        delete next[sn];
+        delete next[sn.trim().toUpperCase()];
+      });
       vehicleSerialsRef.current = next;
       saveLocalVehicleSerials(next);
       return next;
@@ -4659,7 +4999,12 @@ export default function App() {
         return next;
       });
       hooks.setSerials((prev) => {
-        const next = { ...prev, [ser.serialNo]: ser };
+        const next: Record<string, BatterySerialItem> = { ...prev, [ser.serialNo]: ser };
+        const delComp = result.reconciledDeletedSerialsByCategory?.[compCat] || [];
+        delComp.forEach((sn) => {
+          delete next[sn];
+          delete next[sn.trim().toUpperCase()];
+        });
         hooks.serialsRef.current = next;
         saveLocalComponentSerials(compCat, next);
         return next;
@@ -6365,6 +6710,11 @@ export default function App() {
         onDownloadSerialExcel={handleDownloadSerialHistoryExcelGated}
         isAdminAuthenticated={Boolean(adminToken)}
         category={activeLedgerCategory}
+        latestClosingStockByModel={
+          computeLatestBranchClosingStockMap(activeRecordsMap, activeColumns, activeBranchId).get(
+            activeBranchId
+          ) || totals.closingStock
+        }
         onSaveSerial={(item) => handleUpdateSingleSerial(item, undefined, activeLedgerCategory)}
       />
 

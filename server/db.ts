@@ -189,7 +189,11 @@ export function isProductionRuntime(): boolean {
 }
 
 export function isStrictRemoteRequired(): boolean {
-  return hasRemoteDbEnvConfigured() || isProductionRuntime();
+  return (
+    hasRemoteDbEnvConfigured() ||
+    process.env.RENDER === 'true' ||
+    Boolean(process.env.RENDER_SERVICE_ID)
+  );
 }
 
 export function getResetEpoch(): string | undefined {
@@ -1520,6 +1524,7 @@ export interface SaveRecordResult {
   record: DayRecord;
   persistedToRemote: boolean;
   remoteError?: string;
+  reconciledDeletedSerials?: string[];
 }
 
 export async function saveRecordWithStatus(
@@ -1536,7 +1541,7 @@ export async function saveRecordWithStatus(
       : DEFAULT_BRANCH_ID;
   const storageKey = getBatteryRecordKey(branchId, record.date);
 
-  return withDbKeyLock(`record:${storageKey}`, async () => {
+  const lockResult: SaveRecordResult = await withDbKeyLock(`record:${storageKey}`, async () => {
     await assertRemoteDbReadyIfConfigured();
 
     const nowIso = new Date().toISOString();
@@ -1784,6 +1789,17 @@ export async function saveRecordWithStatus(
     remoteError,
   };
   });
+
+  if (!isStrictRemoteRequired() || lockResult.persistedToRemote) {
+    const recRes = await reconcileZeroStockAndExcessSerialsServer({
+      categories: ['battery'],
+      branchId,
+    }).catch(() => ({ removedCount: 0, removed: [] as Array<{ serialNo: string }> }));
+    if (recRes.removed.length > 0) {
+      lockResult.reconciledDeletedSerials = recRes.removed.map((r) => r.serialNo);
+    }
+  }
+  return lockResult;
 }
 
 export async function saveRecord(record: DayRecord, actorLoginId?: string): Promise<DayRecord> {
@@ -1795,6 +1811,7 @@ export async function deleteRecord(date: string): Promise<{
   success: boolean;
   persistedToRemote: boolean;
   remoteError?: string;
+  reconciledDeletedSerials?: string[];
 }> {
   if (typeof date !== 'string' || !date.trim()) {
     return { success: false, persistedToRemote: false, remoteError: 'Valid record date is required' };
@@ -1855,10 +1872,16 @@ export async function deleteRecord(date: string): Promise<{
 
   if (lockRes.success) {
     const parsedBranch = parseBatteryRecordKey(date).branchId;
-    await reconcileZeroStockAndExcessSerialsServer({
+    const recRes = await reconcileZeroStockAndExcessSerialsServer({
       categories: ['battery'],
       branchId: parsedBranch,
-    }).catch(() => {});
+    }).catch(() => ({ removedCount: 0, removed: [] as Array<{ serialNo: string }> }));
+    if (recRes.removed.length > 0) {
+      return {
+        ...lockRes,
+        reconciledDeletedSerials: recRes.removed.map((r) => r.serialNo),
+      };
+    }
   }
   return lockRes;
 }
@@ -2134,12 +2157,16 @@ export async function saveSerialWithStatus(
   if (!item || typeof item.serialNo !== 'string' || !item.serialNo.trim()) {
     throw new Error('Valid serialNo is required');
   }
+  const normalizedSerial = item.serialNo.trim().toUpperCase();
+  const normalizedItem: BatterySerialItem = { ...item, serialNo: normalizedSerial };
 
-  return withDbKeyLock(`serial:${item.serialNo.trim()}`, async () => {
+  return withDbKeyLock(`serial:${normalizedSerial}`, async () => {
     await assertRemoteDbReadyIfConfigured();
 
-    const prevItem = await getSerial(item.serialNo);
-    const attributedItem = applySerialActorAttribution(item, prevItem, actorLoginId);
+    const prevItem =
+      (await getSerial(normalizedSerial)) ||
+      (normalizedSerial !== item.serialNo ? await getSerial(item.serialNo) : null);
+    const attributedItem = applySerialActorAttribution(normalizedItem, prevItem, actorLoginId);
 
     if (options?.enforceStockCapacity && attributedItem.status !== 'dispatched') {
       const existingAll = await getAllSerials();
@@ -2222,9 +2249,9 @@ export async function bulkSaveSerialsWithStatus(
   actorLoginId?: string,
   options?: { enforceStockCapacity?: boolean }
 ): Promise<{ items: BatterySerialItem[]; persistedToRemote: boolean; remoteError?: string }> {
-  const validItems = items.filter(
-    (item) => item && typeof item.serialNo === 'string' && item.serialNo.trim()
-  );
+  const validItems = items
+    .filter((item) => item && typeof item.serialNo === 'string' && item.serialNo.trim())
+    .map((item) => ({ ...item, serialNo: item.serialNo.trim().toUpperCase() }));
   if (validItems.length === 0) {
     await assertRemoteDbReadyIfConfigured();
     return { items: [], persistedToRemote: isRemoteDbConfigured() };
@@ -2234,8 +2261,12 @@ export async function bulkSaveSerialsWithStatus(
     await assertRemoteDbReadyIfConfigured();
 
     const existingAll = await getAllSerials();
+    const existingByUpper: Record<string, BatterySerialItem> = {};
+    Object.entries(existingAll).forEach(([k, v]) => {
+      if (v) existingByUpper[(v.serialNo || k).trim().toUpperCase()] = v;
+    });
     const attributedItems = validItems.map((item) =>
-      applySerialActorAttribution(item, existingAll[item.serialNo], actorLoginId)
+      applySerialActorAttribution(item, existingByUpper[item.serialNo], actorLoginId)
     );
 
     if (options?.enforceStockCapacity) {
@@ -2652,7 +2683,7 @@ export async function saveChargerLedgerWithStatus(
       : DEFAULT_BRANCH_ID;
   const storageKey = getBatteryRecordKey(branchId, record.date);
 
-  return withDbKeyLock('meta:charger_ledgers', async () => {
+  const lockResult: SaveRecordResult = await withDbKeyLock('meta:charger_ledgers', async () => {
     await assertRemoteDbReadyIfConfigured();
 
     const nowIso = new Date().toISOString();
@@ -2839,12 +2870,24 @@ export async function saveChargerLedgerWithStatus(
     remoteError: writeRes.remoteError,
   };
   });
+
+  if (!isStrictRemoteRequired() || lockResult.persistedToRemote) {
+    const recRes = await reconcileZeroStockAndExcessSerialsServer({
+      categories: ['charger'],
+      branchId,
+    }).catch(() => ({ removedCount: 0, removed: [] as Array<{ serialNo: string }> }));
+    if (recRes.removed.length > 0) {
+      lockResult.reconciledDeletedSerials = recRes.removed.map((r) => r.serialNo);
+    }
+  }
+  return lockResult;
 }
 
 export async function deleteChargerLedger(date: string): Promise<{
   success: boolean;
   persistedToRemote: boolean;
   remoteError?: string;
+  reconciledDeletedSerials?: string[];
 }> {
   if (typeof date !== 'string' || !date.trim()) {
     return { success: false, persistedToRemote: false, remoteError: 'Valid record date is required' };
@@ -2867,10 +2910,16 @@ export async function deleteChargerLedger(date: string): Promise<{
   });
 
   if (lockRes.success) {
-    await reconcileZeroStockAndExcessSerialsServer({
+    const recRes = await reconcileZeroStockAndExcessSerialsServer({
       categories: ['charger'],
       branchId: parseBatteryRecordKey(date).branchId,
-    }).catch(() => {});
+    }).catch(() => ({ removedCount: 0, removed: [] as Array<{ serialNo: string }> }));
+    if (recRes.removed.length > 0) {
+      return {
+        ...lockRes,
+        reconciledDeletedSerials: recRes.removed.map((r) => r.serialNo),
+      };
+    }
   }
   return lockRes;
 }
@@ -2903,10 +2952,13 @@ export async function saveChargerSerialWithStatus(
   if (!item || typeof item.serialNo !== 'string' || !item.serialNo.trim()) {
     throw new Error('Valid serialNo is required');
   }
+  const normalizedSerial = item.serialNo.trim().toUpperCase();
+  const normalizedItem: BatterySerialItem = { ...item, serialNo: normalizedSerial };
+
   return withDbKeyLock('meta:charger_serials', async () => {
     const existingAll = await getAllChargerSerials();
-    const prevItem = existingAll[item.serialNo];
-    const attributedItem = applySerialActorAttribution(item, prevItem, actorLoginId);
+    const prevItem = existingAll[normalizedSerial] || existingAll[item.serialNo];
+    const attributedItem = applySerialActorAttribution(normalizedItem, prevItem, actorLoginId);
 
     if (options?.enforceStockCapacity && attributedItem.status !== 'dispatched') {
       await assertSerialStockCapacityServer('charger', [attributedItem], existingAll);
@@ -2944,9 +2996,9 @@ export async function bulkSaveChargerSerialsWithStatus(
   actorLoginId?: string,
   options?: { enforceStockCapacity?: boolean }
 ): Promise<{ items: BatterySerialItem[]; persistedToRemote: boolean; remoteError?: string }> {
-  const validItems = items.filter(
-    (item) => item && typeof item.serialNo === 'string' && item.serialNo.trim()
-  );
+  const validItems = items
+    .filter((item) => item && typeof item.serialNo === 'string' && item.serialNo.trim())
+    .map((item) => ({ ...item, serialNo: item.serialNo.trim().toUpperCase() }));
   if (validItems.length === 0) {
     await assertRemoteDbReadyIfConfigured();
     return { items: [], persistedToRemote: isRemoteDbConfigured() };
@@ -2954,8 +3006,12 @@ export async function bulkSaveChargerSerialsWithStatus(
 
   return withDbKeyLock('meta:charger_serials', async () => {
     const existingAll = await getAllChargerSerials();
+    const existingByUpper: Record<string, BatterySerialItem> = {};
+    Object.entries(existingAll).forEach(([k, v]) => {
+      if (v) existingByUpper[(v.serialNo || k).trim().toUpperCase()] = v;
+    });
     const attributedItems = validItems.map((item) =>
-      applySerialActorAttribution(item, existingAll[item.serialNo], actorLoginId)
+      applySerialActorAttribution(item, existingByUpper[item.serialNo], actorLoginId)
     );
     if (options?.enforceStockCapacity) {
       await assertSerialStockCapacityServer('charger', attributedItems, existingAll);
@@ -3099,7 +3155,7 @@ export async function saveVehicleLedgerWithStatus(
       : DEFAULT_BRANCH_ID;
   const storageKey = getBatteryRecordKey(branchId, record.date);
 
-  return withDbKeyLock('meta:vehicle_ledgers', async () => {
+  const lockResult: SaveRecordResult = await withDbKeyLock('meta:vehicle_ledgers', async () => {
     await assertRemoteDbReadyIfConfigured();
 
     const nowIso = new Date().toISOString();
@@ -3291,12 +3347,24 @@ export async function saveVehicleLedgerWithStatus(
     remoteError: writeRes.remoteError,
   };
   });
+
+  if (!isStrictRemoteRequired() || lockResult.persistedToRemote) {
+    const recRes = await reconcileZeroStockAndExcessSerialsServer({
+      categories: ['vehicle'],
+      branchId,
+    }).catch(() => ({ removedCount: 0, removed: [] as Array<{ serialNo: string }> }));
+    if (recRes.removed.length > 0) {
+      lockResult.reconciledDeletedSerials = recRes.removed.map((r) => r.serialNo);
+    }
+  }
+  return lockResult;
 }
 
 export async function deleteVehicleLedger(date: string): Promise<{
   success: boolean;
   persistedToRemote: boolean;
   remoteError?: string;
+  reconciledDeletedSerials?: string[];
 }> {
   if (typeof date !== 'string' || !date.trim()) {
     return { success: false, persistedToRemote: false, remoteError: 'Valid record date is required' };
@@ -3319,10 +3387,16 @@ export async function deleteVehicleLedger(date: string): Promise<{
   });
 
   if (lockRes.success) {
-    await reconcileZeroStockAndExcessSerialsServer({
+    const recRes = await reconcileZeroStockAndExcessSerialsServer({
       categories: ['vehicle'],
       branchId: parseBatteryRecordKey(date).branchId,
-    }).catch(() => {});
+    }).catch(() => ({ removedCount: 0, removed: [] as Array<{ serialNo: string }> }));
+    if (recRes.removed.length > 0) {
+      return {
+        ...lockRes,
+        reconciledDeletedSerials: recRes.removed.map((r) => r.serialNo),
+      };
+    }
   }
   return lockRes;
 }
@@ -3607,7 +3681,7 @@ export async function saveComponentLedgerWithStatus(
   const branchId = FACTORY_BRANCH_ID;
   const storageKey = getBatteryRecordKey(branchId, record.date);
 
-  return withDbKeyLock(`meta:${cfg.ledgersKey}`, async () => {
+  const lockResult: SaveRecordResult = await withDbKeyLock(`meta:${cfg.ledgersKey}`, async () => {
     await assertRemoteDbReadyIfConfigured();
 
     const nowIso = new Date().toISOString();
@@ -3758,6 +3832,17 @@ export async function saveComponentLedgerWithStatus(
     remoteError: writeRes.remoteError,
   };
   });
+
+  if (!isStrictRemoteRequired() || lockResult.persistedToRemote) {
+    const recRes = await reconcileZeroStockAndExcessSerialsServer({
+      categories: [category],
+      branchId,
+    }).catch(() => ({ removedCount: 0, removed: [] as Array<{ serialNo: string }> }));
+    if (recRes.removed.length > 0) {
+      lockResult.reconciledDeletedSerials = recRes.removed.map((r) => r.serialNo);
+    }
+  }
+  return lockResult;
 }
 
 export async function deleteComponentLedger(
@@ -3767,6 +3852,7 @@ export async function deleteComponentLedger(
   success: boolean;
   persistedToRemote: boolean;
   remoteError?: string;
+  reconciledDeletedSerials?: string[];
 }> {
   if (typeof dateKey !== 'string' || !dateKey.trim()) {
     return { success: false, persistedToRemote: false, remoteError: 'Valid record date is required' };
@@ -3793,10 +3879,16 @@ export async function deleteComponentLedger(
   });
 
   if (lockRes.success) {
-    await reconcileZeroStockAndExcessSerialsServer({
+    const recRes = await reconcileZeroStockAndExcessSerialsServer({
       categories: [category],
       branchId: FACTORY_BRANCH_ID,
-    }).catch(() => {});
+    }).catch(() => ({ removedCount: 0, removed: [] as Array<{ serialNo: string }> }));
+    if (recRes.removed.length > 0) {
+      return {
+        ...lockRes,
+        reconciledDeletedSerials: recRes.removed.map((r) => r.serialNo),
+      };
+    }
   }
   return lockRes;
 }
@@ -4156,6 +4248,7 @@ export async function executeVehicleManufacturing(
   controllerRecord: DayRecord;
   controllerCascadedRecords: DayRecord[];
   controllerSerial: BatterySerialItem;
+  reconciledDeletedSerialsByCategory?: Partial<Record<StockCategoryId, string[]>>;
   persistedToRemote: boolean;
   remoteError?: string;
 }> {
@@ -4168,7 +4261,24 @@ export async function executeVehicleManufacturing(
     throw new Error(`Cannot record manufacturing for future date ${date}`);
   }
 
-  return withDbKeyLock('factory:manufacturing', async () => {
+  const mfgResult: {
+    manufacturingRecord: ManufacturingRecord;
+    vehicleRecord: DayRecord;
+    vehicleCascadedRecords: DayRecord[];
+    vehicleSerial: BatterySerialItem;
+    chassisRecord: DayRecord;
+    chassisCascadedRecords: DayRecord[];
+    chassisSerial: BatterySerialItem;
+    motorRecord: DayRecord;
+    motorCascadedRecords: DayRecord[];
+    motorSerial: BatterySerialItem;
+    controllerRecord: DayRecord;
+    controllerCascadedRecords: DayRecord[];
+    controllerSerial: BatterySerialItem;
+    reconciledDeletedSerialsByCategory?: Partial<Record<StockCategoryId, string[]>>;
+    persistedToRemote: boolean;
+    remoteError?: string;
+  } = await withDbKeyLock('factory:manufacturing', async () => {
   await assertRemoteDbReadyIfConfigured();
 
   const chassisNo = String(input.chassisNo || '').trim().toUpperCase();
@@ -4612,6 +4722,25 @@ export async function executeVehicleManufacturing(
     remoteError: batchRes.remoteError,
   };
   });
+
+  if (!isStrictRemoteRequired() || mfgResult.persistedToRemote) {
+    const recRes = await reconcileZeroStockAndExcessSerialsServer({
+      categories: ['vehicle', 'chassis', 'motor', 'controller'],
+      branchId: FACTORY_BRANCH_ID,
+    }).catch(() => ({
+      removedCount: 0,
+      removed: [] as Array<{ category: StockCategoryId; serialNo: string }>,
+    }));
+    if (recRes.removed.length > 0) {
+      const byCat: Partial<Record<StockCategoryId, string[]>> = {};
+      recRes.removed.forEach((r) => {
+        if (!byCat[r.category]) byCat[r.category] = [];
+        byCat[r.category]!.push(r.serialNo);
+      });
+      mfgResult.reconciledDeletedSerialsByCategory = byCat;
+    }
+  }
+  return mfgResult;
 }
 
 export async function getChargerRecords(): Promise<Record<string, any>> {
@@ -5209,6 +5338,10 @@ export async function restoreFullDatabaseSnapshot(
       local.manufacturingLogs = mergedMfg;
     });
   }
+
+  await reconcileZeroStockAndExcessSerialsServer({ silentAudit: false }).catch((e) =>
+    console.warn('[DBMS] Post-restore serial reconcile warning:', e?.message || e)
+  );
 
   return {
     success: true,
@@ -6991,8 +7124,25 @@ function computeLatestClosingStockByBranchServer(
     const bId = (rec.branchId || parseBatteryRecordKey(key).branchId || DEFAULT_BRANCH_ID).trim();
     const iso = toIsoDateServer(rec.date);
     const existing = latestByBranch.get(bId);
-    if (!existing || iso.localeCompare(existing.iso) >= 0) {
+    if (!existing) {
       latestByBranch.set(bId, { iso, rec });
+      return;
+    }
+    const cmp = iso.localeCompare(existing.iso);
+    if (cmp > 0) {
+      latestByBranch.set(bId, { iso, rec });
+    } else if (cmp === 0) {
+      const existingAuto = Boolean(existing.rec.isAutoGenerated);
+      const nextAuto = Boolean(rec.isAutoGenerated);
+      if (existingAuto && !nextAuto) {
+        latestByBranch.set(bId, { iso, rec });
+      } else if (existingAuto === nextAuto) {
+        const prevTs = Date.parse(existing.rec.lastModified || '') || 0;
+        const nextTs = Date.parse(rec.lastModified || '') || 0;
+        if (nextTs >= prevTs) {
+          latestByBranch.set(bId, { iso, rec });
+        }
+      }
     }
   });
 
@@ -7057,7 +7207,12 @@ async function assertSerialStockCapacityServer(
   const { ledgersMap, columns } = await getCategoryLedgersAndColumnsServer(category);
   const closingByBranch = computeLatestClosingStockByBranchServer(ledgersMap, columns);
 
-  const projectedMap: Record<string, BatterySerialItem> = { ...existingAll };
+  const projectedMap: Record<string, BatterySerialItem> = {};
+  Object.entries(existingAll || {}).forEach(([k, s]) => {
+    if (!s) return;
+    const normKey = (s.serialNo || k).trim().toUpperCase();
+    if (normKey) projectedMap[normKey] = s;
+  });
   incomingItems.forEach((it) => {
     if (!it || !it.serialNo) return;
     projectedMap[it.serialNo.trim().toUpperCase()] = it;
