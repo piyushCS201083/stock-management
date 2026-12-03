@@ -81,6 +81,7 @@ import {
   getBranchTransfers,
   createBranchTransfer,
   receiveBranchTransfers,
+  discardBranchTransfers,
   deleteBranchTransfer,
   adminUpdateSerialMovement,
   adminDeleteSerialMovement,
@@ -2788,6 +2789,63 @@ app.post('/api/transfers/receive', requireBranchAccess, async (req: express.Requ
       success: true,
       data: filteredTransfers,
       newlyReceived: result.newlyReceived,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
+      remoteError: result.remoteError,
+    });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, ...getDbResponseMeta(), error: err.message });
+  }
+});
+
+app.post('/api/transfers/discard', requireBranchAccess, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+  try {
+    const { selections, discardedBy, reason } = req.body || {};
+    if (!Array.isArray(selections) || selections.length === 0) {
+      return res.status(400).json({ success: false, error: 'selections array is required' });
+    }
+    const existingTransfers = await getBranchTransfers();
+    for (const sel of selections) {
+      const trf = existingTransfers.find((t) => t.id === sel.transferId);
+      if (trf && !isBranchAllowed(req.branchAccess, trf.toBranchId)) {
+        return res.status(403).json({ success: false, error: 'Only the receiving branch or master can discard this transfer' });
+      }
+      if (trf && !isCategoryAllowed(req.branchAccess, trf.category || 'battery')) {
+        return res.status(403).json({ success: false, error: `Access denied for discarding ${trf.category || 'battery'} stock` });
+      }
+    }
+    const cleanReason = typeof reason === 'string' ? reason.trim().slice(0, 300) : '';
+    const result = await discardBranchTransfers(selections, discardedBy, cleanReason, req.branchAccess?.loginId);
+    const dbMeta = getDbResponseMeta();
+    const remoteRequired = isStrictRemoteRequired();
+    const filteredTransfers = result.transfers.filter(
+      (t) =>
+        (isBranchAllowed(req.branchAccess, t.fromBranchId) ||
+          isBranchAllowed(req.branchAccess, t.toBranchId)) &&
+        isCategoryAllowed(req.branchAccess, t.category || 'battery')
+    );
+    if (remoteRequired && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        data: filteredTransfers,
+        createdReturns: result.createdReturns,
+        ...dbMeta,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database write failed; queued for retry',
+      });
+    }
+    const affectedBranches = Array.from(
+      new Set([
+        ...result.discardedSources.flatMap((d) => [d.transfer.fromBranchId, d.transfer.toBranchId]),
+        ...result.createdReturns.flatMap((r) => [r.fromBranchId, r.toBranchId]),
+      ])
+    );
+    broadcastRealtime('TRANSFERS_UPDATED', result.transfers, affectedBranches);
+    res.json({
+      success: true,
+      data: filteredTransfers,
+      createdReturns: result.createdReturns,
+      discardedSources: result.discardedSources,
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,

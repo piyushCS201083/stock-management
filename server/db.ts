@@ -5528,6 +5528,158 @@ export async function receiveBranchTransfers(
   });
 }
 
+export async function discardBranchTransfers(
+  selections: Array<{ transferId: string; itemIds?: string[] }>,
+  discardedBy?: string,
+  discardReason?: string,
+  actorLoginId?: string
+): Promise<{
+  transfers: BranchTransfer[];
+  createdReturns: BranchTransfer[];
+  discardedSources: Array<{ transfer: BranchTransfer; items: BranchTransferItem[] }>;
+  persistedToRemote: boolean;
+  remoteError?: string;
+}> {
+  if (!Array.isArray(selections) || selections.length === 0) {
+    throw new Error('At least one transfer selection is required');
+  }
+
+  return withDbKeyLock('meta:branch_transfers', async () => {
+    await assertRemoteDbReadyIfConfigured();
+    const now = new Date().toISOString();
+    const todayIST = getIndianTodayDateServer();
+    const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
+    const cleanDiscardedBy = discardedBy ? String(discardedBy).trim() : '';
+    const cleanReason = discardReason ? String(discardReason).trim().slice(0, 300) : '';
+    const existing = await getBranchTransfers();
+    const selectionMap = new Map<string, Set<string> | null>();
+
+    for (const sel of selections) {
+      if (!sel?.transferId) continue;
+      if (Array.isArray(sel.itemIds) && sel.itemIds.length > 0) {
+        const prevSet = selectionMap.get(sel.transferId);
+        if (prevSet === null) continue;
+        const nextSet = prevSet ? new Set(prevSet) : new Set<string>();
+        sel.itemIds.forEach((id) => nextSet.add(id));
+        selectionMap.set(sel.transferId, nextSet);
+      } else {
+        selectionMap.set(sel.transferId, null);
+      }
+    }
+
+    const discardedSources: Array<{ transfer: BranchTransfer; items: BranchTransferItem[] }> = [];
+    const createdReturns: BranchTransfer[] = [];
+
+    const updatedTransfers = existing.map((trf) => {
+      if (!selectionMap.has(trf.id)) return trf;
+      const itemFilter = selectionMap.get(trf.id);
+      const discardedItemsForTrf: BranchTransferItem[] = [];
+
+      const nextItems = trf.items.map((item) => {
+        if (item.received) return item;
+        const shouldDiscard = !itemFilter || itemFilter.has(item.id);
+        if (!shouldDiscard) return item;
+        const marked: BranchTransferItem = {
+          ...item,
+          received: true,
+          receivedAt: now,
+          discarded: true,
+          discardedAt: now,
+          discardedReason: cleanReason || undefined,
+        };
+        discardedItemsForTrf.push(marked);
+        return marked;
+      });
+
+      if (discardedItemsForTrf.length === 0) return trf;
+
+      const allHandled = nextItems.every((i) => Boolean(i.received));
+      const nextTransfer: BranchTransfer = {
+        ...trf,
+        items: nextItems,
+        status: allHandled ? 'received' : 'partial',
+        receivedAt: allHandled ? now : trf.receivedAt,
+        receivedBy: cleanDiscardedBy || cleanActor || trf.receivedBy,
+        receivedByLoginId: cleanActor || trf.receivedByLoginId,
+      };
+
+      discardedSources.push({ transfer: nextTransfer, items: discardedItemsForTrf });
+
+      if (trf.fromBranchId && trf.toBranchId && trf.fromBranchId !== trf.toBranchId) {
+        const returnItems: BranchTransferItem[] = discardedItemsForTrf.map((dItem, idx) => ({
+          id: `item_ret_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+          modelId: dItem.modelId,
+          modelName: dItem.modelName,
+          quantity: dItem.quantity,
+          batchNo: dItem.batchNo,
+          serialNos: Array.isArray(dItem.serialNos) ? [...dItem.serialNos] : undefined,
+          notes: cleanReason
+            ? `Discarded back by ${trf.toBranchName}: ${cleanReason}`
+            : `Discarded back by ${trf.toBranchName} (wrongly sent)`,
+          received: false,
+        }));
+
+        const returnTransfer: BranchTransfer = {
+          id: `trf_ret_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          fromBranchId: trf.toBranchId,
+          fromBranchName: trf.toBranchName,
+          toBranchId: trf.fromBranchId,
+          toBranchName: trf.fromBranchName,
+          date: todayIST,
+          category: ALL_FACTORY_CATEGORIES.includes(trf.category as StockCategoryId)
+            ? (trf.category as StockCategoryId)
+            : 'battery',
+          items: returnItems,
+          partner: trf.partner,
+          notes: cleanReason
+            ? `Discarded back by ${trf.toBranchName}: ${cleanReason}`
+            : `Discarded back by ${trf.toBranchName}`,
+          status: 'pending',
+          createdAt: now,
+          createdBy: cleanActor || cleanDiscardedBy || undefined,
+          isDiscardReturn: true,
+          returnedFromTransferId: trf.id,
+          discardReason: cleanReason || undefined,
+          discardedBy: cleanDiscardedBy || cleanActor || undefined,
+        };
+        createdReturns.push(returnTransfer);
+      }
+
+      return nextTransfer;
+    });
+
+    const finalTransfers =
+      createdReturns.length > 0 ? [...createdReturns, ...updatedTransfers] : updatedTransfers;
+
+    let persistedToRemote = isRemoteDbConfigured();
+    let remoteError: string | undefined;
+
+    if (discardedSources.length > 0) {
+      const saveRes = await saveBranchTransfersList(finalTransfers);
+      persistedToRemote = saveRes.persistedToRemote;
+      remoteError = saveRes.remoteError;
+      if (!isStrictRemoteRequired() || persistedToRemote) {
+        await logAudit('DISCARD_RETURN_BRANCH_TRANSFER', {
+          count: discardedSources.length,
+          returnTransferCount: createdReturns.length,
+          discardReason: cleanReason || undefined,
+          discardedBy: cleanDiscardedBy || cleanActor || 'Branch User',
+          performedBy: cleanActor || cleanDiscardedBy || 'system',
+          timestamp: now,
+        });
+      }
+    }
+
+    return {
+      transfers: finalTransfers,
+      createdReturns,
+      discardedSources,
+      persistedToRemote,
+      remoteError,
+    };
+  });
+}
+
 export async function deleteBranchTransfer(
   transferId: string
 ): Promise<{ transfers: BranchTransfer[]; persistedToRemote: boolean; remoteError?: string }> {

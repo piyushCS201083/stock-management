@@ -17,13 +17,21 @@ import {
   Barcode,
   Loader2,
   Pencil,
+  RotateCcw,
+  AlertTriangle,
+  X,
 } from 'lucide-react';
 
 interface ReceiveGoodsBannerProps {
   activeBranch: BranchInfo;
   transfers: BranchTransfer[];
   isReceiving?: boolean;
+  isDiscarding?: boolean;
   onReceiveSelected: (selections: Array<{ transferId: string; itemIds: string[] }>) => void;
+  onDiscardSelected?: (
+    selections: Array<{ transferId: string; itemIds: string[] }>,
+    reason?: string
+  ) => Promise<void> | void;
   category?: StockCategoryId;
 }
 
@@ -37,7 +45,9 @@ export const ReceiveGoodsBanner: React.FC<ReceiveGoodsBannerProps> = ({
   activeBranch,
   transfers,
   isReceiving = false,
+  isDiscarding = false,
   onReceiveSelected,
+  onDiscardSelected,
   category = 'battery',
 }) => {
   const catMeta = getCategoryMeta(category);
@@ -66,6 +76,8 @@ export const ReceiveGoodsBanner: React.FC<ReceiveGoodsBannerProps> = ({
   }, [transfers, activeBranch.id]);
 
   const [checkedKeys, setCheckedKeys] = useState<Set<string>>(new Set());
+  const [pendingDiscardRows, setPendingDiscardRows] = useState<PendingRow[] | null>(null);
+  const [discardReasonInput, setDiscardReasonInput] = useState<string>('');
 
   useEffect(() => {
     const valid = new Set(pendingRows.map((r) => r.key));
@@ -78,28 +90,40 @@ export const ReceiveGoodsBanner: React.FC<ReceiveGoodsBannerProps> = ({
     });
   }, [pendingRows]);
 
-  // Summarize incoming batteries by sender branch (e.g. "3 - Yard City Center sent you 1 battery (60×24 FLAT)")
   const senderSummaries = useMemo(() => {
-    const bySender = new Map<string, { senderName: string; totalUnits: number; labels: string[] }>();
+    const bySender = new Map<
+      string,
+      { senderName: string; isDiscardReturn: boolean; totalUnits: number; labels: string[] }
+    >();
     pendingRows.forEach(({ transfer, item }) => {
-      const current = bySender.get(transfer.fromBranchId) || {
+      const isReturn = Boolean(transfer.isDiscardReturn);
+      const mapKey = `${transfer.fromBranchId}::${isReturn ? 'return' : 'send'}`;
+      const current = bySender.get(mapKey) || {
         senderName: transfer.fromBranchName,
+        isDiscardReturn: isReturn,
         totalUnits: 0,
         labels: [],
       };
       current.totalUnits += item.quantity || 1;
       current.labels.push(`${item.quantity}× ${item.modelName}`);
-      bySender.set(transfer.fromBranchId, current);
+      bySender.set(mapKey, current);
     });
     return Array.from(bySender.values());
   }, [pendingRows]);
 
   if (pendingRows.length === 0) return null;
 
+  const isBusy = isReceiving || isDiscarding;
   const allChecked = pendingRows.length > 0 && checkedKeys.size === pendingRows.length;
   const totalPendingUnits = pendingRows.reduce((sum, r) => sum + (r.item.quantity || 0), 0);
   const checkedRows = pendingRows.filter((r) => checkedKeys.has(r.key));
   const checkedUnits = checkedRows.reduce((sum, r) => sum + (r.item.quantity || 0), 0);
+  const discardableCheckedRows = checkedRows.filter((r) => !r.transfer.isDiscardReturn);
+  const discardableCheckedUnits = discardableCheckedRows.reduce(
+    (sum, r) => sum + (r.item.quantity || 0),
+    0
+  );
+  const hasDiscardReturns = pendingRows.some((r) => Boolean(r.transfer.isDiscardReturn));
 
   const toggleRow = (key: string) => {
     setCheckedKeys((prev) => {
@@ -132,29 +156,70 @@ export const ReceiveGoodsBanner: React.FC<ReceiveGoodsBannerProps> = ({
   };
 
   const handleReceiveSingle = (row: PendingRow) => {
-    if (isReceiving) return;
+    if (isBusy) return;
     onReceiveSelected(buildSelections([row]));
   };
 
   const handleReceiveChecked = () => {
-    if (checkedRows.length === 0 || isReceiving) return;
+    if (checkedRows.length === 0 || isBusy) return;
     onReceiveSelected(buildSelections(checkedRows));
   };
 
   const handleCheckAndReceiveAll = () => {
-    if (pendingRows.length === 0 || isReceiving) return;
+    if (pendingRows.length === 0 || isBusy) return;
     setCheckedKeys(new Set(pendingRows.map((r) => r.key)));
     onReceiveSelected(buildSelections(pendingRows));
   };
 
+  const openDiscardConfirm = (rows: PendingRow[]) => {
+    if (!onDiscardSelected || rows.length === 0 || isBusy) return;
+    setDiscardReasonInput('');
+    setPendingDiscardRows(rows);
+  };
+
+  const handleConfirmDiscard = async () => {
+    if (!onDiscardSelected || !pendingDiscardRows || pendingDiscardRows.length === 0 || isBusy) {
+      return;
+    }
+    const selections = buildSelections(pendingDiscardRows);
+    const reason = discardReasonInput.trim() || undefined;
+    await onDiscardSelected(selections, reason);
+    setPendingDiscardRows(null);
+    setDiscardReasonInput('');
+  };
+
   const headlineSummary = senderSummaries
-    .map((s) => `${s.senderName} sent you ${s.totalUnits} ${formatUnitWord(s.totalUnits)} (${s.labels.join(', ')})`)
+    .map((s) =>
+      s.isDiscardReturn
+        ? `${s.senderName} discarded back what you sent: ${s.totalUnits} ${formatUnitWord(s.totalUnits)} (${s.labels.join(', ')}) — please receive that item back`
+        : `${s.senderName} sent you ${s.totalUnits} ${formatUnitWord(s.totalUnits)} (${s.labels.join(', ')})`
+    )
     .join(' · ');
 
+  const confirmDiscardUnits = (pendingDiscardRows || []).reduce(
+    (sum, r) => sum + (r.item.quantity || 0),
+    0
+  );
+  const confirmReturnBranches = Array.from(
+    new Set((pendingDiscardRows || []).map((r) => r.transfer.fromBranchName))
+  );
+
   return (
-    <div className="bg-amber-50/95 border-2 border-amber-400 rounded-xl shadow-md overflow-hidden">
+    <div
+      className={`rounded-xl shadow-md overflow-hidden border-2 ${
+        hasDiscardReturns
+          ? 'bg-rose-50/80 border-rose-400'
+          : 'bg-amber-50/95 border-amber-400'
+      }`}
+    >
       {/* Notification Header */}
-      <div className="px-4 sm:px-5 py-3.5 bg-gradient-to-r from-amber-500 via-amber-400 to-amber-500 text-slate-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div
+        className={`px-4 sm:px-5 py-3.5 text-slate-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+          hasDiscardReturns
+            ? 'bg-gradient-to-r from-amber-500 via-orange-400 to-rose-400'
+            : 'bg-gradient-to-r from-amber-500 via-amber-400 to-amber-500'
+        }`}
+      >
         <div className="flex items-start sm:items-center gap-3">
           <div className="w-9 h-9 rounded-lg bg-slate-950 text-amber-400 flex items-center justify-center shrink-0 shadow-xs">
             <BellRing className="w-5 h-5 animate-pulse" />
@@ -167,9 +232,15 @@ export const ReceiveGoodsBanner: React.FC<ReceiveGoodsBannerProps> = ({
               <span className="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-slate-950 text-amber-300">
                 {pendingRows.length} Pending · {totalPendingUnits} Unit{totalPendingUnits === 1 ? '' : 's'}
               </span>
+              {hasDiscardReturns && (
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-rose-950 text-rose-200 inline-flex items-center gap-1">
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Returned Back</span>
+                </span>
+              )}
             </div>
             <p className="text-xs font-semibold text-slate-900/90 mt-0.5">
-              Click <strong>Receive</strong> to review or edit {entityLower} details and automatically add to {activeBranch.shortName} stock.
+              Click <strong>Receive</strong> to verify {entityLower} details and add to {activeBranch.shortName} stock, or <strong>Discard</strong> if sent by mistake to return it back.
             </p>
           </div>
         </div>
@@ -177,7 +248,7 @@ export const ReceiveGoodsBanner: React.FC<ReceiveGoodsBannerProps> = ({
         <button
           type="button"
           onClick={handleCheckAndReceiveAll}
-          disabled={isReceiving}
+          disabled={isBusy}
           className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-extrabold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 rounded-lg shadow-sm transition-colors cursor-pointer shrink-0"
         >
           {isReceiving ? (
@@ -215,12 +286,15 @@ export const ReceiveGoodsBanner: React.FC<ReceiveGoodsBannerProps> = ({
           {pendingRows.map((row) => {
             const { key, transfer, item } = row;
             const isChecked = checkedKeys.has(key);
+            const isReturn = Boolean(transfer.isDiscardReturn);
             return (
               <div
                 key={key}
                 className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-3 rounded-xl border transition-all ${
                   isChecked
                     ? 'bg-emerald-50/90 border-emerald-400 ring-1 ring-emerald-400/50 shadow-2xs'
+                    : isReturn
+                    ? 'bg-rose-50/60 border-rose-300 hover:border-rose-400'
                     : 'bg-white border-amber-200 hover:border-amber-400'
                 }`}
               >
@@ -238,6 +312,12 @@ export const ReceiveGoodsBanner: React.FC<ReceiveGoodsBannerProps> = ({
 
                   <div className="space-y-1">
                     <div className="flex items-center gap-2 flex-wrap">
+                      {isReturn && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase tracking-wide px-2 py-0.5 rounded bg-rose-600 text-white shadow-2xs">
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Discarded Back to You</span>
+                        </span>
+                      )}
                       <span className="text-xs font-extrabold text-slate-900 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
                         {item.modelName}
                       </span>
@@ -254,11 +334,17 @@ export const ReceiveGoodsBanner: React.FC<ReceiveGoodsBannerProps> = ({
 
                     <div className="flex items-center gap-3 flex-wrap text-[11px] text-slate-600">
                       <span>
-                        Dispatched Date: <strong className="font-mono text-slate-800">{transfer.date}</strong>
+                        {isReturn ? 'Returned Date:' : 'Dispatched Date:'}{' '}
+                        <strong className="font-mono text-slate-800">{transfer.date}</strong>
                       </span>
                       {transfer.partner && (
                         <span>
                           Carrier / Person: <strong className="text-slate-800">{transfer.partner}</strong>
+                        </span>
+                      )}
+                      {isReturn && transfer.discardReason && (
+                        <span className="font-semibold text-rose-700">
+                          Reason: "{transfer.discardReason}"
                         </span>
                       )}
                       {(item.notes || transfer.notes) && (
@@ -288,13 +374,30 @@ export const ReceiveGoodsBanner: React.FC<ReceiveGoodsBannerProps> = ({
                   <button
                     type="button"
                     onClick={() => handleReceiveSingle(row)}
-                    disabled={isReceiving}
-                    className="inline-flex items-center gap-1.5 text-xs font-extrabold px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs transition-colors cursor-pointer"
-                    title="Review / Edit details and receive into stock"
+                    disabled={isBusy}
+                    className="inline-flex items-center gap-1.5 text-xs font-extrabold px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white shadow-xs transition-colors cursor-pointer"
+                    title={
+                      isReturn
+                        ? 'Receive discarded item back into stock'
+                        : 'Review / Edit details and receive into stock'
+                    }
                   >
                     <Pencil className="w-3.5 h-3.5" />
-                    <span>Receive {entityCap}</span>
+                    <span>{isReturn ? `Receive Back ${entityCap}` : `Receive ${entityCap}`}</span>
                   </button>
+
+                  {!isReturn && onDiscardSelected && (
+                    <button
+                      type="button"
+                      onClick={() => openDiscardConfirm([row])}
+                      disabled={isBusy}
+                      className="inline-flex items-center gap-1.5 text-xs font-extrabold px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white shadow-xs transition-colors cursor-pointer"
+                      title={`Discard wrongly sent item and send back to ${transfer.fromBranchName}`}
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Discard</span>
+                    </button>
+                  )}
                 </div>
               </div>
             );
@@ -304,14 +407,32 @@ export const ReceiveGoodsBanner: React.FC<ReceiveGoodsBannerProps> = ({
         {/* Bottom Action Bar */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-amber-200">
           <span className="text-[11px] text-slate-600 font-medium">
-            Clicking Receive opens the {entityLower} details so you can verify or edit before saving into <strong>{activeBranch.name}</strong> stock.
+            Clicking Receive opens the {entityLower} details to save into <strong>{activeBranch.name}</strong> stock. Clicking <strong>Discard</strong> returns wrongly sent stock back to the sender branch.
           </span>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
+            {onDiscardSelected && (
+              <button
+                type="button"
+                onClick={() => openDiscardConfirm(discardableCheckedRows)}
+                disabled={discardableCheckedRows.length === 0 || isBusy}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-extrabold text-white bg-rose-600 hover:bg-rose-700 disabled:bg-slate-200 disabled:text-slate-400 rounded-lg shadow-xs transition-colors cursor-pointer disabled:cursor-not-allowed"
+              >
+                {isDiscarding ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  Discard Checked ({discardableCheckedRows.length} · {discardableCheckedUnits})
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleReceiveChecked}
-              disabled={checkedRows.length === 0 || isReceiving}
+              disabled={checkedRows.length === 0 || isBusy}
               className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-extrabold text-white bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:text-slate-500 rounded-lg shadow-xs transition-colors cursor-pointer disabled:cursor-not-allowed"
             >
               {isReceiving ? (
@@ -326,6 +447,98 @@ export const ReceiveGoodsBanner: React.FC<ReceiveGoodsBannerProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Discard & Send Back Confirmation Modal */}
+      {pendingDiscardRows && pendingDiscardRows.length > 0 && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl shadow-2xl border-2 border-rose-300 w-full max-w-md overflow-hidden">
+            <div className="px-5 py-3.5 bg-rose-600 text-white flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-5 h-5 shrink-0" />
+                <h4 className="text-sm font-extrabold">Discard & Send Back to Sender</h4>
+              </div>
+              <button
+                type="button"
+                onClick={() => !isDiscarding && setPendingDiscardRows(null)}
+                className="p-1 rounded-lg text-rose-100 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <p className="text-xs text-slate-700 leading-relaxed">
+                This will discard{' '}
+                <strong className="text-slate-900">
+                  {confirmDiscardUnits} {formatUnitWord(confirmDiscardUnits)}
+                </strong>{' '}
+                wrongly sent to <strong>{activeBranch.shortName}</strong> and send a return alert back to{' '}
+                <strong className="text-rose-700">{confirmReturnBranches.join(', ')}</strong> so they receive it back into their stock.
+              </p>
+
+              <div className="max-h-36 overflow-y-auto space-y-1.5 bg-slate-50 border border-slate-200 rounded-xl p-2.5">
+                {pendingDiscardRows.map(({ key, transfer, item }) => (
+                  <div
+                    key={key}
+                    className="flex items-center justify-between gap-2 text-xs bg-white px-2.5 py-1.5 rounded-lg border border-slate-200"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-bold text-slate-900 truncate">
+                        {item.quantity}× {item.modelName}
+                      </div>
+                      <div className="text-[10px] text-slate-500 truncate">
+                        Back to {transfer.fromBranchName}
+                        {item.serialNos && item.serialNos.length > 0
+                          ? ` · ${item.serialNos.join(', ')}`
+                          : ''}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  Reason for discarding (Optional):
+                </label>
+                <input
+                  type="text"
+                  value={discardReasonInput}
+                  onChange={(e) => setDiscardReasonInput(e.target.value)}
+                  placeholder="e.g. Wrongly sent, wrong model, quantity mismatch..."
+                  maxLength={250}
+                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-rose-500"
+                />
+              </div>
+            </div>
+
+            <div className="px-5 py-3 bg-slate-100 border-t border-slate-200 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDiscardRows(null)}
+                disabled={isDiscarding}
+                className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-200 border border-slate-300 rounded-lg cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDiscard}
+                disabled={isDiscarding}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-extrabold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-60 rounded-lg shadow-xs cursor-pointer"
+              >
+                {isDiscarding ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="w-3.5 h-3.5" />
+                )}
+                <span>{isDiscarding ? 'Sending Back...' : 'Discard & Send Back'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
+

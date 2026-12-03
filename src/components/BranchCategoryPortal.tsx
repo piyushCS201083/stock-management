@@ -43,6 +43,10 @@ import {
   X,
   Palette,
   Search,
+  BarChart3,
+  TrendingUp,
+  TrendingDown,
+  AlertCircle,
 } from 'lucide-react';
 
 export interface BranchStockOverviewItem {
@@ -100,11 +104,14 @@ const DashboardDetailModal: React.FC<DashboardDetailModalProps> = ({
 }) => {
   const isVehicle = category === 'vehicle';
   const isCharger = category === 'charger';
-  const title = isVehicle
+  const isSingleBranchScope = branches.length === 1;
+  const scopedBranch = isSingleBranchScope ? branches[0] : null;
+  const baseTitle = isVehicle
     ? 'Total Vehicles — Model & Colour-wise Stock'
     : isCharger
     ? 'Total Chargers — Model-wise Stock'
     : 'Total Batteries — Model-wise Stock';
+  const title = scopedBranch ? `${scopedBranch.shortName} · ${baseTitle}` : baseTitle;
 
   const activeCols = isVehicle ? vehicleColumns : isCharger ? chargerColumns : columns;
   const activeLedgers = isVehicle ? vehicleLedgers : isCharger ? chargerLedgers : records;
@@ -308,8 +315,18 @@ const DashboardDetailModal: React.FC<DashboardDetailModalProps> = ({
             <div>
               <h2 className="text-lg font-bold">{title}</h2>
               <p className="text-xs text-slate-300">
-                Combined inventory across {branches.length} active branch location
-                {branches.length === 1 ? '' : 's'} · Total: <strong className="text-white">{grandTotalUnits}</strong> units
+                {scopedBranch ? (
+                  <>
+                    Inventory in <strong className="text-white">{scopedBranch.name}</strong> only · Total:{' '}
+                    <strong className="text-white">{grandTotalUnits}</strong> units
+                  </>
+                ) : (
+                  <>
+                    Combined inventory across {branches.length} active branch location
+                    {branches.length === 1 ? '' : 's'} · Total:{' '}
+                    <strong className="text-white">{grandTotalUnits}</strong> units
+                  </>
+                )}
               </p>
             </div>
           </div>
@@ -493,6 +510,8 @@ interface BranchCategoryPortalProps {
   allowedBranchIds?: string[];
   allowedCategories?: StockCategoryId[];
   pendingTransfersByBranch?: Record<string, number>;
+  pendingTransfersByBranchAndCategory?: Record<string, Partial<Record<StockCategoryId, number>>>;
+  onSelectBranch?: (branchId: string) => void;
   onSelectBranchAndCategory: (branchId: string, categoryId: StockCategoryId) => void;
   onClose?: () => void;
   isModal?: boolean;
@@ -501,9 +520,15 @@ interface BranchCategoryPortalProps {
   columns?: BatteryColumn[];
   chargerColumns?: BatteryColumn[];
   vehicleColumns?: BatteryColumn[];
+  chassisColumns?: BatteryColumn[];
+  motorColumns?: BatteryColumn[];
+  controllerColumns?: BatteryColumn[];
   records?: Record<string, DayRecord>;
   chargerLedgers?: Record<string, DayRecord>;
   vehicleLedgers?: Record<string, DayRecord>;
+  chassisLedgers?: Record<string, DayRecord>;
+  motorLedgers?: Record<string, DayRecord>;
+  controllerLedgers?: Record<string, DayRecord>;
   serials?: Record<string, BatterySerialItem>;
   chargerSerials?: Record<string, BatterySerialItem>;
   vehicleSerials?: Record<string, BatterySerialItem>;
@@ -518,6 +543,8 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
   allowedBranchIds,
   allowedCategories,
   pendingTransfersByBranch = {},
+  pendingTransfersByBranchAndCategory = {},
+  onSelectBranch,
   onSelectBranchAndCategory,
   onClose,
   isModal = false,
@@ -526,9 +553,15 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
   columns = [],
   chargerColumns = [],
   vehicleColumns = [],
+  chassisColumns = [],
+  motorColumns = [],
+  controllerColumns = [],
   records = {},
   chargerLedgers = {},
   vehicleLedgers = {},
+  chassisLedgers = {},
+  motorLedgers = {},
+  controllerLedgers = {},
   serials = {},
   chargerSerials = {},
   vehicleSerials = {},
@@ -538,6 +571,8 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
 }) => {
   const [selectedDetailCategory, setSelectedDetailCategory] = React.useState<StockCategoryId | null>(null);
   const [serialSearchQuery, setSerialSearchQuery] = React.useState<string>('');
+  const [branchSerialSearchQuery, setBranchSerialSearchQuery] = React.useState<string>('');
+  const [insightFilter, setInsightFilter] = React.useState<'all' | 'battery' | 'charger' | 'vehicle'>('all');
   const visibleBranches = React.useMemo(() => {
     if (allowedBranchIds && allowedBranchIds.length > 0) {
       const filtered = BRANCHES.filter((b) => allowedBranchIds.includes(b.id));
@@ -634,10 +669,12 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
     if (isSingleBranchLocked && visibleBranches[0]) {
       setSelectedBranchId(visibleBranches[0].id);
       setViewStep('categories');
-    } else if (!visibleBranches.some((b) => b.id === selectedBranchId) && visibleBranches[0]) {
+    } else if (visibleBranches.some((b) => b.id === currentBranchId)) {
+      setSelectedBranchId(currentBranchId);
+    } else if (visibleBranches[0]) {
       setSelectedBranchId(visibleBranches[0].id);
     }
-  }, [visibleBranches, isSingleBranchLocked, selectedBranchId]);
+  }, [visibleBranches, isSingleBranchLocked, currentBranchId]);
 
   const selectedBranch =
     visibleBranches.find((b) => b.id === selectedBranchId) || visibleBranches[0] || BRANCHES[0];
@@ -668,7 +705,242 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
   const handleBranchClick = (branchId: string) => {
     setSelectedBranchId(branchId);
     setViewStep('categories');
+    setBranchSerialSearchQuery('');
+    setInsightFilter('all');
+    onSelectBranch?.(branchId);
   };
+
+  const selectedBranchInsights = React.useMemo(() => {
+    const branchId = selectedBranch.id;
+
+    const getLatestRecForBranch = (ledgerMap: Record<string, DayRecord>): DayRecord | null => {
+      let best: DayRecord | null = null;
+      let bestIso = '';
+      let bestMod = '';
+      for (const [k, rec] of Object.entries(ledgerMap || {})) {
+        if (!rec || !rec.date) continue;
+        const parsed = parseBatteryRecordKey(k);
+        if ((rec.branchId || parsed.branchId || DEFAULT_BRANCH_ID) !== branchId) continue;
+        const iso = toISODateString(rec.date) || '';
+        const mod = String(rec.lastModified || '');
+        if (!best || iso > bestIso || (iso === bestIso && mod >= bestMod)) {
+          best = rec;
+          bestIso = iso;
+          bestMod = mod;
+        }
+      }
+      return best;
+    };
+
+    const buildCategoryInsights = (
+      cat: 'battery' | 'charger' | 'vehicle' | 'chassis' | 'motor' | 'controller',
+      ledgerMap: Record<string, DayRecord>,
+      cols: BatteryColumn[],
+      serMap: Record<string, BatterySerialItem>
+    ) => {
+      const latestRec = getLatestRecForBranch(ledgerMap);
+      const totals = latestRec ? calculateRecordTotals(latestRec, cols) : null;
+
+      const models = cols.map((col) => {
+        const opening = Math.max(0, Number(latestRec?.stock?.[col.id] || 0));
+        const inward = Math.max(0, Number(latestRec?.inStock?.[col.id] || 0));
+        const outward = Math.abs(Number(latestRec?.outStock?.[col.id] || 0));
+        const closing = Math.max(0, Number(totals?.closingStock?.[col.id] ?? 0));
+        return {
+          id: col.id,
+          name: col.name,
+          opening,
+          inward,
+          outward,
+          closing,
+          isSpecial: false,
+        };
+      });
+
+      const repairClosing = Math.max(0, Number(totals?.repair.closing || 0));
+      const serviceClosing = Math.max(0, Number(totals?.service.closing || 0));
+      const stdClosing = models.reduce((s, m) => s + m.closing, 0);
+      const totalClosing = stdClosing + repairClosing + serviceClosing;
+
+      const openingTotal =
+        Math.max(0, Number(totals?.openingStockTotal || 0)) +
+        Math.max(0, Number(totals?.repair.open || 0)) +
+        Math.max(0, Number(totals?.service.open || 0));
+      const inwardTotal =
+        Math.max(0, Number(totals?.inStockTotal || 0)) +
+        Math.max(0, Number(totals?.repair.in || 0)) +
+        Math.max(0, Number(totals?.service.in || 0));
+      const outwardTotal =
+        Math.abs(Number(totals?.outStockTotal || 0)) +
+        Math.abs(Number(totals?.repair.out || 0)) +
+        Math.abs(Number(totals?.service.out || 0));
+
+      const branchSerials = Object.values(serMap || {}).filter(
+        (s) => s && s.serialNo && (s.branchId || DEFAULT_BRANCH_ID) === branchId
+      );
+      const inStockSerials = branchSerials.filter((s) => s.status === 'in_stock').length;
+      const repairSerials = branchSerials.filter((s) => s.status === 'in_repair').length;
+      const serviceSerials = branchSerials.filter((s) => s.status === 'service_standby').length;
+
+      // Vehicle model-by-colour stock in this branch only
+      const colourByModel: Record<string, Array<{ colour: string; count: number }>> = {};
+      if (cat === 'vehicle' && latestRec?.colourLedger) {
+        Object.entries(latestRec.colourLedger).forEach(([modelId, cMap]) => {
+          const entries: Array<{ colour: string; count: number }> = [];
+          Object.entries(cMap || {}).forEach(([cName, val]) => {
+            const closing = Math.max(
+              0,
+              Number(val?.opening || 0) + Number(val?.in || 0) + Number(val?.out || 0)
+            );
+            if (closing > 0) {
+              entries.push({ colour: cName, count: closing });
+            }
+          });
+          entries.sort((a, b) => b.count - a.count);
+          if (entries.length > 0) {
+            colourByModel[modelId] = entries;
+          }
+        });
+      }
+
+      return {
+        category: cat,
+        latestDate: latestRec?.date || null,
+        openingTotal,
+        inwardTotal,
+        outwardTotal,
+        stdClosing,
+        repairClosing,
+        serviceClosing,
+        totalClosing,
+        models,
+        zeroStockModels: models.filter((m) => m.closing === 0).map((m) => m.name),
+        inStockSerials,
+        repairSerials,
+        serviceSerials,
+        colourByModel,
+      };
+    };
+
+    const battery = visibleCategories.includes('battery')
+      ? buildCategoryInsights('battery', records, columns, serials)
+      : null;
+    const charger = visibleCategories.includes('charger')
+      ? buildCategoryInsights('charger', chargerLedgers, chargerColumns, chargerSerials)
+      : null;
+    const vehicle = visibleCategories.includes('vehicle')
+      ? buildCategoryInsights('vehicle', vehicleLedgers, vehicleColumns, vehicleSerials)
+      : null;
+    const chassis =
+      branchId === FACTORY_BRANCH_ID && visibleCategories.includes('chassis')
+        ? buildCategoryInsights('chassis', chassisLedgers, chassisColumns, chassisSerials)
+        : null;
+    const motor =
+      branchId === FACTORY_BRANCH_ID && visibleCategories.includes('motor')
+        ? buildCategoryInsights('motor', motorLedgers, motorColumns, motorSerials)
+        : null;
+    const controller =
+      branchId === FACTORY_BRANCH_ID && visibleCategories.includes('controller')
+        ? buildCategoryInsights('controller', controllerLedgers, controllerColumns, controllerSerials)
+        : null;
+
+    const primaryList = [battery, charger, vehicle].filter(Boolean) as NonNullable<
+      typeof battery
+    >[];
+    const totalUnits =
+      (battery?.totalClosing || 0) +
+      (charger?.totalClosing || 0) +
+      (vehicle?.totalClosing || 0);
+    const totalInwardLatest = primaryList.reduce((s, c) => s + c.inwardTotal, 0);
+    const totalOutwardLatest = primaryList.reduce((s, c) => s + c.outwardTotal, 0);
+    const totalRepairAndService = primaryList.reduce(
+      (s, c) => s + c.repairClosing + c.serviceClosing,
+      0
+    );
+    const totalTrackedInStockSerials = primaryList.reduce((s, c) => s + c.inStockSerials, 0);
+    const latestDate =
+      battery?.latestDate || vehicle?.latestDate || charger?.latestDate || null;
+
+    let topModel: { name: string; closing: number; categoryLabel: string } | null = null;
+    primaryList.forEach((catData) => {
+      const catLabel = getCategoryMeta(catData.category).label;
+      catData.models.forEach((m) => {
+        if (m.closing > 0 && (!topModel || m.closing > topModel.closing)) {
+          topModel = { name: m.name, closing: m.closing, categoryLabel: catLabel };
+        }
+      });
+    });
+
+    const zeroStockAlerts = primaryList.flatMap((catData) =>
+      catData.zeroStockModels.map((name) => `${getCategoryMeta(catData.category).label}: ${name}`)
+    );
+
+    return {
+      battery,
+      charger,
+      vehicle,
+      chassis,
+      motor,
+      controller,
+      primaryList,
+      totalUnits,
+      totalInwardLatest,
+      totalOutwardLatest,
+      totalRepairAndService,
+      totalTrackedInStockSerials,
+      latestDate,
+      topModel: topModel as { name: string; closing: number; categoryLabel: string } | null,
+      zeroStockAlerts,
+    };
+  }, [
+    selectedBranch.id,
+    visibleCategories,
+    records,
+    columns,
+    serials,
+    chargerLedgers,
+    chargerColumns,
+    chargerSerials,
+    vehicleLedgers,
+    vehicleColumns,
+    vehicleSerials,
+    chassisLedgers,
+    chassisColumns,
+    chassisSerials,
+    motorLedgers,
+    motorColumns,
+    motorSerials,
+    controllerLedgers,
+    controllerColumns,
+    controllerSerials,
+  ]);
+
+  const branchSerialMatches = React.useMemo(() => {
+    const q = branchSerialSearchQuery.trim().toLowerCase();
+    if (!q) return [];
+    const matched = allIndexedSerials.filter(({ category, item }) => {
+      if ((item.branchId || DEFAULT_BRANCH_ID) !== selectedBranch.id) return false;
+      if (!visibleCategories.includes(category)) return false;
+      const candidates = [
+        item.serialNo,
+        item.chassisNo,
+        item.motorNo,
+        item.controllerNo,
+        item.batchNo,
+      ];
+      return candidates.some((val) => val && String(val).toLowerCase().includes(q));
+    });
+    matched.sort((a, b) => {
+      const aExact = a.item.serialNo.toLowerCase() === q ? 0 : 1;
+      const bExact = b.item.serialNo.toLowerCase() === q ? 0 : 1;
+      if (aExact !== bExact) return aExact - bExact;
+      const aInStock = a.item.status === 'in_stock' ? 0 : 1;
+      const bInStock = b.item.status === 'in_stock' ? 0 : 1;
+      if (aInStock !== bInStock) return aInStock - bInStock;
+      return a.item.serialNo.localeCompare(b.item.serialNo);
+    });
+    return matched;
+  }, [allIndexedSerials, branchSerialSearchQuery, selectedBranch.id, visibleCategories]);
 
   const content = (
     <div className="w-full max-w-4xl mx-auto space-y-6">
@@ -1310,8 +1582,679 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
           </div>
         </div>
       ) : (
-        /* STEP 2: Stock Category Selection for the Chosen Branch */
-        <div className="space-y-4">
+        /* STEP 2: Branch-Only Dashboard + Insights + Stock Category Selection */
+        <div className="space-y-6">
+          {/* BRANCH-SPECIFIC DASHBOARD & ITEM INSIGHTS */}
+          <section className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+            <div className="px-5 py-4 bg-slate-50 border-b border-slate-200 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-black text-slate-900 uppercase tracking-wider flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-blue-600" />
+                    <span>Total Stock Present in {selectedBranch.name}</span>
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Live closing inventory and item insights present in {selectedBranch.shortName} only
+                    {selectedBranchInsights.latestDate ? ` · Latest register: ${selectedBranchInsights.latestDate}` : ''}
+                  </p>
+                </div>
+                <div className="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-bold font-mono tabular-nums">
+                  {selectedBranch.shortName} Stock: {selectedBranchInsights.totalUnits} units
+                </div>
+              </div>
+
+              {/* Branch-Scoped Serial Number Search */}
+              <div className="bg-white rounded-xl border border-slate-200 p-2.5 sm:p-3 shadow-2xs space-y-2.5">
+                <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                  <div className="relative flex-1">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={branchSerialSearchQuery}
+                      onChange={(e) => setBranchSerialSearchQuery(e.target.value)}
+                      placeholder={`Search any Serial No., Chassis, Motor, or Controller No. in ${selectedBranch.shortName}...`}
+                      className="w-full pl-9 pr-8 py-2 text-xs font-medium text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+                    />
+                    {branchSerialSearchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setBranchSerialSearchQuery('')}
+                        aria-label="Clear branch serial search"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-700 rounded cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  <div className="text-[11px] font-semibold text-slate-500 px-1 shrink-0 tabular-nums">
+                    {branchSerialSearchQuery.trim()
+                      ? `${branchSerialMatches.length} match${branchSerialMatches.length === 1 ? '' : 'es'}`
+                      : `${allIndexedSerials.filter((e) => (e.item.branchId || DEFAULT_BRANCH_ID) === selectedBranch.id && visibleCategories.includes(e.category)).length} serials in branch`}
+                  </div>
+                </div>
+
+                {branchSerialSearchQuery.trim() && (
+                  <div className="border-t border-slate-100 pt-2.5">
+                    {branchSerialMatches.length === 0 ? (
+                      <div className="py-4 text-center text-xs text-slate-500">
+                        No serial number matching <strong className="font-mono text-slate-800">&quot;{branchSerialSearchQuery.trim()}&quot;</strong> found in {selectedBranch.shortName}.
+                      </div>
+                    ) : (
+                      <div className="max-h-60 overflow-y-auto divide-y divide-slate-100 rounded-lg border border-slate-200 bg-slate-50/40">
+                        {branchSerialMatches.slice(0, 20).map(({ category, item }) => {
+                          const catMeta = getCategoryMeta(category);
+                          const statusConfig =
+                            item.status === 'in_stock'
+                              ? { label: 'Present in Stock', cls: 'bg-emerald-100 text-emerald-800 border-emerald-200' }
+                              : item.status === 'in_repair'
+                              ? { label: 'In Repair', cls: 'bg-amber-100 text-amber-800 border-amber-200' }
+                              : item.status === 'service_standby'
+                              ? { label: 'Service Standby', cls: 'bg-indigo-100 text-indigo-800 border-indigo-200' }
+                              : { label: 'Dispatched / Out', cls: 'bg-rose-100 text-rose-800 border-rose-200' };
+                          return (
+                            <div
+                              key={`br-search-${category}-${item.serialNo}`}
+                              className="p-2.5 sm:px-3.5 bg-white hover:bg-blue-50/40 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                            >
+                              <div className="min-w-0 space-y-1">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="font-mono text-xs font-extrabold text-slate-900 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
+                                    {item.serialNo}
+                                  </span>
+                                  <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200">
+                                    {catMeta.label}
+                                  </span>
+                                  <span className={`text-[10px] font-bold px-2 py-0.5 rounded border ${statusConfig.cls}`}>
+                                    {statusConfig.label}
+                                  </span>
+                                  <span className="text-xs font-bold text-slate-700">
+                                    {item.modelName}
+                                    {item.batchNo ? ` (${item.batchNo})` : ''}
+                                  </span>
+                                </div>
+                                {(item.chassisNo || item.motorNo || item.controllerNo) && (
+                                  <div className="flex items-center gap-3 flex-wrap text-[10px] font-mono text-slate-500">
+                                    {item.chassisNo && <span>Chassis: {item.chassisNo}</span>}
+                                    {item.motorNo && <span>Motor: {item.motorNo}</span>}
+                                    {item.controllerNo && <span>Controller: {item.controllerNo}</span>}
+                                  </div>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => onSelectBranchAndCategory(selectedBranch.id, category)}
+                                className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-[11px] font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md cursor-pointer shrink-0 self-start sm:self-center"
+                              >
+                                <span>Open {catMeta.label}</span>
+                                <ArrowRight className="w-3 h-3" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="p-4 sm:p-5 space-y-5">
+              {/* Branch-Only Category Total KPI Cards */}
+              {selectedBranchInsights.primaryList.length > 0 && (
+                <div
+                  className={`grid grid-cols-1 gap-3.5 ${
+                    selectedBranchInsights.primaryList.length === 1
+                      ? 'sm:grid-cols-1 max-w-sm'
+                      : selectedBranchInsights.primaryList.length === 2
+                      ? 'sm:grid-cols-2'
+                      : 'sm:grid-cols-3'
+                  }`}
+                >
+                  {selectedBranchInsights.battery && (
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setSelectedDetailCategory('battery')}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setSelectedDetailCategory('battery');
+                        }
+                      }}
+                      className="p-4 rounded-xl border-2 border-blue-200 bg-blue-50/40 cursor-pointer hover:border-blue-400 hover:bg-blue-50/80 hover:shadow-md active:scale-[0.99] transition-all group select-none focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      title={`Click to view model-wise battery stock in ${selectedBranch.shortName}`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-extrabold text-blue-900 uppercase tracking-wider group-hover:text-blue-700">
+                          Total Batteries
+                        </span>
+                        <div className="w-8 h-8 rounded-lg bg-blue-100 text-blue-700 border border-blue-200 group-hover:bg-blue-600 group-hover:text-white transition-colors flex items-center justify-center shrink-0">
+                          <BatteryCharging className="w-4 h-4" />
+                        </div>
+                      </div>
+                      <div className="text-3xl font-black text-slate-900 font-mono tabular-nums mt-2">
+                        {selectedBranchInsights.battery.totalClosing}
+                      </div>
+                      <div className="mt-1 flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-slate-600 font-medium tabular-nums">
+                          Std {selectedBranchInsights.battery.stdClosing} · Repair{' '}
+                          {selectedBranchInsights.battery.repairClosing} · Service{' '}
+                          {selectedBranchInsights.battery.serviceClosing}
+                        </span>
+                        <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-blue-700 group-hover:translate-x-0.5 transition-transform shrink-0">
+                          <span>Details</span>
+                          <ArrowRight className="w-3 h-3" />
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {selectedBranchInsights.charger && (
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setSelectedDetailCategory('charger')}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setSelectedDetailCategory('charger');
+                        }
+                      }}
+                      className="p-4 rounded-xl border-2 border-amber-200 bg-amber-50/40 cursor-pointer hover:border-amber-400 hover:bg-amber-50/80 hover:shadow-md active:scale-[0.99] transition-all group select-none focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      title={`Click to view model-wise charger stock in ${selectedBranch.shortName}`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-extrabold text-amber-900 uppercase tracking-wider group-hover:text-amber-700">
+                          Total Chargers
+                        </span>
+                        <div className="w-8 h-8 rounded-lg bg-amber-100 text-amber-700 border border-amber-200 group-hover:bg-amber-600 group-hover:text-white transition-colors flex items-center justify-center shrink-0">
+                          <Zap className="w-4 h-4" />
+                        </div>
+                      </div>
+                      <div className="text-3xl font-black text-slate-900 font-mono tabular-nums mt-2">
+                        {selectedBranchInsights.charger.totalClosing}
+                      </div>
+                      <div className="mt-1 flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-slate-600 font-medium tabular-nums">
+                          Std {selectedBranchInsights.charger.stdClosing} · Repair{' '}
+                          {selectedBranchInsights.charger.repairClosing} · Service{' '}
+                          {selectedBranchInsights.charger.serviceClosing}
+                        </span>
+                        <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-amber-700 group-hover:translate-x-0.5 transition-transform shrink-0">
+                          <span>Details</span>
+                          <ArrowRight className="w-3 h-3" />
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {selectedBranchInsights.vehicle && (
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setSelectedDetailCategory('vehicle')}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setSelectedDetailCategory('vehicle');
+                        }
+                      }}
+                      className="p-4 rounded-xl border-2 border-emerald-200 bg-emerald-50/40 cursor-pointer hover:border-emerald-400 hover:bg-emerald-50/80 hover:shadow-md active:scale-[0.99] transition-all group select-none focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                      title={`Click to view model and colour-wise vehicle stock in ${selectedBranch.shortName}`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-extrabold text-emerald-900 uppercase tracking-wider group-hover:text-emerald-700">
+                          Total Vehicles
+                        </span>
+                        <div className="w-8 h-8 rounded-lg bg-emerald-100 text-emerald-700 border border-emerald-200 group-hover:bg-emerald-600 group-hover:text-white transition-colors flex items-center justify-center shrink-0">
+                          <Car className="w-4 h-4" />
+                        </div>
+                      </div>
+                      <div className="text-3xl font-black text-slate-900 font-mono tabular-nums mt-2">
+                        {selectedBranchInsights.vehicle.totalClosing}
+                      </div>
+                      <div className="mt-1 flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-slate-600 font-medium tabular-nums">
+                          Std {selectedBranchInsights.vehicle.stdClosing} · Repair{' '}
+                          {selectedBranchInsights.vehicle.repairClosing} · Service{' '}
+                          {selectedBranchInsights.vehicle.serviceClosing}
+                        </span>
+                        <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-emerald-700 group-hover:translate-x-0.5 transition-transform shrink-0">
+                          <span>Details</span>
+                          <ArrowRight className="w-3 h-3" />
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Factory Branch Component Strip (Branch 5 Only) */}
+              {selectedBranch.id === FACTORY_BRANCH_ID &&
+                (selectedBranchInsights.chassis ||
+                  selectedBranchInsights.motor ||
+                  selectedBranchInsights.controller) && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    {selectedBranchInsights.chassis && (
+                      <div
+                        onClick={() => onSelectBranchAndCategory(FACTORY_BRANCH_ID, 'chassis')}
+                        className="px-3 py-2.5 rounded-lg border border-cyan-200 bg-cyan-50/40 hover:border-cyan-400 transition-colors cursor-pointer flex items-center justify-between gap-2"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <div className="w-6 h-6 rounded-md bg-cyan-100 text-cyan-700 border border-cyan-200 flex items-center justify-center shrink-0">
+                            <Shield className="w-3.5 h-3.5" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-bold text-cyan-950 uppercase tracking-wide truncate">
+                              Chassis Stock
+                            </div>
+                            <div className="text-[10px] text-slate-500 truncate">
+                              In-stock: {selectedBranchInsights.chassis.inStockSerials} serials
+                            </div>
+                          </div>
+                        </div>
+                        <span className="text-lg font-extrabold text-slate-900 font-mono tabular-nums shrink-0">
+                          {selectedBranchInsights.chassis.totalClosing}
+                        </span>
+                      </div>
+                    )}
+
+                    {selectedBranchInsights.motor && (
+                      <div
+                        onClick={() => onSelectBranchAndCategory(FACTORY_BRANCH_ID, 'motor')}
+                        className="px-3 py-2.5 rounded-lg border border-purple-200 bg-purple-50/40 hover:border-purple-400 transition-colors cursor-pointer flex items-center justify-between gap-2"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <div className="w-6 h-6 rounded-md bg-purple-100 text-purple-700 border border-purple-200 flex items-center justify-center shrink-0">
+                            <Cog className="w-3.5 h-3.5" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-bold text-purple-950 uppercase tracking-wide truncate">
+                              Motor Stock
+                            </div>
+                            <div className="text-[10px] text-slate-500 truncate">
+                              In-stock: {selectedBranchInsights.motor.inStockSerials} serials
+                            </div>
+                          </div>
+                        </div>
+                        <span className="text-lg font-extrabold text-slate-900 font-mono tabular-nums shrink-0">
+                          {selectedBranchInsights.motor.totalClosing}
+                        </span>
+                      </div>
+                    )}
+
+                    {selectedBranchInsights.controller && (
+                      <div
+                        onClick={() => onSelectBranchAndCategory(FACTORY_BRANCH_ID, 'controller')}
+                        className="px-3 py-2.5 rounded-lg border border-orange-200 bg-orange-50/40 hover:border-orange-400 transition-colors cursor-pointer flex items-center justify-between gap-2"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <div className="w-6 h-6 rounded-md bg-orange-100 text-orange-700 border border-orange-200 flex items-center justify-center shrink-0">
+                            <Cpu className="w-3.5 h-3.5" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-bold text-orange-950 uppercase tracking-wide truncate">
+                              Controller Stock
+                            </div>
+                            <div className="text-[10px] text-slate-500 truncate">
+                              In-stock: {selectedBranchInsights.controller.inStockSerials} serials
+                            </div>
+                          </div>
+                        </div>
+                        <span className="text-lg font-extrabold text-slate-900 font-mono tabular-nums shrink-0">
+                          {selectedBranchInsights.controller.totalClosing}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+              {/* BELOW TOTALS: BRANCH-ONLY ITEM INSIGHTS */}
+              {selectedBranchInsights.primaryList.length > 0 && (
+                <div className="pt-4 border-t border-slate-200 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                    <div>
+                      <h3 className="text-xs font-black text-slate-900 uppercase tracking-wider flex items-center gap-2">
+                        <BarChart3 className="w-4 h-4 text-blue-600" />
+                        <span>Item Insights — {selectedBranch.shortName}</span>
+                      </h3>
+                      <p className="text-[11px] text-slate-500 mt-0.5">
+                        Model breakdown, colour distribution, movement summary &amp; stock alerts for this branch
+                      </p>
+                    </div>
+
+                    {selectedBranchInsights.primaryList.length > 1 && (
+                      <div className="inline-flex items-center gap-1 bg-slate-100 p-1 rounded-lg border border-slate-200 self-start sm:self-auto flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => setInsightFilter('all')}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                            insightFilter === 'all'
+                              ? 'bg-slate-900 text-white shadow-2xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          All Items
+                        </button>
+                        {selectedBranchInsights.battery && (
+                          <button
+                            type="button"
+                            onClick={() => setInsightFilter('battery')}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                              insightFilter === 'battery'
+                                ? 'bg-blue-600 text-white shadow-2xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            Batteries
+                          </button>
+                        )}
+                        {selectedBranchInsights.charger && (
+                          <button
+                            type="button"
+                            onClick={() => setInsightFilter('charger')}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                              insightFilter === 'charger'
+                                ? 'bg-amber-600 text-white shadow-2xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            Chargers
+                          </button>
+                        )}
+                        {selectedBranchInsights.vehicle && (
+                          <button
+                            type="button"
+                            onClick={() => setInsightFilter('vehicle')}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                              insightFilter === 'vehicle'
+                                ? 'bg-emerald-600 text-white shadow-2xs'
+                                : 'text-slate-600 hover:text-slate-900'
+                            }`}
+                          >
+                            Vehicles
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Quick Highlight Summary Strip */}
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+                      <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1">
+                        <TrendingUp className="w-3 h-3 text-emerald-600" />
+                        <span>Latest Day Movement</span>
+                      </div>
+                      <div className="flex items-center gap-2 text-xs font-mono font-extrabold tabular-nums">
+                        <span className="text-emerald-700">+{selectedBranchInsights.totalInwardLatest} In</span>
+                        <span className="text-slate-300">·</span>
+                        <span className="text-rose-700">-{selectedBranchInsights.totalOutwardLatest} Out</span>
+                      </div>
+                      <div className="text-[10px] text-slate-500 truncate">
+                        {selectedBranchInsights.latestDate ? `Date: ${selectedBranchInsights.latestDate}` : 'No entries recorded yet'}
+                      </div>
+                    </div>
+
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+                      <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1">
+                        <CheckCircle2 className="w-3 h-3 text-blue-600" />
+                        <span>Top Stocked Model</span>
+                      </div>
+                      <div className="text-xs font-extrabold text-slate-900 truncate">
+                        {selectedBranchInsights.topModel
+                          ? `${selectedBranchInsights.topModel.name} (${selectedBranchInsights.topModel.closing})`
+                          : 'No stock yet'}
+                      </div>
+                      <div className="text-[10px] text-slate-500 truncate">
+                        {selectedBranchInsights.topModel
+                          ? `${selectedBranchInsights.topModel.categoryLabel} in ${selectedBranch.shortName}`
+                          : 'Add stock to view top model'}
+                      </div>
+                    </div>
+
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+                      <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1">
+                        <AlertCircle className="w-3 h-3 text-amber-600" />
+                        <span>Zero-Stock Models</span>
+                      </div>
+                      <div className="text-xs font-extrabold text-slate-900 font-mono tabular-nums">
+                        {selectedBranchInsights.zeroStockAlerts.length} model{selectedBranchInsights.zeroStockAlerts.length === 1 ? '' : 's'} at 0
+                      </div>
+                      <div className="text-[10px] text-slate-500 truncate" title={selectedBranchInsights.zeroStockAlerts.join(', ')}>
+                        {selectedBranchInsights.zeroStockAlerts.length > 0
+                          ? selectedBranchInsights.zeroStockAlerts.slice(0, 2).join(', ')
+                          : 'All standard models stocked'}
+                      </div>
+                    </div>
+
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+                      <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1">
+                        <TrendingDown className="w-3 h-3 text-indigo-600" />
+                        <span>Tracked &amp; Service</span>
+                      </div>
+                      <div className="text-xs font-extrabold text-slate-900 font-mono tabular-nums">
+                        {selectedBranchInsights.totalTrackedInStockSerials} Serials · {selectedBranchInsights.totalRepairAndService} Rep/Svc
+                      </div>
+                      <div className="text-[10px] text-slate-500 truncate">
+                        {(pendingTransfersByBranch[selectedBranch.id] || 0) > 0
+                          ? `${pendingTransfersByBranch[selectedBranch.id]} incoming transfer pending`
+                          : `In ${selectedBranch.shortName} inventory`}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Model-by-Model Insights Per Category */}
+                  <div className="space-y-3">
+                    {selectedBranchInsights.primaryList
+                      .filter((item) => insightFilter === 'all' || item.category === insightFilter)
+                      .map((catData) => {
+                        const isVehicle = catData.category === 'vehicle';
+                        const isCharger = catData.category === 'charger';
+                        const theme = isVehicle
+                          ? {
+                              border: 'border-emerald-200',
+                              headerBg: 'bg-emerald-50/60 border-emerald-200',
+                              title: 'text-emerald-950',
+                              bar: 'bg-emerald-500',
+                              btn: 'bg-emerald-600 hover:bg-emerald-700 text-white',
+                              Icon: Car,
+                              iconCls: 'text-emerald-700',
+                              label: 'Vehicles',
+                            }
+                          : isCharger
+                          ? {
+                              border: 'border-amber-200',
+                              headerBg: 'bg-amber-50/60 border-amber-200',
+                              title: 'text-amber-950',
+                              bar: 'bg-amber-500',
+                              btn: 'bg-amber-600 hover:bg-amber-700 text-white',
+                              Icon: Zap,
+                              iconCls: 'text-amber-700',
+                              label: 'Chargers',
+                            }
+                          : {
+                              border: 'border-blue-200',
+                              headerBg: 'bg-blue-50/60 border-blue-200',
+                              title: 'text-blue-950',
+                              bar: 'bg-blue-600',
+                              btn: 'bg-blue-600 hover:bg-blue-700 text-white',
+                              Icon: BatteryCharging,
+                              iconCls: 'text-blue-700',
+                              label: 'Batteries',
+                            };
+                        const CatIcon = theme.Icon;
+                        const maxModelClosing = Math.max(
+                          1,
+                          ...catData.models.map((m) => m.closing),
+                          catData.repairClosing,
+                          catData.serviceClosing
+                        );
+
+                        return (
+                          <div
+                            key={`insight-${selectedBranch.id}-${catData.category}`}
+                            className={`rounded-xl border ${theme.border} overflow-hidden bg-white`}
+                          >
+                            <div
+                              className={`px-4 py-2.5 border-b ${theme.headerBg} flex flex-wrap items-center justify-between gap-2`}
+                            >
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <CatIcon className={`w-4 h-4 ${theme.iconCls} shrink-0`} />
+                                <span className={`text-xs font-black uppercase tracking-wide ${theme.title}`}>
+                                  {theme.label} in {selectedBranch.shortName}
+                                </span>
+                                <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-800 tabular-nums">
+                                  Total: {catData.totalClosing}
+                                </span>
+                                {catData.latestDate && (
+                                  <span className="text-[10px] font-mono text-slate-500">
+                                    Open {catData.openingTotal} · +{catData.inwardTotal} In · -{catData.outwardTotal} Out
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedDetailCategory(catData.category as StockCategoryId)}
+                                  className="px-2.5 py-1 text-[11px] font-bold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-md cursor-pointer"
+                                >
+                                  Breakdown
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onSelectBranchAndCategory(
+                                      selectedBranch.id,
+                                      catData.category as StockCategoryId
+                                    )
+                                  }
+                                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold rounded-md cursor-pointer ${theme.btn}`}
+                                >
+                                  <span>Open Register</span>
+                                  <ArrowRight className="w-3 h-3" />
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="p-3.5 space-y-3">
+                              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
+                                {catData.models.map((m) => {
+                                  const pct = Math.round((m.closing / maxModelClosing) * 100);
+                                  const modelColours = catData.colourByModel[m.id] || [];
+                                  return (
+                                    <div
+                                      key={m.id}
+                                      className={`p-2.5 rounded-lg border text-xs space-y-1.5 ${
+                                        m.closing > 0
+                                          ? 'bg-slate-50/60 border-slate-200'
+                                          : 'bg-slate-50/30 border-slate-100 text-slate-400'
+                                      }`}
+                                    >
+                                      <div className="flex items-center justify-between gap-1">
+                                        <span className="font-bold text-slate-800 truncate text-[11px]" title={m.name}>
+                                          {m.name}
+                                        </span>
+                                        <span
+                                          className={`font-mono font-black text-sm tabular-nums ${
+                                            m.closing > 0 ? 'text-slate-900' : 'text-slate-400'
+                                          }`}
+                                        >
+                                          {m.closing}
+                                        </span>
+                                      </div>
+                                      <div className="w-full h-1.5 bg-slate-200/70 rounded-full overflow-hidden">
+                                        <div
+                                          className={`h-full rounded-full ${m.closing > 0 ? theme.bar : 'bg-transparent'}`}
+                                          style={{ width: `${m.closing > 0 ? Math.max(8, pct) : 0}%` }}
+                                        ></div>
+                                      </div>
+                                      {(m.inward > 0 || m.outward > 0) && (
+                                        <div className="text-[10px] font-mono text-slate-500 tabular-nums">
+                                          {m.inward > 0 && <span className="text-emerald-700 mr-1.5">+{m.inward}</span>}
+                                          {m.outward > 0 && <span className="text-rose-700">-{m.outward}</span>}
+                                        </div>
+                                      )}
+                                      {isVehicle && modelColours.length > 0 && (
+                                        <div className="flex flex-wrap gap-1 pt-0.5">
+                                          {modelColours.slice(0, 4).map((c) => (
+                                            <span
+                                              key={c.colour}
+                                              className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[9px] font-semibold text-slate-700"
+                                            >
+                                              {c.colour}: {c.count}
+                                            </span>
+                                          ))}
+                                          {modelColours.length > 4 && (
+                                            <span className="text-[9px] text-slate-500 font-semibold">
+                                              +{modelColours.length - 4} more
+                                            </span>
+                                          )}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+
+                                {/* Repair & Service Pills */}
+                                <div className="p-2.5 rounded-lg border border-slate-200 bg-slate-50/60 text-xs space-y-1.5">
+                                  <div className="flex items-center justify-between gap-1">
+                                    <span className="font-bold text-slate-700 truncate text-[11px]">
+                                      {getSpecialModelLabel('repair', catData.category as StockCategoryId, 'short')}
+                                    </span>
+                                    <span className="font-mono font-black text-sm text-slate-900 tabular-nums">
+                                      {catData.repairClosing}
+                                    </span>
+                                  </div>
+                                  <div className="text-[10px] text-slate-500">
+                                    Serials in repair: {catData.repairSerials}
+                                  </div>
+                                </div>
+
+                                <div className="p-2.5 rounded-lg border border-slate-200 bg-slate-50/60 text-xs space-y-1.5">
+                                  <div className="flex items-center justify-between gap-1">
+                                    <span className="font-bold text-slate-700 truncate text-[11px]">
+                                      {getSpecialModelLabel('service', catData.category as StockCategoryId, 'short')}
+                                    </span>
+                                    <span className="font-mono font-black text-sm text-slate-900 tabular-nums">
+                                      {catData.serviceClosing}
+                                    </span>
+                                  </div>
+                                  <div className="text-[10px] text-slate-500">
+                                    Service standby: {catData.serviceSerials}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-slate-500 border-t border-slate-100">
+                                <span>
+                                  Tracked in-stock serials in {selectedBranch.shortName}:{' '}
+                                  <strong className="font-mono text-slate-800">{catData.inStockSerials}</strong>
+                                  {catData.stdClosing > catData.inStockSerials && (
+                                    <span className="text-amber-700 font-semibold ml-1.5">
+                                      ({catData.stdClosing - catData.inStockSerials} unassigned)
+                                    </span>
+                                  )}
+                                </span>
+                                {catData.zeroStockModels.length > 0 && (
+                                  <span className="text-amber-700 font-medium truncate">
+                                    Out of stock: {catData.zeroStockModels.join(', ')}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* Stock Category Selection Cards for the Chosen Branch */}
+          <div className="space-y-4">
           <div className="flex items-center justify-between px-1">
             <div className="flex items-center gap-2">
               <span className="text-xs font-bold px-2 py-0.5 rounded bg-blue-100 text-blue-900 border border-blue-200">
@@ -1343,9 +2286,16 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                     <div className="p-3.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-xl group-hover:bg-emerald-600 group-hover:text-white transition-colors">
                       <Car className="w-8 h-8" />
                     </div>
-                    <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
-                      Full Register Active
-                    </span>
+                    <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                      {(pendingTransfersByBranchAndCategory[selectedBranch.id]?.vehicle || 0) > 0 && (
+                        <span className="text-[10px] font-extrabold px-2.5 py-1 rounded-full bg-amber-400 text-slate-950 border border-amber-500 animate-pulse">
+                          {pendingTransfersByBranchAndCategory[selectedBranch.id]?.vehicle} Receive Goods
+                        </span>
+                      )}
+                      <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
+                        Full Register Active
+                      </span>
+                    </div>
                   </div>
 
                   <div className="mt-4">
@@ -1396,9 +2346,16 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                         <div className="p-2 bg-cyan-50 text-cyan-700 border border-cyan-200 rounded-lg group-hover:bg-cyan-600 group-hover:text-white transition-colors">
                           <Shield className="w-4 h-4" />
                         </div>
-                        <span className="text-[9px] font-bold px-2 py-0.5 rounded-full bg-cyan-100 text-cyan-900 border border-cyan-200">
-                          Component
-                        </span>
+                        <div className="flex items-center gap-1 flex-wrap justify-end">
+                          {(pendingTransfersByBranchAndCategory[selectedBranch.id]?.chassis || 0) > 0 && (
+                            <span className="text-[9px] font-extrabold px-2 py-0.5 rounded-full bg-amber-400 text-slate-950 border border-amber-500 animate-pulse">
+                              {pendingTransfersByBranchAndCategory[selectedBranch.id]?.chassis} Receive
+                            </span>
+                          )}
+                          <span className="text-[9px] font-bold px-2 py-0.5 rounded-full bg-cyan-100 text-cyan-900 border border-cyan-200">
+                            Component
+                          </span>
+                        </div>
                       </div>
 
                       <div className="mt-2.5">
@@ -1433,9 +2390,16 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                         <div className="p-2 bg-purple-50 text-purple-700 border border-purple-200 rounded-lg group-hover:bg-purple-600 group-hover:text-white transition-colors">
                           <Cog className="w-4 h-4" />
                         </div>
-                        <span className="text-[9px] font-bold px-2 py-0.5 rounded-full bg-purple-100 text-purple-900 border border-purple-200">
-                          Component
-                        </span>
+                        <div className="flex items-center gap-1 flex-wrap justify-end">
+                          {(pendingTransfersByBranchAndCategory[selectedBranch.id]?.motor || 0) > 0 && (
+                            <span className="text-[9px] font-extrabold px-2 py-0.5 rounded-full bg-amber-400 text-slate-950 border border-amber-500 animate-pulse">
+                              {pendingTransfersByBranchAndCategory[selectedBranch.id]?.motor} Receive
+                            </span>
+                          )}
+                          <span className="text-[9px] font-bold px-2 py-0.5 rounded-full bg-purple-100 text-purple-900 border border-purple-200">
+                            Component
+                          </span>
+                        </div>
                       </div>
 
                       <div className="mt-2.5">
@@ -1470,9 +2434,16 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                         <div className="p-2 bg-orange-50 text-orange-700 border border-orange-200 rounded-lg group-hover:bg-orange-600 group-hover:text-white transition-colors">
                           <Cpu className="w-4 h-4" />
                         </div>
-                        <span className="text-[9px] font-bold px-2 py-0.5 rounded-full bg-orange-100 text-orange-900 border border-orange-200">
-                          Component
-                        </span>
+                        <div className="flex items-center gap-1 flex-wrap justify-end">
+                          {(pendingTransfersByBranchAndCategory[selectedBranch.id]?.controller || 0) > 0 && (
+                            <span className="text-[9px] font-extrabold px-2 py-0.5 rounded-full bg-amber-400 text-slate-950 border border-amber-500 animate-pulse">
+                              {pendingTransfersByBranchAndCategory[selectedBranch.id]?.controller} Receive
+                            </span>
+                          )}
+                          <span className="text-[9px] font-bold px-2 py-0.5 rounded-full bg-orange-100 text-orange-900 border border-orange-200">
+                            Component
+                          </span>
+                        </div>
                       </div>
 
                       <div className="mt-2.5">
@@ -1512,9 +2483,16 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                         <div className="p-3.5 bg-blue-50 text-blue-600 border border-blue-200 rounded-xl group-hover:bg-blue-600 group-hover:text-white transition-colors">
                           <BatteryCharging className="w-8 h-8" />
                         </div>
-                        <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
-                          Full Register Active
-                        </span>
+                        <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                          {(pendingTransfersByBranchAndCategory[selectedBranch.id]?.battery || 0) > 0 && (
+                            <span className="text-[10px] font-extrabold px-2.5 py-1 rounded-full bg-amber-400 text-slate-950 border border-amber-500 animate-pulse">
+                              {pendingTransfersByBranchAndCategory[selectedBranch.id]?.battery} Receive Goods
+                            </span>
+                          )}
+                          <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
+                            Full Register Active
+                          </span>
+                        </div>
                       </div>
 
                       <div className="mt-4">
@@ -1559,9 +2537,16 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                         <div className="p-3.5 bg-amber-50 text-amber-600 border border-amber-200 rounded-xl group-hover:bg-amber-600 group-hover:text-white transition-colors">
                           <Zap className="w-8 h-8" />
                         </div>
-                        <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
-                          Full Register Active
-                        </span>
+                        <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                          {(pendingTransfersByBranchAndCategory[selectedBranch.id]?.charger || 0) > 0 && (
+                            <span className="text-[10px] font-extrabold px-2.5 py-1 rounded-full bg-amber-400 text-slate-950 border border-amber-500 animate-pulse">
+                              {pendingTransfersByBranchAndCategory[selectedBranch.id]?.charger} Receive Goods
+                            </span>
+                          )}
+                          <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
+                            Full Register Active
+                          </span>
+                        </div>
                       </div>
 
                       <div className="mt-4">
@@ -1620,9 +2605,16 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                   <div className="p-3.5 bg-blue-50 text-blue-600 border border-blue-200 rounded-xl group-hover:bg-blue-600 group-hover:text-white transition-colors">
                     <BatteryCharging className="w-8 h-8" />
                   </div>
-                  <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
-                    Full Register Active
-                  </span>
+                  <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                    {(pendingTransfersByBranchAndCategory[selectedBranch.id]?.battery || 0) > 0 && (
+                      <span className="text-[10px] font-extrabold px-2.5 py-1 rounded-full bg-amber-400 text-slate-950 border border-amber-500 animate-pulse">
+                        {pendingTransfersByBranchAndCategory[selectedBranch.id]?.battery} Receive Goods
+                      </span>
+                    )}
+                    <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
+                      Full Register Active
+                    </span>
+                  </div>
                 </div>
 
                 <div className="mt-4">
@@ -1667,9 +2659,16 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                   <div className="p-3.5 bg-amber-50 text-amber-600 border border-amber-200 rounded-xl group-hover:bg-amber-600 group-hover:text-white transition-colors">
                     <Zap className="w-8 h-8" />
                   </div>
-                  <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
-                    Full Register Active
-                  </span>
+                  <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                    {(pendingTransfersByBranchAndCategory[selectedBranch.id]?.charger || 0) > 0 && (
+                      <span className="text-[10px] font-extrabold px-2.5 py-1 rounded-full bg-amber-400 text-slate-950 border border-amber-500 animate-pulse">
+                        {pendingTransfersByBranchAndCategory[selectedBranch.id]?.charger} Receive Goods
+                      </span>
+                    )}
+                    <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
+                      Full Register Active
+                    </span>
+                  </div>
                 </div>
 
                 <div className="mt-4">
@@ -1716,9 +2715,16 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                   <div className="p-3.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-xl group-hover:bg-emerald-600 group-hover:text-white transition-colors">
                     <Car className="w-8 h-8" />
                   </div>
-                  <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
-                    Full Register Active
-                  </span>
+                  <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                    {(pendingTransfersByBranchAndCategory[selectedBranch.id]?.vehicle || 0) > 0 && (
+                      <span className="text-[10px] font-extrabold px-2.5 py-1 rounded-full bg-amber-400 text-slate-950 border border-amber-500 animate-pulse">
+                        {pendingTransfersByBranchAndCategory[selectedBranch.id]?.vehicle} Receive Goods
+                      </span>
+                    )}
+                    <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
+                      Full Register Active
+                    </span>
+                  </div>
                 </div>
 
                 <div className="mt-4">
@@ -1755,6 +2761,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
               )}
             </div>
           )}
+          </div>
         </div>
       )}
     </div>
@@ -1765,7 +2772,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
       isOpen={Boolean(selectedDetailCategory)}
       onClose={() => setSelectedDetailCategory(null)}
       category={selectedDetailCategory}
-      branches={visibleBranches}
+      branches={viewStep === 'categories' ? [selectedBranch] : visibleBranches}
       records={records}
       chargerLedgers={chargerLedgers}
       vehicleLedgers={vehicleLedgers}

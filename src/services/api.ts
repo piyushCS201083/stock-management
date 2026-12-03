@@ -4053,6 +4053,65 @@ export async function apiReceiveTransfers(
   return res.transfers;
 }
 
+export interface DiscardTransfersResult extends ReceiveTransfersResult {
+  createdReturns?: BranchTransfer[];
+}
+
+export async function apiDiscardTransfersWithMeta(
+  selections: Array<{ transferId: string; itemIds?: string[] }>,
+  discardedBy?: string,
+  reason?: string
+): Promise<DiscardTransfersResult> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/transfers/discard`, {
+      method: 'POST',
+      headers: buildBranchHeaders(true),
+      body: JSON.stringify({ selections, discardedBy, reason }),
+    });
+    handleMaybeUnauthorized(res);
+    const json = await safeParseJsonResponse(res);
+    const {
+      persistedToServer,
+      persistedToRemote,
+      isLocalMode,
+      connectionState,
+    } = evaluateServerPersistence(res.ok, json);
+    if (persistedToServer && Array.isArray(json?.data)) {
+      saveLocalTransfers(json.data);
+      return {
+        transfers: json.data,
+        createdReturns: Array.isArray(json.createdReturns) ? json.createdReturns : [],
+        persistedToServer: true,
+        persistedToRemote,
+        isLocalMode,
+        storage: json.storage,
+        connectionState,
+        error: json.remoteError,
+      };
+    }
+    return {
+      transfers: loadLocalTransfers(),
+      persistedToServer: false,
+      persistedToRemote: false,
+      isLocalMode: false,
+      storage: json?.storage,
+      connectionState: 'disconnected',
+      error: json?.error || json?.remoteError || `Database rejected discard return (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
+    console.warn('[API] Discard transfers failed:', err);
+    return {
+      transfers: loadLocalTransfers(),
+      persistedToServer: false,
+      persistedToRemote: false,
+      isLocalMode: false,
+      connectionState: 'disconnected',
+      error: err?.message || 'Network unavailable',
+    };
+  }
+}
+
 // =========================================================================
 // Vehicle Manufacturing Factory APIs (Chassis, Motor, Controller & Assembly)
 // =========================================================================

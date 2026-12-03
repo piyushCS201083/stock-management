@@ -154,6 +154,7 @@ import {
   apiFetchTransfers,
   apiCreateTransfer,
   apiReceiveTransfersWithMeta,
+  apiDiscardTransfersWithMeta,
   saveLocalTransfers,
   flushPendingMetadataToServer,
   getPendingMetadataSyncKeys,
@@ -401,6 +402,7 @@ export default function App() {
     metricTitle: '',
   });
   const [isReceivingGoods, setIsReceivingGoods] = useState<boolean>(false);
+  const [isDiscardingGoods, setIsDiscardingGoods] = useState<boolean>(false);
   const [backendStatus, setBackendStatus] = useState<BackendStatus | null>(null);
   const [dbSyncError, setDbSyncError] = useState<string | null>(null);
   const [isRetryingDbSync, setIsRetryingDbSync] = useState<boolean>(false);
@@ -722,22 +724,38 @@ export default function App() {
   const entityCap = activeCategoryMeta.label;
   const entityLower = activeCategoryMeta.label.toLowerCase();
 
-  const pendingTransfersByBranch = useMemo(() => {
-    const counts: Record<string, number> = {};
+  const pendingTransfersByBranchAndCategory = useMemo(() => {
+    const counts: Record<string, Partial<Record<StockCategoryId, number>>> = {};
     transfers
-      .filter(
-        (t) =>
+      .filter((t) => {
+        const cat = (t.category || 'battery') as StockCategoryId;
+        return (
           t.status !== 'received' &&
-          allowedCategories.includes((t.category || 'battery') as StockCategoryId)
-      )
+          sessionCategories.includes(cat) &&
+          (t.toBranchId === FACTORY_BRANCH_ID || !isFactoryOnlyCategory(cat))
+        );
+      })
       .forEach((t) => {
+        const cat = (t.category || 'battery') as StockCategoryId;
         const unreceivedCount = (t.items || []).filter((it) => !it.received).length;
         if (unreceivedCount > 0) {
-          counts[t.toBranchId] = (counts[t.toBranchId] || 0) + unreceivedCount;
+          if (!counts[t.toBranchId]) counts[t.toBranchId] = {};
+          counts[t.toBranchId][cat] = (counts[t.toBranchId][cat] || 0) + unreceivedCount;
         }
       });
     return counts;
-  }, [transfers, allowedCategories]);
+  }, [transfers, sessionCategories]);
+
+  const pendingTransfersByBranch = useMemo(() => {
+    const counts: Record<string, number> = {};
+    Object.entries(pendingTransfersByBranchAndCategory).forEach(([branchId, catMap]) => {
+      const total = Object.values(catMap || {}).reduce((sum, n) => sum + (n || 0), 0);
+      if (total > 0) counts[branchId] = total;
+    });
+    return counts;
+  }, [pendingTransfersByBranchAndCategory]);
+
+  const pendingByCatForActiveBranch = pendingTransfersByBranchAndCategory[activeBranchId] || {};
 
   const activeCategoryTransfers = useMemo(() => {
     return transfers.filter((t) => (t.category || 'battery') === activeLedgerCategory);
@@ -759,21 +777,29 @@ export default function App() {
 
   const pendingIncomingSummary = useMemo(() => {
     if (pendingIncomingForActiveBranch.length === 0) {
-      return { totalUnits: 0, headline: '' };
+      return { totalUnits: 0, headline: '', hasDiscardReturns: false };
     }
-    const bySender = new Map<string, { senderName: string; totalUnits: number; labels: string[] }>();
+    const bySender = new Map<
+      string,
+      { senderName: string; isDiscardReturn: boolean; totalUnits: number; labels: string[] }
+    >();
     let totalUnits = 0;
+    let hasDiscardReturns = false;
     pendingIncomingForActiveBranch.forEach(({ transfer, item }) => {
       const qty = item.quantity || 1;
       totalUnits += qty;
-      const cur = bySender.get(transfer.fromBranchId) || {
+      const isReturn = Boolean(transfer.isDiscardReturn);
+      if (isReturn) hasDiscardReturns = true;
+      const mapKey = `${transfer.fromBranchId}::${isReturn ? 'return' : 'send'}`;
+      const cur = bySender.get(mapKey) || {
         senderName: transfer.fromBranchName,
+        isDiscardReturn: isReturn,
         totalUnits: 0,
         labels: [],
       };
       cur.totalUnits += qty;
       cur.labels.push(`${qty}× ${item.modelName}`);
-      bySender.set(transfer.fromBranchId, cur);
+      bySender.set(mapKey, cur);
     });
     const headline = Array.from(bySender.values())
       .map((s) => {
@@ -781,10 +807,12 @@ export default function App() {
           s.totalUnits === 1
             ? activeCategoryMeta.label.toLowerCase()
             : activeCategoryMeta.plural.toLowerCase();
-        return `${s.senderName} sent you ${s.totalUnits} ${unitWord} (${s.labels.join(', ')})`;
+        return s.isDiscardReturn
+          ? `${s.senderName} discarded back what you sent: ${s.totalUnits} ${unitWord} (${s.labels.join(', ')}) — please receive that item back`
+          : `${s.senderName} sent you ${s.totalUnits} ${unitWord} (${s.labels.join(', ')})`;
       })
       .join(' · ');
-    return { totalUnits, headline };
+    return { totalUnits, headline, hasDiscardReturns };
   }, [pendingIncomingForActiveBranch, activeCategoryMeta]);
 
   const pendingPopupSignature = useMemo(() => {
@@ -803,6 +831,39 @@ export default function App() {
     items: [],
   });
 
+  const handleSelectBranch = (branchId: string) => {
+    const session = branchSessionRef.current;
+    if (session && session.role === 'branch' && !session.allowedBranchIds.includes(branchId)) {
+      showToast('Access restricted: your login ID can only open your assigned branch.');
+      return;
+    }
+    const rawCats: StockCategoryId[] =
+      !session || session.role === 'master'
+        ? ALL_FACTORY_CATEGORIES
+        : session.allowedCategories && session.allowedCategories.length > 0
+        ? session.allowedCategories
+        : ALL_STOCK_CATEGORIES;
+    const sessionCats = rawCats.filter(
+      (cat) => branchId === FACTORY_BRANCH_ID || !isFactoryOnlyCategory(cat)
+    );
+    const currentCat = activeCategoryRef.current;
+    const effectiveCategory: StockCategoryId = sessionCats.includes(currentCat)
+      ? currentCat
+      : branchId === FACTORY_BRANCH_ID && sessionCats.includes('vehicle')
+      ? 'vehicle'
+      : sessionCats[0] || 'battery';
+
+    activeBranchRef.current = branchId;
+    setActiveBranchId(branchId);
+    localStorage.setItem('active_branch_id', branchId);
+    if (effectiveCategory !== currentCat) {
+      activeCategoryRef.current = effectiveCategory;
+      setActiveCategory(effectiveCategory);
+      localStorage.setItem('active_stock_category', effectiveCategory);
+    }
+    setDismissedPopupSignature(null);
+  };
+
   const handleSelectCategory = (categoryId: StockCategoryId) => {
     if (isFactoryOnlyCategory(categoryId) && activeBranchRef.current !== FACTORY_BRANCH_ID) {
       showToast('Chassis, Motor & Controller registers are available only in 5 - Vehicle Manufacturing Factory.');
@@ -820,6 +881,10 @@ export default function App() {
     );
     if (!sessionCats.includes(categoryId)) {
       showToast('Access restricted: your login ID does not have permission for that stock register.');
+      return;
+    }
+    if (isBranchPortalOpen) {
+      handleSelectBranchAndCategory(activeBranchRef.current, categoryId);
       return;
     }
     setActiveCategory(categoryId);
@@ -850,6 +915,8 @@ export default function App() {
       showToast('Access restricted: your login ID does not have permission for that stock register.');
       return;
     }
+    activeBranchRef.current = branchId;
+    activeCategoryRef.current = effectiveCategory;
     setActiveBranchId(branchId);
     setActiveCategory(effectiveCategory);
     localStorage.setItem('active_branch_id', branchId);
@@ -2595,7 +2662,13 @@ export default function App() {
         );
         if (pendingForHere.length > 0) {
           setDismissedPopupSignature(null);
-          showToast(`📦 Receive Goods Notification: ${pendingForHere.length} incoming transfer(s) ready!`);
+          const discardReturns = pendingForHere.filter((t) => Boolean(t.isDiscardReturn));
+          if (discardReturns.length > 0) {
+            const senders = Array.from(new Set(discardReturns.map((t) => t.fromBranchName))).join(', ');
+            showToast(`↩ Discard Return: ${senders} discarded back what you sent — please receive that item back!`);
+          } else {
+            showToast(`📦 Receive Goods Notification: ${pendingForHere.length} incoming transfer(s) ready!`);
+          }
         }
       },
       onFactoryReset: (payload) => {
@@ -3783,33 +3856,75 @@ export default function App() {
     setReceiveModalState({ isOpen: true, items: picked });
   };
 
+  // Discard wrongly sent incoming item(s) and send a return transfer back to sender branch
+  const handleDiscardSelectedTransfers = async (
+    selections: Array<{ transferId: string; itemIds: string[] }>,
+    reason?: string
+  ) => {
+    if (selections.length === 0) return;
+    setIsDiscardingGoods(true);
+    try {
+      const discardRes = await apiDiscardTransfersWithMeta(selections, activeBranch.name, reason);
+      if (!discardRes.persistedToServer) {
+        const errMsg = discardRes.error || 'Supabase database unavailable';
+        setDbSyncError(errMsg);
+        setSaveState('error');
+        showToast(`❌ Could not discard & return transfer in Supabase: ${errMsg}`);
+        return;
+      }
+      setTransfers(discardRes.transfers);
+      setDismissedPopupSignature(null);
+      const returnedToNames = Array.from(
+        new Set((discardRes.createdReturns || []).map((r) => r.toBranchName))
+      );
+      const totalReturnedUnits = (discardRes.createdReturns || []).reduce(
+        (sum, r) => sum + (r.items || []).reduce((s, it) => s + (it.quantity || 0), 0),
+        0
+      );
+      const targetStr = returnedToNames.length > 0 ? returnedToNames.join(', ') : 'sender branch';
+      showToast(
+        discardRes.persistedToRemote
+          ? `↩ Discarded ${totalReturnedUnits || ''} item(s) & sent return alert back to ${targetStr}!`
+          : `⚠ Discarded & returned item(s) back to ${targetStr} in Local Mode`
+      );
+    } finally {
+      setIsDiscardingGoods(false);
+    }
+  };
+
   // Confirm & Save edited incoming transfer details into active receiver branch's stock
   const handleConfirmReceiveTransfer = async (payload: ReceiveTransferConfirmPayload) => {
     if (payload.selections.length === 0 || payload.editedItems.length === 0) return;
     setIsReceivingGoods(true);
     try {
       const trfCategory: StockCategoryId =
-        receiveModalState.items[0]?.transfer.category === 'charger'
-          ? 'charger'
-          : receiveModalState.items[0]?.transfer.category === 'vehicle'
-          ? 'vehicle'
-          : 'battery';
+        receiveModalState.items[0]?.transfer.category || activeLedgerCategory;
+      const trfCatMeta = getCategoryMeta(trfCategory);
       const isChgTrf = trfCategory === 'charger';
       const isVehTrf = trfCategory === 'vehicle';
-      const targetCols = isChgTrf
+      const isCompTrf =
+        trfCategory === 'chassis' || trfCategory === 'motor' || trfCategory === 'controller';
+      const compHooks = isCompTrf
+        ? getComponentHooks(trfCategory as FactoryComponentCategory)
+        : null;
+      const targetCols = compHooks
+        ? compHooks.columnsRef.current
+        : isChgTrf
         ? chargerColumnsRef.current
         : isVehTrf
         ? vehicleColumnsRef.current
         : columnsRef.current;
       const targetBranchRecords = extractBranchRecords(
-        isChgTrf
+        compHooks
+          ? compHooks.ledgersRef.current
+          : isChgTrf
           ? chargerLedgersRef.current
           : isVehTrf
           ? vehicleLedgersRef.current
           : recordsRef.current,
         activeBranchId
       );
-      const prefixTag = isChgTrf ? 'CHG' : isVehTrf ? 'VEH' : 'BAT';
+      const prefixTag = trfCatMeta.prefix;
 
       const receiveRes = await apiReceiveTransfersWithMeta(payload.selections, activeBranch.name);
       if (!receiveRes.persistedToServer) {
@@ -3977,17 +4092,10 @@ export default function App() {
         setCurrentDate(targetDate);
       }
       setReceiveModalState({ isOpen: false, items: [] });
-      const unitLabel = isChgTrf
-        ? totalReceivedUnits === 1
-          ? 'charger'
-          : 'chargers'
-        : isVehTrf
-        ? totalReceivedUnits === 1
-          ? 'vehicle'
-          : 'vehicles'
-        : totalReceivedUnits === 1
-        ? 'battery'
-        : 'batteries';
+      const unitLabel =
+        totalReceivedUnits === 1
+          ? trfCatMeta.label.toLowerCase()
+          : trfCatMeta.plural.toLowerCase();
       showToast(
         saveOutcome?.persistedToRemote
           ? `✓ Saved & Added ${totalReceivedUnits} ${unitLabel} into ${activeBranch.shortName} (Supabase)!`
@@ -4892,11 +5000,18 @@ export default function App() {
                 className={`flex-1 sm:flex-initial justify-center px-2.5 sm:px-3 py-1 rounded-md font-bold transition-all cursor-pointer flex items-center gap-1.5 text-[11px] sm:text-xs ${
                   activeCategory === 'vehicle'
                     ? 'bg-emerald-600 text-white shadow-2xs'
+                    : (pendingByCatForActiveBranch.vehicle || 0) > 0
+                    ? 'text-amber-200 hover:text-white bg-amber-500/10'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
                 <Car className="w-3.5 h-3.5 shrink-0" />
                 <span className="whitespace-nowrap">Vehicle Stock</span>
+                {(pendingByCatForActiveBranch.vehicle || 0) > 0 && (
+                  <span className="inline-flex items-center gap-0.5 text-[10px] bg-amber-400 text-slate-950 px-1.5 py-0.5 rounded-full font-extrabold animate-pulse shrink-0">
+                    {pendingByCatForActiveBranch.vehicle} Receive
+                  </span>
+                )}
               </button>
             )}
             {activeBranchId === FACTORY_BRANCH_ID && allowedCategories.includes('chassis') && (
@@ -4905,11 +5020,18 @@ export default function App() {
                 className={`flex-1 sm:flex-initial justify-center px-2.5 sm:px-3 py-1 rounded-md font-bold transition-all cursor-pointer flex items-center gap-1.5 text-[11px] sm:text-xs ${
                   activeCategory === 'chassis'
                     ? 'bg-cyan-600 text-white shadow-2xs'
+                    : (pendingByCatForActiveBranch.chassis || 0) > 0
+                    ? 'text-amber-200 hover:text-white bg-amber-500/10'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
                 <Shield className="w-3.5 h-3.5 shrink-0" />
                 <span className="whitespace-nowrap">Chassis Stock</span>
+                {(pendingByCatForActiveBranch.chassis || 0) > 0 && (
+                  <span className="inline-flex items-center gap-0.5 text-[10px] bg-amber-400 text-slate-950 px-1.5 py-0.5 rounded-full font-extrabold animate-pulse shrink-0">
+                    {pendingByCatForActiveBranch.chassis} Receive
+                  </span>
+                )}
               </button>
             )}
             {activeBranchId === FACTORY_BRANCH_ID && allowedCategories.includes('motor') && (
@@ -4918,11 +5040,18 @@ export default function App() {
                 className={`flex-1 sm:flex-initial justify-center px-2.5 sm:px-3 py-1 rounded-md font-bold transition-all cursor-pointer flex items-center gap-1.5 text-[11px] sm:text-xs ${
                   activeCategory === 'motor'
                     ? 'bg-purple-600 text-white shadow-2xs'
+                    : (pendingByCatForActiveBranch.motor || 0) > 0
+                    ? 'text-amber-200 hover:text-white bg-amber-500/10'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
                 <Cog className="w-3.5 h-3.5 shrink-0" />
                 <span className="whitespace-nowrap">Motor Stock</span>
+                {(pendingByCatForActiveBranch.motor || 0) > 0 && (
+                  <span className="inline-flex items-center gap-0.5 text-[10px] bg-amber-400 text-slate-950 px-1.5 py-0.5 rounded-full font-extrabold animate-pulse shrink-0">
+                    {pendingByCatForActiveBranch.motor} Receive
+                  </span>
+                )}
               </button>
             )}
             {activeBranchId === FACTORY_BRANCH_ID && allowedCategories.includes('controller') && (
@@ -4931,11 +5060,18 @@ export default function App() {
                 className={`flex-1 sm:flex-initial justify-center px-2.5 sm:px-3 py-1 rounded-md font-bold transition-all cursor-pointer flex items-center gap-1.5 text-[11px] sm:text-xs ${
                   activeCategory === 'controller'
                     ? 'bg-orange-600 text-white shadow-2xs'
+                    : (pendingByCatForActiveBranch.controller || 0) > 0
+                    ? 'text-amber-200 hover:text-white bg-amber-500/10'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
                 <Cpu className="w-3.5 h-3.5 shrink-0" />
                 <span className="whitespace-nowrap">Controller Stock</span>
+                {(pendingByCatForActiveBranch.controller || 0) > 0 && (
+                  <span className="inline-flex items-center gap-0.5 text-[10px] bg-amber-400 text-slate-950 px-1.5 py-0.5 rounded-full font-extrabold animate-pulse shrink-0">
+                    {pendingByCatForActiveBranch.controller} Receive
+                  </span>
+                )}
               </button>
             )}
             {allowedCategories.includes('battery') && (
@@ -4944,11 +5080,18 @@ export default function App() {
                 className={`flex-1 sm:flex-initial justify-center px-2.5 sm:px-3 py-1 rounded-md font-bold transition-all cursor-pointer flex items-center gap-1.5 text-[11px] sm:text-xs ${
                   activeCategory === 'battery'
                     ? 'bg-blue-600 text-white shadow-2xs'
+                    : (pendingByCatForActiveBranch.battery || 0) > 0
+                    ? 'text-amber-200 hover:text-white bg-amber-500/10'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
                 <BatteryCharging className="w-3.5 h-3.5 shrink-0" />
                 <span className="whitespace-nowrap">Battery Stock</span>
+                {(pendingByCatForActiveBranch.battery || 0) > 0 && (
+                  <span className="inline-flex items-center gap-0.5 text-[10px] bg-amber-400 text-slate-950 px-1.5 py-0.5 rounded-full font-extrabold animate-pulse shrink-0">
+                    {pendingByCatForActiveBranch.battery} Receive
+                  </span>
+                )}
               </button>
             )}
             {allowedCategories.includes('charger') && (
@@ -4957,11 +5100,18 @@ export default function App() {
                 className={`flex-1 sm:flex-initial justify-center px-2.5 sm:px-3 py-1 rounded-md font-bold transition-all cursor-pointer flex items-center gap-1.5 text-[11px] sm:text-xs ${
                   activeCategory === 'charger'
                     ? 'bg-amber-600 text-white shadow-2xs'
+                    : (pendingByCatForActiveBranch.charger || 0) > 0
+                    ? 'text-amber-200 hover:text-white bg-amber-500/10'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
                 <Zap className="w-3.5 h-3.5 shrink-0" />
                 <span className="whitespace-nowrap">Charger Stock</span>
+                {(pendingByCatForActiveBranch.charger || 0) > 0 && (
+                  <span className="inline-flex items-center gap-0.5 text-[10px] bg-amber-400 text-slate-950 px-1.5 py-0.5 rounded-full font-extrabold animate-pulse shrink-0">
+                    {pendingByCatForActiveBranch.charger} Receive
+                  </span>
+                )}
               </button>
             )}
           </div>
@@ -4995,12 +5145,18 @@ export default function App() {
         </div>
       </div>
 
-      {/* Top Pop-up Notification at Receiver Branch when another branch sent batteries, chargers, or vehicles */}
+      {/* Top Pop-up Notification at Receiver Branch when another branch sent stock or discarded back returned stock */}
       {allowedCategories.includes(activeCategory) &&
         !isBranchPortalOpen &&
         pendingIncomingForActiveBranch.length > 0 &&
         dismissedPopupSignature !== pendingPopupSignature && (
-          <div className="sticky top-[57px] z-25 bg-gradient-to-r from-amber-500 via-amber-400 to-amber-500 text-slate-950 border-b-2 border-amber-600 shadow-lg px-4 sm:px-6 py-2.5 animate-in fade-in slide-in-from-top-2">
+          <div
+            className={`sticky top-[57px] z-25 text-slate-950 border-b-2 shadow-lg px-4 sm:px-6 py-2.5 animate-in fade-in slide-in-from-top-2 ${
+              pendingIncomingSummary.hasDiscardReturns
+                ? 'bg-gradient-to-r from-amber-500 via-orange-400 to-rose-400 border-rose-600'
+                : 'bg-gradient-to-r from-amber-500 via-amber-400 to-amber-500 border-amber-600'
+            }`}
+          >
             <div className="max-w-7xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
               <div className="flex items-center gap-2.5">
                 <div className="w-8 h-8 rounded-lg bg-slate-950 text-amber-400 flex items-center justify-center shrink-0 shadow-xs">
@@ -5011,7 +5167,15 @@ export default function App() {
                     {pendingIncomingSummary.headline}
                   </div>
                   <div className="text-[11px] font-semibold text-slate-900/90">
-                    Tap <strong>Receive {entityCap}</strong> to inspect or edit details and add automatically into {activeBranch.shortName} stock.
+                    {pendingIncomingSummary.hasDiscardReturns ? (
+                      <>
+                        Tap <strong>Receive {entityCap}</strong> to inspect and add the returned item(s) back into {activeBranch.shortName} stock.
+                      </>
+                    ) : (
+                      <>
+                        Tap <strong>Receive {entityCap}</strong> to inspect or edit details and add automatically into {activeBranch.shortName} stock (or use <strong>Discard</strong> below if wrongly sent).
+                      </>
+                    )}
                   </div>
                 </div>
               </div>
@@ -5029,7 +5193,7 @@ export default function App() {
                 >
                   <PackageCheck className="w-4 h-4" />
                   <span>
-                    Receive {entityCap} ({pendingIncomingSummary.totalUnits})
+                    {pendingIncomingSummary.hasDiscardReturns ? `Receive Back ${entityCap}` : `Receive ${entityCap}`} ({pendingIncomingSummary.totalUnits})
                   </span>
                 </button>
                 <button
@@ -5099,17 +5263,27 @@ export default function App() {
             pendingTransfersByBranch={
               allowedCategories.length > 0 ? pendingTransfersByBranch : {}
             }
+            pendingTransfersByBranchAndCategory={
+              allowedCategories.length > 0 ? pendingTransfersByBranchAndCategory : {}
+            }
+            onSelectBranch={handleSelectBranch}
             onSelectBranchAndCategory={handleSelectBranchAndCategory}
             onClose={() => setIsBranchPortalOpen(false)}
             isModal={false}
             isMasterView={isMasterSession}
-            stockSummary={canSwitchBranches ? allBranchesStockSummary : undefined}
+            stockSummary={allBranchesStockSummary}
             columns={columns}
             chargerColumns={chargerColumns}
             vehicleColumns={vehicleColumns}
+            chassisColumns={chassisColumns}
+            motorColumns={motorColumns}
+            controllerColumns={controllerColumns}
             records={records}
             chargerLedgers={chargerLedgers}
             vehicleLedgers={vehicleLedgers}
+            chassisLedgers={chassisLedgers}
+            motorLedgers={motorLedgers}
+            controllerLedgers={controllerLedgers}
             serials={serials}
             chargerSerials={chargerSerials}
             vehicleSerials={vehicleSerials}
@@ -5189,7 +5363,9 @@ export default function App() {
             activeBranch={activeBranch}
             transfers={activeCategoryTransfers}
             isReceiving={isReceivingGoods}
+            isDiscarding={isDiscardingGoods}
             onReceiveSelected={openReceiveModalForSelections}
+            onDiscardSelected={handleDiscardSelectedTransfers}
             category={activeLedgerCategory}
           />
 
@@ -5768,7 +5944,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => handleSelectCategory('vehicle')}
-                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg font-bold border transition-all cursor-pointer ${
+                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg font-bold border transition-all cursor-pointer flex-wrap ${
                     activeCategory === 'vehicle'
                       ? 'bg-emerald-600 text-white border-emerald-400 shadow-sm'
                       : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
@@ -5776,13 +5952,18 @@ export default function App() {
                 >
                   <Car className="w-4 h-4 shrink-0" />
                   <span>Vehicle Stock</span>
+                  {(pendingByCatForActiveBranch.vehicle || 0) > 0 && (
+                    <span className="text-[10px] bg-amber-400 text-slate-950 px-1.5 py-0.5 rounded-full font-extrabold animate-pulse">
+                      {pendingByCatForActiveBranch.vehicle} Receive
+                    </span>
+                  )}
                 </button>
               )}
               {allowedCategories.includes('chassis') && (
                 <button
                   type="button"
                   onClick={() => handleSelectCategory('chassis')}
-                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg font-bold border transition-all cursor-pointer ${
+                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg font-bold border transition-all cursor-pointer flex-wrap ${
                     activeCategory === 'chassis'
                       ? 'bg-cyan-600 text-white border-cyan-400 shadow-sm'
                       : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
@@ -5790,13 +5971,18 @@ export default function App() {
                 >
                   <Shield className="w-4 h-4 shrink-0" />
                   <span>Chassis Stock</span>
+                  {(pendingByCatForActiveBranch.chassis || 0) > 0 && (
+                    <span className="text-[10px] bg-amber-400 text-slate-950 px-1.5 py-0.5 rounded-full font-extrabold animate-pulse">
+                      {pendingByCatForActiveBranch.chassis} Receive
+                    </span>
+                  )}
                 </button>
               )}
               {allowedCategories.includes('motor') && (
                 <button
                   type="button"
                   onClick={() => handleSelectCategory('motor')}
-                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg font-bold border transition-all cursor-pointer ${
+                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg font-bold border transition-all cursor-pointer flex-wrap ${
                     activeCategory === 'motor'
                       ? 'bg-purple-600 text-white border-purple-400 shadow-sm'
                       : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
@@ -5804,13 +5990,18 @@ export default function App() {
                 >
                   <Cog className="w-4 h-4 shrink-0" />
                   <span>Motor Stock</span>
+                  {(pendingByCatForActiveBranch.motor || 0) > 0 && (
+                    <span className="text-[10px] bg-amber-400 text-slate-950 px-1.5 py-0.5 rounded-full font-extrabold animate-pulse">
+                      {pendingByCatForActiveBranch.motor} Receive
+                    </span>
+                  )}
                 </button>
               )}
               {allowedCategories.includes('controller') && (
                 <button
                   type="button"
                   onClick={() => handleSelectCategory('controller')}
-                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg font-bold border transition-all cursor-pointer ${
+                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg font-bold border transition-all cursor-pointer flex-wrap ${
                     activeCategory === 'controller'
                       ? 'bg-orange-600 text-white border-orange-400 shadow-sm'
                       : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
@@ -5818,13 +6009,18 @@ export default function App() {
                 >
                   <Cpu className="w-4 h-4 shrink-0" />
                   <span>Controller Stock</span>
+                  {(pendingByCatForActiveBranch.controller || 0) > 0 && (
+                    <span className="text-[10px] bg-amber-400 text-slate-950 px-1.5 py-0.5 rounded-full font-extrabold animate-pulse">
+                      {pendingByCatForActiveBranch.controller} Receive
+                    </span>
+                  )}
                 </button>
               )}
               {allowedCategories.includes('battery') && (
                 <button
                   type="button"
                   onClick={() => handleSelectCategory('battery')}
-                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg font-bold border transition-all cursor-pointer ${
+                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg font-bold border transition-all cursor-pointer flex-wrap ${
                     activeCategory === 'battery'
                       ? 'bg-blue-600 text-white border-blue-400 shadow-sm'
                       : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
@@ -5832,13 +6028,18 @@ export default function App() {
                 >
                   <BatteryCharging className="w-4 h-4 shrink-0" />
                   <span>Battery Stock</span>
+                  {(pendingByCatForActiveBranch.battery || 0) > 0 && (
+                    <span className="text-[10px] bg-amber-400 text-slate-950 px-1.5 py-0.5 rounded-full font-extrabold animate-pulse">
+                      {pendingByCatForActiveBranch.battery} Receive
+                    </span>
+                  )}
                 </button>
               )}
               {allowedCategories.includes('charger') && (
                 <button
                   type="button"
                   onClick={() => handleSelectCategory('charger')}
-                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg font-bold border transition-all cursor-pointer ${
+                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg font-bold border transition-all cursor-pointer flex-wrap ${
                     activeCategory === 'charger'
                       ? 'bg-amber-600 text-white border-amber-400 shadow-sm'
                       : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
@@ -5846,6 +6047,11 @@ export default function App() {
                 >
                   <Zap className="w-4 h-4 shrink-0" />
                   <span>Charger Stock</span>
+                  {(pendingByCatForActiveBranch.charger || 0) > 0 && (
+                    <span className="text-[10px] bg-amber-400 text-slate-950 px-1.5 py-0.5 rounded-full font-extrabold animate-pulse">
+                      {pendingByCatForActiveBranch.charger} Receive
+                    </span>
+                  )}
                 </button>
               )}
             </div>
@@ -5933,17 +6139,27 @@ export default function App() {
             pendingTransfersByBranch={
               allowedCategories.length > 0 ? pendingTransfersByBranch : {}
             }
+            pendingTransfersByBranchAndCategory={
+              allowedCategories.length > 0 ? pendingTransfersByBranchAndCategory : {}
+            }
+            onSelectBranch={handleSelectBranch}
             onSelectBranchAndCategory={handleSelectBranchAndCategory}
             onClose={() => setIsBranchPortalOpen(false)}
             isModal={false}
             isMasterView={isMasterSession}
-            stockSummary={canSwitchBranches ? allBranchesStockSummary : undefined}
+            stockSummary={allBranchesStockSummary}
             columns={columns}
             chargerColumns={chargerColumns}
             vehicleColumns={vehicleColumns}
+            chassisColumns={chassisColumns}
+            motorColumns={motorColumns}
+            controllerColumns={controllerColumns}
             records={records}
             chargerLedgers={chargerLedgers}
             vehicleLedgers={vehicleLedgers}
+            chassisLedgers={chassisLedgers}
+            motorLedgers={motorLedgers}
+            controllerLedgers={controllerLedgers}
             serials={serials}
             chargerSerials={chargerSerials}
             vehicleSerials={vehicleSerials}
@@ -6024,23 +6240,19 @@ export default function App() {
         onClose={() => setReceiveModalState({ isOpen: false, items: [] })}
         activeBranch={activeBranch}
         pendingItems={receiveModalState.items}
-        columns={
-          receiveModalState.items[0]?.transfer.category === 'charger'
-            ? chargerColumns
-            : receiveModalState.items[0]?.transfer.category === 'vehicle'
-            ? vehicleColumns
-            : columns
-        }
+        columns={(() => {
+          const modalCat = receiveModalState.items[0]?.transfer.category || activeLedgerCategory;
+          if (modalCat === 'charger') return chargerColumns;
+          if (modalCat === 'vehicle') return vehicleColumns;
+          if (modalCat === 'chassis') return chassisColumns;
+          if (modalCat === 'motor') return motorColumns;
+          if (modalCat === 'controller') return controllerColumns;
+          return columns;
+        })()}
         defaultReceivingDate={currentDate}
         isSubmitting={isReceivingGoods}
         onConfirmSave={handleConfirmReceiveTransfer}
-        category={
-          receiveModalState.items[0]?.transfer.category === 'charger'
-            ? 'charger'
-            : receiveModalState.items[0]?.transfer.category === 'vehicle'
-            ? 'vehicle'
-            : 'battery'
-        }
+        category={receiveModalState.items[0]?.transfer.category || activeLedgerCategory}
       />
 
       <WhatsAppDispatchModal

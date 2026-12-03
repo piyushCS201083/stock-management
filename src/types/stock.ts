@@ -526,6 +526,9 @@ export interface BranchTransferItem {
   notes?: string;
   received?: boolean;
   receivedAt?: string;
+  discarded?: boolean;
+  discardedAt?: string;
+  discardedReason?: string;
 }
 
 export interface BranchTransfer {
@@ -545,6 +548,10 @@ export interface BranchTransfer {
   receivedAt?: string;
   receivedBy?: string;
   receivedByLoginId?: string;
+  isDiscardReturn?: boolean;
+  returnedFromTransferId?: string;
+  discardReason?: string;
+  discardedBy?: string;
 }
 
 export const DEFAULT_BATTERY_COLUMNS: BatteryColumn[] = [

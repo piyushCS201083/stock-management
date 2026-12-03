@@ -147,16 +147,18 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
             ? getVehicleColoursForModel(item.modelId, item.modelName)[0] || item.modelName
             : item.modelName,
         serialInput: (item.serialNos || []).join(', '),
-        notes:
-          item.notes && !item.notes.startsWith('Sent to ')
-            ? item.notes
-            : `Received from ${transfer.fromBranchName}`,
+        notes: transfer.isDiscardReturn
+          ? `Discarded back by ${transfer.fromBranchName}${transfer.discardReason ? ` (${transfer.discardReason})` : ''} — received back into stock`
+          : item.notes && !item.notes.startsWith('Sent to ')
+          ? item.notes
+          : `Received from ${transfer.fromBranchName}`,
       }))
     );
   }, [isOpen, pendingItems, defaultReceivingDate, todayIST, isVehicle]);
 
   if (!isOpen || pendingItems.length === 0) return null;
 
+  const hasDiscardReturns = pendingItems.some(({ transfer }) => Boolean(transfer.isDiscardReturn));
   const totalUnits = items.reduce((sum, it) => sum + Math.max(0, it.quantity || 0), 0);
   const uniqueSenders = Array.from(new Set(items.map((it) => it.fromBranchName)));
 
@@ -299,14 +301,28 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
         {/* Body */}
         <div className="flex-1 p-4 sm:p-6 space-y-4">
           {/* Instruction Banner */}
-          <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-900 flex items-start gap-2.5">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+          <div
+            className={`p-3 border rounded-xl text-xs flex items-start gap-2.5 ${
+              hasDiscardReturns
+                ? 'bg-rose-50 border-rose-200 text-rose-950'
+                : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+            }`}
+          >
+            <CheckCircle2
+              className={`w-4 h-4 shrink-0 mt-0.5 ${
+                hasDiscardReturns ? 'text-rose-600' : 'text-emerald-600'
+              }`}
+            />
             <div>
               <span className="font-bold block">
-                Verify or Edit Details Before Adding to {activeBranch.shortName} Stock
+                {hasDiscardReturns
+                  ? `Receiving Discarded Item(s) Back Into ${activeBranch.shortName} Stock`
+                  : `Verify or Edit Details Before Adding to ${activeBranch.shortName} Stock`}
               </span>
-              <span className="text-[11px] text-emerald-800">
-                You can update the {entityLower} model, quantity, serial number(s), carrier name, or date below. Once you click <strong>Save & Add to Stock</strong>, it automatically updates {activeBranch.shortName}'s inward stock and closing balance.
+              <span className={`text-[11px] ${hasDiscardReturns ? 'text-rose-800' : 'text-emerald-800'}`}>
+                {hasDiscardReturns
+                  ? `The receiving branch discarded back what you sent. Click Save & Add to Stock below to return these item(s) back into ${activeBranch.shortName}'s inward stock and closing balance.`
+                  : `You can update the ${entityLower} model, quantity, serial number(s), carrier name, or date below. Once you click Save & Add to Stock, it automatically updates ${activeBranch.shortName}'s inward stock and closing balance.`}
               </span>
             </div>
           </div>
