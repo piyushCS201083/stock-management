@@ -200,22 +200,34 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     modelId: string;
     modelName: string;
     batchNo: string;
+    chassisNo: string;
+    motorNo: string;
+    controllerNo: string;
+    currentHolderOrLocation: string;
     date: string;
     type: 'in' | 'out' | 'repair_in' | 'repair_out' | 'service';
     branchId: string;
     partner: string;
+    vehicleOrLocation: string;
     cause: string;
+    notes: string;
     performedBy: string;
   }>({
     serialNo: '',
     modelId: '',
     modelName: '',
     batchNo: '',
+    chassisNo: '',
+    motorNo: '',
+    controllerNo: '',
+    currentHolderOrLocation: '',
     date: '',
     type: 'in',
     branchId: BRANCHES[0].id,
     partner: '',
+    vehicleOrLocation: '',
     cause: '',
+    notes: '',
     performedBy: '',
   });
   const [useCustomMovementColour, setUseCustomMovementColour] = useState(false);
@@ -1123,10 +1135,15 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
         m.serialNo.toLowerCase().includes(q) ||
         m.modelName.toLowerCase().includes(q) ||
         (m.batchNo && m.batchNo.toLowerCase().includes(q)) ||
+        (m.chassisNo && m.chassisNo.toLowerCase().includes(q)) ||
+        (m.motorNo && m.motorNo.toLowerCase().includes(q)) ||
+        (m.controllerNo && m.controllerNo.toLowerCase().includes(q)) ||
         m.branchName.toLowerCase().includes(q) ||
         (m.category && m.category.toLowerCase().includes(q)) ||
         (m.partner && m.partner.toLowerCase().includes(q)) ||
+        (m.vehicleOrLocation && m.vehicleOrLocation.toLowerCase().includes(q)) ||
         (m.cause && m.cause.toLowerCase().includes(q)) ||
+        (m.notes && m.notes.toLowerCase().includes(q)) ||
         (m.performedBy && m.performedBy.toLowerCase().includes(q)) ||
         m.date.toLowerCase().includes(q)
     );
@@ -1264,11 +1281,17 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
       modelId: resolvedModelId,
       modelName: resolvedModelName,
       batchNo: initialBatch,
+      chassisNo: m.chassisNo || '',
+      motorNo: m.motorNo || '',
+      controllerNo: m.controllerNo || '',
+      currentHolderOrLocation: m.currentHolderOrLocation || '',
       date: m.date || '',
       type: validType,
       branchId: BRANCHES.some((b) => b.id === m.branchId) ? m.branchId : BRANCHES[0].id,
-      partner: m.partner || m.vehicleOrLocation || '',
+      partner: m.partner || '',
+      vehicleOrLocation: m.vehicleOrLocation || '',
       cause: m.cause || '',
+      notes: m.notes || '',
       performedBy: m.performedBy || '',
     });
   };
@@ -1296,6 +1319,15 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
           ...movementDraft,
           serialNo: cleanSerial,
           batchNo: movementDraft.batchNo.trim(),
+          chassisNo: movementDraft.chassisNo.trim().toUpperCase(),
+          motorNo: movementDraft.motorNo.trim().toUpperCase(),
+          controllerNo: movementDraft.controllerNo.trim().toUpperCase(),
+          currentHolderOrLocation: movementDraft.currentHolderOrLocation.trim(),
+          partner: movementDraft.partner.trim(),
+          vehicleOrLocation: movementDraft.vehicleOrLocation.trim(),
+          cause: movementDraft.cause.trim(),
+          notes: movementDraft.notes.trim(),
+          performedBy: movementDraft.performedBy.trim(),
         },
       },
       adminToken
@@ -2876,7 +2908,18 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                     </span>
                                   </td>
                                   <td className="py-2 px-3 font-mono font-bold text-slate-900 whitespace-nowrap">
-                                    {m.serialNo}
+                                    <div>{m.serialNo}</div>
+                                    {(m.chassisNo || m.motorNo || m.controllerNo) && (
+                                      <div className="text-[10px] font-normal text-slate-500">
+                                        {[
+                                          m.chassisNo ? `Chs:${m.chassisNo}` : '',
+                                          m.motorNo ? `Mtr:${m.motorNo}` : '',
+                                          m.controllerNo ? `Ctl:${m.controllerNo}` : '',
+                                        ]
+                                          .filter(Boolean)
+                                          .join(' · ')}
+                                      </div>
+                                    )}
                                   </td>
                                   <td className="py-2 px-3 text-slate-700 whitespace-nowrap">
                                     <span>{m.modelName}</span>
@@ -2903,7 +2946,9 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                     {m.branchName}
                                   </td>
                                   <td className="py-2 px-3 text-slate-800 max-w-[180px] truncate">
-                                    {m.partner || '—'}
+                                    {[m.partner, m.vehicleOrLocation]
+                                      .filter(Boolean)
+                                      .join(' • ') || '—'}
                                   </td>
                                   <td className="py-2 px-3 text-slate-600 max-w-[220px] truncate">
                                     {m.cause || '—'}
@@ -3640,6 +3685,59 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                             )}
                           </div>
                         </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                          <div>
+                            <label className="block font-semibold text-slate-700 mb-1">
+                              Chassis No.
+                            </label>
+                            <input
+                              type="text"
+                              value={movementDraft.chassisNo}
+                              onChange={(e) =>
+                                setMovementDraft((d) => ({
+                                  ...d,
+                                  chassisNo: e.target.value.toUpperCase(),
+                                }))
+                              }
+                              placeholder="Chassis no."
+                              className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono uppercase focus:outline-none focus:ring-1 focus:ring-slate-900"
+                            />
+                          </div>
+                          <div>
+                            <label className="block font-semibold text-slate-700 mb-1">
+                              Motor No.
+                            </label>
+                            <input
+                              type="text"
+                              value={movementDraft.motorNo}
+                              onChange={(e) =>
+                                setMovementDraft((d) => ({
+                                  ...d,
+                                  motorNo: e.target.value.toUpperCase(),
+                                }))
+                              }
+                              placeholder="Motor no."
+                              className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono uppercase focus:outline-none focus:ring-1 focus:ring-slate-900"
+                            />
+                          </div>
+                          <div>
+                            <label className="block font-semibold text-slate-700 mb-1">
+                              Controller No.
+                            </label>
+                            <input
+                              type="text"
+                              value={movementDraft.controllerNo}
+                              onChange={(e) =>
+                                setMovementDraft((d) => ({
+                                  ...d,
+                                  controllerNo: e.target.value.toUpperCase(),
+                                }))
+                              }
+                              placeholder="Controller no."
+                              className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono uppercase focus:outline-none focus:ring-1 focus:ring-slate-900"
+                            />
+                          </div>
+                        </div>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                           <div>
                             <label className="block font-semibold text-slate-700 mb-1">
@@ -3711,17 +3809,53 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                             />
                           </div>
                         </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block font-semibold text-slate-700 mb-1">
+                              Partner / Dealer / Customer
+                            </label>
+                            <input
+                              type="text"
+                              value={movementDraft.partner}
+                              onChange={(e) =>
+                                setMovementDraft((d) => ({ ...d, partner: e.target.value }))
+                              }
+                              placeholder="Dealer, supplier, or customer"
+                              className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-slate-900"
+                            />
+                          </div>
+                          <div>
+                            <label className="block font-semibold text-slate-700 mb-1">
+                              Vehicle / Location
+                            </label>
+                            <input
+                              type="text"
+                              value={movementDraft.vehicleOrLocation}
+                              onChange={(e) =>
+                                setMovementDraft((d) => ({
+                                  ...d,
+                                  vehicleOrLocation: e.target.value,
+                                }))
+                              }
+                              placeholder="Vehicle no. or location"
+                              className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-slate-900"
+                            />
+                          </div>
+                        </div>
                         <div>
                           <label className="block font-semibold text-slate-700 mb-1">
-                            Partner / Vehicle / Location
+                            Current Holder / Location
                           </label>
                           <input
                             type="text"
-                            value={movementDraft.partner}
+                            value={movementDraft.currentHolderOrLocation}
                             onChange={(e) =>
-                              setMovementDraft((d) => ({ ...d, partner: e.target.value }))
+                              setMovementDraft((d) => ({
+                                ...d,
+                                currentHolderOrLocation: e.target.value,
+                              }))
                             }
-                            placeholder="Dealer, supplier, customer, or vehicle no."
+                            placeholder="Optional current holder or branch bay"
                             className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-slate-900"
                           />
                         </div>
@@ -3735,6 +3869,20 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                             onChange={(e) =>
                               setMovementDraft((d) => ({ ...d, cause: e.target.value }))
                             }
+                            className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-slate-900"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">
+                            Notes / Remarks
+                          </label>
+                          <input
+                            type="text"
+                            value={movementDraft.notes}
+                            onChange={(e) =>
+                              setMovementDraft((d) => ({ ...d, notes: e.target.value }))
+                            }
+                            placeholder="Optional movement remarks"
                             className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-slate-900"
                           />
                         </div>

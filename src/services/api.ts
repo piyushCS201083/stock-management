@@ -1629,6 +1629,10 @@ export interface BackendAnalyticsSnapshot {
     modelId?: string;
     modelName: string;
     batchNo?: string;
+    chassisNo?: string;
+    motorNo?: string;
+    controllerNo?: string;
+    currentHolderOrLocation?: string;
     type: string;
     date: string;
     branchId: string;
@@ -1636,6 +1640,7 @@ export interface BackendAnalyticsSnapshot {
     partner?: string;
     vehicleOrLocation?: string;
     cause?: string;
+    notes?: string;
     performedBy?: string;
     timestamp: string;
   }>;
@@ -1822,11 +1827,17 @@ export async function apiAdminUpdateMovement(
       modelId?: string;
       modelName?: string;
       batchNo?: string;
+      chassisNo?: string;
+      motorNo?: string;
+      controllerNo?: string;
+      currentHolderOrLocation?: string;
       date: string;
       type: 'in' | 'out' | 'repair_in' | 'repair_out' | 'service';
       branchId: string;
       partner?: string;
+      vehicleOrLocation?: string;
       cause?: string;
+      notes?: string;
       performedBy?: string;
     };
   },
