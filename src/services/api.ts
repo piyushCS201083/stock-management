@@ -4,6 +4,7 @@ import {
   BranchAuthSession,
   BranchCredentialSummary,
   BranchTransfer,
+  BranchTransferSerialDetail,
   DayRecord,
   DEFAULT_BRANCH_ID,
   FACTORY_BRANCH_ID,
@@ -4192,7 +4193,9 @@ export async function apiCreateTransfer(payload: {
     modelId: string;
     modelName: string;
     quantity: number;
+    batchNo?: string;
     serialNos?: string[];
+    serialDetails?: BranchTransferSerialDetail[];
     notes?: string;
   }>;
   partner?: string;

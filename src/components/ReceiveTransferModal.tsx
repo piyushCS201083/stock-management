@@ -4,6 +4,7 @@ import {
   BranchInfo,
   BranchTransfer,
   BranchTransferItem,
+  BranchTransferSerialDetail,
   StockCategoryId,
   getCategoryMeta,
   getVehicleColoursForModel,
@@ -41,6 +42,7 @@ export interface EditableReceiveItem {
   quantity: number;
   batchNo: string;
   serialInput: string;
+  serialDetails: BranchTransferSerialDetail[];
   notes: string;
 }
 
@@ -59,6 +61,7 @@ export interface ReceiveTransferConfirmPayload {
     quantity: number;
     batchNo: string;
     serialNos: string[];
+    serialDetails?: BranchTransferSerialDetail[];
     notes: string;
   }>;
 }
@@ -131,28 +134,64 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
     );
 
     setItems(
-      pendingItems.map(({ transfer, item }) => ({
-        transferId: transfer.id,
-        itemId: item.id,
-        fromBranchId: transfer.fromBranchId,
-        fromBranchName: transfer.fromBranchName,
-        sentDate: transfer.date,
-        modelId: item.modelId,
-        modelName: item.modelName,
-        quantity: item.quantity || 1,
-        batchNo:
+      pendingItems.map(({ transfer, item }) => {
+        const resolvedBatch =
           item.batchNo && item.batchNo.trim()
             ? item.batchNo.trim()
             : isVehicle
             ? getVehicleColoursForModel(item.modelId, item.modelName)[0] || item.modelName
-            : item.modelName,
-        serialInput: (item.serialNos || []).join(', '),
-        notes: transfer.isDiscardReturn
-          ? `Discarded back by ${transfer.fromBranchName}${transfer.discardReason ? ` (${transfer.discardReason})` : ''} — received back into stock`
-          : item.notes && !item.notes.startsWith('Sent to ')
-          ? item.notes
-          : `Received from ${transfer.fromBranchName}`,
-      }))
+            : item.modelName;
+        const incomingDetailsMap = new Map<string, BranchTransferSerialDetail>();
+        (item.serialDetails || []).forEach((d) => {
+          if (!d?.serialNo) return;
+          const clean = d.serialNo.trim().toUpperCase();
+          incomingDetailsMap.set(clean, {
+            serialNo: clean,
+            ...(d.chassisNo ? { chassisNo: d.chassisNo.trim().toUpperCase() } : {}),
+            ...(d.motorNo ? { motorNo: d.motorNo.trim().toUpperCase() } : {}),
+            ...(d.controllerNo ? { controllerNo: d.controllerNo.trim().toUpperCase() } : {}),
+            ...(d.batchNo ? { batchNo: d.batchNo.trim() } : {}),
+          });
+        });
+        const mergedSerialNos = Array.from(
+          new Set(
+            [
+              ...(item.serialNos || []),
+              ...(item.serialDetails || []).map((d) => d.serialNo),
+            ]
+              .map((s) => String(s || '').trim().toUpperCase())
+              .filter(Boolean)
+          )
+        );
+        const initialDetails: BranchTransferSerialDetail[] = mergedSerialNos.map((sn) => {
+          const d = incomingDetailsMap.get(sn);
+          return {
+            serialNo: sn,
+            ...(d?.chassisNo ? { chassisNo: d.chassisNo } : isVehicle ? { chassisNo: sn } : {}),
+            ...(d?.motorNo ? { motorNo: d.motorNo } : {}),
+            ...(d?.controllerNo ? { controllerNo: d.controllerNo } : {}),
+            batchNo: d?.batchNo || resolvedBatch,
+          };
+        });
+        return {
+          transferId: transfer.id,
+          itemId: item.id,
+          fromBranchId: transfer.fromBranchId,
+          fromBranchName: transfer.fromBranchName,
+          sentDate: transfer.date,
+          modelId: item.modelId,
+          modelName: item.modelName,
+          quantity: item.quantity || 1,
+          batchNo: resolvedBatch,
+          serialInput: mergedSerialNos.join(', '),
+          serialDetails: initialDetails,
+          notes: transfer.isDiscardReturn
+            ? `Discarded back by ${transfer.fromBranchName}${transfer.discardReason ? ` (${transfer.discardReason})` : ''} — received back into stock`
+            : item.notes && !item.notes.startsWith('Sent to ')
+            ? item.notes
+            : `Received from ${transfer.fromBranchName}`,
+        };
+      })
     );
   }, [isOpen, pendingItems, defaultReceivingDate, todayIST, isVehicle]);
 
@@ -191,6 +230,33 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
     );
   };
 
+  const syncSerialDetailsWithList = (
+    serialList: string[],
+    prevDetails: BranchTransferSerialDetail[],
+    fallbackBatch: string
+  ): BranchTransferSerialDetail[] => {
+    const bySn = new Map<string, BranchTransferSerialDetail>();
+    prevDetails.forEach((d) => {
+      if (d?.serialNo) bySn.set(d.serialNo.trim().toUpperCase(), d);
+    });
+    return serialList.map((sn) => {
+      const existing = bySn.get(sn);
+      if (existing) {
+        return {
+          ...existing,
+          serialNo: sn,
+          ...(existing.chassisNo ? {} : isVehicle ? { chassisNo: sn } : {}),
+          batchNo: existing.batchNo || fallbackBatch,
+        };
+      }
+      return {
+        serialNo: sn,
+        ...(isVehicle ? { chassisNo: sn } : {}),
+        batchNo: fallbackBatch,
+      };
+    });
+  };
+
   const handleAutoFillSerials = (index: number) => {
     const target = items[index];
     if (!target) return;
@@ -210,7 +276,19 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
 
     const combined = [...existing, ...generated];
     setItems((prev) =>
-      prev.map((it, i) => (i === index ? { ...it, serialInput: combined.join(', ') } : it))
+      prev.map((it, i) =>
+        i === index
+          ? {
+              ...it,
+              serialInput: combined.join(', '),
+              serialDetails: syncSerialDetailsWithList(
+                combined,
+                it.serialDetails,
+                it.batchNo || it.modelName
+              ),
+            }
+          : it
+      )
     );
   };
 
@@ -223,7 +301,38 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
         if (i !== scannerItemIndex) return it;
         const current = parseSerials(it.serialInput);
         if (!current.includes(clean)) current.push(clean);
-        return { ...it, serialInput: current.join(', ') };
+        return {
+          ...it,
+          serialInput: current.join(', '),
+          serialDetails: syncSerialDetailsWithList(
+            current,
+            it.serialDetails,
+            it.batchNo || it.modelName
+          ),
+        };
+      })
+    );
+  };
+
+  const updateSerialDetailField = (
+    itemIdx: number,
+    serialNo: string,
+    field: 'chassisNo' | 'motorNo' | 'controllerNo' | 'batchNo',
+    value: string
+  ) => {
+    const cleanVal = field === 'batchNo' ? value : value.trim().toUpperCase();
+    setItems((prev) =>
+      prev.map((it, idx) => {
+        if (idx !== itemIdx) return it;
+        const nextDetails = it.serialDetails.map((d) =>
+          d.serialNo === serialNo
+            ? {
+                ...d,
+                [field]: cleanVal || undefined,
+              }
+            : d
+        );
+        return { ...it, serialDetails: nextDetails };
       })
     );
   };
@@ -249,18 +358,27 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
       partner: partner.trim(),
       notes: generalNotes.trim(),
       selections,
-      editedItems: items.map((it) => ({
-        transferId: it.transferId,
-        itemId: it.itemId,
-        fromBranchId: it.fromBranchId,
-        fromBranchName: it.fromBranchName,
-        modelId: it.modelId,
-        modelName: it.modelName,
-        quantity: Math.max(1, Math.floor(it.quantity || 1)),
-        batchNo: it.batchNo.trim() || it.modelName,
-        serialNos: parseSerials(it.serialInput),
-        notes: it.notes.trim(),
-      })),
+      editedItems: items.map((it) => {
+        const parsedSerials = parseSerials(it.serialInput);
+        const syncedDetails = syncSerialDetailsWithList(
+          parsedSerials,
+          it.serialDetails,
+          it.batchNo.trim() || it.modelName
+        );
+        return {
+          transferId: it.transferId,
+          itemId: it.itemId,
+          fromBranchId: it.fromBranchId,
+          fromBranchName: it.fromBranchName,
+          modelId: it.modelId,
+          modelName: it.modelName,
+          quantity: Math.max(1, Math.floor(it.quantity || 1)),
+          batchNo: it.batchNo.trim() || it.modelName,
+          serialNos: parsedSerials,
+          serialDetails: syncedDetails,
+          notes: it.notes.trim(),
+        };
+      }),
     });
   };
 
@@ -535,7 +653,7 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
                 </div>
 
                 {/* Serial Numbers Section */}
-                <div className="p-2.5 bg-blue-50/70 border border-blue-200 rounded-lg space-y-1.5">
+                <div className="p-2.5 bg-blue-50/70 border border-blue-200 rounded-lg space-y-2">
                   <div className="flex items-center justify-between flex-wrap gap-2">
                     <label className="text-[11px] font-bold text-blue-900 flex items-center gap-1.5">
                       <Barcode className="w-3.5 h-3.5 text-blue-700" />
@@ -563,16 +681,99 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
                   <input
                     type="text"
                     value={item.serialInput}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const nextRaw = e.target.value;
+                      const parsed = parseSerials(nextRaw);
                       setItems((prev) =>
                         prev.map((it, i) =>
-                          i === idx ? { ...it, serialInput: e.target.value } : it
+                          i === idx
+                            ? {
+                                ...it,
+                                serialInput: nextRaw,
+                                serialDetails: syncSerialDetailsWithList(
+                                  parsed,
+                                  it.serialDetails,
+                                  it.batchNo || it.modelName
+                                ),
+                              }
+                            : it
                         )
-                      )
-                    }
+                      );
+                    }}
                     placeholder={`Enter or scan ${entityLower} serial number(s)...`}
                     className="w-full px-2.5 py-1.5 text-xs font-mono border border-blue-200 rounded-lg bg-white text-slate-900"
                   />
+
+                  {isVehicle && item.serialDetails.length > 0 && (
+                    <div className="space-y-1.5 pt-1 border-t border-blue-200/80">
+                      <div className="text-[10px] font-extrabold uppercase tracking-wide text-blue-900">
+                        Associated Vehicle Serials Relocating to {activeBranch.shortName} ({item.serialDetails.length})
+                      </div>
+                      <div className="space-y-1.5 max-h-52 overflow-y-auto pr-0.5">
+                        {item.serialDetails.map((det, dIdx) => (
+                          <div
+                            key={det.serialNo}
+                            className="p-2 rounded-lg bg-white border border-blue-200 space-y-1.5"
+                          >
+                            <div className="flex items-center justify-between gap-2 text-[10px]">
+                              <span className="font-mono font-extrabold text-blue-900">
+                                #{dIdx + 1} Serial: {det.serialNo}
+                              </span>
+                              {det.batchNo && det.batchNo !== item.modelName && (
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold">
+                                  Colour: {det.batchNo}
+                                </span>
+                              )}
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                              <div>
+                                <label className="block text-[9px] font-bold text-slate-600 mb-0.5">
+                                  Chassis No.
+                                </label>
+                                <input
+                                  type="text"
+                                  value={det.chassisNo || ''}
+                                  onChange={(e) =>
+                                    updateSerialDetailField(idx, det.serialNo, 'chassisNo', e.target.value)
+                                  }
+                                  placeholder="Chassis No."
+                                  className="w-full px-2 py-1 text-[11px] font-mono font-semibold border border-slate-300 rounded bg-slate-50 focus:bg-white text-slate-900"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[9px] font-bold text-cyan-800 mb-0.5">
+                                  Motor No.
+                                </label>
+                                <input
+                                  type="text"
+                                  value={det.motorNo || ''}
+                                  onChange={(e) =>
+                                    updateSerialDetailField(idx, det.serialNo, 'motorNo', e.target.value)
+                                  }
+                                  placeholder="Motor No."
+                                  className="w-full px-2 py-1 text-[11px] font-mono font-semibold border border-cyan-200 rounded bg-cyan-50/40 focus:bg-white text-slate-900"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[9px] font-bold text-violet-800 mb-0.5">
+                                  Controller No.
+                                </label>
+                                <input
+                                  type="text"
+                                  value={det.controllerNo || ''}
+                                  onChange={(e) =>
+                                    updateSerialDetailField(idx, det.serialNo, 'controllerNo', e.target.value)
+                                  }
+                                  placeholder="Controller No."
+                                  className="w-full px-2 py-1 text-[11px] font-mono font-semibold border border-violet-200 rounded bg-violet-50/40 focus:bg-white text-slate-900"
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             ))}

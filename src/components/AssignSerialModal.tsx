@@ -82,6 +82,9 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
     Array<{
       serialNo: string;
       batchNo: string;
+      chassisNo: string;
+      motorNo: string;
+      controllerNo: string;
       inwardPartner: string;
       inwardCause: string;
     }>
@@ -92,6 +95,9 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
   const [editForm, setEditForm] = useState<{
     newSerialNo: string;
     batchNo: string;
+    chassisNo: string;
+    motorNo: string;
+    controllerNo: string;
     status: BatterySerialItem['status'];
     inwardDate: string;
     inwardPartner: string;
@@ -102,6 +108,9 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
   }>({
     newSerialNo: '',
     batchNo: '',
+    chassisNo: '',
+    motorNo: '',
+    controllerNo: '',
     status: 'in_stock',
     inwardDate: '',
     inwardPartner: '',
@@ -149,6 +158,9 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
         {
           serialNo: trimmed,
           batchNo: isVehicle ? defaultVehicleColour : modelName,
+          chassisNo: isVehicle ? trimmed : '',
+          motorNo: '',
+          controllerNo: '',
           inwardPartner: '',
           inwardCause: `Barcode scanned on ${activeDate}`,
         },
@@ -166,12 +178,18 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
           .toUpperCase()
           .slice(0, 6);
 
-        const initialRows = Array.from({ length: Math.min(missingCount, 10) }, (_, i) => ({
-          serialNo: `${serialPrefix}-${cleanPrefix}-${String(existingSerials.length + i + 1).padStart(3, '0')}`,
-          batchNo: isVehicle ? defaultVehicleColour : modelName,
-          inwardPartner: '',
-          inwardCause: 'Current stock inventory baseline',
-        }));
+        const initialRows = Array.from({ length: Math.min(missingCount, 10) }, (_, i) => {
+          const defaultSn = `${serialPrefix}-${cleanPrefix}-${String(existingSerials.length + i + 1).padStart(3, '0')}`;
+          return {
+            serialNo: defaultSn,
+            batchNo: isVehicle ? defaultVehicleColour : modelName,
+            chassisNo: isVehicle ? defaultSn : '',
+            motorNo: '',
+            controllerNo: '',
+            inwardPartner: '',
+            inwardCause: 'Current stock inventory baseline',
+          };
+        });
         setNewSerials(initialRows);
         setActiveTab(initialTab || 'assign_missing');
       } else {
@@ -202,11 +220,15 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
       .replace(/[^A-Za-z0-9]/g, '')
       .toUpperCase()
       .slice(0, 6);
+    const nextSn = `${serialPrefix}-${cleanPrefix}-${String(existingSerials.length + newSerials.length + 1).padStart(3, '0')}`;
     setNewSerials((prev) => [
       ...prev,
       {
-        serialNo: `${serialPrefix}-${cleanPrefix}-${String(existingSerials.length + prev.length + 1).padStart(3, '0')}`,
+        serialNo: nextSn,
         batchNo: isVehicle ? defaultVehicleColour : modelName,
+        chassisNo: isVehicle ? nextSn : '',
+        motorNo: '',
+        controllerNo: '',
         inwardPartner: '',
         inwardCause: '',
       },
@@ -296,9 +318,16 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
         partner: r.inwardPartner.trim() || undefined,
       };
 
+      const cleanSn = r.serialNo.trim().toUpperCase();
+      const cleanChassis = r.chassisNo.trim().toUpperCase() || (isVehicle ? cleanSn : '');
+      const cleanMotor = r.motorNo.trim().toUpperCase();
+      const cleanController = r.controllerNo.trim().toUpperCase();
       return {
-        serialNo: r.serialNo.trim().toUpperCase(),
+        serialNo: cleanSn,
         batchNo: r.batchNo.trim() || (isVehicle ? defaultVehicleColour : modelName),
+        ...(cleanChassis ? { chassisNo: cleanChassis } : {}),
+        ...(cleanMotor ? { motorNo: cleanMotor } : {}),
+        ...(cleanController ? { controllerNo: cleanController } : {}),
         modelId,
         modelName,
         status: targetStatus,
@@ -325,6 +354,9 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
     setEditForm({
       newSerialNo: item.serialNo,
       batchNo: item.batchNo || (isVehicle ? defaultVehicleColour : modelName),
+      chassisNo: item.chassisNo || '',
+      motorNo: item.motorNo || '',
+      controllerNo: item.controllerNo || '',
       status: item.status,
       inwardDate: item.inwardDate,
       inwardPartner: item.inwardPartner || '',
@@ -397,6 +429,9 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
       ...editingSerial,
       serialNo: finalSerialNo,
       batchNo: editForm.batchNo.trim() || editingSerial.batchNo,
+      chassisNo: editForm.chassisNo.trim().toUpperCase() || undefined,
+      motorNo: editForm.motorNo.trim().toUpperCase() || undefined,
+      controllerNo: editForm.controllerNo.trim().toUpperCase() || undefined,
       status: editForm.status,
       inwardDate: editForm.inwardDate || editingSerial.inwardDate,
       inwardPartner: editForm.inwardPartner.trim() || undefined,
@@ -528,16 +563,43 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
                 <span className="text-[11px] text-emerald-700">Click any serial to view/edit</span>
               </div>
               <div className="flex flex-wrap gap-1.5">
-                {inStockSerials.map((s) => (
-                  <button
-                    key={s.serialNo}
-                    type="button"
-                    onClick={() => startEdit(s)}
-                    className="px-2 py-1 rounded bg-white hover:bg-emerald-100 border border-emerald-300 font-mono font-bold text-[11px] text-emerald-900 cursor-pointer shadow-2xs"
-                  >
-                    {s.serialNo}
-                  </button>
-                ))}
+                {inStockSerials.map((s) => {
+                  const hasComponents = Boolean(s.chassisNo || s.motorNo || s.controllerNo);
+                  const chipTitle = [
+                    s.chassisNo ? `Chassis: ${s.chassisNo}` : '',
+                    s.motorNo ? `Motor: ${s.motorNo}` : '',
+                    s.controllerNo ? `Controller: ${s.controllerNo}` : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ');
+                  return (
+                    <button
+                      key={s.serialNo}
+                      type="button"
+                      onClick={() => startEdit(s)}
+                      title={chipTitle || 'Click to view/edit'}
+                      className="px-2 py-1 rounded bg-white hover:bg-emerald-100 border border-emerald-300 font-mono text-left cursor-pointer shadow-2xs"
+                    >
+                      <span className="font-bold text-[11px] text-emerald-900 block">
+                        {s.serialNo}
+                      </span>
+                      {hasComponents && (
+                        <span className="block text-[9px] font-medium text-slate-600">
+                          {[
+                            s.chassisNo &&
+                            s.chassisNo.trim().toUpperCase() !== s.serialNo.trim().toUpperCase()
+                              ? `CHS:${s.chassisNo}`
+                              : '',
+                            s.motorNo ? `MOT:${s.motorNo}` : '',
+                            s.controllerNo ? `CTRL:${s.controllerNo}` : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -588,112 +650,155 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
                   {newSerials.map((row, idx) => (
                     <div
                       key={idx}
-                      className="p-3 rounded-lg border border-slate-200 bg-slate-50/70 hover:border-slate-300 transition-colors flex flex-col sm:flex-row gap-2 sm:items-center"
+                      className="p-3 rounded-lg border border-slate-200 bg-slate-50/70 hover:border-slate-300 transition-colors space-y-2"
                     >
-                      <div className="w-6 text-center text-xs font-mono font-bold text-slate-400">
-                        #{idx + 1}
-                      </div>
+                      <div className="flex flex-col sm:flex-row gap-2 sm:items-center">
+                        <div className="w-6 text-center text-xs font-mono font-bold text-slate-400">
+                          #{idx + 1}
+                        </div>
 
-                      {/* Serial Number Input */}
-                      <div className="flex-1">
-                        <label className="text-[10px] font-semibold text-slate-500 uppercase block mb-0.5">
-                          Unique Serial No. *
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          value={row.serialNo}
-                          onChange={(e) => handleRowChange(idx, 'serialNo', e.target.value)}
-                          placeholder={`e.g. ${serialPrefix}-${modelName.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 6) || 'MODEL'}-001`}
-                          className="w-full px-2.5 py-1.5 text-xs font-mono font-bold text-blue-800 bg-white border border-slate-300 rounded focus:border-blue-500 focus:outline-none"
-                        />
+                        {/* Serial Number Input */}
+                        <div className="flex-1">
+                          <label className="text-[10px] font-semibold text-slate-500 uppercase block mb-0.5">
+                            Unique Serial No. *
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={row.serialNo}
+                            onChange={(e) => handleRowChange(idx, 'serialNo', e.target.value)}
+                            placeholder={`e.g. ${serialPrefix}-${modelName.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 6) || 'MODEL'}-001`}
+                            className="w-full px-2.5 py-1.5 text-xs font-mono font-bold text-blue-800 bg-white border border-slate-300 rounded focus:border-blue-500 focus:outline-none"
+                          />
+                        </div>
+
+                        {isVehicle && (
+                          <div className="w-full sm:w-32">
+                            <label className="text-[10px] font-semibold text-slate-500 uppercase block mb-0.5">
+                              Colour
+                            </label>
+                            {modelColours.some((c) => c.toLowerCase() === row.batchNo.toLowerCase()) ? (
+                              <select
+                                value={
+                                  modelColours.find((c) => c.toLowerCase() === row.batchNo.toLowerCase()) ||
+                                  row.batchNo
+                                }
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  handleRowChange(idx, 'batchNo', val === '__custom__' ? '' : val);
+                                }}
+                                className="w-full px-2 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded focus:border-blue-500 focus:outline-none"
+                              >
+                                {modelColours.map((colName) => (
+                                  <option key={colName} value={colName}>
+                                    {colName}
+                                  </option>
+                                ))}
+                                <option value="__custom__">+ Custom Colour...</option>
+                              </select>
+                            ) : (
+                              <div className="flex gap-1">
+                                <input
+                                  type="text"
+                                  placeholder="Colour"
+                                  value={row.batchNo}
+                                  onChange={(e) => handleRowChange(idx, 'batchNo', e.target.value)}
+                                  className="w-full px-2 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded focus:border-blue-500 focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => handleRowChange(idx, 'batchNo', defaultVehicleColour)}
+                                  className="px-1.5 py-1 text-[10px] bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded text-slate-600 cursor-pointer"
+                                  title="Switch back to preset colours"
+                                >
+                                  ×
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Inward / Dealer / Brought By */}
+                        <div className="flex-1">
+                          <label className="text-[10px] font-semibold text-slate-500 uppercase block mb-0.5">
+                            Received From / Dealer / Person
+                          </label>
+                          <input
+                            type="text"
+                            value={row.inwardPartner}
+                            onChange={(e) => handleRowChange(idx, 'inwardPartner', e.target.value)}
+                            placeholder="e.g. Luvkush / Service Center"
+                            className="w-full px-2.5 py-1.5 text-xs text-slate-800 bg-white border border-slate-300 rounded focus:border-blue-500 focus:outline-none"
+                          />
+                        </div>
+
+                        {/* Remarks / Cause */}
+                        <div className="flex-1">
+                          <label className="text-[10px] font-semibold text-slate-500 uppercase block mb-0.5">
+                            Cause / Source Remarks
+                          </label>
+                          <input
+                            type="text"
+                            value={row.inwardCause}
+                            onChange={(e) => handleRowChange(idx, 'inwardCause', e.target.value)}
+                            placeholder="e.g. Arrived from workshop"
+                            className="w-full px-2.5 py-1.5 text-xs text-slate-800 bg-white border border-slate-300 rounded focus:border-blue-500 focus:outline-none"
+                          />
+                        </div>
+
+                        {/* Delete row */}
+                        <div className="sm:pt-4">
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveRow(idx)}
+                            className="p-1.5 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
+                            title="Remove row"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
                       </div>
 
                       {isVehicle && (
-                        <div className="w-full sm:w-32">
-                          <label className="text-[10px] font-semibold text-slate-500 uppercase block mb-0.5">
-                            Colour
-                          </label>
-                          {modelColours.some((c) => c.toLowerCase() === row.batchNo.toLowerCase()) ? (
-                            <select
-                              value={
-                                modelColours.find((c) => c.toLowerCase() === row.batchNo.toLowerCase()) ||
-                                row.batchNo
-                              }
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                handleRowChange(idx, 'batchNo', val === '__custom__' ? '' : val);
-                              }}
-                              className="w-full px-2 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded focus:border-blue-500 focus:outline-none"
-                            >
-                              {modelColours.map((colName) => (
-                                <option key={colName} value={colName}>
-                                  {colName}
-                                </option>
-                              ))}
-                              <option value="__custom__">+ Custom Colour...</option>
-                            </select>
-                          ) : (
-                            <div className="flex gap-1">
-                              <input
-                                type="text"
-                                placeholder="Colour"
-                                value={row.batchNo}
-                                onChange={(e) => handleRowChange(idx, 'batchNo', e.target.value)}
-                                className="w-full px-2 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 rounded focus:border-blue-500 focus:outline-none"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => handleRowChange(idx, 'batchNo', defaultVehicleColour)}
-                                className="px-1.5 py-1 text-[10px] bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded text-slate-600 cursor-pointer"
-                                title="Switch back to preset colours"
-                              >
-                                ×
-                              </button>
-                            </div>
-                          )}
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 sm:pl-8">
+                          <div>
+                            <label className="text-[10px] font-semibold text-slate-500 uppercase block mb-0.5">
+                              Chassis No.
+                            </label>
+                            <input
+                              type="text"
+                              value={row.chassisNo}
+                              onChange={(e) => handleRowChange(idx, 'chassisNo', e.target.value)}
+                              placeholder="Chassis No."
+                              className="w-full px-2.5 py-1 text-xs font-mono font-semibold text-slate-800 bg-white border border-slate-300 rounded focus:border-blue-500 focus:outline-none uppercase"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] font-semibold text-slate-500 uppercase block mb-0.5">
+                              Motor No.
+                            </label>
+                            <input
+                              type="text"
+                              value={row.motorNo}
+                              onChange={(e) => handleRowChange(idx, 'motorNo', e.target.value)}
+                              placeholder="Motor No."
+                              className="w-full px-2.5 py-1 text-xs font-mono font-semibold text-cyan-900 bg-white border border-slate-300 rounded focus:border-blue-500 focus:outline-none uppercase"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] font-semibold text-slate-500 uppercase block mb-0.5">
+                              Controller No.
+                            </label>
+                            <input
+                              type="text"
+                              value={row.controllerNo}
+                              onChange={(e) => handleRowChange(idx, 'controllerNo', e.target.value)}
+                              placeholder="Controller No."
+                              className="w-full px-2.5 py-1 text-xs font-mono font-semibold text-violet-900 bg-white border border-slate-300 rounded focus:border-blue-500 focus:outline-none uppercase"
+                            />
+                          </div>
                         </div>
                       )}
-
-                      {/* Inward / Dealer / Brought By */}
-                      <div className="flex-1">
-                        <label className="text-[10px] font-semibold text-slate-500 uppercase block mb-0.5">
-                          Received From / Dealer / Person
-                        </label>
-                        <input
-                          type="text"
-                          value={row.inwardPartner}
-                          onChange={(e) => handleRowChange(idx, 'inwardPartner', e.target.value)}
-                          placeholder="e.g. Luvkush / Service Center"
-                          className="w-full px-2.5 py-1.5 text-xs text-slate-800 bg-white border border-slate-300 rounded focus:border-blue-500 focus:outline-none"
-                        />
-                      </div>
-
-                      {/* Remarks / Cause */}
-                      <div className="flex-1">
-                        <label className="text-[10px] font-semibold text-slate-500 uppercase block mb-0.5">
-                          Cause / Source Remarks
-                        </label>
-                        <input
-                          type="text"
-                          value={row.inwardCause}
-                          onChange={(e) => handleRowChange(idx, 'inwardCause', e.target.value)}
-                          placeholder="e.g. Arrived from workshop"
-                          className="w-full px-2.5 py-1.5 text-xs text-slate-800 bg-white border border-slate-300 rounded focus:border-blue-500 focus:outline-none"
-                        />
-                      </div>
-
-                      {/* Delete row */}
-                      <div className="sm:pt-4">
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveRow(idx)}
-                          className="p-1.5 text-slate-400 hover:text-rose-600 rounded cursor-pointer"
-                          title="Remove row"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
                     </div>
                   ))}
 
@@ -749,10 +854,15 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
                       <div className="flex items-center gap-3">
                         <Barcode className="w-4 h-4 text-blue-600 shrink-0" />
                         <div>
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-2 flex-wrap">
                             <span className="font-mono font-bold text-blue-700 text-sm">
                               {item.serialNo}
                             </span>
+                            {isVehicle && item.batchNo && item.batchNo !== item.modelName && (
+                              <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                {item.batchNo}
+                              </span>
+                            )}
                             <span
                               className={`px-2 py-0.5 rounded text-[10px] font-bold capitalize ${
                                 item.status === 'in_stock'
@@ -767,6 +877,26 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
                               {item.status.replace('_', ' ')}
                             </span>
                           </div>
+
+                          {(item.chassisNo || item.motorNo || item.controllerNo) && (
+                            <div className="flex flex-wrap items-center gap-1.5 mt-1 font-mono text-[10px]">
+                              {item.chassisNo && (
+                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-800 border border-slate-200 font-semibold">
+                                  CHS: {item.chassisNo}
+                                </span>
+                              )}
+                              {item.motorNo && (
+                                <span className="px-1.5 py-0.5 rounded bg-cyan-50 text-cyan-900 border border-cyan-200 font-semibold">
+                                  MOT: {item.motorNo}
+                                </span>
+                              )}
+                              {item.controllerNo && (
+                                <span className="px-1.5 py-0.5 rounded bg-violet-50 text-violet-900 border border-violet-200 font-semibold">
+                                  CTRL: {item.controllerNo}
+                                </span>
+                              )}
+                            </div>
+                          )}
 
                           <div className="text-[11px] text-slate-500 mt-0.5 space-x-2">
                             <span>In: {item.inwardDate}</span>
@@ -875,6 +1005,52 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
                         </button>
                       </div>
                     )}
+                  </div>
+                )}
+
+                {(isVehicle ||
+                  Boolean(
+                    editingSerial.chassisNo || editingSerial.motorNo || editingSerial.controllerNo
+                  )) && (
+                  <div className="sm:col-span-2 grid grid-cols-1 sm:grid-cols-3 gap-2.5 p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                    <div>
+                      <label className="text-[11px] font-semibold text-slate-600 block mb-1">
+                        Chassis No.
+                      </label>
+                      <input
+                        type="text"
+                        value={editForm.chassisNo}
+                        onChange={(e) => setEditForm({ ...editForm, chassisNo: e.target.value })}
+                        placeholder="Chassis No."
+                        className="w-full px-2.5 py-1.5 font-mono font-semibold text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-500 uppercase"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] font-semibold text-slate-600 block mb-1">
+                        Motor No.
+                      </label>
+                      <input
+                        type="text"
+                        value={editForm.motorNo}
+                        onChange={(e) => setEditForm({ ...editForm, motorNo: e.target.value })}
+                        placeholder="Motor No."
+                        className="w-full px-2.5 py-1.5 font-mono font-semibold text-cyan-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-500 uppercase"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] font-semibold text-slate-600 block mb-1">
+                        Controller No.
+                      </label>
+                      <input
+                        type="text"
+                        value={editForm.controllerNo}
+                        onChange={(e) =>
+                          setEditForm({ ...editForm, controllerNo: e.target.value })
+                        }
+                        placeholder="Controller No."
+                        className="w-full px-2.5 py-1.5 font-mono font-semibold text-violet-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-500 uppercase"
+                      />
+                    </div>
                   </div>
                 )}
 

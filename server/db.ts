@@ -16,6 +16,7 @@ import type {
   BranchLoginAccountMeta,
   BranchTransfer,
   BranchTransferItem,
+  BranchTransferSerialDetail,
   DayRecord,
   ManufacturingRecord,
   StockCategoryId,
@@ -2134,13 +2135,28 @@ function applySerialActorAttribution(
 
   const mergedHistory = Array.from(mergedEventsMap.values());
   const isNewInward = !prevItem || (!prevItem.inwardDate && Boolean(item.inwardDate));
+  const isRelocatedToNewBranch = Boolean(
+    item.branchId && prevItem?.branchId && item.branchId.trim() !== prevItem.branchId.trim()
+  );
   const becameDispatched =
     (item.status === 'dispatched' && prevItem?.status !== 'dispatched') ||
     (!prevItem?.outwardDate && Boolean(item.outwardDate));
 
+  const resolvedChassisNo = item.chassisNo?.trim().toUpperCase() || prevItem?.chassisNo;
+  const resolvedMotorNo = item.motorNo?.trim().toUpperCase() || prevItem?.motorNo;
+  const resolvedControllerNo = item.controllerNo?.trim().toUpperCase() || prevItem?.controllerNo;
+  const resolvedBatchNo = item.batchNo || prevItem?.batchNo;
+
   return {
     ...item,
-    inwardBy: prevItem?.inwardBy || (isNewInward ? cleanActor || item.inwardBy : item.inwardBy),
+    ...(resolvedChassisNo ? { chassisNo: resolvedChassisNo } : {}),
+    ...(resolvedMotorNo ? { motorNo: resolvedMotorNo } : {}),
+    ...(resolvedControllerNo ? { controllerNo: resolvedControllerNo } : {}),
+    ...(resolvedBatchNo ? { batchNo: resolvedBatchNo } : {}),
+    inwardBy:
+      isRelocatedToNewBranch && item.status !== 'dispatched'
+        ? cleanActor || item.inwardBy || prevItem?.inwardBy
+        : prevItem?.inwardBy || (isNewInward ? cleanActor || item.inwardBy : item.inwardBy),
     outwardBy: becameDispatched
       ? cleanActor || item.outwardBy || prevItem?.outwardBy
       : item.outwardBy || prevItem?.outwardBy,
@@ -3418,7 +3434,51 @@ export async function getAllVehicleSerials(): Promise<Record<string, BatterySeri
 export async function getVehicleSerial(serialNo: string): Promise<BatterySerialItem | null> {
   if (typeof serialNo !== 'string' || !serialNo.trim()) return null;
   const all = await getAllVehicleSerials();
-  return all[serialNo] || null;
+  const norm = serialNo.trim().toUpperCase();
+  if (all[norm]) return all[norm];
+  if (all[serialNo]) return all[serialNo];
+  return (
+    Object.values(all).find(
+      (v) =>
+        v?.serialNo?.trim().toUpperCase() === norm ||
+        v?.chassisNo?.trim().toUpperCase() === norm
+    ) || null
+  );
+}
+
+async function enrichVehicleItemsFromMfgLogs(
+  items: BatterySerialItem[]
+): Promise<BatterySerialItem[]> {
+  const needsLookup = items.some(
+    (it) => it && (!it.motorNo || !it.controllerNo || !it.chassisNo)
+  );
+  if (!needsLookup) return items;
+  let logs: Record<string, ManufacturingRecord> = {};
+  try {
+    logs = await getAllManufacturingLogs();
+  } catch {
+    return items;
+  }
+  const byKey = new Map<string, ManufacturingRecord>();
+  Object.values(logs).forEach((m) => {
+    if (!m) return;
+    if (m.vehicleSerialNo) byKey.set(m.vehicleSerialNo.trim().toUpperCase(), m);
+    if (m.chassisNo) byKey.set(m.chassisNo.trim().toUpperCase(), m);
+  });
+  return items.map((it) => {
+    if (!it) return it;
+    const snKey = (it.serialNo || '').trim().toUpperCase();
+    const chsKey = (it.chassisNo || '').trim().toUpperCase();
+    const mfg = byKey.get(snKey) || (chsKey ? byKey.get(chsKey) : undefined);
+    if (!mfg) return it;
+    return {
+      ...it,
+      chassisNo: it.chassisNo || mfg.chassisNo || undefined,
+      motorNo: it.motorNo || mfg.motorNo || undefined,
+      controllerNo: it.controllerNo || mfg.controllerNo || undefined,
+      batchNo: it.batchNo || mfg.colour || undefined,
+    };
+  });
 }
 
 export async function saveVehicleSerialWithStatus(
@@ -3434,8 +3494,11 @@ export async function saveVehicleSerialWithStatus(
 
   return withDbKeyLock('meta:vehicle_serials', async () => {
     const existingAll = await getAllVehicleSerials();
-    const prevItem = existingAll[normalizedSerial];
-    const attributedItem = applySerialActorAttribution(normalizedItem, prevItem, actorLoginId);
+    const prevItem = existingAll[normalizedSerial] || existingAll[item.serialNo];
+    const [enrichedItem] = await enrichVehicleItemsFromMfgLogs([
+      applySerialActorAttribution(normalizedItem, prevItem, actorLoginId),
+    ]);
+    const attributedItem = enrichedItem;
 
     if (options?.enforceStockCapacity && attributedItem.status !== 'dispatched') {
       await assertSerialStockCapacityServer('vehicle', [attributedItem], existingAll);
@@ -3483,8 +3546,17 @@ export async function bulkSaveVehicleSerialsWithStatus(
 
   return withDbKeyLock('meta:vehicle_serials', async () => {
     const existingAll = await getAllVehicleSerials();
-    const attributedItems = validItems.map((item) =>
-      applySerialActorAttribution(item, existingAll[item.serialNo], actorLoginId)
+    const attributedItems = await enrichVehicleItemsFromMfgLogs(
+      validItems.map((item) =>
+        applySerialActorAttribution(
+          item,
+          existingAll[item.serialNo] ||
+            Object.values(existingAll).find(
+              (v) => v?.serialNo?.trim().toUpperCase() === item.serialNo
+            ),
+          actorLoginId
+        )
+      )
     );
     if (options?.enforceStockCapacity) {
       await assertSerialStockCapacityServer('vehicle', attributedItems, existingAll);
@@ -3524,16 +3596,24 @@ export async function deleteVehicleSerial(serialNo: string): Promise<{
   if (typeof serialNo !== 'string' || !serialNo.trim()) {
     return { success: false, persistedToRemote: false, remoteError: 'Valid serialNo is required' };
   }
+  const norm = serialNo.trim().toUpperCase();
   return withDbKeyLock('meta:vehicle_serials', async () => {
     const existingAll = await getAllVehicleSerials();
-    if (existingAll[serialNo]) {
-      delete existingAll[serialNo];
-    }
-    const res = await writeMetadataValue('vehicle_serials', existingAll, `deleteVehicleSerial:${serialNo}`);
+    Object.keys(existingAll).forEach((k) => {
+      if (k === serialNo || k.trim().toUpperCase() === norm) {
+        delete existingAll[k];
+      }
+    });
+    const res = await writeMetadataValue('vehicle_serials', existingAll, `deleteVehicleSerial:${norm}`);
     if (!isStrictRemoteRequired() || res.persistedToRemote) {
       mirrorToLocalFile((local) => {
-        if (local.vehicleSerials && local.vehicleSerials[serialNo]) {
-          delete local.vehicleSerials[serialNo];
+        const vehSerials = local.vehicleSerials;
+        if (vehSerials) {
+          Object.keys(vehSerials).forEach((k) => {
+            if (k === serialNo || k.trim().toUpperCase() === norm) {
+              delete vehSerials[k];
+            }
+          });
         }
       });
     }
@@ -5491,7 +5571,151 @@ export async function backupPermanentCodebase(
 // Inter-Branch Stock Transfer & Receive Goods Notification DBMS Functions
 // =========================================================================
 
-export async function getBranchTransfers(): Promise<BranchTransfer[]> {
+function transferItemNeedsDetailHydration(
+  item: BranchTransferItem,
+  category: StockCategoryId
+): boolean {
+  const serialCount = Array.isArray(item.serialNos) ? item.serialNos.length : 0;
+  if (serialCount === 0) return false;
+  const details = Array.isArray(item.serialDetails) ? item.serialDetails : [];
+  if (details.length < serialCount) return true;
+  if (category === 'vehicle') {
+    return details.some((d) => !d?.chassisNo || !d?.motorNo || !d?.controllerNo);
+  }
+  return false;
+}
+
+async function hydrateBranchTransfersListServer(
+  transfers: BranchTransfer[],
+  onlyPending = true
+): Promise<BranchTransfer[]> {
+  if (!Array.isArray(transfers) || transfers.length === 0) return transfers;
+
+  const neededCats = new Set<StockCategoryId>();
+  transfers.forEach((trf) => {
+    if (!trf || !Array.isArray(trf.items)) return;
+    if (onlyPending && trf.status === 'received') return;
+    const cat: StockCategoryId = ALL_FACTORY_CATEGORIES.includes(trf.category as StockCategoryId)
+      ? (trf.category as StockCategoryId)
+      : 'battery';
+    if (trf.items.some((it) => transferItemNeedsDetailHydration(it, cat))) {
+      neededCats.add(cat);
+    }
+  });
+
+  if (neededCats.size === 0) return transfers;
+
+  const catLookup = new Map<StockCategoryId, Map<string, BatterySerialItem>>();
+  let mfgByKey = new Map<string, ManufacturingRecord>();
+
+  try {
+    await Promise.all(
+      Array.from(neededCats).map(async (cat) => {
+        const rawMap: Record<string, BatterySerialItem> =
+          cat === 'battery'
+            ? await getAllSerials().catch((): Record<string, BatterySerialItem> => ({}))
+            : cat === 'charger'
+            ? await getAllChargerSerials().catch((): Record<string, BatterySerialItem> => ({}))
+            : cat === 'vehicle'
+            ? await getAllVehicleSerials().catch((): Record<string, BatterySerialItem> => ({}))
+            : await getAllComponentSerials(cat as FactoryComponentCategoryId).catch(
+                (): Record<string, BatterySerialItem> => ({})
+              );
+        const lookup = new Map<string, BatterySerialItem>();
+        Object.entries(rawMap || {}).forEach(([k, v]) => {
+          if (!v) return;
+          const sn = (v.serialNo || k).trim().toUpperCase();
+          if (sn && !lookup.has(sn)) lookup.set(sn, v);
+          if (v.chassisNo) {
+            const ch = v.chassisNo.trim().toUpperCase();
+            if (ch && !lookup.has(ch)) lookup.set(ch, v);
+          }
+        });
+        catLookup.set(cat, lookup);
+      })
+    );
+
+    if (neededCats.has('vehicle')) {
+      const logs: Record<string, ManufacturingRecord> = await getAllManufacturingLogs().catch(
+        (): Record<string, ManufacturingRecord> => ({})
+      );
+      const map = new Map<string, ManufacturingRecord>();
+      Object.values(logs || {}).forEach((m) => {
+        if (!m) return;
+        if (m.vehicleSerialNo) map.set(m.vehicleSerialNo.trim().toUpperCase(), m);
+        if (m.chassisNo) map.set(m.chassisNo.trim().toUpperCase(), m);
+      });
+      mfgByKey = map;
+    }
+  } catch {
+    return transfers;
+  }
+
+  return transfers.map((trf) => {
+    if (!trf || !Array.isArray(trf.items)) return trf;
+    if (onlyPending && trf.status === 'received') return trf;
+    const cat: StockCategoryId = ALL_FACTORY_CATEGORIES.includes(trf.category as StockCategoryId)
+      ? (trf.category as StockCategoryId)
+      : 'battery';
+    const lookup = catLookup.get(cat);
+    if (!lookup) return trf;
+
+    const hydratedItems = trf.items.map((item) => {
+      const existingDetails = Array.isArray(item.serialDetails) ? item.serialDetails : [];
+      const detailMap = new Map<string, BranchTransferSerialDetail>();
+      existingDetails.forEach((d) => {
+        if (!d?.serialNo) return;
+        const clean = d.serialNo.trim().toUpperCase();
+        detailMap.set(clean, {
+          serialNo: clean,
+          ...(d.chassisNo ? { chassisNo: d.chassisNo.trim().toUpperCase() } : {}),
+          ...(d.motorNo ? { motorNo: d.motorNo.trim().toUpperCase() } : {}),
+          ...(d.controllerNo ? { controllerNo: d.controllerNo.trim().toUpperCase() } : {}),
+          ...(d.batchNo ? { batchNo: d.batchNo.trim() } : {}),
+        });
+      });
+
+      const mergedSerialNos = Array.from(
+        new Set([
+          ...(Array.isArray(item.serialNos) ? item.serialNos : []),
+          ...existingDetails.map((d) => d?.serialNo || ''),
+        ].map((s) => String(s || '').trim().toUpperCase()).filter(Boolean))
+      );
+
+      if (mergedSerialNos.length === 0) return item;
+
+      const nextDetails: BranchTransferSerialDetail[] = mergedSerialNos.map((sn) => {
+        const clientDet = detailMap.get(sn);
+        const ser = lookup.get(sn) || (clientDet?.chassisNo ? lookup.get(clientDet.chassisNo) : undefined);
+        const mfg = cat === 'vehicle' ? mfgByKey.get(sn) || (clientDet?.chassisNo ? mfgByKey.get(clientDet.chassisNo) : undefined) : undefined;
+        const chassisNo = clientDet?.chassisNo || ser?.chassisNo || mfg?.chassisNo || (cat === 'vehicle' ? sn : undefined);
+        const motorNo = clientDet?.motorNo || ser?.motorNo || mfg?.motorNo;
+        const controllerNo = clientDet?.controllerNo || ser?.controllerNo || mfg?.controllerNo;
+        const batchNo = clientDet?.batchNo || ser?.batchNo || mfg?.colour || item.batchNo;
+        return {
+          serialNo: sn,
+          ...(chassisNo ? { chassisNo } : {}),
+          ...(motorNo ? { motorNo } : {}),
+          ...(controllerNo ? { controllerNo } : {}),
+          ...(batchNo ? { batchNo } : {}),
+        };
+      });
+
+      return {
+        ...item,
+        serialNos: mergedSerialNos,
+        serialDetails: nextDetails,
+      };
+    });
+
+    return {
+      ...trf,
+      items: hydratedItems,
+    };
+  });
+}
+
+async function readRawBranchTransfers(): Promise<BranchTransfer[]> {
   await assertRemoteDbReadyIfConfigured();
 
   if (isPostgresConnected && pgPool) {
@@ -5522,6 +5746,11 @@ export async function getBranchTransfers(): Promise<BranchTransfer[]> {
   return Array.isArray(local.branchTransfers) ? local.branchTransfers : [];
 }
 
+export async function getBranchTransfers(): Promise<BranchTransfer[]> {
+  const raw = await readRawBranchTransfers();
+  return hydrateBranchTransfersListServer(raw, true);
+}
+
 async function saveBranchTransfersList(
   transfers: BranchTransfer[]
 ): Promise<{ transfers: BranchTransfer[]; persistedToRemote: boolean; remoteError?: string }> {
@@ -5547,6 +5776,7 @@ export async function createBranchTransfer(
       quantity: number;
       batchNo?: string;
       serialNos?: string[];
+      serialDetails?: BranchTransferSerialDetail[];
       notes?: string;
     }>;
     partner?: string;
@@ -5572,7 +5802,7 @@ export async function createBranchTransfer(
 
   return withDbKeyLock('meta:branch_transfers', async () => {
     await assertRemoteDbReadyIfConfigured();
-    const existing = await getBranchTransfers();
+    const existing = await readRawBranchTransfers();
 
     const clientTransferId =
       typeof input.clientTransferId === 'string' && input.clientTransferId.trim()
@@ -5581,9 +5811,11 @@ export async function createBranchTransfer(
     if (clientTransferId) {
       const duplicate = existing.find((t) => t.id === clientTransferId);
       if (duplicate) {
+        const [hydratedDup] = await hydrateBranchTransfersListServer([duplicate], false);
+        const hydratedExisting = await hydrateBranchTransfersListServer(existing, true);
         return {
-          created: duplicate,
-          transfers: existing,
+          created: hydratedDup,
+          transfers: hydratedExisting,
           persistedToRemote: isRemoteDbConfigured(),
         };
       }
@@ -5597,6 +5829,17 @@ export async function createBranchTransfer(
       if (!item.modelId || !Number.isFinite(qty) || qty <= 0) {
         throw new Error('Each transfer item must have a valid modelId and positive quantity');
       }
+      const cleanDetails: BranchTransferSerialDetail[] | undefined = Array.isArray(item.serialDetails)
+        ? item.serialDetails
+            .filter((d) => d && typeof d.serialNo === 'string' && d.serialNo.trim())
+            .map((d) => ({
+              serialNo: d.serialNo.trim().toUpperCase(),
+              ...(d.chassisNo ? { chassisNo: d.chassisNo.trim().toUpperCase() } : {}),
+              ...(d.motorNo ? { motorNo: d.motorNo.trim().toUpperCase() } : {}),
+              ...(d.controllerNo ? { controllerNo: d.controllerNo.trim().toUpperCase() } : {}),
+              ...(d.batchNo ? { batchNo: d.batchNo.trim() } : {}),
+            }))
+        : undefined;
       return {
         id: `item_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
         modelId: String(item.modelId).trim(),
@@ -5604,14 +5847,15 @@ export async function createBranchTransfer(
         quantity: Math.floor(qty),
         batchNo: item.batchNo ? String(item.batchNo).trim() : undefined,
         serialNos: Array.isArray(item.serialNos)
-          ? item.serialNos.map((s) => String(s).trim()).filter(Boolean)
+          ? item.serialNos.map((s) => String(s).trim().toUpperCase()).filter(Boolean)
           : undefined,
+        ...(cleanDetails && cleanDetails.length > 0 ? { serialDetails: cleanDetails } : {}),
         notes: item.notes ? String(item.notes).trim() : undefined,
         received: false,
       };
     });
 
-    const created: BranchTransfer = {
+    const rawCreated: BranchTransfer = {
       id: clientTransferId || `trf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       fromBranchId,
       fromBranchName: fromBranch?.name || fromBranchId,
@@ -5629,6 +5873,7 @@ export async function createBranchTransfer(
       createdBy: cleanActor || input.createdBy || undefined,
     };
 
+    const [created] = await hydrateBranchTransfersListServer([rawCreated], false);
     const updatedList = [created, ...existing];
     const saveRes = await saveBranchTransfersList(updatedList);
     if (!isStrictRemoteRequired() || saveRes.persistedToRemote) {
@@ -5668,7 +5913,8 @@ export async function receiveBranchTransfers(
   return withDbKeyLock('meta:branch_transfers', async () => {
     const now = new Date().toISOString();
     const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
-    const existing = await getBranchTransfers();
+    const rawExisting = await readRawBranchTransfers();
+    const existing = await hydrateBranchTransfersListServer(rawExisting, true);
     const selectionMap = new Map<string, Set<string> | null>();
 
     for (const sel of selections) {
@@ -5826,6 +6072,9 @@ export async function discardBranchTransfers(
           quantity: dItem.quantity,
           batchNo: dItem.batchNo,
           serialNos: Array.isArray(dItem.serialNos) ? [...dItem.serialNos] : undefined,
+          ...(Array.isArray(dItem.serialDetails) && dItem.serialDetails.length > 0
+            ? { serialDetails: dItem.serialDetails.map((sd) => ({ ...sd })) }
+            : {}),
           notes: cleanReason
             ? `Discarded back by ${trf.toBranchName}: ${cleanReason}`
             : `Discarded back by ${trf.toBranchName} (wrongly sent)`,
@@ -7388,7 +7637,11 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
             : item.branchId || DEFAULT_BRANCH_ID
         ).trim();
         if (branchFilter && bId !== branchFilter) return;
-        const sortedHist = [...item.history].sort((a, b) => {
+        const branchHist = item.history.filter(
+          (e) => !e?.branchId || e.branchId.trim() === bId
+        );
+        const relevantHist = branchHist.length > 0 ? branchHist : item.history;
+        const sortedHist = [...relevantHist].sort((a, b) => {
           const diff = parseTs(a?.timestamp) - parseTs(b?.timestamp);
           if (diff !== 0) return diff;
           return toIsoDateServer(a?.date).localeCompare(toIsoDateServer(b?.date));

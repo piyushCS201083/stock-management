@@ -7,6 +7,7 @@ import {
   BranchAuthSession,
   BranchTransfer,
   BranchTransferItem,
+  BranchTransferSerialDetail,
   DayRecord,
   DEFAULT_BRANCH_ID,
   BRANCHES,
@@ -3818,29 +3819,35 @@ export default function App() {
         const cleanChassis = entry.chassisNo?.trim().toUpperCase();
         const cleanMotor = entry.motorNo?.trim().toUpperCase();
         const cleanController = entry.controllerNo?.trim().toUpperCase();
-        const existing: BatterySerialItem = updatedSerials[cleanSerial] || {
-          serialNo: cleanSerial,
-          ...(cleanChassis ? { chassisNo: cleanChassis } : {}),
-          ...(cleanMotor ? { motorNo: cleanMotor } : {}),
-          ...(cleanController ? { controllerNo: cleanController } : {}),
-          batchNo: entry.batchNo,
-          modelId: entry.modelId,
-          modelName: entry.modelName,
-          branchId: targetBranch,
-          status:
-            entry.type === 'out' || entry.type === 'repair_out'
-              ? 'dispatched'
-              : entry.type === 'repair_in'
-              ? 'in_repair'
-              : entry.type === 'service'
-              ? 'service_standby'
-              : 'in_stock',
-          inwardDate: updated.date,
-          inwardCause: entry.cause,
-          inwardPartner: entry.partner,
-          inwardBy: actorLoginId || undefined,
-          history: [],
-        };
+        const prevExisting = updatedSerials[cleanSerial];
+        const existing: BatterySerialItem = prevExisting
+          ? {
+              ...prevExisting,
+              history: [...(prevExisting.history || [])],
+            }
+          : {
+              serialNo: cleanSerial,
+              ...(cleanChassis ? { chassisNo: cleanChassis } : {}),
+              ...(cleanMotor ? { motorNo: cleanMotor } : {}),
+              ...(cleanController ? { controllerNo: cleanController } : {}),
+              batchNo: entry.batchNo,
+              modelId: entry.modelId,
+              modelName: entry.modelName,
+              branchId: targetBranch,
+              status:
+                entry.type === 'out' || entry.type === 'repair_out'
+                  ? 'dispatched'
+                  : entry.type === 'repair_in'
+                  ? 'in_repair'
+                  : entry.type === 'service'
+                  ? 'service_standby'
+                  : 'in_stock',
+              inwardDate: updated.date,
+              inwardCause: entry.cause,
+              inwardPartner: entry.partner,
+              inwardBy: actorLoginId || undefined,
+              history: [],
+            };
 
         const movement = {
           id: `evt_${Date.now()}_${idx}_${Math.random().toString(36).substr(2, 4)}`,
@@ -3854,16 +3861,24 @@ export default function App() {
           performedBy: actorLoginId || undefined,
         };
 
+        const isRelocatedBranch = Boolean(
+          prevExisting?.branchId && prevExisting.branchId.trim() !== targetBranch
+        );
         existing.history = [movement, ...(existing.history || [])];
         existing.branchId = targetBranch;
         existing.lastUpdatedBy = actorLoginId || existing.lastUpdatedBy;
+        if (entry.modelId) existing.modelId = entry.modelId;
+        if (entry.modelName) existing.modelName = entry.modelName;
 
         if (entry.type === 'in') {
           existing.status = 'in_stock';
           existing.inwardDate = updated.date;
           existing.inwardCause = entry.cause;
           existing.inwardPartner = entry.partner;
-          existing.inwardBy = existing.inwardBy || actorLoginId || undefined;
+          existing.inwardBy =
+            isRelocatedBranch
+              ? actorLoginId || existing.inwardBy
+              : existing.inwardBy || actorLoginId || undefined;
           existing.outwardDate = undefined;
           existing.outwardCause = undefined;
           existing.outwardPartner = undefined;
@@ -3876,20 +3891,24 @@ export default function App() {
           existing.outwardBy = actorLoginId || existing.outwardBy;
         } else if (entry.type === 'repair_in') {
           existing.status = 'in_repair';
-          existing.inwardDate = existing.inwardDate || updated.date;
+          existing.inwardDate = isRelocatedBranch ? updated.date : existing.inwardDate || updated.date;
           existing.inwardCause = entry.cause || existing.inwardCause;
           existing.inwardPartner = entry.partner || existing.inwardPartner;
-          existing.inwardBy = existing.inwardBy || actorLoginId || undefined;
+          existing.inwardBy = isRelocatedBranch
+            ? actorLoginId || existing.inwardBy
+            : existing.inwardBy || actorLoginId || undefined;
           existing.outwardDate = undefined;
           existing.outwardCause = undefined;
           existing.outwardPartner = undefined;
           existing.outwardBy = undefined;
         } else if (entry.type === 'service') {
           existing.status = 'service_standby';
-          existing.inwardDate = existing.inwardDate || updated.date;
+          existing.inwardDate = isRelocatedBranch ? updated.date : existing.inwardDate || updated.date;
           existing.inwardCause = entry.cause || existing.inwardCause;
           existing.inwardPartner = entry.partner || existing.inwardPartner;
-          existing.inwardBy = existing.inwardBy || actorLoginId || undefined;
+          existing.inwardBy = isRelocatedBranch
+            ? actorLoginId || existing.inwardBy
+            : existing.inwardBy || actorLoginId || undefined;
           existing.outwardDate = undefined;
           existing.outwardCause = undefined;
           existing.outwardPartner = undefined;
@@ -3925,6 +3944,8 @@ export default function App() {
     setSerialsState(updatedSerials);
     saveSerialsLocal(updatedSerials);
 
+    const serverAttributedSerials = new Map<string, BatterySerialItem>();
+
     // Step 1: Save dispatched serials first so their active slots are freed on server before ledger reconcile & inward checks
     if (dispatchedUpdates.length > 0) {
       dispatchedUpdates.forEach((s) => inFlightSerSet.add(s.serialNo));
@@ -3933,6 +3954,10 @@ export default function App() {
         if (!bulkDispRes.persistedToServer) {
           serialsPersisted = false;
           serialSaveError = bulkDispRes.error || 'Dispatched serials failed to save to Supabase';
+        } else if (Array.isArray(bulkDispRes.items)) {
+          bulkDispRes.items.forEach((sv) => {
+            if (sv?.serialNo) serverAttributedSerials.set(sv.serialNo.trim().toUpperCase(), sv);
+          });
         }
         if (bulkDispRes.isLocalMode || !bulkDispRes.persistedToRemote) {
           serialsLocalMode = true;
@@ -4023,8 +4048,15 @@ export default function App() {
               });
               updatedSerials = rolled;
             }
-          } else if (bulkActRes.isLocalMode || !bulkActRes.persistedToRemote) {
-            serialsLocalMode = true;
+          } else {
+            if (Array.isArray(bulkActRes.items)) {
+              bulkActRes.items.forEach((sv) => {
+                if (sv?.serialNo) serverAttributedSerials.set(sv.serialNo.trim().toUpperCase(), sv);
+              });
+            }
+            if (bulkActRes.isLocalMode || !bulkActRes.persistedToRemote) {
+              serialsLocalMode = true;
+            }
           }
         } catch (err: any) {
           serialsPersisted = false;
@@ -4034,8 +4066,13 @@ export default function App() {
         }
       }
 
-      // Final client reconciliation pass using latest recordsRef + serverReconciledDeleted
+      // Final client reconciliation pass using latest recordsRef + serverAttributedSerials + serverReconciledDeleted
       const finalSerialBase = { ...updatedSerials };
+      serverAttributedSerials.forEach((sv, snKey) => {
+        if (!serverReconciledDeleted.has(snKey)) {
+          finalSerialBase[snKey] = sv;
+        }
+      });
       serverReconciledDeleted.forEach((sn) => {
         delete finalSerialBase[sn];
       });
@@ -4480,24 +4517,59 @@ export default function App() {
             : summaryLine;
         }
 
-        if (isVehTrf && item.batchNo) {
-          if (!updatedRecord.colourLedger) updatedRecord.colourLedger = {};
-          const mMap = { ...(updatedRecord.colourLedger[item.modelId] || {}) };
-          const norm = normalizeVehicleColourName(item.batchNo);
-          const existingKey =
-            Object.keys(mMap).find((k) => normalizeVehicleColourName(k) === norm) || item.batchNo;
-          const cur = mMap[existingKey] || { opening: 0, in: 0, out: 0 };
-          mMap[existingKey] = {
-            opening: Number(cur.opening || 0),
-            in: Number(cur.in || 0) + item.quantity,
-            out: Number(cur.out || 0),
-          };
-          updatedRecord.colourLedger[item.modelId] = mMap;
+        const detailBySerial = new Map<string, BranchTransferSerialDetail>();
+        (item.serialDetails || []).forEach((d) => {
+          if (!d?.serialNo) return;
+          const k = d.serialNo.trim().toUpperCase();
+          if (!detailBySerial.has(k)) detailBySerial.set(k, d);
+          if (d.chassisNo) {
+            const ck = d.chassisNo.trim().toUpperCase();
+            if (!detailBySerial.has(ck)) detailBySerial.set(ck, d);
+          }
+        });
+
+        if (isVehTrf) {
+          const colourCounts = new Map<string, number>();
+          if (item.serialNos && item.serialNos.length > 0 && detailBySerial.size > 0) {
+            let counted = 0;
+            item.serialNos.forEach((sn) => {
+              const det = detailBySerial.get(sn.trim().toUpperCase());
+              const clr = (det?.batchNo && det.batchNo.trim()) || item.batchNo || '';
+              if (clr) {
+                colourCounts.set(clr, (colourCounts.get(clr) || 0) + 1);
+                counted += 1;
+              }
+            });
+            const rem = item.quantity - counted;
+            if (rem > 0 && item.batchNo) {
+              colourCounts.set(item.batchNo, (colourCounts.get(item.batchNo) || 0) + rem);
+            }
+          } else if (item.batchNo) {
+            colourCounts.set(item.batchNo, item.quantity);
+          }
+
+          if (colourCounts.size > 0) {
+            if (!updatedRecord.colourLedger) updatedRecord.colourLedger = {};
+            const mMap = { ...(updatedRecord.colourLedger[item.modelId] || {}) };
+            colourCounts.forEach((qtyForClr, clrName) => {
+              const norm = normalizeVehicleColourName(clrName);
+              const existingKey =
+                Object.keys(mMap).find((k) => normalizeVehicleColourName(k) === norm) || clrName;
+              const cur = mMap[existingKey] || { opening: 0, in: 0, out: 0 };
+              mMap[existingKey] = {
+                opening: Number(cur.opening || 0),
+                in: Number(cur.in || 0) + qtyForClr,
+                out: Number(cur.out || 0),
+              };
+            });
+            updatedRecord.colourLedger[item.modelId] = mMap;
+          }
         }
 
         if (item.serialNos && item.serialNos.length > 0) {
           item.serialNos.forEach((sn) => {
             const cleanSn = sn.trim().toUpperCase();
+            const detail = detailBySerial.get(cleanSn);
             const knownVeh = isVehTrf
               ? vehicleSerialsRef.current[cleanSn] ||
                 Object.values(vehicleSerialsRef.current).find(
@@ -4513,15 +4585,31 @@ export default function App() {
                     m.chassisNo?.toUpperCase() === cleanSn
                 )
               : undefined;
-            const linkedChassis = knownVeh?.chassisNo || knownMfg?.chassisNo || (isVehTrf ? cleanSn : undefined);
-            const linkedMotor = knownVeh?.motorNo || knownMfg?.motorNo;
-            const linkedController = knownVeh?.controllerNo || knownMfg?.controllerNo;
+            const linkedChassis =
+              detail?.chassisNo?.trim().toUpperCase() ||
+              knownVeh?.chassisNo ||
+              knownMfg?.chassisNo ||
+              (isVehTrf ? cleanSn : undefined);
+            const linkedMotor =
+              detail?.motorNo?.trim().toUpperCase() ||
+              knownVeh?.motorNo ||
+              knownMfg?.motorNo;
+            const linkedController =
+              detail?.controllerNo?.trim().toUpperCase() ||
+              knownVeh?.controllerNo ||
+              knownMfg?.controllerNo;
+            const unitBatch =
+              (detail?.batchNo && detail.batchNo.trim()) ||
+              knownVeh?.batchNo ||
+              knownMfg?.colour ||
+              item.batchNo ||
+              item.modelName;
             serialEntriesToSave.push({
-              serialNo: sn,
+              serialNo: cleanSn,
               ...(linkedChassis ? { chassisNo: linkedChassis } : {}),
               ...(linkedMotor ? { motorNo: linkedMotor } : {}),
               ...(linkedController ? { controllerNo: linkedController } : {}),
-              batchNo: item.batchNo || item.modelName,
+              batchNo: unitBatch,
               modelId: item.modelId,
               modelName: item.modelName,
               type: item.modelId === 'repair' ? 'repair_in' : item.modelId === 'service' ? 'service' : 'in',

@@ -354,17 +354,78 @@ export const ReceiveGoodsBanner: React.FC<ReceiveGoodsBannerProps> = ({
                       )}
                     </div>
 
-                    {item.serialNos && item.serialNos.length > 0 && (
-                      <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
-                        <Barcode className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                        {item.serialNos.map((sn) => (
-                          <span
-                            key={sn}
-                            className="text-[10px] font-mono font-bold px-1.5 py-0.5 bg-blue-50 text-blue-800 border border-blue-200 rounded"
-                          >
-                            {sn}
-                          </span>
-                        ))}
+                    {( (item.serialDetails && item.serialDetails.length > 0) || (item.serialNos && item.serialNos.length > 0) ) && (
+                      <div className="space-y-1 pt-0.5">
+                        {(() => {
+                          const detailMap = new Map(
+                            (item.serialDetails || [])
+                              .filter((d) => d?.serialNo)
+                              .map((d) => [d.serialNo.trim().toUpperCase(), d])
+                          );
+                          const displayList = Array.from(
+                            new Set([
+                              ...(item.serialNos || []),
+                              ...(item.serialDetails || []).map((d) => d.serialNo),
+                            ].map((s) => s.trim().toUpperCase()).filter(Boolean))
+                          );
+                          const hasComponentDetails = displayList.some((sn) => {
+                            const d = detailMap.get(sn);
+                            return Boolean(d?.motorNo || d?.controllerNo || (d?.chassisNo && d.chassisNo !== sn));
+                          });
+                          if (!hasComponentDetails) {
+                            return (
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <Barcode className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                                {displayList.map((sn) => (
+                                  <span
+                                    key={sn}
+                                    className="text-[10px] font-mono font-bold px-1.5 py-0.5 bg-blue-50 text-blue-800 border border-blue-200 rounded"
+                                  >
+                                    {sn}
+                                  </span>
+                                ))}
+                              </div>
+                            );
+                          }
+                          return (
+                            <div className="flex flex-col gap-1">
+                              {displayList.map((sn) => {
+                                const d = detailMap.get(sn);
+                                return (
+                                  <div
+                                    key={sn}
+                                    className="inline-flex items-center gap-1.5 flex-wrap px-2 py-1 rounded-md bg-blue-50/80 border border-blue-200 text-[10px] font-mono"
+                                  >
+                                    <Barcode className="w-3 h-3 text-blue-600 shrink-0" />
+                                    <span className="font-extrabold text-blue-900">
+                                      SN: {sn}
+                                    </span>
+                                    {d?.batchNo && d.batchNo !== item.modelName && (
+                                      <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-200 font-sans font-bold">
+                                        {d.batchNo}
+                                      </span>
+                                    )}
+                                    {d?.chassisNo && (
+                                      <span className="px-1.5 py-0.5 rounded bg-white text-slate-800 border border-slate-200 font-semibold">
+                                        CHS: {d.chassisNo}
+                                      </span>
+                                    )}
+                                    {d?.motorNo && (
+                                      <span className="px-1.5 py-0.5 rounded bg-cyan-50 text-cyan-900 border border-cyan-200 font-semibold">
+                                        MOT: {d.motorNo}
+                                      </span>
+                                    )}
+                                    {d?.controllerNo && (
+                                      <span className="px-1.5 py-0.5 rounded bg-violet-50 text-violet-900 border border-violet-200 font-semibold">
+                                        CTRL: {d.controllerNo}
+                                      </span>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          );
+                        })()}
                       </div>
                     )}
                   </div>

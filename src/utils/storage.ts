@@ -1395,7 +1395,11 @@ export function reconcileBranchCategorySerials(options: {
     }
     const bId = (isComponent ? FACTORY_BRANCH_ID : item.branchId || DEFAULT_BRANCH_ID).trim();
     if (branchFilter && bId !== branchFilter) return;
-    const sortedHist = [...item.history].sort((a, b) => {
+    const branchHist = item.history.filter(
+      (e) => !e?.branchId || e.branchId.trim() === bId
+    );
+    const relevantHist = branchHist.length > 0 ? branchHist : item.history;
+    const sortedHist = [...relevantHist].sort((a, b) => {
       const diff = parseTimestampMs(a?.timestamp) - parseTimestampMs(b?.timestamp);
       if (diff !== 0) return diff;
       return toISODateString(a?.date || '').localeCompare(toISODateString(b?.date || ''));

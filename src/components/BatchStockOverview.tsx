@@ -100,7 +100,10 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
 
   const serialList = useMemo(() => Object.values(serials), [serials]);
   const branchSerialList = useMemo(
-    () => serialList.filter((s) => (s.branchId || 'chandravadni_naka') === activeBranchId),
+    () =>
+      serialList.filter(
+        (s) => (s.branchId || DEFAULT_BRANCH_ID).trim() === activeBranchId
+      ),
     [serialList, activeBranchId]
   );
 
@@ -1025,17 +1028,50 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
 
                           {batch.inStockSerials.length > 0 && (
                             <div className="flex flex-wrap gap-1 pt-1">
-                              {batch.inStockSerials.slice(0, 3).map((s) => (
-                                <button
-                                  key={s.serialNo}
-                                  type="button"
-                                  onClick={() => onSelectSerialHistory(s)}
-                                  className="px-1.5 py-0.5 rounded bg-blue-50 hover:bg-blue-100 border border-blue-200 font-mono font-bold text-[10px] text-blue-800 cursor-pointer"
-                                  title="Click to view full serial history"
-                                >
-                                  {s.serialNo}
-                                </button>
-                              ))}
+                              {batch.inStockSerials.slice(0, 3).map((s) => {
+                                const hasVehicleComponents = Boolean(
+                                  s.chassisNo || s.motorNo || s.controllerNo
+                                );
+                                const detailTitle = [
+                                  s.chassisNo ? `Chassis: ${s.chassisNo}` : '',
+                                  s.motorNo ? `Motor: ${s.motorNo}` : '',
+                                  s.controllerNo ? `Controller: ${s.controllerNo}` : '',
+                                  'Click to view full serial history',
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ');
+
+                                return (
+                                  <button
+                                    key={s.serialNo}
+                                    type="button"
+                                    onClick={() => onSelectSerialHistory(s)}
+                                    className={`px-1.5 py-0.5 rounded bg-blue-50 hover:bg-blue-100 border border-blue-200 font-mono text-left cursor-pointer ${
+                                      isVehicle && hasVehicleComponents ? 'w-full' : ''
+                                    }`}
+                                    title={detailTitle}
+                                  >
+                                    <span className="font-bold text-[10px] text-blue-800 block truncate">
+                                      {s.serialNo}
+                                    </span>
+                                    {isVehicle && hasVehicleComponents && (
+                                      <span className="block text-[9px] font-medium text-slate-600 truncate">
+                                        {[
+                                          s.chassisNo &&
+                                          s.chassisNo.trim().toUpperCase() !==
+                                            s.serialNo.trim().toUpperCase()
+                                            ? `CHS:${s.chassisNo}`
+                                            : '',
+                                          s.motorNo ? `MOT:${s.motorNo}` : '',
+                                          s.controllerNo ? `CTRL:${s.controllerNo}` : '',
+                                        ]
+                                          .filter(Boolean)
+                                          .join(' · ')}
+                                      </span>
+                                    )}
+                                  </button>
+                                );
+                              })}
                               {batch.inStockSerials.length > 3 && (
                                 <button
                                   type="button"

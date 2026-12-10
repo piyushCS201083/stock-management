@@ -516,6 +516,14 @@ export interface BatterySerialItem {
   history: BatteryMovementEvent[];
 }
 
+export interface BranchTransferSerialDetail {
+  serialNo: string;
+  chassisNo?: string;
+  motorNo?: string;
+  controllerNo?: string;
+  batchNo?: string;
+}
+
 export interface BranchTransferItem {
   id: string;
   modelId: string;
@@ -523,6 +531,7 @@ export interface BranchTransferItem {
   quantity: number;
   batchNo?: string;
   serialNos?: string[];
+  serialDetails?: BranchTransferSerialDetail[];
   notes?: string;
   received?: boolean;
   receivedAt?: string;

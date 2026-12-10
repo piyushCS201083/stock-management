@@ -5,6 +5,7 @@ import {
   BatterySerialItem,
   BRANCHES,
   BranchInfo,
+  BranchTransferSerialDetail,
   DayRecord,
   DEFAULT_BRANCH_ID,
   StockCategoryId,
@@ -80,6 +81,7 @@ export interface BranchTransferDispatchPayload {
     quantity: number;
     batchNo?: string;
     serialNos?: string[];
+    serialDetails?: BranchTransferSerialDetail[];
     notes?: string;
   }>;
   partner?: string;
@@ -511,7 +513,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     return list.find(
       (s) =>
         s.serialNo.trim().toUpperCase() === clean ||
-        (s.chassisNo && s.chassisNo.trim().toUpperCase() === clean)
+        (s.chassisNo && s.chassisNo.trim().toUpperCase() === clean) ||
+        (s.motorNo && s.motorNo.trim().toUpperCase() === clean) ||
+        (s.controllerNo && s.controllerNo.trim().toUpperCase() === clean)
     );
   };
 
@@ -520,7 +524,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     selectedModelId: string,
     selectedColour?: string
   ): string => {
-    const found = normalizedSerialMap.get(sn) || vehicleComponentMaps.chassisMap.get(sn);
+    const found =
+      normalizedSerialMap.get(sn) ||
+      vehicleComponentMaps.chassisMap.get(sn) ||
+      vehicleComponentMaps.motorMap.get(sn) ||
+      vehicleComponentMaps.controllerMap.get(sn);
     if (!found) {
       return 'Not found in stock (only serials present above can be dispatched)';
     }
@@ -644,7 +652,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   const extraOutSerialValidations = useMemo(() => {
     if (entryType !== 'out' && entryType !== 'both') return [];
     const resolveCanonicalToken = (token: string): string => {
-      const matched = normalizedSerialMap.get(token) || vehicleComponentMaps.chassisMap.get(token);
+      const matched =
+        normalizedSerialMap.get(token) ||
+        vehicleComponentMaps.chassisMap.get(token) ||
+        vehicleComponentMaps.motorMap.get(token) ||
+        vehicleComponentMaps.controllerMap.get(token);
       return matched ? matched.serialNo.trim().toUpperCase() : token;
     };
 
@@ -2032,6 +2044,24 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     const allSerialEntries: SerialEntryPayload[] = [];
     const alreadyAllocated = new Set<string>();
     let transferPayload: BranchTransferDispatchPayload | null = null;
+    const buildTransferSerialDetails = (
+      serialList: string[],
+      fallbackBatch?: string
+    ): BranchTransferSerialDetail[] =>
+      serialList.map((s) => {
+        const clean = s.trim().toUpperCase();
+        const existingItem =
+          normalizedSerialMap.get(clean) || vehicleComponentMaps.chassisMap.get(clean);
+        const chassisNo = existingItem?.chassisNo || (isVehicle ? clean : undefined);
+        const resolvedBatch = existingItem?.batchNo || fallbackBatch;
+        return {
+          serialNo: clean,
+          ...(chassisNo ? { chassisNo } : {}),
+          ...(existingItem?.motorNo ? { motorNo: existingItem.motorNo } : {}),
+          ...(existingItem?.controllerNo ? { controllerNo: existingItem.controllerNo } : {}),
+          ...(resolvedBatch ? { batchNo: resolvedBatch } : {}),
+        };
+      });
 
     if (entryType === 'both') {
       // 1. Apply INWARD (IN) side
@@ -2203,6 +2233,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             quantity: it.quantity,
             batchNo: it.batchNo,
             serialNos: itemSerialsMap[idx],
+            serialDetails: buildTransferSerialDetails(itemSerialsMap[idx] || [], it.batchNo),
             notes: outFullCause,
           })),
           partner: partnerName.trim() || undefined,
@@ -2371,6 +2402,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
               quantity: it.quantity,
               batchNo: it.batchNo,
               serialNos: itemSerialsMap[idx],
+              serialDetails: buildTransferSerialDetails(itemSerialsMap[idx] || [], it.batchNo),
               notes: fullCause,
             })),
             partner: partnerName.trim() || undefined,
@@ -2488,8 +2520,18 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           });
 
           finalSerials.forEach((s) => {
+            const clean = s.trim().toUpperCase();
+            const existingItem =
+              normalizedSerialMap.get(clean) || vehicleComponentMaps.chassisMap.get(clean);
             allSerialEntries.push({
-              serialNo: s,
+              serialNo: clean,
+              ...(existingItem?.chassisNo
+                ? { chassisNo: existingItem.chassisNo }
+                : isVehicle
+                ? { chassisNo: clean }
+                : {}),
+              ...(existingItem?.motorNo ? { motorNo: existingItem.motorNo } : {}),
+              ...(existingItem?.controllerNo ? { controllerNo: existingItem.controllerNo } : {}),
               batchNo: chosenBatch,
               modelId: targetModel.id,
               modelName: targetModel.name,
@@ -2513,6 +2555,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 quantity,
                 batchNo: chosenBatch,
                 serialNos: transferSerials,
+                serialDetails: buildTransferSerialDetails(transferSerials, chosenBatch),
                 notes: fullCause,
               },
             ],
@@ -3207,12 +3250,21 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                 {filteredExtraInStockSerials.map((s) => {
                                   const isPicked =
                                     extraPickedSet.has(s.serialNo.trim().toUpperCase()) ||
-                                    Boolean(s.chassisNo && extraPickedSet.has(s.chassisNo.trim().toUpperCase()));
+                                    Boolean(s.chassisNo && extraPickedSet.has(s.chassisNo.trim().toUpperCase())) ||
+                                    Boolean(s.motorNo && extraPickedSet.has(s.motorNo.trim().toUpperCase())) ||
+                                    Boolean(s.controllerNo && extraPickedSet.has(s.controllerNo.trim().toUpperCase()));
                                   return (
                                     <button
                                       key={s.serialNo}
                                       type="button"
                                       onClick={() => toggleExtraOutSerialChip(idx, s.serialNo)}
+                                      title={
+                                        s.motorNo || s.controllerNo
+                                          ? `Chassis: ${s.chassisNo || s.serialNo}${
+                                              s.motorNo ? ` · Motor: ${s.motorNo}` : ''
+                                            }${s.controllerNo ? ` · Controller: ${s.controllerNo}` : ''}`
+                                          : s.serialNo
+                                      }
                                       className={`px-2 py-0.5 rounded font-mono text-[11px] font-bold border cursor-pointer ${
                                         isPicked
                                           ? 'bg-rose-600 text-white border-rose-700'
@@ -3220,6 +3272,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                       }`}
                                     >
                                       {isPicked ? `✓ ${s.serialNo}` : s.serialNo}
+                                      {s.chassisNo && s.chassisNo.trim().toUpperCase() !== s.serialNo.trim().toUpperCase()
+                                        ? ` [${s.chassisNo}]`
+                                        : ''}
+                                      {isVehicle && s.batchNo ? ` (${s.batchNo})` : ''}
                                     </button>
                                   );
                                 })}
