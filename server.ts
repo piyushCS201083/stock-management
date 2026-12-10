@@ -2784,27 +2784,37 @@ app.post(
       result.vehicleCascadedRecords.forEach((rec) =>
         broadcastRealtime('VEHICLE_RECORD_UPDATED', rec, [FACTORY_BRANCH_ID])
       );
-      broadcastRealtime('VEHICLE_SERIAL_UPDATED', result.vehicleSerial, [FACTORY_BRANCH_ID]);
+      result.vehicleSerials.forEach((vs) =>
+        broadcastRealtime('VEHICLE_SERIAL_UPDATED', vs, [FACTORY_BRANCH_ID])
+      );
 
       broadcastRealtime('CHASSIS_RECORD_UPDATED', result.chassisRecord, [FACTORY_BRANCH_ID]);
       result.chassisCascadedRecords.forEach((rec) =>
         broadcastRealtime('CHASSIS_RECORD_UPDATED', rec, [FACTORY_BRANCH_ID])
       );
-      broadcastRealtime('CHASSIS_SERIAL_UPDATED', result.chassisSerial, [FACTORY_BRANCH_ID]);
+      result.chassisSerials.forEach((cs) =>
+        broadcastRealtime('CHASSIS_SERIAL_UPDATED', cs, [FACTORY_BRANCH_ID])
+      );
 
       broadcastRealtime('MOTOR_RECORD_UPDATED', result.motorRecord, [FACTORY_BRANCH_ID]);
       result.motorCascadedRecords.forEach((rec) =>
         broadcastRealtime('MOTOR_RECORD_UPDATED', rec, [FACTORY_BRANCH_ID])
       );
-      broadcastRealtime('MOTOR_SERIAL_UPDATED', result.motorSerial, [FACTORY_BRANCH_ID]);
+      result.motorSerials.forEach((ms) =>
+        broadcastRealtime('MOTOR_SERIAL_UPDATED', ms, [FACTORY_BRANCH_ID])
+      );
 
       broadcastRealtime('CONTROLLER_RECORD_UPDATED', result.controllerRecord, [FACTORY_BRANCH_ID]);
       result.controllerCascadedRecords.forEach((rec) =>
         broadcastRealtime('CONTROLLER_RECORD_UPDATED', rec, [FACTORY_BRANCH_ID])
       );
-      broadcastRealtime('CONTROLLER_SERIAL_UPDATED', result.controllerSerial, [FACTORY_BRANCH_ID]);
+      result.controllerSerials.forEach((cts) =>
+        broadcastRealtime('CONTROLLER_SERIAL_UPDATED', cts, [FACTORY_BRANCH_ID])
+      );
 
-      broadcastRealtime('VEHICLE_MANUFACTURED', result.manufacturingRecord, [FACTORY_BRANCH_ID]);
+      result.manufacturingRecords.forEach((mfgRec) =>
+        broadcastRealtime('VEHICLE_MANUFACTURED', mfgRec, [FACTORY_BRANCH_ID])
+      );
 
       if (result.reconciledDeletedSerialsByCategory) {
         Object.entries(result.reconciledDeletedSerialsByCategory).forEach(([cat, serialList]) => {

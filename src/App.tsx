@@ -5143,10 +5143,13 @@ export default function App() {
       return next;
     });
     setVehicleSerials((prev) => {
-      const next: Record<string, BatterySerialItem> = {
-        ...prev,
-        [result.vehicleSerial.serialNo]: result.vehicleSerial,
-      };
+      const next: Record<string, BatterySerialItem> = { ...prev };
+      (result.vehicleSerials && result.vehicleSerials.length > 0
+        ? result.vehicleSerials
+        : [result.vehicleSerial]
+      ).forEach((vs) => {
+        next[vs.serialNo] = vs;
+      });
       const delVeh = result.reconciledDeletedSerialsByCategory?.vehicle || [];
       delVeh.forEach((sn) => {
         delete next[sn];
@@ -5161,7 +5164,7 @@ export default function App() {
       compCat: FactoryComponentCategory,
       rec: DayRecord,
       cascaded: DayRecord[],
-      ser: BatterySerialItem
+      serList: BatterySerialItem[]
     ) => {
       const hooks = getComponentHooks(compCat);
       const recKey = getBatteryRecordKey(FACTORY_BRANCH_ID, rec.date);
@@ -5175,7 +5178,10 @@ export default function App() {
         return next;
       });
       hooks.setSerials((prev) => {
-        const next: Record<string, BatterySerialItem> = { ...prev, [ser.serialNo]: ser };
+        const next: Record<string, BatterySerialItem> = { ...prev };
+        serList.forEach((ser) => {
+          next[ser.serialNo] = ser;
+        });
         const delComp = result.reconciledDeletedSerialsByCategory?.[compCat] || [];
         delComp.forEach((sn) => {
           delete next[sn];
@@ -5187,17 +5193,39 @@ export default function App() {
       });
     };
 
-    applyCompResult('chassis', result.chassisRecord, result.chassisCascadedRecords, result.chassisSerial);
-    applyCompResult('motor', result.motorRecord, result.motorCascadedRecords, result.motorSerial);
+    applyCompResult(
+      'chassis',
+      result.chassisRecord,
+      result.chassisCascadedRecords,
+      result.chassisSerials && result.chassisSerials.length > 0
+        ? result.chassisSerials
+        : [result.chassisSerial]
+    );
+    applyCompResult(
+      'motor',
+      result.motorRecord,
+      result.motorCascadedRecords,
+      result.motorSerials && result.motorSerials.length > 0
+        ? result.motorSerials
+        : [result.motorSerial]
+    );
     applyCompResult(
       'controller',
       result.controllerRecord,
       result.controllerCascadedRecords,
-      result.controllerSerial
+      result.controllerSerials && result.controllerSerials.length > 0
+        ? result.controllerSerials
+        : [result.controllerSerial]
     );
 
     setManufacturingLogs((prev) => {
-      const next = { ...prev, [result.manufacturingRecord.id]: result.manufacturingRecord };
+      const next = { ...prev };
+      (result.manufacturingRecords && result.manufacturingRecords.length > 0
+        ? result.manufacturingRecords
+        : [result.manufacturingRecord]
+      ).forEach((mfg) => {
+        next[mfg.id] = mfg;
+      });
       saveLocalManufacturingLogs(next);
       return next;
     });
@@ -5948,6 +5976,7 @@ export default function App() {
                 activeBranchId={activeBranchId}
                 currentDate={currentDate}
                 vehicleColumns={vehicleColumns}
+                vehicleSerials={vehicleSerials}
                 chassisSerials={chassisSerials}
                 motorSerials={motorSerials}
                 controllerSerials={controllerSerials}

@@ -4302,32 +4302,47 @@ function cascadeFactoryLedgerForward(
   return updatedList;
 }
 
+export interface ManufacturingUnitInput {
+  modelId: string;
+  modelName?: string;
+  colour: string;
+  chassisNo: string;
+  motorNo: string;
+  controllerNo: string;
+}
+
 export async function executeVehicleManufacturing(
   input: {
     date?: string;
-    modelId: string;
+    modelId?: string;
     modelName?: string;
-    colour: string;
-    chassisNo: string;
-    motorNo: string;
-    controllerNo: string;
+    colour?: string;
+    chassisNo?: string;
+    motorNo?: string;
+    controllerNo?: string;
     notes?: string;
+    items?: ManufacturingUnitInput[];
   },
   actorLoginId?: string
 ): Promise<{
   manufacturingRecord: ManufacturingRecord;
+  manufacturingRecords: ManufacturingRecord[];
   vehicleRecord: DayRecord;
   vehicleCascadedRecords: DayRecord[];
   vehicleSerial: BatterySerialItem;
+  vehicleSerials: BatterySerialItem[];
   chassisRecord: DayRecord;
   chassisCascadedRecords: DayRecord[];
   chassisSerial: BatterySerialItem;
+  chassisSerials: BatterySerialItem[];
   motorRecord: DayRecord;
   motorCascadedRecords: DayRecord[];
   motorSerial: BatterySerialItem;
+  motorSerials: BatterySerialItem[];
   controllerRecord: DayRecord;
   controllerCascadedRecords: DayRecord[];
   controllerSerial: BatterySerialItem;
+  controllerSerials: BatterySerialItem[];
   reconciledDeletedSerialsByCategory?: Partial<Record<StockCategoryId, string[]>>;
   persistedToRemote: boolean;
   remoteError?: string;
@@ -4341,466 +4356,573 @@ export async function executeVehicleManufacturing(
     throw new Error(`Cannot record manufacturing for future date ${date}`);
   }
 
+  const rawUnits: ManufacturingUnitInput[] =
+    Array.isArray(input.items) && input.items.length > 0
+      ? input.items
+      : [
+          {
+            modelId: String(input.modelId || ''),
+            modelName: input.modelName,
+            colour: String(input.colour || ''),
+            chassisNo: String(input.chassisNo || ''),
+            motorNo: String(input.motorNo || ''),
+            controllerNo: String(input.controllerNo || ''),
+          },
+        ];
+
+  if (rawUnits.length > 50) {
+    throw new Error('Cannot manufacture more than 50 vehicles in a single batch');
+  }
+
   const mfgResult: {
     manufacturingRecord: ManufacturingRecord;
+    manufacturingRecords: ManufacturingRecord[];
     vehicleRecord: DayRecord;
     vehicleCascadedRecords: DayRecord[];
     vehicleSerial: BatterySerialItem;
+    vehicleSerials: BatterySerialItem[];
     chassisRecord: DayRecord;
     chassisCascadedRecords: DayRecord[];
     chassisSerial: BatterySerialItem;
+    chassisSerials: BatterySerialItem[];
     motorRecord: DayRecord;
     motorCascadedRecords: DayRecord[];
     motorSerial: BatterySerialItem;
+    motorSerials: BatterySerialItem[];
     controllerRecord: DayRecord;
     controllerCascadedRecords: DayRecord[];
     controllerSerial: BatterySerialItem;
+    controllerSerials: BatterySerialItem[];
     reconciledDeletedSerialsByCategory?: Partial<Record<StockCategoryId, string[]>>;
     persistedToRemote: boolean;
     remoteError?: string;
   } = await withDbKeyLock('factory:manufacturing', async () => {
-  await assertRemoteDbReadyIfConfigured();
+    await assertRemoteDbReadyIfConfigured();
 
-  const chassisNo = String(input.chassisNo || '').trim().toUpperCase();
-  const motorNo = String(input.motorNo || '').trim().toUpperCase();
-  const controllerNo = String(input.controllerNo || '').trim().toUpperCase();
-  const colour = String(input.colour || '').trim();
-  const cleanNotes = String(input.notes || '').trim();
-  const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : 'v';
+    const cleanNotes = String(input.notes || '').trim();
+    const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : 'v';
 
-  if (!chassisNo || chassisNo.length < 3) {
-    throw new Error('Valid Chassis No. is required');
-  }
-  if (!motorNo || motorNo.length < 3) {
-    throw new Error('Valid Motor No. is required');
-  }
-  if (!controllerNo || controllerNo.length < 3) {
-    throw new Error('Valid Controller No. is required');
-  }
-  if (!input.modelId || !String(input.modelId).trim()) {
-    throw new Error('Vehicle Model Name is required');
-  }
-  if (!colour) {
-    throw new Error('Vehicle Colour is required');
-  }
+    const normalizedUnits = rawUnits.map((unit, idx) => {
+      const unitLabel = rawUnits.length > 1 ? ` (Vehicle #${idx + 1})` : '';
+      const chassisNo = String(unit.chassisNo || '').trim().toUpperCase();
+      const motorNo = String(unit.motorNo || '').trim().toUpperCase();
+      const controllerNo = String(unit.controllerNo || '').trim().toUpperCase();
+      const colour = String(unit.colour || '').trim();
+      const unitModelId = String(unit.modelId || '').trim();
+      const unitModelName = String(unit.modelName || unitModelId).trim();
 
-  const strictRemote = isStrictRemoteRequired();
-  const [
-    vehicleColumns,
-    chassisColumns,
-    motorColumns,
-    controllerColumns,
-    vehicleLedgers,
-    chassisLedgers,
-    motorLedgers,
-    controllerLedgers,
-    vehicleSerials,
-    chassisSerials,
-    motorSerials,
-    controllerSerials,
-    manufacturingLogs,
-  ] = await Promise.all([
-    strictRemote ? getVehicleColumns() : getVehicleColumns().catch(() => DEFAULT_VEHICLE_COLUMNS),
-    strictRemote
-      ? getComponentColumns('chassis')
-      : getComponentColumns('chassis').catch(() => DEFAULT_CHASSIS_COLUMNS),
-    strictRemote
-      ? getComponentColumns('motor')
-      : getComponentColumns('motor').catch(() => DEFAULT_MOTOR_COLUMNS),
-    strictRemote
-      ? getComponentColumns('controller')
-      : getComponentColumns('controller').catch(() => DEFAULT_CONTROLLER_COLUMNS),
-    getAllVehicleLedgers(),
-    getAllComponentLedgers('chassis'),
-    getAllComponentLedgers('motor'),
-    getAllComponentLedgers('controller'),
-    getAllVehicleSerials(),
-    getAllComponentSerials('chassis'),
-    getAllComponentSerials('motor'),
-    getAllComponentSerials('controller'),
-    getAllManufacturingLogs(),
-  ]);
+      if (!chassisNo || chassisNo.length < 3) {
+        throw new Error(`Valid Chassis No. is required${unitLabel}`);
+      }
+      if (!motorNo || motorNo.length < 3) {
+        throw new Error(`Valid Motor No. is required${unitLabel}`);
+      }
+      if (!controllerNo || controllerNo.length < 3) {
+        throw new Error(`Valid Controller No. is required${unitLabel}`);
+      }
+      if (!unitModelId) {
+        throw new Error(`Vehicle Model Name is required${unitLabel}`);
+      }
+      if (!colour) {
+        throw new Error(`Vehicle Colour is required${unitLabel}`);
+      }
+      if (chassisNo === motorNo || chassisNo === controllerNo || motorNo === controllerNo) {
+        throw new Error(
+          `Chassis, Motor, and Controller numbers must be distinct${unitLabel}`
+        );
+      }
 
-  // Reject duplicates across already-manufactured vehicles & assembly logs
-  const existingLogMatch = Object.values(manufacturingLogs).find(
-    (log) =>
-      log.chassisNo?.toUpperCase() === chassisNo ||
-      log.motorNo?.toUpperCase() === motorNo ||
-      log.controllerNo?.toUpperCase() === controllerNo
-  );
-  if (existingLogMatch) {
-    if (existingLogMatch.chassisNo?.toUpperCase() === chassisNo) {
-      throw new Error(`Chassis No. ${chassisNo} is already assembled into vehicle ${existingLogMatch.modelName} (${existingLogMatch.date})`);
+      return {
+        modelId: unitModelId,
+        modelName: unitModelName,
+        colour,
+        chassisNo,
+        motorNo,
+        controllerNo,
+      };
+    });
+
+    // Reject duplicates within the batch itself
+    const seenBatchChassis = new Set<string>();
+    const seenBatchMotors = new Set<string>();
+    const seenBatchControllers = new Set<string>();
+    normalizedUnits.forEach((u, idx) => {
+      if (seenBatchChassis.has(u.chassisNo)) {
+        throw new Error(`Duplicate Chassis No. ${u.chassisNo} in this manufacturing entry (Vehicle #${idx + 1})`);
+      }
+      if (seenBatchMotors.has(u.motorNo)) {
+        throw new Error(`Duplicate Motor No. ${u.motorNo} in this manufacturing entry (Vehicle #${idx + 1})`);
+      }
+      if (seenBatchControllers.has(u.controllerNo)) {
+        throw new Error(`Duplicate Controller No. ${u.controllerNo} in this manufacturing entry (Vehicle #${idx + 1})`);
+      }
+      seenBatchChassis.add(u.chassisNo);
+      seenBatchMotors.add(u.motorNo);
+      seenBatchControllers.add(u.controllerNo);
+    });
+
+    const strictRemote = isStrictRemoteRequired();
+    const [
+      vehicleColumns,
+      chassisColumns,
+      motorColumns,
+      controllerColumns,
+      vehicleLedgers,
+      chassisLedgers,
+      motorLedgers,
+      controllerLedgers,
+      vehicleSerials,
+      chassisSerials,
+      motorSerials,
+      controllerSerials,
+      manufacturingLogs,
+    ] = await Promise.all([
+      strictRemote ? getVehicleColumns() : getVehicleColumns().catch(() => DEFAULT_VEHICLE_COLUMNS),
+      strictRemote
+        ? getComponentColumns('chassis')
+        : getComponentColumns('chassis').catch(() => DEFAULT_CHASSIS_COLUMNS),
+      strictRemote
+        ? getComponentColumns('motor')
+        : getComponentColumns('motor').catch(() => DEFAULT_MOTOR_COLUMNS),
+      strictRemote
+        ? getComponentColumns('controller')
+        : getComponentColumns('controller').catch(() => DEFAULT_CONTROLLER_COLUMNS),
+      getAllVehicleLedgers(),
+      getAllComponentLedgers('chassis'),
+      getAllComponentLedgers('motor'),
+      getAllComponentLedgers('controller'),
+      getAllVehicleSerials(),
+      getAllComponentSerials('chassis'),
+      getAllComponentSerials('motor'),
+      getAllComponentSerials('controller'),
+      getAllManufacturingLogs(),
+    ]);
+
+    // Reject duplicates across already-manufactured vehicles & assembly logs
+    for (const u of normalizedUnits) {
+      const existingLogMatch = Object.values(manufacturingLogs).find(
+        (log) =>
+          log.chassisNo?.toUpperCase() === u.chassisNo ||
+          log.motorNo?.toUpperCase() === u.motorNo ||
+          log.controllerNo?.toUpperCase() === u.controllerNo
+      );
+      if (existingLogMatch) {
+        if (existingLogMatch.chassisNo?.toUpperCase() === u.chassisNo) {
+          throw new Error(
+            `Chassis No. ${u.chassisNo} is already assembled into vehicle ${existingLogMatch.modelName} (${existingLogMatch.date})`
+          );
+        }
+        if (existingLogMatch.motorNo?.toUpperCase() === u.motorNo) {
+          throw new Error(
+            `Motor No. ${u.motorNo} is already fitted into vehicle ${existingLogMatch.chassisNo}`
+          );
+        }
+        throw new Error(
+          `Controller No. ${u.controllerNo} is already fitted into vehicle ${existingLogMatch.chassisNo}`
+        );
+      }
+
+      const existingVehConflict = Object.values(vehicleSerials).find(
+        (v) =>
+          v.serialNo?.toUpperCase() === u.chassisNo ||
+          v.chassisNo?.toUpperCase() === u.chassisNo ||
+          v.motorNo?.toUpperCase() === u.motorNo ||
+          v.controllerNo?.toUpperCase() === u.controllerNo
+      );
+      if (existingVehConflict) {
+        throw new Error(
+          `One of Chassis (${u.chassisNo}), Motor (${u.motorNo}), or Controller (${u.controllerNo}) is already registered on vehicle ${existingVehConflict.serialNo}`
+        );
+      }
+
+      if (chassisSerials[u.chassisNo]?.status === 'dispatched') {
+        throw new Error(`Chassis No. ${u.chassisNo} is already marked dispatched / fitted`);
+      }
+      if (motorSerials[u.motorNo]?.status === 'dispatched') {
+        throw new Error(`Motor No. ${u.motorNo} is already marked dispatched / fitted`);
+      }
+      if (controllerSerials[u.controllerNo]?.status === 'dispatched') {
+        throw new Error(`Controller No. ${u.controllerNo} is already marked dispatched / fitted`);
+      }
     }
-    if (existingLogMatch.motorNo?.toUpperCase() === motorNo) {
-      throw new Error(`Motor No. ${motorNo} is already fitted into vehicle ${existingLogMatch.chassisNo}`);
-    }
-    throw new Error(`Controller No. ${controllerNo} is already fitted into vehicle ${existingLogMatch.chassisNo}`);
-  }
 
-  const existingVehConflict = Object.values(vehicleSerials).find(
-    (v) =>
-      v.serialNo?.toUpperCase() === chassisNo ||
-      v.chassisNo?.toUpperCase() === chassisNo ||
-      v.motorNo?.toUpperCase() === motorNo ||
-      v.controllerNo?.toUpperCase() === controllerNo
-  );
-  if (existingVehConflict) {
-    throw new Error(
-      `One of Chassis (${chassisNo}), Motor (${motorNo}), or Controller (${controllerNo}) is already registered on vehicle ${existingVehConflict.serialNo}`
-    );
-  }
+    const nowIso = new Date().toISOString();
+    const effVehCols = vehicleColumns.length > 0 ? vehicleColumns : DEFAULT_VEHICLE_COLUMNS;
+    const effChsCols = chassisColumns.length > 0 ? chassisColumns : DEFAULT_CHASSIS_COLUMNS;
+    const effMtrCols = motorColumns.length > 0 ? motorColumns : DEFAULT_MOTOR_COLUMNS;
+    const effCtlCols = controllerColumns.length > 0 ? controllerColumns : DEFAULT_CONTROLLER_COLUMNS;
 
-  if (chassisSerials[chassisNo]?.status === 'dispatched') {
-    throw new Error(`Chassis No. ${chassisNo} is already marked dispatched / fitted`);
-  }
-  if (motorSerials[motorNo]?.status === 'dispatched') {
-    throw new Error(`Motor No. ${motorNo} is already marked dispatched / fitted`);
-  }
-  if (controllerSerials[controllerNo]?.status === 'dispatched') {
-    throw new Error(`Controller No. ${controllerNo} is already marked dispatched / fitted`);
-  }
+    const nextVehicleLedgers = { ...vehicleLedgers };
+    const nextVehicleSerials = { ...vehicleSerials };
+    const nextChassisLedgers = { ...chassisLedgers };
+    const nextChassisSerials = { ...chassisSerials };
+    const nextMotorLedgers = { ...motorLedgers };
+    const nextMotorSerials = { ...motorSerials };
+    const nextControllerLedgers = { ...controllerLedgers };
+    const nextControllerSerials = { ...controllerSerials };
+    const nextMfgLogs: Record<string, ManufacturingRecord> = { ...manufacturingLogs };
 
-  const nowIso = new Date().toISOString();
-  const requestedModelName = String(input.modelName || input.modelId).trim();
-  const vehCol = resolveMatchingColumnForFactory(
-    vehicleColumns.length > 0 ? vehicleColumns : DEFAULT_VEHICLE_COLUMNS,
-    input.modelId,
-    requestedModelName
-  );
-  const chsCol = resolveMatchingColumnForFactory(
-    chassisColumns.length > 0 ? chassisColumns : DEFAULT_CHASSIS_COLUMNS,
-    vehCol.id,
-    vehCol.name
-  );
-  const mtrCol = resolveMatchingColumnForFactory(
-    motorColumns.length > 0 ? motorColumns : DEFAULT_MOTOR_COLUMNS,
-    vehCol.id,
-    vehCol.name
-  );
-  const ctlCol = resolveMatchingColumnForFactory(
-    controllerColumns.length > 0 ? controllerColumns : DEFAULT_CONTROLLER_COLUMNS,
-    vehCol.id,
-    vehCol.name
-  );
+    const createdMfgRecords: ManufacturingRecord[] = [];
+    const createdVehicleSerials: BatterySerialItem[] = [];
+    const updatedChassisSerials: BatterySerialItem[] = [];
+    const updatedMotorSerials: BatterySerialItem[] = [];
+    const updatedControllerSerials: BatterySerialItem[] = [];
+    let lastVehicleRec: DayRecord | null = null;
+    let lastChassisRec: DayRecord | null = null;
+    let lastMotorRec: DayRecord | null = null;
+    let lastControllerRec: DayRecord | null = null;
 
-  // 1. Inward +1 Vehicle into vehicle_factory ledger
-  const nextVehicleLedgers = { ...vehicleLedgers };
-  const vehRec = getOrSeedFactoryLedgerForDate(
-    nextVehicleLedgers,
-    date,
-    vehicleColumns.length > 0 ? vehicleColumns : DEFAULT_VEHICLE_COLUMNS,
-    nowIso
-  );
-  vehRec.inStock[vehCol.id] = Number(vehRec.inStock[vehCol.id] || 0) + 1;
-  const vehRemark = `Manufactured ${vehCol.name} (${colour}) · Chs:${chassisNo} · Mtr:${motorNo} · Ctl:${controllerNo}`;
-  vehRec.inCause[vehCol.id] = vehRec.inCause[vehCol.id]
-    ? `${vehRec.inCause[vehCol.id]}\n${vehRemark}`
-    : vehRemark;
-
-  // Update vehicle colourLedger (+1 IN)
-  const nextColourLedger = vehRec.colourLedger ? { ...vehRec.colourLedger } : {};
-  const modelColourMap = { ...(nextColourLedger[vehCol.id] || {}) };
-  const matchedColourKey =
-    Object.keys(modelColourMap).find(
-      (k) => normalizeVehicleColourName(k) === normalizeVehicleColourName(colour)
-    ) || colour;
-  const prevColourEntry = modelColourMap[matchedColourKey] || { opening: 0, in: 0, out: 0 };
-  modelColourMap[matchedColourKey] = {
-    opening: Number(prevColourEntry.opening || 0),
-    in: Number(prevColourEntry.in || 0) + 1,
-    out: Number(prevColourEntry.out || 0),
-  };
-  nextColourLedger[vehCol.id] = modelColourMap;
-  vehRec.colourLedger = nextColourLedger;
-
-  const vehTx: StockTransactionEntry = {
-    id: `tx_mfg_veh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    timestamp: nowIso,
-    date,
-    branchId: FACTORY_BRANCH_ID,
-    category: 'vehicle',
-    action: 'in',
-    modelId: vehCol.id,
-    modelName: vehCol.name,
-    quantity: 1,
-    cause: vehRemark,
-    partner: 'Vehicle Manufacturing Line',
-    serialNos: [chassisNo],
-    chassisNo,
-    motorNo,
-    controllerNo,
-    colour: matchedColourKey,
-    performedBy: cleanActor,
-  };
-  vehRec.transactions = [...(vehRec.transactions || []), vehTx].slice(-500);
-  vehRec.lastModified = nowIso;
-  vehRec.lastModifiedBy = cleanActor;
-  vehRec.isAutoGenerated = false;
-  const vehKey = getBatteryRecordKey(FACTORY_BRANCH_ID, date);
-  nextVehicleLedgers[vehKey] = vehRec;
-  const vehicleCascadedRecords = cascadeFactoryLedgerForward(
-    nextVehicleLedgers,
-    date,
-    vehicleColumns.length > 0 ? vehicleColumns : DEFAULT_VEHICLE_COLUMNS,
-    true
-  );
-
-  // 2. Unified Vehicle Serial Identity (serialNo = chassisNo, containing chassisNo, motorNo, controllerNo)
-  const vehicleSerial: BatterySerialItem = {
-    serialNo: chassisNo,
-    chassisNo,
-    motorNo,
-    controllerNo,
-    batchNo: matchedColourKey,
-    modelId: vehCol.id,
-    modelName: vehCol.name,
-    branchId: FACTORY_BRANCH_ID,
-    status: 'in_stock',
-    inwardDate: date,
-    inwardCause: vehRemark + (cleanNotes ? ` | ${cleanNotes}` : ''),
-    inwardPartner: 'Vehicle Manufacturing Factory',
-    inwardBy: cleanActor,
-    lastUpdatedBy: cleanActor,
-    history: [
-      {
-        id: `evt_mfg_veh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    const deductComponentInPlace = (
+      cat: FactoryComponentCategoryId,
+      ledgersMap: Record<string, DayRecord>,
+      serialsMap: Record<string, BatterySerialItem>,
+      cols: BatteryColumn[],
+      targetCol: { id: string; name: string },
+      compSerialNo: string,
+      vehCol: { id: string; name: string },
+      matchedColourKey: string,
+      unit: (typeof normalizedUnits)[number]
+    ) => {
+      const rec = getOrSeedFactoryLedgerForDate(ledgersMap, date, cols, nowIso);
+      rec.outStock[targetCol.id] = Number(rec.outStock[targetCol.id] || 0) - 1;
+      const outRemark = `Fitted into manufactured ${vehCol.name} (${matchedColourKey}) · Veh/Chs: ${unit.chassisNo} [${compSerialNo}]`;
+      rec.outCause[targetCol.id] = rec.outCause[targetCol.id]
+        ? `${rec.outCause[targetCol.id]}\n${outRemark}`
+        : outRemark;
+      const compTx: StockTransactionEntry = {
+        id: `tx_mfg_${cat}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         timestamp: nowIso,
         date,
-        type: 'in',
-        cause: vehRemark,
-        partner: 'Vehicle Manufacturing Assembly',
-        vehicleOrLocation: 'Vehicle Manufacturing Factory',
+        branchId: FACTORY_BRANCH_ID,
+        category: cat,
+        action: 'out',
+        modelId: targetCol.id,
+        modelName: targetCol.name,
+        quantity: -1,
+        cause: outRemark,
+        partner: `${vehCol.name} (${matchedColourKey}) · ${unit.chassisNo}`,
+        serialNos: [compSerialNo],
+        chassisNo: unit.chassisNo,
+        motorNo: unit.motorNo,
+        controllerNo: unit.controllerNo,
+        colour: matchedColourKey,
+        performedBy: cleanActor,
+      };
+      rec.transactions = [...(rec.transactions || []), compTx].slice(-500);
+      rec.lastModified = nowIso;
+      rec.lastModifiedBy = cleanActor;
+      rec.isAutoGenerated = false;
+      ledgersMap[getBatteryRecordKey(FACTORY_BRANCH_ID, date)] = rec;
+
+      const prevSerial = serialsMap[compSerialNo];
+      const fitEvent: BatteryMovementEvent = {
+        id: `evt_mfg_fit_${cat}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: nowIso,
+        date,
+        type: 'out',
+        cause: outRemark,
+        partner: `${vehCol.name} (${matchedColourKey}) · ${unit.chassisNo}`,
+        vehicleOrLocation: `Vehicle: ${unit.chassisNo}`,
         branchId: FACTORY_BRANCH_ID,
         notes: cleanNotes || undefined,
         performedBy: cleanActor,
-      },
-    ],
-  };
-  const nextVehicleSerials = { ...vehicleSerials, [chassisNo]: vehicleSerial };
+      };
 
-  // 3. Deduct -1 each from Chassis, Motor, Controller ledgers + mark component serials dispatched
-  const deductComponent = (
-    cat: FactoryComponentCategoryId,
-    ledgersMap: Record<string, DayRecord>,
-    serialsMap: Record<string, BatterySerialItem>,
-    cols: BatteryColumn[],
-    targetCol: { id: string; name: string },
-    compSerialNo: string
-  ) => {
-    const nextLedgers = { ...ledgersMap };
-    const rec = getOrSeedFactoryLedgerForDate(nextLedgers, date, cols, nowIso);
-    rec.outStock[targetCol.id] = Number(rec.outStock[targetCol.id] || 0) - 1;
-    const outRemark = `Fitted into manufactured ${vehCol.name} (${matchedColourKey}) · Veh/Chs: ${chassisNo} [${compSerialNo}]`;
-    rec.outCause[targetCol.id] = rec.outCause[targetCol.id]
-      ? `${rec.outCause[targetCol.id]}\n${outRemark}`
-      : outRemark;
-    const compTx: StockTransactionEntry = {
-      id: `tx_mfg_${cat}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      timestamp: nowIso,
-      date,
-      branchId: FACTORY_BRANCH_ID,
-      category: cat,
-      action: 'out',
-      modelId: targetCol.id,
-      modelName: targetCol.name,
-      quantity: -1,
-      cause: outRemark,
-      partner: `${vehCol.name} (${matchedColourKey}) · ${chassisNo}`,
-      serialNos: [compSerialNo],
-      chassisNo,
-      motorNo,
-      controllerNo,
-      colour: matchedColourKey,
-      performedBy: cleanActor,
-    };
-    rec.transactions = [...(rec.transactions || []), compTx].slice(-500);
-    rec.lastModified = nowIso;
-    rec.lastModifiedBy = cleanActor;
-    rec.isAutoGenerated = false;
-    nextLedgers[getBatteryRecordKey(FACTORY_BRANCH_ID, date)] = rec;
-    const cascaded = cascadeFactoryLedgerForward(nextLedgers, date, cols, false);
+      const nextSerial: BatterySerialItem = prevSerial
+        ? {
+            ...prevSerial,
+            branchId: FACTORY_BRANCH_ID,
+            status: 'dispatched',
+            outwardDate: date,
+            outwardPartner: `${vehCol.name} (${matchedColourKey}) · ${unit.chassisNo}`,
+            outwardCause: outRemark,
+            outwardBy: cleanActor,
+            lastUpdatedBy: cleanActor,
+            chassisNo: unit.chassisNo,
+            motorNo: unit.motorNo,
+            controllerNo: unit.controllerNo,
+            history: [...(prevSerial.history || []), fitEvent],
+          }
+        : {
+            serialNo: compSerialNo,
+            batchNo: matchedColourKey,
+            modelId: targetCol.id,
+            modelName: targetCol.name,
+            branchId: FACTORY_BRANCH_ID,
+            status: 'dispatched',
+            inwardDate: date,
+            inwardPartner: 'Factory Assembly Stock',
+            inwardCause: `Registered & fitted into manufactured ${vehCol.name}`,
+            inwardBy: cleanActor,
+            outwardDate: date,
+            outwardPartner: `${vehCol.name} (${matchedColourKey}) · ${unit.chassisNo}`,
+            outwardCause: outRemark,
+            outwardBy: cleanActor,
+            lastUpdatedBy: cleanActor,
+            chassisNo: unit.chassisNo,
+            motorNo: unit.motorNo,
+            controllerNo: unit.controllerNo,
+            history: [
+              {
+                id: `evt_mfg_in_${cat}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                timestamp: nowIso,
+                date,
+                type: 'in',
+                cause: `Registered at factory for ${vehCol.name} assembly`,
+                partner: 'Factory Component Stock',
+                branchId: FACTORY_BRANCH_ID,
+                performedBy: cleanActor,
+              },
+              fitEvent,
+            ],
+          };
 
-    const prevSerial = serialsMap[compSerialNo];
-    const fitEvent: BatteryMovementEvent = {
-      id: `evt_mfg_fit_${cat}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      timestamp: nowIso,
-      date,
-      type: 'out',
-      cause: outRemark,
-      partner: `${vehCol.name} (${matchedColourKey}) · ${chassisNo}`,
-      vehicleOrLocation: `Vehicle: ${chassisNo}`,
-      branchId: FACTORY_BRANCH_ID,
-      notes: cleanNotes || undefined,
-      performedBy: cleanActor,
+      serialsMap[compSerialNo] = nextSerial;
+      return { rec, nextSerial };
     };
 
-    const nextSerial: BatterySerialItem = prevSerial
-      ? {
-          ...prevSerial,
-          branchId: FACTORY_BRANCH_ID,
-          status: 'dispatched',
-          outwardDate: date,
-          outwardPartner: `${vehCol.name} (${matchedColourKey}) · ${chassisNo}`,
-          outwardCause: outRemark,
-          outwardBy: cleanActor,
-          lastUpdatedBy: cleanActor,
-          chassisNo,
-          motorNo,
-          controllerNo,
-          history: [...(prevSerial.history || []), fitEvent],
-        }
-      : {
-          serialNo: compSerialNo,
-          batchNo: matchedColourKey,
-          modelId: targetCol.id,
-          modelName: targetCol.name,
-          branchId: FACTORY_BRANCH_ID,
-          status: 'dispatched',
-          inwardDate: date,
-          inwardPartner: 'Factory Assembly Stock',
-          inwardCause: `Registered & fitted into manufactured ${vehCol.name}`,
-          inwardBy: cleanActor,
-          outwardDate: date,
-          outwardPartner: `${vehCol.name} (${matchedColourKey}) · ${chassisNo}`,
-          outwardCause: outRemark,
-          outwardBy: cleanActor,
-          lastUpdatedBy: cleanActor,
-          chassisNo,
-          motorNo,
-          controllerNo,
-          history: [
-            {
-              id: `evt_mfg_in_${cat}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-              timestamp: nowIso,
-              date,
-              type: 'in',
-              cause: `Registered at factory for ${vehCol.name} assembly`,
-              partner: 'Factory Component Stock',
-              branchId: FACTORY_BRANCH_ID,
-              performedBy: cleanActor,
-            },
-            fitEvent,
-          ],
-        };
+    for (const unit of normalizedUnits) {
+      const vehCol = resolveMatchingColumnForFactory(effVehCols, unit.modelId, unit.modelName);
+      const chsCol = resolveMatchingColumnForFactory(effChsCols, vehCol.id, vehCol.name);
+      const mtrCol = resolveMatchingColumnForFactory(effMtrCols, vehCol.id, vehCol.name);
+      const ctlCol = resolveMatchingColumnForFactory(effCtlCols, vehCol.id, vehCol.name);
 
-    const nextSerials = { ...serialsMap, [compSerialNo]: nextSerial };
-    return { nextLedgers, rec, cascaded, nextSerials, nextSerial };
-  };
+      // 1. Inward +1 Vehicle into vehicle_factory ledger
+      const vehRec = getOrSeedFactoryLedgerForDate(nextVehicleLedgers, date, effVehCols, nowIso);
+      vehRec.inStock[vehCol.id] = Number(vehRec.inStock[vehCol.id] || 0) + 1;
+      const vehRemark = `Manufactured ${vehCol.name} (${unit.colour}) · Chs:${unit.chassisNo} · Mtr:${unit.motorNo} · Ctl:${unit.controllerNo}`;
+      vehRec.inCause[vehCol.id] = vehRec.inCause[vehCol.id]
+        ? `${vehRec.inCause[vehCol.id]}\n${vehRemark}`
+        : vehRemark;
 
-  const chsRes = deductComponent(
-    'chassis',
-    chassisLedgers,
-    chassisSerials,
-    chassisColumns.length > 0 ? chassisColumns : DEFAULT_CHASSIS_COLUMNS,
-    chsCol,
-    chassisNo
-  );
-  const mtrRes = deductComponent(
-    'motor',
-    motorLedgers,
-    motorSerials,
-    motorColumns.length > 0 ? motorColumns : DEFAULT_MOTOR_COLUMNS,
-    mtrCol,
-    motorNo
-  );
-  const ctlRes = deductComponent(
-    'controller',
-    controllerLedgers,
-    controllerSerials,
-    controllerColumns.length > 0 ? controllerColumns : DEFAULT_CONTROLLER_COLUMNS,
-    ctlCol,
-    controllerNo
-  );
+      // Update vehicle colourLedger (+1 IN)
+      const nextColourLedger = vehRec.colourLedger ? { ...vehRec.colourLedger } : {};
+      const modelColourMap = { ...(nextColourLedger[vehCol.id] || {}) };
+      const matchedColourKey =
+        Object.keys(modelColourMap).find(
+          (k) => normalizeVehicleColourName(k) === normalizeVehicleColourName(unit.colour)
+        ) || unit.colour;
+      const prevColourEntry = modelColourMap[matchedColourKey] || { opening: 0, in: 0, out: 0 };
+      modelColourMap[matchedColourKey] = {
+        opening: Number(prevColourEntry.opening || 0),
+        in: Number(prevColourEntry.in || 0) + 1,
+        out: Number(prevColourEntry.out || 0),
+      };
+      nextColourLedger[vehCol.id] = modelColourMap;
+      vehRec.colourLedger = nextColourLedger;
 
-  const manufacturingRecord: ManufacturingRecord = {
-    id: `mfg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    date,
-    timestamp: nowIso,
-    branchId: FACTORY_BRANCH_ID,
-    modelId: vehCol.id,
-    modelName: vehCol.name,
-    colour: matchedColourKey,
-    vehicleSerialNo: chassisNo,
-    chassisNo,
-    motorNo,
-    controllerNo,
-    performedBy: cleanActor,
-    notes: cleanNotes || undefined,
-  };
-  const nextMfgLogs: Record<string, ManufacturingRecord> = {
-    ...manufacturingLogs,
-    [manufacturingRecord.id]: manufacturingRecord,
-  };
-
-  const batchRes = await writeMetadataBatch(
-    [
-      { key: 'vehicle_ledgers', value: nextVehicleLedgers },
-      { key: 'vehicle_serials', value: nextVehicleSerials },
-      { key: 'chassis_ledgers', value: chsRes.nextLedgers },
-      { key: 'chassis_serials', value: chsRes.nextSerials },
-      { key: 'motor_ledgers', value: mtrRes.nextLedgers },
-      { key: 'motor_serials', value: mtrRes.nextSerials },
-      { key: 'controller_ledgers', value: ctlRes.nextLedgers },
-      { key: 'controller_serials', value: ctlRes.nextSerials },
-      { key: 'manufacturing_logs', value: nextMfgLogs },
-    ],
-    `mfg:${manufacturingRecord.id}:${chassisNo}`
-  );
-
-  const persistedToRemote = isStrictRemoteRequired() ? batchRes.persistedToRemote : batchRes.persistedToRemote;
-
-  if (!isStrictRemoteRequired() || persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      local.vehicleLedgers = nextVehicleLedgers;
-      local.vehicleSerials = nextVehicleSerials;
-      local.chassisLedgers = chsRes.nextLedgers;
-      local.chassisSerials = chsRes.nextSerials;
-      local.motorLedgers = mtrRes.nextLedgers;
-      local.motorSerials = mtrRes.nextSerials;
-      local.controllerLedgers = ctlRes.nextLedgers;
-      local.controllerSerials = ctlRes.nextSerials;
-      local.manufacturingLogs = nextMfgLogs;
-      local.logs.unshift({
-        action: 'MANUFACTURE_VEHICLE',
-        date,
-        performedBy: cleanActor,
-        details: `${vehCol.name} (${matchedColourKey}) Chs:${chassisNo} Mtr:${motorNo} Ctl:${controllerNo}`,
+      const vehTx: StockTransactionEntry = {
+        id: `tx_mfg_veh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         timestamp: nowIso,
+        date,
+        branchId: FACTORY_BRANCH_ID,
+        category: 'vehicle',
+        action: 'in',
+        modelId: vehCol.id,
+        modelName: vehCol.name,
+        quantity: 1,
+        cause: vehRemark,
+        partner: 'Vehicle Manufacturing Line',
+        serialNos: [unit.chassisNo],
+        chassisNo: unit.chassisNo,
+        motorNo: unit.motorNo,
+        controllerNo: unit.controllerNo,
+        colour: matchedColourKey,
+        performedBy: cleanActor,
+      };
+      vehRec.transactions = [...(vehRec.transactions || []), vehTx].slice(-500);
+      vehRec.lastModified = nowIso;
+      vehRec.lastModifiedBy = cleanActor;
+      vehRec.isAutoGenerated = false;
+      nextVehicleLedgers[getBatteryRecordKey(FACTORY_BRANCH_ID, date)] = vehRec;
+      lastVehicleRec = vehRec;
+
+      // 2. Unified Vehicle Serial Identity
+      const vehicleSerial: BatterySerialItem = {
+        serialNo: unit.chassisNo,
+        chassisNo: unit.chassisNo,
+        motorNo: unit.motorNo,
+        controllerNo: unit.controllerNo,
+        batchNo: matchedColourKey,
+        modelId: vehCol.id,
+        modelName: vehCol.name,
+        branchId: FACTORY_BRANCH_ID,
+        status: 'in_stock',
+        inwardDate: date,
+        inwardCause: vehRemark + (cleanNotes ? ` | ${cleanNotes}` : ''),
+        inwardPartner: 'Vehicle Manufacturing Factory',
+        inwardBy: cleanActor,
+        lastUpdatedBy: cleanActor,
+        history: [
+          {
+            id: `evt_mfg_veh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            timestamp: nowIso,
+            date,
+            type: 'in',
+            cause: vehRemark,
+            partner: 'Vehicle Manufacturing Assembly',
+            vehicleOrLocation: 'Vehicle Manufacturing Factory',
+            branchId: FACTORY_BRANCH_ID,
+            notes: cleanNotes || undefined,
+            performedBy: cleanActor,
+          },
+        ],
+      };
+      nextVehicleSerials[unit.chassisNo] = vehicleSerial;
+      createdVehicleSerials.push(vehicleSerial);
+
+      // 3. Deduct -1 each from Chassis, Motor, Controller
+      const chsRes = deductComponentInPlace(
+        'chassis',
+        nextChassisLedgers,
+        nextChassisSerials,
+        effChsCols,
+        chsCol,
+        unit.chassisNo,
+        vehCol,
+        matchedColourKey,
+        unit
+      );
+      lastChassisRec = chsRes.rec;
+      updatedChassisSerials.push(chsRes.nextSerial);
+
+      const mtrRes = deductComponentInPlace(
+        'motor',
+        nextMotorLedgers,
+        nextMotorSerials,
+        effMtrCols,
+        mtrCol,
+        unit.motorNo,
+        vehCol,
+        matchedColourKey,
+        unit
+      );
+      lastMotorRec = mtrRes.rec;
+      updatedMotorSerials.push(mtrRes.nextSerial);
+
+      const ctlRes = deductComponentInPlace(
+        'controller',
+        nextControllerLedgers,
+        nextControllerSerials,
+        effCtlCols,
+        ctlCol,
+        unit.controllerNo,
+        vehCol,
+        matchedColourKey,
+        unit
+      );
+      lastControllerRec = ctlRes.rec;
+      updatedControllerSerials.push(ctlRes.nextSerial);
+
+      const manufacturingRecord: ManufacturingRecord = {
+        id: `mfg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        date,
+        timestamp: nowIso,
+        branchId: FACTORY_BRANCH_ID,
+        modelId: vehCol.id,
+        modelName: vehCol.name,
+        colour: matchedColourKey,
+        vehicleSerialNo: unit.chassisNo,
+        chassisNo: unit.chassisNo,
+        motorNo: unit.motorNo,
+        controllerNo: unit.controllerNo,
+        performedBy: cleanActor,
+        notes: cleanNotes || undefined,
+      };
+      nextMfgLogs[manufacturingRecord.id] = manufacturingRecord;
+      createdMfgRecords.push(manufacturingRecord);
+    }
+
+    const vehicleCascadedRecords = cascadeFactoryLedgerForward(nextVehicleLedgers, date, effVehCols, true);
+    const chassisCascadedRecords = cascadeFactoryLedgerForward(nextChassisLedgers, date, effChsCols, false);
+    const motorCascadedRecords = cascadeFactoryLedgerForward(nextMotorLedgers, date, effMtrCols, false);
+    const controllerCascadedRecords = cascadeFactoryLedgerForward(nextControllerLedgers, date, effCtlCols, false);
+
+    const firstMfg = createdMfgRecords[0];
+    const batchTag =
+      createdMfgRecords.length > 1
+        ? `mfg_batch:${firstMfg.id}:${createdMfgRecords.length}`
+        : `mfg:${firstMfg.id}:${firstMfg.chassisNo}`;
+
+    const batchRes = await writeMetadataBatch(
+      [
+        { key: 'vehicle_ledgers', value: nextVehicleLedgers },
+        { key: 'vehicle_serials', value: nextVehicleSerials },
+        { key: 'chassis_ledgers', value: nextChassisLedgers },
+        { key: 'chassis_serials', value: nextChassisSerials },
+        { key: 'motor_ledgers', value: nextMotorLedgers },
+        { key: 'motor_serials', value: nextMotorSerials },
+        { key: 'controller_ledgers', value: nextControllerLedgers },
+        { key: 'controller_serials', value: nextControllerSerials },
+        { key: 'manufacturing_logs', value: nextMfgLogs },
+      ],
+      batchTag
+    );
+
+    const persistedToRemote = isStrictRemoteRequired()
+      ? batchRes.persistedToRemote
+      : batchRes.persistedToRemote;
+
+    if (!isStrictRemoteRequired() || persistedToRemote) {
+      mirrorToLocalFile((local) => {
+        local.vehicleLedgers = nextVehicleLedgers;
+        local.vehicleSerials = nextVehicleSerials;
+        local.chassisLedgers = nextChassisLedgers;
+        local.chassisSerials = nextChassisSerials;
+        local.motorLedgers = nextMotorLedgers;
+        local.motorSerials = nextMotorSerials;
+        local.controllerLedgers = nextControllerLedgers;
+        local.controllerSerials = nextControllerSerials;
+        local.manufacturingLogs = nextMfgLogs;
+        createdMfgRecords.forEach((rec) => {
+          local.logs.unshift({
+            action: 'MANUFACTURE_VEHICLE',
+            date,
+            performedBy: cleanActor,
+            details: `${rec.modelName} (${rec.colour}) Chs:${rec.chassisNo} Mtr:${rec.motorNo} Ctl:${rec.controllerNo}`,
+            timestamp: nowIso,
+          });
+        });
+        if (local.logs.length > 200) local.logs = local.logs.slice(0, 200);
       });
-      if (local.logs.length > 200) local.logs = local.logs.slice(0, 200);
-    });
 
-    await logAudit('MANUFACTURE_VEHICLE', {
-      id: manufacturingRecord.id,
-      date,
-      modelId: vehCol.id,
-      modelName: vehCol.name,
-      colour: matchedColourKey,
-      chassisNo,
-      motorNo,
-      controllerNo,
-      performedBy: cleanActor,
-    });
-  }
+      for (const rec of createdMfgRecords) {
+        await logAudit('MANUFACTURE_VEHICLE', {
+          id: rec.id,
+          date,
+          modelId: rec.modelId,
+          modelName: rec.modelName,
+          colour: rec.colour,
+          chassisNo: rec.chassisNo,
+          motorNo: rec.motorNo,
+          controllerNo: rec.controllerNo,
+          performedBy: cleanActor,
+        });
+      }
+    }
 
-  return {
-    manufacturingRecord,
-    vehicleRecord: vehRec,
-    vehicleCascadedRecords,
-    vehicleSerial,
-    chassisRecord: chsRes.rec,
-    chassisCascadedRecords: chsRes.cascaded,
-    chassisSerial: chsRes.nextSerial,
-    motorRecord: mtrRes.rec,
-    motorCascadedRecords: mtrRes.cascaded,
-    motorSerial: mtrRes.nextSerial,
-    controllerRecord: ctlRes.rec,
-    controllerCascadedRecords: ctlRes.cascaded,
-    controllerSerial: ctlRes.nextSerial,
-    persistedToRemote,
-    remoteError: batchRes.remoteError,
-  };
+    return {
+      manufacturingRecord: firstMfg,
+      manufacturingRecords: createdMfgRecords,
+      vehicleRecord: lastVehicleRec!,
+      vehicleCascadedRecords,
+      vehicleSerial: createdVehicleSerials[0],
+      vehicleSerials: createdVehicleSerials,
+      chassisRecord: lastChassisRec!,
+      chassisCascadedRecords,
+      chassisSerial: updatedChassisSerials[0],
+      chassisSerials: updatedChassisSerials,
+      motorRecord: lastMotorRec!,
+      motorCascadedRecords,
+      motorSerial: updatedMotorSerials[0],
+      motorSerials: updatedMotorSerials,
+      controllerRecord: lastControllerRec!,
+      controllerCascadedRecords,
+      controllerSerial: updatedControllerSerials[0],
+      controllerSerials: updatedControllerSerials,
+      persistedToRemote,
+      remoteError: batchRes.remoteError,
+    };
   });
 
   if (!isStrictRemoteRequired() || mfgResult.persistedToRemote) {

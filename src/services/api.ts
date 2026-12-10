@@ -5289,31 +5289,46 @@ export async function apiFetchManufacturingLogs(): Promise<Record<string, Manufa
   return loadLocalManufacturingLogs();
 }
 
-export interface ExecuteManufacturingPayload {
-  date?: string;
+export interface ManufacturingUnitPayload {
   modelId: string;
   modelName?: string;
   colour: string;
   chassisNo: string;
   motorNo: string;
   controllerNo: string;
+}
+
+export interface ExecuteManufacturingPayload {
+  date?: string;
+  modelId?: string;
+  modelName?: string;
+  colour?: string;
+  chassisNo?: string;
+  motorNo?: string;
+  controllerNo?: string;
   notes?: string;
+  items?: ManufacturingUnitPayload[];
 }
 
 export interface ExecuteManufacturingResult {
   manufacturingRecord: ManufacturingRecord;
+  manufacturingRecords?: ManufacturingRecord[];
   vehicleRecord: DayRecord;
   vehicleCascadedRecords: DayRecord[];
   vehicleSerial: BatterySerialItem;
+  vehicleSerials?: BatterySerialItem[];
   chassisRecord: DayRecord;
   chassisCascadedRecords: DayRecord[];
   chassisSerial: BatterySerialItem;
+  chassisSerials?: BatterySerialItem[];
   motorRecord: DayRecord;
   motorCascadedRecords: DayRecord[];
   motorSerial: BatterySerialItem;
+  motorSerials?: BatterySerialItem[];
   controllerRecord: DayRecord;
   controllerCascadedRecords: DayRecord[];
   controllerSerial: BatterySerialItem;
+  controllerSerials?: BatterySerialItem[];
   reconciledDeletedSerialsByCategory?: Partial<Record<StockCategoryId, string[]>>;
   persistedToRemote: boolean;
   remoteError?: string;
@@ -5362,14 +5377,19 @@ export async function apiExecuteVehicleManufacturing(
     saveLocalVehicleLedgers(localVehLedgers);
 
     const localVehSerials = loadLocalVehicleSerials();
-    localVehSerials[result.vehicleSerial.serialNo] = result.vehicleSerial;
+    (result.vehicleSerials && result.vehicleSerials.length > 0
+      ? result.vehicleSerials
+      : [result.vehicleSerial]
+    ).forEach((vs) => {
+      localVehSerials[vs.serialNo] = vs;
+    });
     saveLocalVehicleSerials(localVehSerials);
 
     const mirrorComp = (
       cat: FactoryComponentCategory,
       rec: DayRecord,
       cascaded: DayRecord[],
-      ser: BatterySerialItem
+      serList: BatterySerialItem[]
     ) => {
       const cfg = COMPONENT_API_CFG[cat];
       const map = cfg.loadLedgers();
@@ -5379,21 +5399,44 @@ export async function apiExecuteVehicleManufacturing(
       });
       cfg.saveLedgers(map);
       const serMap = loadLocalComponentSerials(cat);
-      serMap[ser.serialNo] = ser;
+      serList.forEach((ser) => {
+        serMap[ser.serialNo] = ser;
+      });
       saveLocalComponentSerials(cat, serMap);
     };
 
-    mirrorComp('chassis', result.chassisRecord, result.chassisCascadedRecords, result.chassisSerial);
-    mirrorComp('motor', result.motorRecord, result.motorCascadedRecords, result.motorSerial);
+    mirrorComp(
+      'chassis',
+      result.chassisRecord,
+      result.chassisCascadedRecords,
+      result.chassisSerials && result.chassisSerials.length > 0
+        ? result.chassisSerials
+        : [result.chassisSerial]
+    );
+    mirrorComp(
+      'motor',
+      result.motorRecord,
+      result.motorCascadedRecords,
+      result.motorSerials && result.motorSerials.length > 0
+        ? result.motorSerials
+        : [result.motorSerial]
+    );
     mirrorComp(
       'controller',
       result.controllerRecord,
       result.controllerCascadedRecords,
-      result.controllerSerial
+      result.controllerSerials && result.controllerSerials.length > 0
+        ? result.controllerSerials
+        : [result.controllerSerial]
     );
 
     const logs = loadLocalManufacturingLogs();
-    logs[result.manufacturingRecord.id] = result.manufacturingRecord;
+    (result.manufacturingRecords && result.manufacturingRecords.length > 0
+      ? result.manufacturingRecords
+      : [result.manufacturingRecord]
+    ).forEach((mfg) => {
+      logs[mfg.id] = mfg;
+    });
     saveLocalManufacturingLogs(logs);
 
     if (result.reconciledDeletedSerialsByCategory) {
