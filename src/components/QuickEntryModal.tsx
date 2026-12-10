@@ -185,10 +185,12 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   const [vehicleScanTarget, setVehicleScanTarget] = useState<{
     index: number;
     field: keyof VehicleUnitSerials;
+    extraInIndex?: number;
   } | null>(null);
   const [vehicleAiTarget, setVehicleAiTarget] = useState<{
     index: number;
     field: keyof VehicleUnitSerials;
+    extraInIndex?: number;
   } | null>(null);
 
   // Inter-Branch Transfer fields (when dispatching OUT to another branch)
@@ -200,6 +202,16 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       batchNo?: string;
       isCustomColour?: boolean;
       serialInput?: string;
+    }>
+  >([]);
+  const [extraInItems, setExtraInItems] = useState<
+    Array<{
+      modelId: string;
+      quantity: number;
+      batchNo?: string;
+      isCustomColour?: boolean;
+      serialInput?: string;
+      vehicleUnits?: VehicleUnitSerials[];
     }>
   >([]);
   const [serviceAction, setServiceAction] = useState<'in' | 'out'>('in');
@@ -214,7 +226,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   const [isCustomColour, setIsCustomColour] = useState<boolean>(false);
   const [isCustomInColour, setIsCustomInColour] = useState<boolean>(false);
 
-  const [scannerTarget, setScannerTarget] = useState<'primary' | 'both_in' | number>('primary');
+  const [scannerTarget, setScannerTarget] = useState<
+    'primary' | 'both_in' | { kind: 'out' | 'in'; index: number }
+  >('primary');
   const [isScannerOpen, setIsScannerOpen] = useState<boolean>(false);
   const [isAiCameraOpen, setIsAiCameraOpen] = useState<boolean>(false);
   const [isAiTypingSerial, setIsAiTypingSerial] = useState<boolean>(false);
@@ -339,31 +353,35 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     return { chassisMap, motorMap, controllerMap };
   }, [serials]);
 
-  const vehicleInwardValidation = useMemo(() => {
-    if (!isVehicle || !isPrimaryInwardMode) {
-      return {
-        tooManyUnits: false,
-        hasMissing: false,
-        duplicateInInput: [] as string[],
-        sameVehicleCollisions: [] as number[],
-        existingConflicts: [] as Array<{
-          fieldLabel: string;
-          serialNo: string;
-          item: BatterySerialItem;
-        }>,
-        hasConflictOrDup: false,
-        hasError: false,
-        invalidCells: new Set<string>(),
-      };
+  const ensureVehicleUnitsCount = (
+    units: VehicleUnitSerials[] | undefined,
+    qty: number
+  ): VehicleUnitSerials[] => {
+    const target = Math.min(Math.max(1, qty), maxVehicleUnitsPerEntry);
+    const next = (units || []).map((u) => ({
+      chassisNo: u?.chassisNo || '',
+      motorNo: u?.motorNo || '',
+      controllerNo: u?.controllerNo || '',
+    }));
+    if (next.length > target) return next.slice(0, target);
+    while (next.length < target) {
+      next.push({ chassisNo: '', motorNo: '', controllerNo: '' });
     }
+    return next;
+  };
 
-    const tooManyUnits = quantity > maxVehicleUnitsPerEntry;
-    const activeUnits = vehicleUnits.slice(0, targetVehicleUnitCount);
+  const validateVehicleUnitRows = (
+    activeUnits: VehicleUnitSerials[],
+    otherRowChassis: Set<string>,
+    otherRowMotor: Set<string>,
+    otherRowController: Set<string>
+  ) => {
     let hasMissing = false;
     const seenChassis = new Set<string>();
     const seenMotor = new Set<string>();
     const seenController = new Set<string>();
     const dupSet = new Set<string>();
+    const crossRowDupSet = new Set<string>();
     const sameVehicleCollisions: number[] = [];
     const existingConflicts: Array<{
       fieldLabel: string;
@@ -405,6 +423,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         } else {
           seenChassis.add(chs);
         }
+        if (otherRowChassis.has(chs)) {
+          crossRowDupSet.add(`Chassis: ${chs}`);
+          invalidCells.add(`${idx}:chassisNo`);
+        }
         const existing =
           vehicleComponentMaps.chassisMap.get(chs) || normalizedSerialMap.get(chs);
         if (existing) {
@@ -424,6 +446,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         } else {
           seenMotor.add(mtr);
         }
+        if (otherRowMotor.has(mtr)) {
+          crossRowDupSet.add(`Motor: ${mtr}`);
+          invalidCells.add(`${idx}:motorNo`);
+        }
         const existing = vehicleComponentMaps.motorMap.get(mtr);
         if (existing) {
           invalidCells.add(`${idx}:motorNo`);
@@ -442,6 +468,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         } else {
           seenController.add(ctl);
         }
+        if (otherRowController.has(ctl)) {
+          crossRowDupSet.add(`Controller: ${ctl}`);
+          invalidCells.add(`${idx}:controllerNo`);
+        }
         const existing = vehicleComponentMaps.controllerMap.get(ctl);
         if (existing) {
           invalidCells.add(`${idx}:controllerNo`);
@@ -459,30 +489,148 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     });
 
     const duplicateInInput = Array.from(dupSet);
+    const crossRowDuplicates = Array.from(crossRowDupSet);
     const hasConflictOrDup =
       duplicateInInput.length > 0 ||
+      crossRowDuplicates.length > 0 ||
       sameVehicleCollisions.length > 0 ||
       existingConflicts.length > 0;
 
     return {
-      tooManyUnits,
       hasMissing,
       duplicateInInput,
+      crossRowDuplicates,
       sameVehicleCollisions,
       existingConflicts,
       hasConflictOrDup,
-      hasError: tooManyUnits || hasMissing || hasConflictOrDup,
       invalidCells,
+    };
+  };
+
+  const vehicleInwardValidation = useMemo(() => {
+    if (!isVehicle || !isPrimaryInwardMode) {
+      return {
+        tooManyUnits: false,
+        hasMissing: false,
+        duplicateInInput: [] as string[],
+        crossRowDuplicates: [] as string[],
+        sameVehicleCollisions: [] as number[],
+        existingConflicts: [] as Array<{
+          fieldLabel: string;
+          serialNo: string;
+          item: BatterySerialItem;
+        }>,
+        hasConflictOrDup: false,
+        hasError: false,
+        invalidCells: new Set<string>(),
+      };
+    }
+
+    const tooManyUnits = quantity > maxVehicleUnitsPerEntry;
+    const activeUnits = vehicleUnits.slice(0, targetVehicleUnitCount);
+    const otherChs = new Set<string>();
+    const otherMtr = new Set<string>();
+    const otherCtl = new Set<string>();
+    if (entryType === 'in') {
+      extraInItems.forEach((extra) => {
+        const count = Math.min(Math.max(1, extra.quantity), maxVehicleUnitsPerEntry);
+        (extra.vehicleUnits || []).slice(0, count).forEach((u) => {
+          if (u.chassisNo.trim()) otherChs.add(u.chassisNo.trim().toUpperCase());
+          if (u.motorNo.trim()) otherMtr.add(u.motorNo.trim().toUpperCase());
+          if (u.controllerNo.trim()) otherCtl.add(u.controllerNo.trim().toUpperCase());
+        });
+      });
+    }
+    const base = validateVehicleUnitRows(activeUnits, otherChs, otherMtr, otherCtl);
+    return {
+      tooManyUnits,
+      ...base,
+      hasError: tooManyUnits || base.hasMissing || base.hasConflictOrDup,
     };
   }, [
     isVehicle,
     isPrimaryInwardMode,
+    entryType,
     quantity,
     targetVehicleUnitCount,
     vehicleUnits,
+    extraInItems,
     vehicleComponentMaps,
     normalizedSerialMap,
   ]);
+
+  const extraInVehicleValidations = useMemo(() => {
+    if (!isVehicle || entryType !== 'in') return [];
+    const primaryUnits = vehicleUnits.slice(0, targetVehicleUnitCount);
+    return extraInItems.map((extra, idx) => {
+      const tooManyUnits = extra.quantity > maxVehicleUnitsPerEntry;
+      const unitCount = Math.min(Math.max(1, extra.quantity), maxVehicleUnitsPerEntry);
+      const activeUnits = ensureVehicleUnitsCount(extra.vehicleUnits, unitCount);
+      const otherChs = new Set<string>();
+      const otherMtr = new Set<string>();
+      const otherCtl = new Set<string>();
+
+      primaryUnits.forEach((u) => {
+        if (u.chassisNo.trim()) otherChs.add(u.chassisNo.trim().toUpperCase());
+        if (u.motorNo.trim()) otherMtr.add(u.motorNo.trim().toUpperCase());
+        if (u.controllerNo.trim()) otherCtl.add(u.controllerNo.trim().toUpperCase());
+      });
+      extraInItems.forEach((other, oIdx) => {
+        if (oIdx === idx) return;
+        const oCount = Math.min(Math.max(1, other.quantity), maxVehicleUnitsPerEntry);
+        (other.vehicleUnits || []).slice(0, oCount).forEach((u) => {
+          if (u.chassisNo.trim()) otherChs.add(u.chassisNo.trim().toUpperCase());
+          if (u.motorNo.trim()) otherMtr.add(u.motorNo.trim().toUpperCase());
+          if (u.controllerNo.trim()) otherCtl.add(u.controllerNo.trim().toUpperCase());
+        });
+      });
+
+      const base = validateVehicleUnitRows(activeUnits, otherChs, otherMtr, otherCtl);
+      return {
+        tooManyUnits,
+        ...base,
+        hasError: tooManyUnits || base.hasMissing || base.hasConflictOrDup,
+      };
+    });
+  }, [
+    isVehicle,
+    entryType,
+    extraInItems,
+    vehicleUnits,
+    targetVehicleUnitCount,
+    vehicleComponentMaps,
+    normalizedSerialMap,
+  ]);
+
+  const extraInSerialValidations = useMemo(() => {
+    if (isVehicle || entryType !== 'in') return [];
+    const primaryTokens = new Set<string>(
+      serialInput
+        .split(/[\n,;]+/)
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean)
+    );
+    const parsedPerRow = extraInItems.map((it) =>
+      (it.serialInput || '')
+        .split(/[\n,;]+/)
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean)
+    );
+    return parsedPerRow.map((tokens, idx) => {
+      const check = validateInwardSerials(extraInItems[idx]?.serialInput || '');
+      const otherTokens = new Set<string>(primaryTokens);
+      parsedPerRow.forEach((other, oIdx) => {
+        if (oIdx !== idx) other.forEach((t) => otherTokens.add(t));
+      });
+      const crossRowDuplicates = Array.from(new Set(tokens.filter((t) => otherTokens.has(t))));
+      return {
+        ...check,
+        crossRowDuplicates,
+        tokenCount: Array.from(new Set(tokens)).length,
+        hasError: check.hasError || crossRowDuplicates.length > 0,
+      };
+    });
+  }, [isVehicle, entryType, extraInItems, serialInput, normalizedSerialMap]);
 
   const isPrimaryOutwardMode =
     entryType === 'out' ||
@@ -872,6 +1020,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       setIsCustomInColour(false);
       setServiceAction('in');
       setExtraOutItems([]);
+      setExtraInItems([]);
       const nextMode: 'in' | 'out' | 'both' | 'repair_in' | 'repair_out' | 'service' =
         initialEntryType === 'transfer' ? 'out' : initialEntryType || 'in';
       if (initialEntryType === 'transfer') {
@@ -1082,6 +1231,57 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     ]);
   };
 
+  const addExtraInRow = (mode: 'colour' | 'model') => {
+    if (mode === 'colour' && isVehicle) {
+      const usedColours = new Set<string>();
+      if (batchNo.trim()) {
+        usedColours.add(normalizeVehicleColourName(batchNo));
+      }
+      extraInItems.forEach((it) => {
+        if (it.modelId === selectedColId && it.batchNo?.trim()) {
+          usedColours.add(normalizeVehicleColourName(it.batchNo));
+        }
+      });
+      const presets = getVehicleColoursForModel(selectedColId, resolveModel(selectedColId)?.name);
+      const picked =
+        presets.find((clr) => !usedColours.has(normalizeVehicleColourName(clr))) || presets[0] || '';
+      setExtraInItems((prev) => [
+        ...prev,
+        {
+          modelId: selectedColId,
+          quantity: 1,
+          batchNo: picked,
+          isCustomColour: false,
+          serialInput: '',
+          vehicleUnits: [{ chassisNo: '', motorNo: '', controllerNo: '' }],
+        },
+      ]);
+      return;
+    }
+
+    const usedModels = new Set<string>([selectedColId, ...extraInItems.map((it) => it.modelId)]);
+    const candidateModels = [...columns.map((c) => c.id), 'repair', 'service'];
+    const nextColId =
+      candidateModels.find((id) => !usedModels.has(id)) ||
+      columns[1]?.id ||
+      columns[0]?.id ||
+      defaultFallbackColId;
+    const nextBatch = isVehicle
+      ? getVehicleColoursForModel(nextColId, resolveModel(nextColId)?.name)[0] || ''
+      : resolveModel(nextColId)?.name || '';
+    setExtraInItems((prev) => [
+      ...prev,
+      {
+        modelId: nextColId,
+        quantity: 1,
+        batchNo: nextBatch,
+        isCustomColour: false,
+        serialInput: '',
+        vehicleUnits: [{ chassisNo: '', motorNo: '', controllerNo: '' }],
+      },
+    ]);
+  };
+
   const getVehicleColourFromSerial = (sn: string): string | null => {
     if (!isVehicle) return null;
     const clean = sn.trim().toUpperCase();
@@ -1241,11 +1441,13 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   const todayISO = getIndianTodayISODate();
 
   const filterInStockComponentSerialsForModel = (
-    map: Record<string, BatterySerialItem>
+    map: Record<string, BatterySerialItem>,
+    modelIdOverride?: string
   ): BatterySerialItem[] => {
     if (!isVehicle || !isPrimaryInwardMode) return [];
     const targetId = (
-      entryType === 'repair_in' ? 'repair' : entryType === 'service' ? 'service' : selectedColId
+      modelIdOverride ||
+      (entryType === 'repair_in' ? 'repair' : entryType === 'service' ? 'service' : selectedColId)
     )
       .trim()
       .toLowerCase();
@@ -1278,6 +1480,31 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     [controllerSerials, isVehicle, isPrimaryInwardMode, entryType, selectedColId, columns]
   );
 
+  const isVehicleComponentUsedInAnyUnit = (
+    field: keyof VehicleUnitSerials,
+    sn: string,
+    currentScope: 'primary' | number,
+    currentUnitIdx: number
+  ): boolean => {
+    const clean = sn.trim().toUpperCase();
+    if (!clean) return false;
+    const primaryMatches = vehicleUnits
+      .slice(0, targetVehicleUnitCount)
+      .some((u, uIdx) => {
+        if (currentScope === 'primary' && uIdx === currentUnitIdx) return false;
+        return u[field].trim().toUpperCase() === clean;
+      });
+    if (primaryMatches) return true;
+    if (entryType !== 'in') return false;
+    return extraInItems.some((extra, eIdx) => {
+      const count = Math.min(Math.max(1, extra.quantity), maxVehicleUnitsPerEntry);
+      return (extra.vehicleUnits || []).slice(0, count).some((u, uIdx) => {
+        if (currentScope === eIdx && uIdx === currentUnitIdx) return false;
+        return u[field].trim().toUpperCase() === clean;
+      });
+    });
+  };
+
   const updateVehicleUnitField = (
     index: number,
     field: keyof VehicleUnitSerials,
@@ -1294,33 +1521,75 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     }
   };
 
+  const updateExtraInVehicleUnitField = (
+    extraIdx: number,
+    unitIdx: number,
+    field: keyof VehicleUnitSerials,
+    value: string
+  ) => {
+    setExtraInItems((prev) =>
+      prev.map((extra, eIdx) => {
+        if (eIdx !== extraIdx) return extra;
+        const nextUnits = ensureVehicleUnitsCount(extra.vehicleUnits, extra.quantity).map(
+          (unit, uIdx) => (uIdx === unitIdx ? { ...unit, [field]: value } : unit)
+        );
+        let nextBatch = extra.batchNo;
+        let nextCustom = extra.isCustomColour;
+        if (isVehicle && field === 'chassisNo' && value.trim()) {
+          const associatedColour = getVehicleColourFromSerial(value);
+          if (associatedColour) {
+            const resolved = resolveColourStateForModel(extra.modelId, associatedColour);
+            nextBatch = resolved.batchNo;
+            nextCustom = resolved.isCustomColour;
+          }
+        }
+        return {
+          ...extra,
+          vehicleUnits: nextUnits,
+          batchNo: nextBatch,
+          isCustomColour: nextCustom,
+        };
+      })
+    );
+  };
+
   const handleScanComplete = (scannedSerial: string, detectedBatch?: string) => {
     const trimmed = scannedSerial.trim();
     if (!trimmed) return;
 
     if (scannerTarget === 'primary' && isVehicle && isPrimaryInwardMode && vehicleScanTarget) {
-      updateVehicleUnitField(
-        vehicleScanTarget.index,
-        vehicleScanTarget.field,
-        trimmed.toUpperCase()
-      );
-      setVehicleScanTarget(null);
-      const associatedColour =
-        vehicleScanTarget.field === 'chassisNo'
-          ? getVehicleColourFromSerial(trimmed) || detectedBatch
-          : detectedBatch;
-      if (associatedColour) {
-        applyAutoColourToPrimary(associatedColour, selectedColId);
+      const upper = trimmed.toUpperCase();
+      if (typeof vehicleScanTarget.extraInIndex === 'number') {
+        updateExtraInVehicleUnitField(
+          vehicleScanTarget.extraInIndex,
+          vehicleScanTarget.index,
+          vehicleScanTarget.field,
+          upper
+        );
+      } else {
+        updateVehicleUnitField(
+          vehicleScanTarget.index,
+          vehicleScanTarget.field,
+          upper
+        );
+        const associatedColour =
+          vehicleScanTarget.field === 'chassisNo'
+            ? getVehicleColourFromSerial(trimmed) || detectedBatch
+            : detectedBatch;
+        if (associatedColour) {
+          applyAutoColourToPrimary(associatedColour, selectedColId);
+        }
       }
-      setLastScannedSerial(trimmed.toUpperCase());
+      setVehicleScanTarget(null);
+      setLastScannedSerial(upper);
       setTimeout(() => {
         setLastScannedSerial(null);
       }, 5000);
       return;
     }
 
-    if (typeof scannerTarget === 'number') {
-      const targetIndex = scannerTarget;
+    if (typeof scannerTarget === 'object' && scannerTarget.kind === 'out') {
+      const targetIndex = scannerTarget.index;
       const upper = trimmed.toUpperCase();
       setFilteringExtraOutIdx((prev) => (prev === targetIndex ? null : prev));
       setExtraOutItems((prev) =>
@@ -1348,6 +1617,32 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             serialInput: nextRaw,
             batchNo: nextBatch,
             isCustomColour: nextCustom,
+          };
+        })
+      );
+      setLastScannedSerial(upper);
+      setTimeout(() => {
+        setLastScannedSerial(null);
+      }, 5000);
+      return;
+    }
+
+    if (typeof scannerTarget === 'object' && scannerTarget.kind === 'in') {
+      const targetIndex = scannerTarget.index;
+      const upper = trimmed.toUpperCase();
+      setExtraInItems((prev) =>
+        prev.map((item, idx) => {
+          if (idx !== targetIndex) return item;
+          const prevRaw = item.serialInput || '';
+          const existingList = prevRaw.split(/[\n,;]+/).map((s) => s.trim().toUpperCase()).filter(Boolean);
+          const nextRaw = !prevRaw.trim()
+            ? upper
+            : existingList.includes(upper)
+            ? prevRaw
+            : `${prevRaw.trim()}, ${upper}`;
+          return {
+            ...item,
+            serialInput: nextRaw,
           };
         })
       );
@@ -1429,7 +1724,16 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
     if (isVehicle && isPrimaryInwardMode) {
       if (vehicleAiTarget) {
-        updateVehicleUnitField(vehicleAiTarget.index, vehicleAiTarget.field, incoming[0]);
+        if (typeof vehicleAiTarget.extraInIndex === 'number') {
+          updateExtraInVehicleUnitField(
+            vehicleAiTarget.extraInIndex,
+            vehicleAiTarget.index,
+            vehicleAiTarget.field,
+            incoming[0]
+          );
+        } else {
+          updateVehicleUnitField(vehicleAiTarget.index, vehicleAiTarget.field, incoming[0]);
+        }
         setVehicleAiTarget(null);
         setValidationAttempted(false);
         setLastScannedSerial(incoming[0]);
@@ -1460,8 +1764,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       return;
     }
 
-    if (typeof scannerTarget === 'number') {
-      const targetIndex = scannerTarget;
+    if (typeof scannerTarget === 'object' && scannerTarget.kind === 'out') {
+      const targetIndex = scannerTarget.index;
       setFilteringExtraOutIdx((prev) => (prev === targetIndex ? null : prev));
       setExtraOutItems((prev) =>
         prev.map((item, idx) => {
@@ -1495,6 +1799,35 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             serialInput: mergedRaw,
             batchNo: nextBatch,
             isCustomColour: nextCustom,
+          };
+        })
+      );
+      setValidationAttempted(false);
+      setLastScannedSerial(incoming.join(', '));
+      setTimeout(() => setLastScannedSerial(null), 5000);
+      return;
+    }
+
+    if (typeof scannerTarget === 'object' && scannerTarget.kind === 'in') {
+      const targetIndex = scannerTarget.index;
+      setExtraInItems((prev) =>
+        prev.map((item, idx) => {
+          if (idx !== targetIndex) return item;
+          const existingList = (item.serialInput || '')
+            .split(/[\n,;]+/)
+            .map((s) => s.trim().toUpperCase())
+            .filter(Boolean);
+          const existingSet = new Set(existingList);
+          const merged = [...existingList];
+          incoming.forEach((sn) => {
+            if (!existingSet.has(sn)) {
+              existingSet.add(sn);
+              merged.push(sn);
+            }
+          });
+          return {
+            ...item,
+            serialInput: merged.join(', '),
           };
         })
       );
@@ -1740,7 +2073,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   const handleAutoGenerateSerials = (
     colId: string,
     qty: number,
-    target: 'primary' | 'both_in' | number
+    target: 'primary' | 'both_in' | { kind: 'out' | 'in'; index: number }
   ) => {
     const resolvedId =
       target === 'primary' && (entryType === 'repair_in' || entryType === 'repair_out')
@@ -1751,10 +2084,27 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     const colName = resolveModel(resolvedId)?.name || serialPrefix;
     const cleanPrefix = colName.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6).toUpperCase();
 
-    if (target === 'primary' && isVehicle && isPrimaryInwardMode) {
+    if (
+      isVehicle &&
+      isPrimaryInwardMode &&
+      (target === 'primary' || (typeof target === 'object' && target.kind === 'in'))
+    ) {
       const unitCount = Math.min(Math.max(1, qty), maxVehicleUnitsPerEntry);
       const nextUnits: VehicleUnitSerials[] = [];
       const usedSet = new Set<string>();
+      vehicleUnits.forEach((u) => {
+        if (u.chassisNo.trim()) usedSet.add(u.chassisNo.trim().toUpperCase());
+        if (u.motorNo.trim()) usedSet.add(u.motorNo.trim().toUpperCase());
+        if (u.controllerNo.trim()) usedSet.add(u.controllerNo.trim().toUpperCase());
+      });
+      extraInItems.forEach((extra, eIdx) => {
+        if (typeof target === 'object' && target.index === eIdx) return;
+        (extra.vehicleUnits || []).forEach((u) => {
+          if (u.chassisNo.trim()) usedSet.add(u.chassisNo.trim().toUpperCase());
+          if (u.motorNo.trim()) usedSet.add(u.motorNo.trim().toUpperCase());
+          if (u.controllerNo.trim()) usedSet.add(u.controllerNo.trim().toUpperCase());
+        });
+      });
       let num = Math.floor(1000 + Math.random() * 9000);
 
       const nextCode = (
@@ -1783,12 +2133,22 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           controllerNo: nextCode('CTL', vehicleComponentMaps.controllerMap),
         });
       }
-      setVehicleUnits(nextUnits);
+      if (target === 'primary') {
+        setVehicleUnits(nextUnits);
+      } else {
+        setExtraInItems((prev) =>
+          prev.map((it, idx) => (idx === target.index ? { ...it, vehicleUnits: nextUnits } : it))
+        );
+      }
       return;
     }
 
     const alreadyTyped = new Set<string>(
-      [serialInput, ...extraOutItems.map((it) => it.serialInput || '')]
+      [
+        serialInput,
+        ...extraOutItems.map((it) => it.serialInput || ''),
+        ...extraInItems.map((it) => it.serialInput || ''),
+      ]
         .join(',')
         .split(/[\n,;]+/)
         .map((s) => s.trim().toUpperCase())
@@ -1812,8 +2172,14 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     }
     if (target === 'both_in') {
       setInSerialInput(generated.join(', '));
-    } else if (typeof target === 'number') {
-      updateExtraOutSerialInput(target, generated.join(', '));
+    } else if (typeof target === 'object' && target.kind === 'out') {
+      updateExtraOutSerialInput(target.index, generated.join(', '));
+    } else if (typeof target === 'object' && target.kind === 'in') {
+      setExtraInItems((prev) =>
+        prev.map((it, idx) =>
+          idx === target.index ? { ...it, serialInput: generated.join(', ') } : it
+        )
+      );
     } else {
       cancelAiTyping(false);
       setSerialInput(generated.join(', '));
@@ -1934,12 +2300,22 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
     if (entryType !== 'both') {
       const missingBatch = !batchNo.trim();
+      const extraInMissingBatch =
+        entryType === 'in' &&
+        extraInItems.some((it) => it.quantity > 0 && !(it.batchNo || '').trim());
       if (isVehicle && isPrimaryInwardMode) {
-        if (vehicleInwardValidation.hasError || missingBatch) {
+        const extraInVehicleError =
+          entryType === 'in' && extraInVehicleValidations.some((v) => v.hasError);
+        if (
+          vehicleInwardValidation.hasError ||
+          missingBatch ||
+          extraInMissingBatch ||
+          extraInVehicleError
+        ) {
           setValidationAttempted(true);
           if (vehicleInwardValidation.hasError) {
             firstMissingVehicleInputRef.current?.focus();
-          } else {
+          } else if (missingBatch) {
             batchInputRef.current?.focus();
           }
           return;
@@ -1954,13 +2330,21 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         const extraMissingBatch =
           entryType === 'out' &&
           extraOutItems.some((it) => it.quantity > 0 && !(it.batchNo || '').trim());
+        const extraInMissingSerial =
+          entryType === 'in' &&
+          extraInItems.some((it) => it.quantity > 0 && buildSerialList(it.serialInput || '').length === 0);
+        const extraInSerialError =
+          entryType === 'in' && extraInSerialValidations.some((v) => v.hasError);
         if (
           missingSerial ||
           missingBatch ||
           dupCheck.hasError ||
           outQtyMismatch ||
           extraHasSerialError ||
-          extraMissingBatch
+          extraMissingBatch ||
+          extraInMissingBatch ||
+          extraInMissingSerial ||
+          extraInSerialError
         ) {
           setValidationAttempted(true);
           if (missingSerial || dupCheck.hasError || outQtyMismatch) {
@@ -2278,28 +2662,128 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       const fullCause = parts.join(' , ') || defaultCause;
 
       if (entryType === 'in') {
-        const targetCol = resolveModel(selectedColId);
-        updated.inStock[selectedColId] = (updated.inStock[selectedColId] || 0) + quantity;
-        applyColourLedgerDelta(
-          updated,
-          selectedColId,
-          batchNo.trim() || getDefaultBatchName('in', selectedColId),
-          quantity,
-          0
-        );
-        if (selectedColId === 'repair') {
-          updated.repairInCause = updated.repairInCause
-            ? `${updated.repairInCause}\n${fullCause}`
-            : fullCause;
-        } else {
-          updated.inCause[selectedColId] = updated.inCause[selectedColId]
-            ? `${updated.inCause[selectedColId]}\n${fullCause}`
-            : fullCause;
-          const summaryLine = `${targetCol?.name || selectedColId}: ${fullCause}`;
-          updated.totalInCause = updated.totalInCause
-            ? `${updated.totalInCause}\n${summaryLine}`
-            : summaryLine;
-        }
+        const primaryInName = resolveModel(selectedColId)?.name || selectedColId;
+        const inItems: Array<{
+          modelId: string;
+          modelName: string;
+          quantity: number;
+          batchNo: string;
+          providedSerials: string[];
+          vehicleUnits: VehicleUnitSerials[];
+        }> = [
+          {
+            modelId: selectedColId,
+            modelName: primaryInName,
+            quantity,
+            batchNo: batchNo.trim() || getDefaultBatchName('in', selectedColId),
+            providedSerials: buildSerialList(effectiveSerialInput),
+            vehicleUnits: vehicleUnits.slice(0, targetVehicleUnitCount),
+          },
+          ...extraInItems
+            .filter((item) => item.quantity > 0)
+            .map((item) => {
+              const col = resolveModel(item.modelId);
+              const mName = col?.name || item.modelId;
+              const unitCount = Math.min(Math.max(1, item.quantity), maxVehicleUnitsPerEntry);
+              return {
+                modelId: item.modelId,
+                modelName: mName,
+                quantity: item.quantity,
+                batchNo: isVehicle
+                  ? (item.batchNo && item.batchNo.trim()) || getDefaultBatchName('in', item.modelId)
+                  : (item.batchNo && item.batchNo.trim()) || mName,
+                providedSerials: buildSerialList(item.serialInput || ''),
+                vehicleUnits: ensureVehicleUnitsCount(item.vehicleUnits, unitCount),
+              };
+            }),
+        ];
+
+        inItems.forEach((item) => {
+          const itemDefaultCause =
+            item.modelId === 'repair'
+              ? isVehicle
+                ? `Old Vehicle received (+${item.quantity})`
+                : `Received for repair (+${item.quantity})`
+              : item.modelId === 'service'
+              ? isVehicle
+                ? `Own Vehicle added (+${item.quantity})`
+                : `Service standby pool (+${item.quantity})`
+              : `Inward stock (+${item.quantity})`;
+          const itemCause = parts.join(' , ') || itemDefaultCause;
+
+          updated.inStock[item.modelId] = (updated.inStock[item.modelId] || 0) + item.quantity;
+          applyColourLedgerDelta(updated, item.modelId, item.batchNo, item.quantity, 0);
+
+          if (item.modelId === 'repair') {
+            updated.repairInCause = updated.repairInCause
+              ? `${updated.repairInCause}\n${itemCause}`
+              : itemCause;
+          } else {
+            updated.inCause[item.modelId] = updated.inCause[item.modelId]
+              ? `${updated.inCause[item.modelId]}\n${itemCause}`
+              : itemCause;
+            const summaryLine = `${item.modelName}: ${itemCause}`;
+            updated.totalInCause = updated.totalInCause
+              ? `${updated.totalInCause}\n${summaryLine}`
+              : summaryLine;
+          }
+
+          const itemSerialType: SerialEntryPayload['type'] =
+            item.modelId === 'repair'
+              ? 'repair_in'
+              : item.modelId === 'service'
+              ? 'service'
+              : 'in';
+
+          if (isVehicle) {
+            item.vehicleUnits.forEach((unit) => {
+              const cleanChassis = unit.chassisNo.trim().toUpperCase();
+              const cleanMotor = unit.motorNo.trim().toUpperCase();
+              const cleanController = unit.controllerNo.trim().toUpperCase();
+              if (!cleanChassis) return;
+              allSerialEntries.push({
+                serialNo: cleanChassis,
+                chassisNo: cleanChassis,
+                motorNo: cleanMotor,
+                controllerNo: cleanController,
+                batchNo: item.batchNo,
+                modelId: item.modelId,
+                modelName: item.modelName,
+                type: itemSerialType,
+                cause: itemCause,
+                partner: partnerName.trim() || undefined,
+                vehicle: locationPart || undefined,
+              });
+            });
+          } else {
+            const finalSerials = allocateSerialsForMovement({
+              providedSerials: item.providedSerials,
+              modelId: item.modelId,
+              modelName: item.modelName,
+              qty: item.quantity,
+              mode: itemSerialType,
+              alreadyAllocated,
+            });
+            finalSerials.forEach((s) => {
+              const clean = s.trim().toUpperCase();
+              const existingItem =
+                normalizedSerialMap.get(clean) || vehicleComponentMaps.chassisMap.get(clean);
+              allSerialEntries.push({
+                serialNo: clean,
+                ...(existingItem?.chassisNo ? { chassisNo: existingItem.chassisNo } : {}),
+                ...(existingItem?.motorNo ? { motorNo: existingItem.motorNo } : {}),
+                ...(existingItem?.controllerNo ? { controllerNo: existingItem.controllerNo } : {}),
+                batchNo: item.batchNo,
+                modelId: item.modelId,
+                modelName: item.modelName,
+                type: itemSerialType,
+                cause: itemCause,
+                partner: partnerName.trim() || undefined,
+                vehicle: locationPart || undefined,
+              });
+            });
+          }
+        });
       } else if (entryType === 'out') {
         const primaryOutName = resolveModel(selectedColId)?.name || selectedColId;
         const outItems: Array<{
@@ -2470,7 +2954,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         }
       }
 
-      if (entryType !== 'out') {
+      if (entryType !== 'out' && entryType !== 'in') {
         const targetModel =
           entryType === 'repair_in' || entryType === 'repair_out'
             ? { id: 'repair', name: getSpecialModelLabel('repair', category, 'short') }
@@ -2479,11 +2963,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             : resolveModel(selectedColId) || { id: selectedColId, name: selectedColId };
 
         const resolvedSerialType: SerialEntryPayload['type'] =
-          entryType === 'in' && selectedColId === 'repair'
-            ? 'repair_in'
-            : entryType === 'in' && selectedColId === 'service'
-            ? 'service'
-            : entryType === 'service' && serviceAction === 'out'
+          entryType === 'service' && serviceAction === 'out'
             ? 'out'
             : entryType;
 
@@ -2610,6 +3090,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       setInBatchNo(getDefaultBatchName('in', inColId));
       setTargetBranchId('');
       setExtraOutItems([]);
+      setExtraInItems([]);
       setExcelImportStatus(null);
       setValidationAttempted(false);
     } catch (err: any) {
@@ -2712,6 +3193,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 onClick={() => {
                   setEntryType('out');
                   setTargetBranchId('');
+                  setExtraInItems([]);
                 }}
                 className={`flex flex-col items-center justify-center p-2.5 rounded-lg border text-xs font-semibold transition-all cursor-pointer ${
                   entryType === 'out' && !targetBranchId
@@ -2728,6 +3210,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 type="button"
                 onClick={() => {
                   setEntryType('out');
+                  setExtraInItems([]);
                   if (!targetBranchId && otherBranches[0]?.id) {
                     setTargetBranchId(otherBranches[0].id);
                   }
@@ -2747,6 +3230,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 type="button"
                 onClick={() => {
                   setEntryType('both');
+                  setExtraInItems([]);
                 }}
                 className={`flex flex-col items-center justify-center p-2.5 rounded-lg border text-xs font-semibold transition-all cursor-pointer ${
                   entryType === 'both'
@@ -2765,6 +3249,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                   setEntryType('repair_in');
                   setTargetBranchId('');
                   setExtraOutItems([]);
+                  setExtraInItems([]);
                 }}
                 className={`flex flex-col items-center justify-center p-2.5 rounded-lg border text-xs font-semibold transition-all cursor-pointer ${
                   entryType === 'repair_in' || entryType === 'repair_out'
@@ -2785,6 +3270,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                   setEntryType('service');
                   setTargetBranchId('');
                   setExtraOutItems([]);
+                  setExtraInItems([]);
                 }}
                 className={`flex flex-col items-center justify-center p-2.5 rounded-lg border text-xs font-semibold transition-all cursor-pointer ${
                   entryType === 'service'
@@ -3211,7 +3697,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                               type="button"
                               onClick={() => {
                                 setScannerTarget((prev) =>
-                                  typeof prev === 'number' && prev >= idx ? 'primary' : prev
+                                  typeof prev === 'object' && prev.kind === 'out' && prev.index >= idx
+                                    ? 'primary'
+                                    : prev
                                 );
                                 setExtraOutItems((prev) => prev.filter((_, i) => i !== idx));
                               }}
@@ -3298,7 +3786,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                             <button
                               type="button"
                               onClick={() => {
-                                setScannerTarget(idx);
+                                setScannerTarget({ kind: 'out', index: idx });
                                 setIsScannerOpen(true);
                               }}
                               className="px-2 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer shrink-0"
@@ -3649,9 +4137,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
               {/* Model & Quantity Selection (for In/Out) */}
               {entryType !== 'repair_in' && entryType !== 'repair_out' && entryType !== 'service' && (
                 <div className="space-y-2.5">
-                  {entryType === 'out' && isVehicle ? (
+                  {(entryType === 'out' || entryType === 'in') && isVehicle ? (
                     <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
-                      {extraOutItems.length > 0 && (
+                      {((entryType === 'out' && extraOutItems.length > 0) ||
+                        (entryType === 'in' && extraInItems.length > 0)) && (
                         <div className="text-[10px] font-bold uppercase tracking-wide text-slate-500">
                           Item #1
                         </div>
@@ -3685,7 +4174,13 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                             Colour:
                           </label>
                           {(() => {
-                            const primaryColourOpts = getVehicleColourOptionsWithStock(selectedColId);
+                            const primaryColourOpts =
+                              entryType === 'out'
+                                ? getVehicleColourOptionsWithStock(selectedColId)
+                                : getVehicleColoursForModel(
+                                    selectedColId,
+                                    resolveModel(selectedColId)?.name
+                                  ).map((name) => ({ name, count: 0 }));
                             const matchedPreset = primaryColourOpts.find(
                               (o) => normalizeVehicleColourName(o.name) === normalizeVehicleColourName(batchNo)
                             )?.name;
@@ -3708,11 +4203,17 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                       setBatchNo(val);
                                     }
                                   }}
-                                  className="w-full px-2.5 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-800 font-semibold focus:ring-2 focus:ring-blue-500"
+                                  className={`w-full px-2.5 py-2 text-xs border rounded-lg bg-white text-slate-800 font-semibold focus:ring-2 ${
+                                    validationAttempted && !batchNo.trim()
+                                      ? 'border-rose-500 ring-2 ring-rose-500/20 focus:ring-rose-500'
+                                      : 'border-slate-300 focus:ring-blue-500'
+                                  }`}
                                 >
                                   {primaryColourOpts.map((opt) => (
                                     <option key={opt.name} value={opt.name}>
-                                      {opt.name} ({opt.count} in stock)
+                                      {entryType === 'out'
+                                        ? `${opt.name} (${opt.count} in stock)`
+                                        : opt.name}
                                     </option>
                                   ))}
                                   <option value="__custom__">Other / Custom Colour...</option>
@@ -3894,13 +4395,189 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                 }
                                 className="w-16 sm:w-20 px-2 py-1.5 text-xs border border-slate-300 rounded-lg bg-white font-bold tabular-nums text-slate-800 shrink-0"
                               />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setScannerTarget((prev) =>
+                                      typeof prev === 'object' && prev.kind === 'out' && prev.index >= idx
+                                        ? 'primary'
+                                        : prev
+                                    );
+                                    setExtraOutItems((prev) => prev.filter((_, i) => i !== idx));
+                                  }}
+                                  className="p-1.5 text-rose-600 hover:bg-rose-100 rounded-lg cursor-pointer shrink-0"
+                                  title="Remove model / colour row"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                          <div className="flex flex-wrap items-center gap-3">
+                            {isVehicle && (
+                              <button
+                                type="button"
+                                onClick={() => addExtraOutRow('colour')}
+                                className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-700 hover:text-indigo-900 underline cursor-pointer"
+                              >
+                                <Plus className="w-3 h-3 shrink-0" />
+                                <span>Add another colour to this OUT entry</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => addExtraOutRow('model')}
+                              className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-700 hover:text-blue-900 underline cursor-pointer"
+                            >
+                              <Plus className="w-3 h-3 shrink-0" />
+                              <span>Add another {entityLower} model to this OUT entry</span>
+                            </button>
+                          </div>
+                          {extraOutItems.length > 0 && (
+                            <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded bg-rose-100 text-rose-900 border border-rose-200">
+                              Total OUT: {quantity + extraOutItems.reduce((sum, it) => sum + it.quantity, 0)} {entityLower}(s)
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                  {entryType === 'in' && (
+                    <div className="space-y-2">
+                      {extraInItems.map((extra, idx) => {
+                        const extraColourNames = isVehicle
+                          ? getVehicleColoursForModel(extra.modelId, resolveModel(extra.modelId)?.name)
+                          : [];
+                        const matchedExtraPreset = extraColourNames.find(
+                          (c) =>
+                            normalizeVehicleColourName(c) ===
+                            normalizeVehicleColourName(extra.batchNo)
+                        );
+                        return (
+                          <div
+                            key={idx}
+                            className="p-2.5 bg-emerald-50/40 border border-emerald-200 rounded-lg space-y-1.5 min-w-0"
+                          >
+                            <div className="text-[10px] font-bold uppercase tracking-wide text-emerald-800">
+                              Item #{idx + 2}
+                            </div>
+                            <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 min-w-0">
+                              <select
+                                value={extra.modelId}
+                                onChange={(e) => {
+                                  const nextModelId = e.target.value;
+                                  const nextDefaultColour = isVehicle
+                                    ? getVehicleColoursForModel(
+                                        nextModelId,
+                                        resolveModel(nextModelId)?.name
+                                      )[0] || ''
+                                    : resolveModel(nextModelId)?.name || '';
+                                  setExtraInItems((prev) =>
+                                    prev.map((it, i) =>
+                                      i === idx
+                                        ? {
+                                            ...it,
+                                            modelId: nextModelId,
+                                            batchNo: nextDefaultColour,
+                                            isCustomColour: false,
+                                          }
+                                        : it
+                                    )
+                                  );
+                                }}
+                                className="flex-1 min-w-0 px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white font-medium text-slate-800"
+                              >
+                                {columns.map((col) => (
+                                  <option key={col.id} value={col.id}>
+                                    {col.name} (Closing: {getModelCurrentClosing(col.id)} units)
+                                  </option>
+                                ))}
+                                <option value="repair">
+                                  {getSpecialModelLabel('repair', category, 'short')} (Closing: {getModelCurrentClosing('repair')} units)
+                                </option>
+                                <option value="service">
+                                  {getSpecialModelLabel('service', category, 'short')} (Closing: {getModelCurrentClosing('service')} units)
+                                </option>
+                              </select>
+                              {isVehicle && (
+                                <select
+                                  value={
+                                    extra.isCustomColour
+                                      ? '__custom__'
+                                      : matchedExtraPreset || '__custom__'
+                                  }
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setExtraInItems((prev) =>
+                                      prev.map((it, i) =>
+                                        i === idx
+                                          ? val === '__custom__'
+                                            ? { ...it, isCustomColour: true, batchNo: '' }
+                                            : { ...it, isCustomColour: false, batchNo: val }
+                                          : it
+                                      )
+                                    );
+                                  }}
+                                  className={`w-32 sm:w-36 px-2 py-1.5 text-xs border rounded-lg bg-white font-semibold text-slate-800 shrink-0 ${
+                                    validationAttempted && !(extra.batchNo || '').trim()
+                                      ? 'border-rose-500 ring-2 ring-rose-500/20'
+                                      : 'border-slate-300'
+                                  }`}
+                                >
+                                  {extraColourNames.map((clr) => (
+                                    <option key={clr} value={clr}>
+                                      {clr}
+                                    </option>
+                                  ))}
+                                  <option value="__custom__">Other / Custom Colour...</option>
+                                </select>
+                              )}
+                              <input
+                                type="number"
+                                min="1"
+                                max={isVehicle ? maxVehicleUnitsPerEntry : 10000}
+                                value={extra.quantity}
+                                onChange={(e) => {
+                                  const nextQty = Math.max(1, parseInt(e.target.value) || 1);
+                                  setExtraInItems((prev) =>
+                                    prev.map((it, i) =>
+                                      i === idx
+                                        ? {
+                                            ...it,
+                                            quantity: nextQty,
+                                            vehicleUnits: ensureVehicleUnitsCount(
+                                              it.vehicleUnits,
+                                              Math.min(nextQty, maxVehicleUnitsPerEntry)
+                                            ),
+                                          }
+                                        : it
+                                    )
+                                  );
+                                }}
+                                className="w-16 sm:w-20 px-2 py-1.5 text-xs border border-slate-300 rounded-lg bg-white font-bold tabular-nums text-slate-800 shrink-0"
+                              />
                               <button
                                 type="button"
                                 onClick={() => {
                                   setScannerTarget((prev) =>
-                                    typeof prev === 'number' && prev >= idx ? 'primary' : prev
+                                    typeof prev === 'object' && prev.kind === 'in' && prev.index >= idx
+                                      ? 'primary'
+                                      : prev
                                   );
-                                  setExtraOutItems((prev) => prev.filter((_, i) => i !== idx));
+                                  setVehicleScanTarget((prev) =>
+                                    prev && typeof prev.extraInIndex === 'number' && prev.extraInIndex >= idx
+                                      ? null
+                                      : prev
+                                  );
+                                  setVehicleAiTarget((prev) =>
+                                    prev && typeof prev.extraInIndex === 'number' && prev.extraInIndex >= idx
+                                      ? null
+                                      : prev
+                                  );
+                                  setExtraInItems((prev) => prev.filter((_, i) => i !== idx));
                                 }}
                                 className="p-1.5 text-rose-600 hover:bg-rose-100 rounded-lg cursor-pointer shrink-0"
                                 title="Remove model / colour row"
@@ -3908,6 +4585,27 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
                             </div>
+                            {isVehicle && extra.isCustomColour && (
+                              <input
+                                type="text"
+                                placeholder="Enter custom colour (e.g. Silver)"
+                                value={extra.batchNo || ''}
+                                onChange={(e) =>
+                                  setExtraInItems((prev) =>
+                                    prev.map((it, i) =>
+                                      i === idx
+                                        ? { ...it, isCustomColour: true, batchNo: e.target.value }
+                                        : it
+                                    )
+                                  )
+                                }
+                                className={`w-full px-2.5 py-1.5 text-xs border rounded-lg bg-white text-slate-800 ${
+                                  validationAttempted && !(extra.batchNo || '').trim()
+                                    ? 'border-rose-500 ring-2 ring-rose-500/20'
+                                    : 'border-slate-300'
+                                }`}
+                              />
+                            )}
                           </div>
                         );
                       })}
@@ -3917,25 +4615,25 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                           {isVehicle && (
                             <button
                               type="button"
-                              onClick={() => addExtraOutRow('colour')}
+                              onClick={() => addExtraInRow('colour')}
                               className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-700 hover:text-indigo-900 underline cursor-pointer"
                             >
                               <Plus className="w-3 h-3 shrink-0" />
-                              <span>Add another colour to this OUT entry</span>
+                              <span>Add another colour to this IN entry</span>
                             </button>
                           )}
                           <button
                             type="button"
-                            onClick={() => addExtraOutRow('model')}
-                            className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-700 hover:text-blue-900 underline cursor-pointer"
+                            onClick={() => addExtraInRow('model')}
+                            className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 hover:text-emerald-900 underline cursor-pointer"
                           >
                             <Plus className="w-3 h-3 shrink-0" />
-                            <span>Add another {entityLower} model to this OUT entry</span>
+                            <span>Add another {entityLower} model to this IN entry</span>
                           </button>
                         </div>
-                        {extraOutItems.length > 0 && (
-                          <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded bg-rose-100 text-rose-900 border border-rose-200">
-                            Total OUT: {quantity + extraOutItems.reduce((sum, it) => sum + it.quantity, 0)} {entityLower}(s)
+                        {extraInItems.length > 0 && (
+                          <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-200">
+                            Total IN: {quantity + extraInItems.reduce((sum, it) => sum + it.quantity, 0)} {entityLower}(s)
                           </span>
                         )}
                       </div>
@@ -4068,6 +4766,64 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                             <ArrowRight className="w-3.5 h-3.5 text-blue-600 shrink-0" />
                             <span className="font-bold px-2 sm:px-2.5 py-1 rounded border text-[11px] sm:text-xs shadow-2xs bg-rose-100 text-rose-900 border-rose-300">
                               New Closing: {extraCurrent - extra.quantity} (-{extra.quantity})
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  {entryType === 'in' &&
+                    extraInItems.map((extra, idx) => {
+                      const extraCol = resolveModel(extra.modelId);
+                      const prevSameModelInQty =
+                        (selectedColId === extra.modelId ? quantity : 0) +
+                        extraInItems
+                          .slice(0, idx)
+                          .reduce(
+                            (sum, prevItem) =>
+                              prevItem.modelId === extra.modelId ? sum + prevItem.quantity : sum,
+                            0
+                          );
+                      const extraCurrent = getModelCurrentClosing(extra.modelId) + prevSameModelInQty;
+                      const unitCount = isVehicle
+                        ? Math.min(Math.max(1, extra.quantity), maxVehicleUnitsPerEntry)
+                        : extra.quantity;
+                      const filledUnitCount = isVehicle
+                        ? ensureVehicleUnitsCount(extra.vehicleUnits, unitCount).filter(
+                            (u) => u.chassisNo.trim() && u.motorNo.trim() && u.controllerNo.trim()
+                          ).length
+                        : extraInSerialValidations[idx]?.tokenCount ??
+                          buildSerialList(extra.serialInput || '').length;
+                      return (
+                        <div
+                          key={idx}
+                          className="pt-1.5 border-t border-blue-200/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0"
+                        >
+                          <span className="text-slate-700 font-semibold flex flex-wrap items-center gap-1.5">
+                            <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"></span>
+                            <span>Stock Impact on</span>
+                            <strong className="text-slate-900 bg-white px-2 py-0.5 rounded border border-slate-300 font-bold">
+                              {extraCol?.name || extra.modelId}
+                              {isVehicle && extra.batchNo ? ` (${extra.batchNo})` : ''}
+                            </strong>
+                            :
+                            <span
+                              className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border ${
+                                filledUnitCount === unitCount
+                                  ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                  : 'bg-amber-100 text-amber-800 border-amber-300'
+                              }`}
+                            >
+                              {filledUnitCount}/{unitCount} {isVehicle ? 'Vehicle' : 'Serial'}
+                            </span>
+                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 font-mono">
+                            <span className="text-slate-600 bg-white px-2 sm:px-2.5 py-1 rounded border border-slate-200 text-[11px] sm:text-xs">
+                              {prevSameModelInQty > 0 ? 'After prev:' : 'Current:'}{' '}
+                              <strong className="text-slate-900">{extraCurrent}</strong>
+                            </span>
+                            <ArrowRight className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                            <span className="font-bold px-2 sm:px-2.5 py-1 rounded border text-[11px] sm:text-xs shadow-2xs bg-emerald-100 text-emerald-900 border-emerald-300">
+                              New Closing: {extraCurrent + extra.quantity} (+{extra.quantity})
                             </span>
                           </div>
                         </div>
@@ -4229,7 +4985,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                         className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-700 hover:text-blue-900 underline cursor-pointer"
                       >
                         <Sparkles className="w-3 h-3 shrink-0" />
-                        <span>Auto-fill {quantity}</span>
+                        <span>
+                          Auto-fill {isPrimaryInwardMode && extraInItems.length > 0 ? `#1 (${quantity})` : quantity}
+                        </span>
                       </button>
                     )}
                   </div>
@@ -4285,6 +5043,18 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                     </span>
                     <span className="font-mono font-bold px-2 py-0.5 rounded bg-rose-50 text-rose-800 border border-rose-200">
                       Stock Impact: {currentClosing} → {previewClosing} (-{quantity})
+                    </span>
+                  </div>
+                )}
+
+                {entryType === 'in' && extraInItems.length > 0 && (
+                  <div className="flex items-center justify-between flex-wrap gap-1.5 px-2.5 py-1.5 bg-white border border-emerald-200 rounded-lg text-[11px]">
+                    <span className="font-bold text-slate-800">
+                      Model #1: {selectedCol?.name}
+                      {isVehicle && batchNo.trim() ? ` (${batchNo.trim()})` : ''}
+                    </span>
+                    <span className="font-mono font-bold px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
+                      Stock Impact: {currentClosing} → {previewClosing} (+{quantity})
                     </span>
                   </div>
                 )}
@@ -4395,88 +5165,93 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
                 {isVehicle && isPrimaryInwardMode ? (
                   <div className="space-y-2.5 min-w-0">
-                    {/* Colour Selector */}
-                    <div className="min-w-0">
-                      <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                        Colour ({entityCap} Model) <span className="text-rose-600 font-bold">*</span>:
-                      </label>
-                      {(() => {
-                        const effectiveColourModelId =
-                          entryType === 'repair_in'
-                            ? 'repair'
-                            : entryType === 'service'
-                            ? 'service'
-                            : selectedColId;
-                        const colourOptions = getVehicleColoursForModel(
-                          effectiveColourModelId,
-                          resolveModel(effectiveColourModelId)?.name
-                        );
-                        const matchedPreset = colourOptions.find(
-                          (c) => normalizeVehicleColourName(c) === normalizeVehicleColourName(batchNo)
-                        );
-                        return (
-                          <div className="flex flex-col sm:flex-row gap-2">
-                            <select
-                              value={isCustomColour ? '__custom__' : matchedPreset || '__custom__'}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                if (val === '__custom__') {
-                                  setIsCustomColour(true);
-                                  isBatchCustomRef.current = true;
-                                  setBatchNo('');
-                                } else {
-                                  setIsCustomColour(false);
-                                  const defaultName = getDefaultBatchName(entryType, selectedColId);
-                                  isBatchCustomRef.current =
-                                    val.trim().length > 0 && val.trim() !== defaultName;
-                                  setBatchNo(val);
-                                }
-                              }}
-                              className={`flex-1 min-w-0 px-2.5 py-2 text-xs font-semibold border rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 shadow-2xs ${
-                                validationAttempted && !batchNo.trim()
-                                  ? 'border-rose-500 ring-2 ring-rose-500/20 focus:ring-rose-500'
-                                  : 'border-blue-300 focus:ring-blue-500'
-                              }`}
-                            >
-                              {colourOptions.map((colName) => (
-                                <option key={colName} value={colName}>
-                                  {colName}
-                                </option>
-                              ))}
-                              <option value="__custom__">Other / Custom Colour...</option>
-                            </select>
-                            {isCustomColour && (
-                              <input
-                                ref={batchInputRef}
-                                type="text"
-                                required
-                                aria-required="true"
-                                placeholder="Enter custom colour (e.g. Silver)"
-                                value={batchNo}
+                    {/* Colour Selector (kept for repair_in / service where top row doesn't have Colour) */}
+                    {entryType !== 'in' && (
+                      <div className="min-w-0">
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                          Colour ({entityCap} Model) <span className="text-rose-600 font-bold">*</span>:
+                        </label>
+                        {(() => {
+                          const effectiveColourModelId =
+                            entryType === 'repair_in'
+                              ? 'repair'
+                              : entryType === 'service'
+                              ? 'service'
+                              : selectedColId;
+                          const colourOptions = getVehicleColoursForModel(
+                            effectiveColourModelId,
+                            resolveModel(effectiveColourModelId)?.name
+                          );
+                          const matchedPreset = colourOptions.find(
+                            (c) => normalizeVehicleColourName(c) === normalizeVehicleColourName(batchNo)
+                          );
+                          return (
+                            <div className="flex flex-col sm:flex-row gap-2">
+                              <select
+                                value={isCustomColour ? '__custom__' : matchedPreset || '__custom__'}
                                 onChange={(e) => {
-                                  isBatchCustomRef.current = true;
-                                  setBatchNo(e.target.value);
+                                  const val = e.target.value;
+                                  if (val === '__custom__') {
+                                    setIsCustomColour(true);
+                                    isBatchCustomRef.current = true;
+                                    setBatchNo('');
+                                  } else {
+                                    setIsCustomColour(false);
+                                    const defaultName = getDefaultBatchName(entryType, selectedColId);
+                                    isBatchCustomRef.current =
+                                      val.trim().length > 0 && val.trim() !== defaultName;
+                                    setBatchNo(val);
+                                  }
                                 }}
-                                className={`flex-1 min-w-0 px-2.5 py-2 text-xs border rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 ${
+                                className={`flex-1 min-w-0 px-2.5 py-2 text-xs font-semibold border rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 shadow-2xs ${
                                   validationAttempted && !batchNo.trim()
                                     ? 'border-rose-500 ring-2 ring-rose-500/20 focus:ring-rose-500'
                                     : 'border-blue-300 focus:ring-blue-500'
                                 }`}
-                              />
-                            )}
-                          </div>
-                        );
-                      })()}
-                      {validationAttempted && !batchNo.trim() && (
-                        <p className="mt-1 text-[11px] font-semibold text-rose-600">
-                          Colour ({entityCap} Model) is mandatory.
-                        </p>
-                      )}
-                    </div>
+                              >
+                                {colourOptions.map((colName) => (
+                                  <option key={colName} value={colName}>
+                                    {colName}
+                                  </option>
+                                ))}
+                                <option value="__custom__">Other / Custom Colour...</option>
+                              </select>
+                              {isCustomColour && (
+                                <input
+                                  ref={batchInputRef}
+                                  type="text"
+                                  required
+                                  aria-required="true"
+                                  placeholder="Enter custom colour (e.g. Silver)"
+                                  value={batchNo}
+                                  onChange={(e) => {
+                                    isBatchCustomRef.current = true;
+                                    setBatchNo(e.target.value);
+                                  }}
+                                  className={`flex-1 min-w-0 px-2.5 py-2 text-xs border rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 ${
+                                    validationAttempted && !batchNo.trim()
+                                      ? 'border-rose-500 ring-2 ring-rose-500/20 focus:ring-rose-500'
+                                      : 'border-blue-300 focus:ring-blue-500'
+                                  }`}
+                                />
+                              )}
+                            </div>
+                          );
+                        })()}
+                        {validationAttempted && !batchNo.trim() && (
+                          <p className="mt-1 text-[11px] font-semibold text-rose-600">
+                            Colour ({entityCap} Model) is mandatory.
+                          </p>
+                        )}
+                      </div>
+                    )}
 
                     {/* Three Required Vehicle Serials per Unit: Chassis No., Motor No., Controller No. */}
                     <div className="flex items-center justify-between flex-wrap gap-1">
                       <span className="text-[11px] font-semibold text-slate-700">
+                        {entryType === 'in' && extraInItems.length > 0
+                          ? `Item #1: ${selectedCol?.name || ''}${batchNo.trim() ? ` (${batchNo.trim()})` : ''} — `
+                          : ''}
                         Required 3 Vehicle Serials ({targetVehicleUnitCount}{' '}
                         {targetVehicleUnitCount === 1 ? 'Vehicle' : 'Vehicles'}) <span className="text-rose-600 font-bold">*</span>
                       </span>
@@ -4695,18 +5470,17 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                               {availableList.map((item) => {
                                                 const sn = item.serialNo.trim().toUpperCase();
                                                 const isSelectedHere = currentVal === sn;
-                                                const usedOnOtherIdx = vehicleUnits
-                                                  .slice(0, targetVehicleUnitCount)
-                                                  .findIndex(
-                                                    (other, oIdx) =>
-                                                      oIdx !== idx &&
-                                                      other[key].trim().toUpperCase() === sn
-                                                  );
+                                                const isUsedElsewhere = isVehicleComponentUsedInAnyUnit(
+                                                  key,
+                                                  sn,
+                                                  'primary',
+                                                  idx
+                                                );
                                                 return (
                                                   <button
                                                     key={sn}
                                                     type="button"
-                                                    disabled={usedOnOtherIdx !== -1}
+                                                    disabled={isUsedElsewhere}
                                                     onClick={() =>
                                                       updateVehicleUnitField(
                                                         idx,
@@ -4715,7 +5489,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                                       )
                                                     }
                                                     className={`px-2 py-0.5 rounded font-mono text-[11px] font-bold border transition-colors ${
-                                                      usedOnOtherIdx !== -1
+                                                      isUsedElsewhere
                                                         ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed line-through'
                                                         : isSelectedHere
                                                         ? `${chipSelected} cursor-pointer`
@@ -4772,6 +5546,12 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                             <strong>{vehicleInwardValidation.duplicateInInput.join(', ')}</strong>
                           </div>
                         )}
+                        {vehicleInwardValidation.crossRowDuplicates.length > 0 && (
+                          <div className="font-mono text-[10px] pl-5">
+                            Already entered in another item row:{' '}
+                            <strong>{vehicleInwardValidation.crossRowDuplicates.join(', ')}</strong>
+                          </div>
+                        )}
                         {vehicleInwardValidation.sameVehicleCollisions.length > 0 && (
                           <div className="font-mono text-[10px] pl-5">
                             Chassis, Motor, and Controller numbers must be distinct (check Vehicle #
@@ -4785,6 +5565,377 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                       <p className="text-[11px] font-semibold text-rose-600">
                         Chassis No., Motor No., and Controller No. are all mandatory for each vehicle.
                       </p>
+                    )}
+
+                    {/* Additional IN Vehicle Models / Colours */}
+                    {entryType === 'in' && extraInItems.length > 0 && (
+                      <div className="space-y-2.5 pt-2 border-t border-blue-200/80">
+                        {extraInItems.map((extra, eIdx) => {
+                          const extraCol = resolveModel(extra.modelId);
+                          const extraName = extraCol?.name || extra.modelId;
+                          const unitCount = Math.min(Math.max(1, extra.quantity), maxVehicleUnitsPerEntry);
+                          const extraUnits = ensureVehicleUnitsCount(extra.vehicleUnits, unitCount);
+                          const extraVal = extraInVehicleValidations[eIdx];
+                          const extraChassisList = filterInStockComponentSerialsForModel(
+                            chassisSerials,
+                            extra.modelId
+                          );
+                          const extraMotorList = filterInStockComponentSerialsForModel(
+                            motorSerials,
+                            extra.modelId
+                          );
+                          const extraControllerList = filterInStockComponentSerialsForModel(
+                            controllerSerials,
+                            extra.modelId
+                          );
+                          const prevSameModelInQty =
+                            (selectedColId === extra.modelId ? quantity : 0) +
+                            extraInItems
+                              .slice(0, eIdx)
+                              .reduce(
+                                (sum, prevItem) =>
+                                  prevItem.modelId === extra.modelId ? sum + prevItem.quantity : sum,
+                                0
+                              );
+                          const extraCurrent =
+                            getModelCurrentClosing(extra.modelId) + prevSameModelInQty;
+                          const extraClosing = extraCurrent + extra.quantity;
+
+                          return (
+                            <div
+                              key={eIdx}
+                              className="p-2.5 sm:p-3 bg-white border border-emerald-300 rounded-lg space-y-2.5 min-w-0"
+                            >
+                              <div className="flex items-center justify-between flex-wrap gap-2">
+                                <div className="flex items-center flex-wrap gap-1.5 min-w-0">
+                                  <span className="text-[11px] font-bold text-slate-900">
+                                    Item #{eIdx + 2}: {extraName}
+                                    {extra.batchNo ? ` (${extra.batchNo})` : ''} — {unitCount}{' '}
+                                    {unitCount === 1 ? 'Vehicle' : 'Vehicles'}
+                                  </span>
+                                  <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                    Stock Impact: {extraCurrent} → {extraClosing} (+{extra.quantity})
+                                  </span>
+                                </div>
+                                <div className="flex items-center flex-wrap gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleAutoGenerateSerials(extra.modelId, extra.quantity, {
+                                        kind: 'in',
+                                        index: eIdx,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-700 hover:text-blue-900 underline cursor-pointer"
+                                  >
+                                    <Sparkles className="w-3 h-3 shrink-0" />
+                                    <span>Auto-fill {unitCount}</span>
+                                  </button>
+                                  {extraUnits.some(
+                                    (u) => u.chassisNo.trim() || u.motorNo.trim() || u.controllerNo.trim()
+                                  ) && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExtraInItems((prev) =>
+                                          prev.map((it, i) =>
+                                            i === eIdx
+                                              ? {
+                                                  ...it,
+                                                  vehicleUnits: Array.from(
+                                                    { length: unitCount },
+                                                    () => ({
+                                                      chassisNo: '',
+                                                      motorNo: '',
+                                                      controllerNo: '',
+                                                    })
+                                                  ),
+                                                }
+                                              : it
+                                          )
+                                        )
+                                      }
+                                      className="text-[10px] text-rose-600 hover:text-rose-800 underline cursor-pointer"
+                                    >
+                                      Clear all
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+
+                              {extraVal?.tooManyUnits && (
+                                <div
+                                  role="alert"
+                                  className="p-2 rounded-lg bg-rose-50 border border-rose-300 text-[11px] font-semibold text-rose-800"
+                                >
+                                  Please enter at most {maxVehicleUnitsPerEntry} vehicles per row.
+                                </div>
+                              )}
+
+                              <div
+                                className={`space-y-2.5 ${
+                                  unitCount > 1 ? 'max-h-[360px] overflow-y-auto pr-1' : ''
+                                }`}
+                              >
+                                {extraUnits.map((unit, uIdx) => {
+                                  const extraFields: Array<{
+                                    key: keyof VehicleUnitSerials;
+                                    label: string;
+                                    shortName: string;
+                                    placeholder: string;
+                                    availableList: BatterySerialItem[];
+                                    boxTone: string;
+                                    chipSelected: string;
+                                    chipIdle: string;
+                                  }> = [
+                                    {
+                                      key: 'chassisNo',
+                                      label: 'Chassis No.',
+                                      shortName: 'Chassis',
+                                      placeholder:
+                                        'Enter, scan, or tap available Chassis No. (e.g. CHS-2026-001)',
+                                      availableList: extraChassisList,
+                                      boxTone: 'bg-cyan-50/70 border-cyan-200 text-cyan-950',
+                                      chipSelected: 'bg-cyan-700 text-white border-cyan-800',
+                                      chipIdle: 'bg-white text-cyan-900 border-cyan-300 hover:bg-cyan-100',
+                                    },
+                                    {
+                                      key: 'motorNo',
+                                      label: 'Motor No.',
+                                      shortName: 'Motor',
+                                      placeholder:
+                                        'Enter, scan, or tap available Motor No. (e.g. MTR-2026-001)',
+                                      availableList: extraMotorList,
+                                      boxTone: 'bg-purple-50/70 border-purple-200 text-purple-950',
+                                      chipSelected: 'bg-purple-700 text-white border-purple-800',
+                                      chipIdle:
+                                        'bg-white text-purple-900 border-purple-300 hover:bg-purple-100',
+                                    },
+                                    {
+                                      key: 'controllerNo',
+                                      label: 'Controller No.',
+                                      shortName: 'Controller',
+                                      placeholder:
+                                        'Enter, scan, or tap available Controller No. (e.g. CTL-2026-001)',
+                                      availableList: extraControllerList,
+                                      boxTone: 'bg-orange-50/70 border-orange-200 text-orange-950',
+                                      chipSelected: 'bg-orange-700 text-white border-orange-800',
+                                      chipIdle:
+                                        'bg-white text-orange-900 border-orange-300 hover:bg-orange-100',
+                                    },
+                                  ];
+
+                                  return (
+                                    <div
+                                      key={uIdx}
+                                      className="p-2.5 bg-slate-50/60 border border-slate-200 rounded-lg space-y-2.5"
+                                    >
+                                      {unitCount > 1 && (
+                                        <div className="text-[11px] font-bold text-emerald-900 pb-1 border-b border-emerald-100">
+                                          Vehicle #{uIdx + 1}
+                                        </div>
+                                      )}
+                                      {extraFields.map(
+                                        ({
+                                          key,
+                                          label,
+                                          shortName,
+                                          placeholder,
+                                          availableList,
+                                          boxTone,
+                                          chipSelected,
+                                          chipIdle,
+                                        }) => {
+                                          const cellKey = `${uIdx}:${key}`;
+                                          const currentVal = unit[key].trim().toUpperCase();
+                                          const isCellMissing = !unit[key].trim();
+                                          const isCellInvalid =
+                                            Boolean(extraVal?.invalidCells.has(cellKey)) &&
+                                            (!isCellMissing || validationAttempted);
+                                          const datalistId = `veh-in-${eIdx}-${key}-${uIdx}`;
+
+                                          return (
+                                            <div
+                                              key={key}
+                                              className="p-2 rounded-lg border border-slate-200 bg-white space-y-1.5 min-w-0"
+                                            >
+                                              <div className="flex items-center justify-between flex-wrap gap-1.5">
+                                                <label className="text-[11px] font-bold text-slate-800">
+                                                  {label} <span className="text-rose-600 font-bold">*</span>
+                                                </label>
+                                                {availableList.length > 0 && (
+                                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
+                                                    {availableList.length} in {extraName} stock
+                                                  </span>
+                                                )}
+                                              </div>
+                                              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-1.5 min-w-0">
+                                                <input
+                                                  type="text"
+                                                  list={availableList.length > 0 ? datalistId : undefined}
+                                                  required
+                                                  aria-required="true"
+                                                  placeholder={placeholder}
+                                                  value={unit[key]}
+                                                  onChange={(e) =>
+                                                    updateExtraInVehicleUnitField(
+                                                      eIdx,
+                                                      uIdx,
+                                                      key,
+                                                      e.target.value.toUpperCase()
+                                                    )
+                                                  }
+                                                  className={`flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono font-semibold border rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 shadow-2xs ${
+                                                    isCellInvalid
+                                                      ? 'border-rose-500 ring-2 ring-rose-500/20 focus:ring-rose-500'
+                                                      : 'border-blue-300 focus:ring-blue-500'
+                                                  }`}
+                                                />
+                                                {availableList.length > 0 && (
+                                                  <datalist id={datalistId}>
+                                                    {availableList.map((s) => (
+                                                      <option key={s.serialNo} value={s.serialNo}>
+                                                        {s.modelName}
+                                                      </option>
+                                                    ))}
+                                                  </datalist>
+                                                )}
+                                                <div className="flex items-center gap-1.5 shrink-0">
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                      setScannerTarget('primary');
+                                                      setVehicleAiTarget({
+                                                        index: uIdx,
+                                                        field: key,
+                                                        extraInIndex: eIdx,
+                                                      });
+                                                      setIsAiCameraOpen(true);
+                                                    }}
+                                                    className="flex-1 sm:flex-initial justify-center px-2 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                                                  >
+                                                    <Camera className="w-3.5 h-3.5 shrink-0" />
+                                                    <span>AI Camera</span>
+                                                    <Sparkles className="w-3 h-3 text-amber-300 shrink-0" />
+                                                  </button>
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                      setScannerTarget('primary');
+                                                      setVehicleScanTarget({
+                                                        index: uIdx,
+                                                        field: key,
+                                                        extraInIndex: eIdx,
+                                                      });
+                                                      setIsScannerOpen(true);
+                                                    }}
+                                                    className="flex-1 sm:flex-initial justify-center px-2 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                                                  >
+                                                    <Barcode className="w-3.5 h-3.5 shrink-0" />
+                                                    <span>Scan</span>
+                                                  </button>
+                                                </div>
+                                              </div>
+                                              {availableList.length > 0 && (
+                                                <div className={`p-1.5 rounded-md border space-y-1 ${boxTone}`}>
+                                                  <span className="block text-[10px] font-bold">
+                                                    Available {shortName} in Stock ({extraName}) — tap to fill:
+                                                  </span>
+                                                  <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto pr-0.5">
+                                                    {availableList.map((item) => {
+                                                      const sn = item.serialNo.trim().toUpperCase();
+                                                      const isSelectedHere = currentVal === sn;
+                                                      const isUsedElsewhere =
+                                                        isVehicleComponentUsedInAnyUnit(
+                                                          key,
+                                                          sn,
+                                                          eIdx,
+                                                          uIdx
+                                                        );
+                                                      return (
+                                                        <button
+                                                          key={sn}
+                                                          type="button"
+                                                          disabled={isUsedElsewhere}
+                                                          onClick={() =>
+                                                            updateExtraInVehicleUnitField(
+                                                              eIdx,
+                                                              uIdx,
+                                                              key,
+                                                              isSelectedHere ? '' : sn
+                                                            )
+                                                          }
+                                                          className={`px-2 py-0.5 rounded font-mono text-[11px] font-bold border transition-colors ${
+                                                            isUsedElsewhere
+                                                              ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed line-through'
+                                                              : isSelectedHere
+                                                              ? `${chipSelected} cursor-pointer`
+                                                              : `${chipIdle} cursor-pointer`
+                                                          }`}
+                                                        >
+                                                          {isSelectedHere ? `✓ ${sn}` : sn}
+                                                        </button>
+                                                      );
+                                                    })}
+                                                  </div>
+                                                </div>
+                                              )}
+                                            </div>
+                                          );
+                                        }
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+
+                              {extraVal?.hasConflictOrDup && (
+                                <div
+                                  role="alert"
+                                  className="p-2 rounded-lg bg-rose-50 border border-rose-300 text-[11px] text-rose-800 space-y-1"
+                                >
+                                  <div className="font-bold flex items-center gap-1.5">
+                                    <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                                    <span>Duplicate Serial Number — Entry Blocked:</span>
+                                  </div>
+                                  {extraVal.existingConflicts.map(({ fieldLabel, serialNo, item }) => (
+                                    <div key={`${fieldLabel}:${serialNo}`} className="font-mono text-[10px] pl-5">
+                                      <strong>
+                                        {fieldLabel} {serialNo}
+                                      </strong>{' '}
+                                      — {formatConflictStatus(item)}
+                                    </div>
+                                  ))}
+                                  {extraVal.duplicateInInput.length > 0 && (
+                                    <div className="font-mono text-[10px] pl-5">
+                                      Entered more than once:{' '}
+                                      <strong>{extraVal.duplicateInInput.join(', ')}</strong>
+                                    </div>
+                                  )}
+                                  {extraVal.crossRowDuplicates.length > 0 && (
+                                    <div className="font-mono text-[10px] pl-5">
+                                      Already entered in another item row:{' '}
+                                      <strong>{extraVal.crossRowDuplicates.join(', ')}</strong>
+                                    </div>
+                                  )}
+                                  {extraVal.sameVehicleCollisions.length > 0 && (
+                                    <div className="font-mono text-[10px] pl-5">
+                                      Chassis, Motor, and Controller numbers must be distinct (check Vehicle #
+                                      {extraVal.sameVehicleCollisions.join(', #')}).
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+
+                              {validationAttempted && extraVal?.hasMissing && (
+                                <p className="text-[11px] font-semibold text-rose-600">
+                                  Chassis No., Motor No., and Controller No. are all mandatory for Item #{eIdx + 2}.
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
                     )}
                   </div>
                 ) : (
@@ -5134,7 +6285,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                               <button
                                 type="button"
                                 onClick={() => {
-                                  setScannerTarget(idx);
+                                  setScannerTarget({ kind: 'out', index: idx });
                                   setIsAiCameraOpen(true);
                                 }}
                                 className="inline-flex items-center gap-1 px-2 py-0.5 bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold rounded-md cursor-pointer"
@@ -5285,7 +6436,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    setScannerTarget(idx);
+                                    setScannerTarget({ kind: 'out', index: idx });
                                     setIsScannerOpen(true);
                                   }}
                                   className="absolute right-1 px-2 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-md text-[11px] font-bold flex items-center gap-1 cursor-pointer"
@@ -5461,6 +6612,195 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                   </div>
                 )}
 
+                {/* Additional IN Non-Vehicle Models: Per-Model Stock Impact & Serial Entry */}
+                {entryType === 'in' && !isVehicle && extraInItems.length > 0 && (
+                  <div className="space-y-2.5 pt-2 border-t border-blue-200/80">
+                    {extraInItems.map((extra, idx) => {
+                      const extraCol = resolveModel(extra.modelId);
+                      const extraName = extraCol?.name || extra.modelId;
+                      const prevSameModelInQty =
+                        (selectedColId === extra.modelId ? quantity : 0) +
+                        extraInItems
+                          .slice(0, idx)
+                          .reduce(
+                            (sum, prevItem) =>
+                              prevItem.modelId === extra.modelId ? sum + prevItem.quantity : sum,
+                            0
+                          );
+                      const extraCurrent =
+                        getModelCurrentClosing(extra.modelId) + prevSameModelInQty;
+                      const extraClosing = extraCurrent + extra.quantity;
+                      const extraVal = extraInSerialValidations[idx] || {
+                        duplicateInInput: [],
+                        existingConflicts: [],
+                        crossRowDuplicates: [],
+                        tokenCount: 0,
+                        hasError: false,
+                      };
+                      const extraRaw = extra.serialInput || '';
+                      const extraTokens = buildSerialList(extraRaw);
+
+                      return (
+                        <div
+                          key={idx}
+                          className="p-2.5 sm:p-3 bg-white border border-emerald-200 rounded-lg space-y-2 min-w-0"
+                        >
+                          <div className="flex items-center justify-between flex-wrap gap-2">
+                            <div className="flex items-center flex-wrap gap-1.5 min-w-0">
+                              <span className="text-[11px] font-bold text-slate-900">
+                                Item #{idx + 2}: {extraName}
+                              </span>
+                              <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                Stock Impact: {extraCurrent} → {extraClosing} (+{extra.quantity})
+                              </span>
+                            </div>
+                            <div className="flex items-center flex-wrap gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setScannerTarget({ kind: 'in', index: idx });
+                                  setIsAiCameraOpen(true);
+                                }}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold rounded-md cursor-pointer"
+                                title={`AI Camera: read serial for ${extraName}`}
+                              >
+                                <Camera className="w-3 h-3 shrink-0" />
+                                <span>AI Camera</span>
+                                <Sparkles className="w-2.5 h-2.5 text-amber-300 shrink-0" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleAutoGenerateSerials(extra.modelId, extra.quantity, {
+                                    kind: 'in',
+                                    index: idx,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-700 hover:text-blue-900 underline cursor-pointer"
+                              >
+                                <Sparkles className="w-3 h-3 shrink-0" />
+                                <span>Auto-fill {extra.quantity}</span>
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 min-w-0">
+                            <div className="sm:col-span-2 min-w-0">
+                              <div className="flex items-center justify-between flex-wrap gap-1 mb-1">
+                                <label className="block text-[11px] font-semibold text-slate-700">
+                                  Serial Number(s) <span className="text-rose-600 font-bold">*</span>{' '}
+                                  <span className="text-slate-400 font-normal">
+                                    (required · comma or enter separated)
+                                  </span>
+                                  :
+                                </label>
+                                {extraRaw.trim() && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExtraInItems((prev) =>
+                                        prev.map((it, i) =>
+                                          i === idx ? { ...it, serialInput: '' } : it
+                                        )
+                                      )
+                                    }
+                                    className="text-[10px] text-rose-600 hover:text-rose-800 underline cursor-pointer"
+                                  >
+                                    Clear ({extraTokens.length})
+                                  </button>
+                                )}
+                              </div>
+                              <div className="relative flex items-center min-w-0">
+                                <input
+                                  type="text"
+                                  placeholder={`Required: ${extraName} serial numbers`}
+                                  value={extraRaw}
+                                  onChange={(e) =>
+                                    setExtraInItems((prev) =>
+                                      prev.map((it, i) =>
+                                        i === idx ? { ...it, serialInput: e.target.value } : it
+                                      )
+                                    )
+                                  }
+                                  className={`w-full min-w-0 pl-2.5 pr-20 sm:pr-24 py-1.5 text-xs font-mono font-medium border rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 ${
+                                    extraVal.hasError ||
+                                    (validationAttempted && extraTokens.length === 0)
+                                      ? 'border-rose-500 ring-2 ring-rose-500/20 focus:ring-rose-500'
+                                      : 'border-blue-300 focus:ring-blue-500'
+                                  }`}
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setScannerTarget({ kind: 'in', index: idx });
+                                    setIsScannerOpen(true);
+                                  }}
+                                  className="absolute right-1 px-2 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-md text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Camera className="w-3 h-3" />
+                                  <span>Scan</span>
+                                </button>
+                              </div>
+                              {extraVal.hasError && (
+                                <div
+                                  role="alert"
+                                  className="mt-1.5 p-2 rounded-lg bg-rose-50 border border-rose-300 text-[11px] text-rose-800 space-y-0.5"
+                                >
+                                  <div className="font-bold flex items-center gap-1.5">
+                                    <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                                    <span>Duplicate Serial Number — Entry Blocked:</span>
+                                  </div>
+                                  {extraVal.existingConflicts.map(({ serialNo, item }) => (
+                                    <div key={serialNo} className="font-mono text-[10px] pl-5">
+                                      <strong>{serialNo}</strong> — {formatConflictStatus(item)}
+                                    </div>
+                                  ))}
+                                  {extraVal.duplicateInInput.length > 0 && (
+                                    <div className="font-mono text-[10px] pl-5">
+                                      Entered more than once:{' '}
+                                      <strong>{extraVal.duplicateInInput.join(', ')}</strong>
+                                    </div>
+                                  )}
+                                  {extraVal.crossRowDuplicates.length > 0 && (
+                                    <div className="font-mono text-[10px] pl-5">
+                                      Already entered in another item row:{' '}
+                                      <strong>{extraVal.crossRowDuplicates.join(', ')}</strong>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                              {validationAttempted && extraTokens.length === 0 && (
+                                <p className="mt-1 text-[11px] font-semibold text-rose-600">
+                                  Serial Number(s) is mandatory for Item #{idx + 2}.
+                                </p>
+                              )}
+                            </div>
+
+                            <div className="min-w-0">
+                              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                                Batch ({entityCap} Model) <span className="text-rose-600 font-bold">*</span>:
+                              </label>
+                              <input
+                                type="text"
+                                placeholder={`Batch: ${extraName}`}
+                                value={extra.batchNo ?? extraName}
+                                onChange={(e) =>
+                                  setExtraInItems((prev) =>
+                                    prev.map((it, i) =>
+                                      i === idx ? { ...it, batchNo: e.target.value } : it
+                                    )
+                                  )
+                                }
+                                className="w-full min-w-0 px-2.5 py-1.5 text-xs font-mono border rounded-lg bg-white text-slate-900 border-blue-300 focus:outline-none focus:ring-2 focus:ring-blue-500 shadow-2xs"
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
                 <div className="flex items-start gap-1.5 text-[11px] text-blue-800 pt-0.5">
                   <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
                   <span>
@@ -5548,8 +6888,14 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         }}
         onScanComplete={handleScanComplete}
         initialModelName={
-          typeof scannerTarget === 'number'
-            ? resolveModel(extraOutItems[scannerTarget]?.modelId || '')?.name
+          vehicleScanTarget && typeof vehicleScanTarget.extraInIndex === 'number'
+            ? resolveModel(extraInItems[vehicleScanTarget.extraInIndex]?.modelId || '')?.name
+            : typeof scannerTarget === 'object'
+            ? resolveModel(
+                (scannerTarget.kind === 'out'
+                  ? extraOutItems[scannerTarget.index]?.modelId
+                  : extraInItems[scannerTarget.index]?.modelId) || ''
+              )?.name
             : entryType === 'repair_in' || entryType === 'repair_out'
             ? getSpecialModelLabel('repair', category, 'short')
             : entryType === 'service'
@@ -5585,8 +6931,14 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             : category
         }
         modelHint={
-          typeof scannerTarget === 'number'
-            ? resolveModel(extraOutItems[scannerTarget]?.modelId || '')?.name
+          vehicleAiTarget && typeof vehicleAiTarget.extraInIndex === 'number'
+            ? resolveModel(extraInItems[vehicleAiTarget.extraInIndex]?.modelId || '')?.name
+            : typeof scannerTarget === 'object'
+            ? resolveModel(
+                (scannerTarget.kind === 'out'
+                  ? extraOutItems[scannerTarget.index]?.modelId
+                  : extraInItems[scannerTarget.index]?.modelId) || ''
+              )?.name
             : entryType === 'repair_in' || entryType === 'repair_out'
             ? getSpecialModelLabel('repair', category, 'short')
             : entryType === 'service'
