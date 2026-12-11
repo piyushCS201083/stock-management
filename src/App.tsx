@@ -3241,17 +3241,23 @@ export default function App() {
   ): Promise<boolean> => {
     const bundle = getCategoryBundle(targetCategory);
     const actorLoginId = branchSessionRef.current?.loginId || '';
-    const stamped = newItems.map((it) => ({
-      ...it,
-      serialNo: it.serialNo.trim().toUpperCase(),
-      branchId: it.branchId || activeBranchId,
-      inwardBy: it.inwardBy || actorLoginId || undefined,
-      lastUpdatedBy: actorLoginId || it.lastUpdatedBy || undefined,
-      history: (it.history || []).map((evt) => ({
-        ...evt,
-        performedBy: evt.performedBy || actorLoginId || undefined,
-      })),
-    }));
+    const stamped = newItems.map((it) => {
+      const targetBranch = isFactoryOnlyCategory(targetCategory)
+        ? FACTORY_BRANCH_ID
+        : it.branchId || activeBranchId;
+      return {
+        ...it,
+        serialNo: it.serialNo.trim().toUpperCase(),
+        branchId: targetBranch,
+        inwardBy: it.inwardBy || actorLoginId || undefined,
+        lastUpdatedBy: actorLoginId || it.lastUpdatedBy || undefined,
+        history: (it.history || []).map((evt) => ({
+          ...evt,
+          branchId: evt.branchId || targetBranch,
+          performedBy: evt.performedBy || actorLoginId || undefined,
+        })),
+      };
+    });
 
     // Client capacity check against latest branch closing stock before optimistic state write
     const prevSerialsSnapshot = { ...bundle.serialsRef.current };
@@ -3354,10 +3360,13 @@ export default function App() {
       currentMap[updatedItem.serialNo.trim().toUpperCase()] ||
       (previousSerialNo ? currentMap[previousSerialNo.trim().toUpperCase()] : undefined);
     const prevEventIds = new Set((prevExisting?.history || []).map((e) => e.id));
+    const resolvedBranch = isFactoryOnlyCategory(targetCategory)
+      ? FACTORY_BRANCH_ID
+      : updatedItem.branchId || activeBranchId;
     const stamped: BatterySerialItem = {
       ...updatedItem,
       serialNo: updatedItem.serialNo.trim().toUpperCase(),
-      branchId: updatedItem.branchId || activeBranchId,
+      branchId: resolvedBranch,
       inwardBy: updatedItem.inwardBy || actorLoginId || undefined,
       outwardBy:
         updatedItem.status === 'dispatched' && prevExisting?.status !== 'dispatched'
@@ -3367,7 +3376,11 @@ export default function App() {
       history: (updatedItem.history || []).map((evt) =>
         prevEventIds.has(evt.id)
           ? evt
-          : { ...evt, performedBy: evt.performedBy || actorLoginId || undefined }
+          : {
+              ...evt,
+              branchId: evt.branchId || resolvedBranch,
+              performedBy: evt.performedBy || actorLoginId || undefined,
+            }
       ),
     };
     const updated = { ...currentMap };
@@ -6422,6 +6435,7 @@ export default function App() {
             activeBranchId={activeBranchId}
             category={activeLedgerCategory}
             recordsMap={activeRecordsMap}
+            transfers={activeCategoryTransfers}
             onUpdateRecord={(updated) => handleUpdateRecord(updated, false, undefined, activeLedgerCategory)}
             onOpenAssignModal={(modelId, modelName, currentStock, initialTab) => {
               setAssignModal({

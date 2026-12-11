@@ -6017,3 +6017,55 @@ export async function apiScanSerialFromPhoto(params: {
     engine: typeof data.engine === 'string' ? data.engine : undefined,
   };
 }
+
+export interface PendingTransferLocationInfo {
+  id: string;
+  fromBranchId: string;
+  fromBranchName: string;
+  toBranchId: string;
+  toBranchName: string;
+  date: string;
+}
+
+export async function apiTraceSerialsAcrossBranches(
+  category: StockCategoryId,
+  query: string,
+  signal?: AbortSignal
+): Promise<{
+  items: BatterySerialItem[];
+  pendingTransfersBySerial: Record<string, PendingTransferLocationInfo>;
+}> {
+  const cleanQ = query.trim();
+  if (!cleanQ || !activeBranchToken) {
+    return { items: [], pendingTransfersBySerial: {} };
+  }
+  try {
+    const baseUrl = getApiBaseUrl();
+    const res = await fetch(
+      `${baseUrl}/api/serials/trace?category=${encodeURIComponent(category)}&q=${encodeURIComponent(cleanQ)}`,
+      {
+        method: 'GET',
+        cache: 'no-store',
+        headers: buildBranchHeaders(),
+        signal,
+      }
+    );
+    handleMaybeUnauthorized(res);
+    if (!res.ok) {
+      return { items: [], pendingTransfersBySerial: {} };
+    }
+    const data = await safeParseJsonResponse(res);
+    if (!data?.success || !Array.isArray(data.data)) {
+      return { items: [], pendingTransfersBySerial: {} };
+    }
+    return {
+      items: data.data as BatterySerialItem[],
+      pendingTransfersBySerial:
+        data.pendingTransfersBySerial && typeof data.pendingTransfersBySerial === 'object'
+          ? (data.pendingTransfersBySerial as Record<string, PendingTransferLocationInfo>)
+          : {},
+    };
+  } catch {
+    return { items: [], pendingTransfersBySerial: {} };
+  }
+}

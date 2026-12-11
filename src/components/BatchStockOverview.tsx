@@ -1,10 +1,13 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   BatteryColumn,
   BatterySerialItem,
   BRANCHES,
+  BranchInfo,
+  BranchTransfer,
   DayRecord,
   DEFAULT_BRANCH_ID,
+  FACTORY_BRANCH_ID,
   StockCategoryId,
   getCategoryMeta,
   getVehicleColoursForModel,
@@ -15,6 +18,11 @@ import {
 } from '../types/stock';
 import { VehicleColourClosingTable, getColourClosingForRecord } from './VehicleColourClosingTable';
 import { resolveSerialColumnIdClient } from '../utils/storage';
+import { toISODateString } from '../utils/date';
+import {
+  apiTraceSerialsAcrossBranches,
+  type PendingTransferLocationInfo,
+} from '../services/api';
 import {
   Search,
   Barcode,
@@ -65,7 +73,33 @@ interface BatchStockOverviewProps {
   onSelectSerialHistory: (item: BatterySerialItem) => void;
   category?: StockCategoryId;
   recordsMap?: Record<string, DayRecord>;
+  transfers?: BranchTransfer[];
   onUpdateRecord?: (updated: DayRecord) => void;
+}
+
+function resolveBranchMetaFlexible(raw?: string | null): BranchInfo | undefined {
+  const val = String(raw || '').trim();
+  if (!val) return undefined;
+  const lower = val.toLowerCase();
+  return BRANCHES.find(
+    (b) =>
+      b.id.toLowerCase() === lower ||
+      b.code.toLowerCase() === lower ||
+      b.shortName.toLowerCase() === lower ||
+      b.name.toLowerCase() === lower ||
+      `branch ${b.number}` === lower
+  );
+}
+
+function getLatestChronologicalMovement(item: BatterySerialItem) {
+  if (!Array.isArray(item.history) || item.history.length === 0) return undefined;
+  const sorted = [...item.history].sort((a, b) => {
+    const ta = Date.parse(a?.timestamp || '') || 0;
+    const tb = Date.parse(b?.timestamp || '') || 0;
+    if (ta !== tb) return ta - tb;
+    return toISODateString(a?.date || '').localeCompare(toISODateString(b?.date || ''));
+  });
+  return sorted[sorted.length - 1];
 }
 
 export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
@@ -82,6 +116,7 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
   onSelectSerialHistory,
   category = 'battery',
   recordsMap,
+  transfers = [],
   onUpdateRecord,
 }) => {
   const catMeta = getCategoryMeta(category);
@@ -96,6 +131,12 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
   const [selectedQuickFilter, setSelectedQuickFilter] = useState<
     'all' | 'in_stock' | 'dispatched' | 'missing' | 'repair'
   >('all');
+  const [showAllSerialsPanel, setShowAllSerialsPanel] = useState(false);
+  const [remoteTraceItems, setRemoteTraceItems] = useState<BatterySerialItem[]>([]);
+  const [remotePendingMap, setRemotePendingMap] = useState<
+    Record<string, PendingTransferLocationInfo>
+  >({});
+  const [isTracingRemote, setIsTracingRemote] = useState(false);
   const [copiedSerial, setCopiedSerial] = useState<string | null>(null);
   const isLotTrackedCategory = requiresContainerLot(category);
   const [isBatchCardsExpanded, setIsBatchCardsExpanded] = useState(false);
@@ -277,24 +318,164 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
     return batchStats.reduce((sum, b) => sum + b.inStockCount, 0);
   }, [batchStats]);
 
-  // Search results across serial numbers, customer vehicle, dealer, model, and quick filter status
+  // Cross-branch search fallback so branch users searching a serial can still see its present branch (e.g. Morar Battery Factory)
+  useEffect(() => {
+    const cleanQ = searchQuery.trim();
+    if (cleanQ.length < 2) {
+      setRemoteTraceItems([]);
+      setRemotePendingMap({});
+      setIsTracingRemote(false);
+      return;
+    }
+    const controller = new AbortController();
+    setIsTracingRemote(true);
+    const timer = setTimeout(async () => {
+      const res = await apiTraceSerialsAcrossBranches(category, cleanQ, controller.signal);
+      if (!controller.signal.aborted) {
+        setRemoteTraceItems(res.items);
+        setRemotePendingMap(res.pendingTransfersBySerial);
+        setIsTracingRemote(false);
+      }
+    }, 220);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [searchQuery, category]);
+
+  const localPendingBySerial = useMemo(() => {
+    const map: Record<string, PendingTransferLocationInfo> = {};
+    (transfers || [])
+      .filter((t) => (t.category || category) === category && t.status !== 'received')
+      .forEach((trf) => {
+        (trf.items || []).forEach((it) => {
+          if (it.received) return;
+          const info: PendingTransferLocationInfo = {
+            id: trf.id,
+            fromBranchId: trf.fromBranchId,
+            fromBranchName: trf.fromBranchName,
+            toBranchId: trf.toBranchId,
+            toBranchName: trf.toBranchName,
+            date: trf.date,
+          };
+          (it.serialNos || []).forEach((sn) => {
+            const clean = String(sn || '').trim().toUpperCase();
+            if (clean && !map[clean]) map[clean] = info;
+          });
+          (it.serialDetails || []).forEach((d) => {
+            const cleanSn = String(d?.serialNo || '').trim().toUpperCase();
+            if (cleanSn && !map[cleanSn]) map[cleanSn] = info;
+            const cleanChs = String(d?.chassisNo || '').trim().toUpperCase();
+            if (cleanChs && !map[cleanChs]) map[cleanChs] = info;
+          });
+        });
+      });
+    return map;
+  }, [transfers, category]);
+
+  const resolveSerialPresentLocation = (item: BatterySerialItem) => {
+    const latestEvt = getLatestChronologicalMovement(item);
+    const itemBranchMeta = resolveBranchMetaFlexible(item.branchId);
+    const evtBranchMeta = resolveBranchMetaFlexible(latestEvt?.branchId);
+    const evtLocMeta = resolveBranchMetaFlexible(latestEvt?.vehicleOrLocation);
+
+    let resolvedMeta: BranchInfo | undefined;
+    if (isFactoryOnlyCategory(category)) {
+      resolvedMeta = resolveBranchMetaFlexible(FACTORY_BRANCH_ID);
+    } else if (itemBranchMeta) {
+      // If latest history event explicitly indicates movement into another branch matching current active status, trust it
+      const evtIsIn =
+        latestEvt &&
+        (latestEvt.type === 'in' || latestEvt.type === 'repair_in' || latestEvt.type === 'service');
+      if (evtBranchMeta && evtIsIn && item.status !== 'dispatched' && evtBranchMeta.id !== itemBranchMeta.id) {
+        resolvedMeta = evtBranchMeta;
+      } else {
+        resolvedMeta = itemBranchMeta;
+      }
+    } else {
+      resolvedMeta =
+        evtBranchMeta || evtLocMeta || resolveBranchMetaFlexible(DEFAULT_BRANCH_ID);
+    }
+
+    const branchId =
+      resolvedMeta?.id ||
+      (isFactoryOnlyCategory(category)
+        ? FACTORY_BRANCH_ID
+        : String(item.branchId || latestEvt?.branchId || DEFAULT_BRANCH_ID).trim());
+    const branchName = resolvedMeta?.shortName || resolvedMeta?.name || branchId;
+    const isPresentInBranch = item.status !== 'dispatched';
+
+    const cleanKey = item.serialNo.trim().toUpperCase();
+    const chsKey = item.chassisNo ? item.chassisNo.trim().toUpperCase() : '';
+    const pendingTransfer =
+      item.status === 'dispatched'
+        ? localPendingBySerial[cleanKey] ||
+          remotePendingMap[cleanKey] ||
+          (chsKey ? localPendingBySerial[chsKey] || remotePendingMap[chsKey] : undefined)
+        : undefined;
+    const pendingToMeta = pendingTransfer
+      ? resolveBranchMetaFlexible(pendingTransfer.toBranchId) ||
+        resolveBranchMetaFlexible(pendingTransfer.toBranchName)
+      : undefined;
+    const inTransitToName = pendingTransfer
+      ? pendingToMeta?.shortName || pendingTransfer.toBranchName || pendingTransfer.toBranchId
+      : '';
+
+    return {
+      branchId,
+      branchMeta: resolvedMeta,
+      branchName,
+      isPresentInBranch,
+      isInTransit: Boolean(pendingTransfer),
+      inTransitToName,
+      pendingTransfer,
+    };
+  };
+
+  // Search results across serial numbers, customer vehicle, dealer, model, branch, and quick filter status
   const isFilterPanelOpen =
     searchQuery.trim().length > 0 ||
     selectedQuickFilter === 'in_stock' ||
-    selectedQuickFilter === 'dispatched';
+    selectedQuickFilter === 'dispatched' ||
+    showAllSerialsPanel;
+
+  const combinedSearchPool = useMemo(() => {
+    const bySerial = new Map<string, { item: BatterySerialItem; isRemoteOnly: boolean }>();
+    serialList.forEach((item) => {
+      if (!item?.serialNo) return;
+      bySerial.set(item.serialNo.trim().toUpperCase(), { item, isRemoteOnly: false });
+    });
+    if (searchQuery.trim().length >= 2) {
+      remoteTraceItems.forEach((item) => {
+        if (!item?.serialNo) return;
+        const key = item.serialNo.trim().toUpperCase();
+        if (!bySerial.has(key)) {
+          bySerial.set(key, { item, isRemoteOnly: true });
+        }
+      });
+    }
+    return Array.from(bySerial.values());
+  }, [serialList, remoteTraceItems, searchQuery]);
 
   const searchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q && selectedQuickFilter !== 'in_stock' && selectedQuickFilter !== 'dispatched') {
+    if (
+      !q &&
+      selectedQuickFilter !== 'in_stock' &&
+      selectedQuickFilter !== 'dispatched' &&
+      !showAllSerialsPanel
+    ) {
       return [];
     }
 
-    return serialList.filter((item) => {
+    return combinedSearchPool.filter(({ item }) => {
       if (selectedQuickFilter === 'in_stock' && item.status !== 'in_stock') return false;
       if (selectedQuickFilter === 'dispatched' && item.status !== 'dispatched') return false;
 
       if (!q) return true;
 
+      const loc = resolveSerialPresentLocation(item);
       const matchSerial = item.serialNo.toLowerCase().includes(q);
       const matchModel = item.modelName.toLowerCase().includes(q);
       const matchBatch = item.batchNo && item.batchNo.toLowerCase().includes(q);
@@ -315,12 +496,12 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
       const matchInBy = item.inwardBy && item.inwardBy.toLowerCase().includes(q);
       const matchOutBy = item.outwardBy && item.outwardBy.toLowerCase().includes(q);
 
-      const bId = (item.branchId || DEFAULT_BRANCH_ID).trim();
-      const branchMeta = BRANCHES.find((b) => b.id === bId);
       const matchBranch =
-        bId.toLowerCase().includes(q) ||
-        (branchMeta?.shortName && branchMeta.shortName.toLowerCase().includes(q)) ||
-        (branchMeta?.name && branchMeta.name.toLowerCase().includes(q));
+        loc.branchId.toLowerCase().includes(q) ||
+        loc.branchName.toLowerCase().includes(q) ||
+        (loc.branchMeta?.name && loc.branchMeta.name.toLowerCase().includes(q)) ||
+        (loc.branchMeta?.code && loc.branchMeta.code.toLowerCase().includes(q)) ||
+        (loc.inTransitToName && loc.inTransitToName.toLowerCase().includes(q));
 
       return (
         matchSerial ||
@@ -341,7 +522,37 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
         matchBranch
       );
     });
-  }, [serialList, searchQuery, selectedQuickFilter]);
+  }, [
+    combinedSearchPool,
+    searchQuery,
+    selectedQuickFilter,
+    showAllSerialsPanel,
+    category,
+    localPendingBySerial,
+    remotePendingMap,
+  ]);
+
+  const branchLocationSummary = useMemo(() => {
+    const counts = new Map<string, { label: string; count: number; isInStock: number }>();
+    searchResults.forEach(({ item }) => {
+      const loc = resolveSerialPresentLocation(item);
+      const key = loc.isInTransit
+        ? `transit::${loc.inTransitToName}`
+        : loc.isPresentInBranch
+        ? loc.branchId
+        : `dispatched::${loc.branchId}`;
+      const label = loc.isInTransit
+        ? `In Transit → ${loc.inTransitToName}`
+        : loc.isPresentInBranch
+        ? loc.branchName
+        : `Dispatched (Last: ${loc.branchName})`;
+      const cur = counts.get(key) || { label, count: 0, isInStock: 0 };
+      cur.count += 1;
+      if (loc.isPresentInBranch) cur.isInStock += 1;
+      counts.set(key, cur);
+    });
+    return Array.from(counts.values());
+  }, [searchResults, category, localPendingBySerial, remotePendingMap]);
 
   const handleCopySerial = (s: string) => {
     navigator.clipboard.writeText(s);
@@ -372,7 +583,7 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-300">
-                  Search any serial number to verify when it arrived in stock, when it went out, and to which customer vehicle / dealer.
+                  Search any serial number to see its <strong className="text-amber-300">Present Location (Branch)</strong> right now, when it arrived in stock, and full inward/outward history.
                 </p>
               </div>
             </div>
@@ -393,15 +604,18 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
             <input
               type="text"
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                if (e.target.value.trim()) setShowAllSerialsPanel(false);
+              }}
               placeholder={
                 isCharger
-                  ? 'Search Charger Serial No. (e.g. CHG-48V3AH-101), Customer Vehicle, Dealer (e.g. Sonu Bhaiya, Morar, Luvkush)...'
+                  ? 'Search Charger Serial No. (e.g. CHG-48V3AH-101), Branch (e.g. Morar Battery Factory), Customer, Dealer...'
                   : isVehicle
-                  ? 'Search Vehicle / Chassis / Motor / Controller No., Container / Lot No., Colour, Customer, Dealer...'
+                  ? 'Search Vehicle / Chassis / Motor / Controller No., Lot No., Branch, Colour, Customer, Dealer...'
                   : isFactoryOnlyCategory(category)
                   ? `Search ${entityCap} Serial No., Container / Lot No., Linked Chassis / Motor / Controller No., Fitting Remarks...`
-                  : 'Search Battery Serial No. (e.g. BAT-6024F-101), Customer Vehicle, Dealer (e.g. Sonu Bhaiya, Morar, Luvkush)...'
+                  : 'Search Battery Serial No. (e.g. BAT-6024F-101), Branch (e.g. Morar Battery Factory), Customer, Dealer...'
               }
               className="w-full pl-10 pr-9 py-2.5 text-xs sm:text-sm bg-slate-800/90 hover:bg-slate-800 focus:bg-slate-950 text-white placeholder-slate-400 border border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-400 font-mono tracking-wide"
             />
@@ -444,16 +658,22 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                     if (pill.id === 'missing') {
                       setIsBatchCardsExpanded(true);
                       setDetailedViewMode('batch');
+                      setShowAllSerialsPanel(false);
+                    } else if (pill.id === 'all') {
+                      setSearchQuery('');
+                      setShowAllSerialsPanel((prev) =>
+                        selectedQuickFilter === 'all' ? !prev : true
+                      );
+                    } else {
+                      setShowAllSerialsPanel(false);
                     }
                     setSelectedQuickFilter(pill.id as any);
-                    if (pill.id === 'all') {
-                      setSearchQuery('');
-                    }
                   }}
                   className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer ${
                     pill.alert
                       ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 hover:bg-amber-500/30'
-                      : selectedQuickFilter === pill.id
+                      : (pill.id === 'all' && showAllSerialsPanel && selectedQuickFilter === 'all') ||
+                        (pill.id !== 'all' && selectedQuickFilter === pill.id)
                       ? 'bg-amber-400 text-slate-950 font-bold border border-amber-300'
                       : 'bg-slate-800 text-slate-300 border border-slate-700 hover:bg-slate-700'
                   }`}
@@ -489,21 +709,47 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
               <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
                 <History className="w-3.5 h-3.5 text-blue-600" />
                 {searchQuery.trim()
-                  ? `Found ${searchResults.length} matching ${entityLower} record(s) for "${searchQuery}"`
+                  ? `Found ${searchResults.length} matching ${entityLower} record(s) for "${searchQuery}"${
+                      isTracingRemote ? ' · Checking all branches...' : ''
+                    }`
                   : selectedQuickFilter === 'in_stock'
-                  ? `Showing ${searchResults.length} ${entityPluralCap} Currently In Stock with Serial Numbers`
-                  : `Showing ${searchResults.length} Dispatched / Past Out Serial Records`}
+                  ? `Showing ${searchResults.length} ${entityPluralCap} Currently In Stock with Present Branch Location`
+                  : selectedQuickFilter === 'dispatched'
+                  ? `Showing ${searchResults.length} Dispatched / Past Out Serial Records`
+                  : `Showing All ${searchResults.length} Tracked ${entityPluralCap} with Present Location`}
               </span>
               <button
                 onClick={() => {
                   setSearchQuery('');
                   setSelectedQuickFilter('all');
+                  setShowAllSerialsPanel(false);
                 }}
                 className="text-xs text-slate-500 hover:text-slate-800 font-medium cursor-pointer"
               >
                 Close Filter Results
               </button>
             </div>
+
+            {branchLocationSummary.length > 0 && (
+              <div className="mb-3 flex flex-wrap items-center gap-1.5 text-[11px] bg-white px-3 py-2 rounded-lg border border-slate-200">
+                <span className="font-bold text-slate-600 flex items-center gap-1 mr-1">
+                  <MapPin className="w-3.5 h-3.5 text-emerald-600" />
+                  Present Locations:
+                </span>
+                {branchLocationSummary.map((entry) => (
+                  <span
+                    key={entry.label}
+                    className={`px-2 py-0.5 rounded font-semibold border ${
+                      entry.isInStock > 0
+                        ? 'bg-emerald-50 text-emerald-900 border-emerald-200'
+                        : 'bg-slate-100 text-slate-700 border-slate-200'
+                    }`}
+                  >
+                    {entry.label}: <strong className="font-mono">{entry.count}</strong>
+                  </span>
+                ))}
+              </div>
+            )}
 
             {searchResults.length === 0 ? (
               <div className="p-6 text-center bg-white rounded-lg border border-slate-200 space-y-2">
@@ -517,11 +763,12 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
               </div>
             ) : (
               <div className="space-y-3 max-h-[60vh] overflow-y-auto pr-1">
-                {searchResults.map((item) => {
-                  const locBranchId = (item.branchId || DEFAULT_BRANCH_ID).trim();
-                  const locBranchMeta = BRANCHES.find((b) => b.id === locBranchId);
-                  const locBranchName = locBranchMeta?.shortName || locBranchMeta?.name || locBranchId;
-                  const isPresentInBranch = item.status !== 'dispatched';
+                {searchResults.map(({ item, isRemoteOnly }) => {
+                  const loc = resolveSerialPresentLocation(item);
+                  const locBranchId = loc.branchId;
+                  const locBranchMeta = loc.branchMeta;
+                  const locBranchName = loc.branchName;
+                  const isPresentInBranch = loc.isPresentInBranch;
 
                   return (
                   <div
@@ -584,10 +831,16 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                         {item.status === 'in_stock' && (
                           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
                             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                            IN STOCK (Available in Store)
+                            IN STOCK · {locBranchName}
                           </span>
                         )}
-                        {item.status === 'dispatched' && (
+                        {item.status === 'dispatched' && loc.isInTransit && (
+                          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-blue-50 text-blue-800 border border-blue-200">
+                            <Truck className="w-3.5 h-3.5 text-blue-600" />
+                            IN TRANSIT → {loc.inTransitToName}
+                          </span>
+                        )}
+                        {item.status === 'dispatched' && !loc.isInTransit && (
                           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-800 border border-slate-300">
                             <Truck className="w-3.5 h-3.5 text-slate-600" />
                             DISPATCHED (Out of Stock)
@@ -596,13 +849,13 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                         {item.status === 'in_repair' && (
                           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-50 text-amber-900 border border-amber-200">
                             <Wrench className="w-3.5 h-3.5 text-amber-600" />
-                            IN REPAIR
+                            IN REPAIR · {locBranchName}
                           </span>
                         )}
                         {item.status === 'service_standby' && (
                           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-purple-50 text-purple-900 border border-purple-200">
                             <BatteryCharging className="w-3.5 h-3.5 text-purple-600" />
-                            SERVICE STANDBY
+                            SERVICE STANDBY · {locBranchName}
                           </span>
                         )}
                       </div>
@@ -617,6 +870,8 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                           ? 'bg-amber-50/80 border-amber-200 text-amber-950'
                           : item.status === 'service_standby'
                           ? 'bg-purple-50/80 border-purple-200 text-purple-950'
+                          : loc.isInTransit
+                          ? 'bg-blue-50/80 border-blue-200 text-blue-950'
                           : 'bg-slate-100 border-slate-300 text-slate-800'
                       }`}
                     >
@@ -629,6 +884,8 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                               ? 'text-amber-700'
                               : item.status === 'service_standby'
                               ? 'text-purple-700'
+                              : loc.isInTransit
+                              ? 'text-blue-700'
                               : 'text-slate-600'
                           }`}
                         />
@@ -636,6 +893,15 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                         {isPresentInBranch ? (
                           <span className="font-extrabold text-sm tracking-tight">
                             {locBranchName}
+                            {item.status === 'in_repair'
+                              ? ' (In Repair / Old)'
+                              : item.status === 'service_standby'
+                              ? ' (Service Standby / Own)'
+                              : ''}
+                          </span>
+                        ) : loc.isInTransit ? (
+                          <span className="font-bold">
+                            In Transit → {loc.inTransitToName} (Sent from {locBranchName} · Pending Receipt)
                           </span>
                         ) : (
                           <span className="font-bold">
@@ -654,6 +920,11 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                         {isPresentInBranch && locBranchId === activeBranchId && (
                           <span className="px-2 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-bold">
                             Active Branch
+                          </span>
+                        )}
+                        {isRemoteOnly && (
+                          <span className="px-2 py-0.5 rounded bg-slate-800 text-white text-[10px] font-bold">
+                            Other Branch
                           </span>
                         )}
                       </div>
@@ -739,7 +1010,7 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                             </span>
                           ) : (
                             <span className="text-[11px] text-emerald-700 font-semibold bg-emerald-100 px-2 py-0.5 rounded">
-                              Still in Store
+                              Present in {locBranchName}
                             </span>
                           )}
                         </div>
@@ -770,7 +1041,7 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                           </>
                         ) : (
                           <div className="text-slate-500 text-[11px] pt-1">
-                            {entityCap} has not been dispatched yet. It is physically in stock ready for sale or fitment.
+                            Currently in stock at <strong className="text-slate-700">{locBranchName}</strong> ready for sale or fitment.
                           </div>
                         )}
                       </div>

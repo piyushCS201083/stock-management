@@ -120,7 +120,9 @@ import {
   DEFAULT_BRANCH_ID,
   FACTORY_BRANCH_ID,
   FACTORY_COMPONENT_CATEGORIES,
+  isFactoryOnlyCategory,
   parseBatteryRecordKey,
+  type BatterySerialItem,
   type StockCategoryId,
 } from './src/types/stock.ts';
 import {
@@ -1496,6 +1498,166 @@ app.post('/api/team', requireBranchAccess, async (req, res) => {
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
+    });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+  }
+});
+
+// Cross-branch read-only serial trace (shows present branch location for any serial in an allowed category)
+app.get('/api/serials/trace', requireBranchAccess, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+  try {
+    const category = normalizeCategoryId(
+      typeof req.query.category === 'string' ? req.query.category : 'battery'
+    );
+    if (!isCategoryAllowed(req.branchAccess, category)) {
+      return res.status(403).json({
+        success: false,
+        error: `Access denied: your account does not have permission for ${category} stock.`,
+      });
+    }
+    const q = String(req.query.q || '').trim().toLowerCase();
+    if (!q) {
+      return res.json({
+        success: true,
+        data: [],
+        pendingTransfersBySerial: {},
+        ...getDbResponseMeta(),
+      });
+    }
+
+    const serialsMap: Record<string, BatterySerialItem> =
+      category === 'battery'
+        ? await getAllSerials()
+        : category === 'charger'
+        ? await getAllChargerSerials()
+        : category === 'vehicle'
+        ? await getAllVehicleSerials()
+        : await getAllComponentSerials(category as 'chassis' | 'motor' | 'controller');
+
+    const transfers = await getBranchTransfers();
+    const pendingBySerial: Record<
+      string,
+      {
+        id: string;
+        fromBranchId: string;
+        fromBranchName: string;
+        toBranchId: string;
+        toBranchName: string;
+        date: string;
+      }
+    > = {};
+
+    const matchBranchId = (raw?: string | null): string => {
+      if (isFactoryOnlyCategory(category)) return FACTORY_BRANCH_ID;
+      const val = String(raw || '').trim();
+      if (!val) return '';
+      const lower = val.toLowerCase();
+      const found = BRANCHES.find(
+        (b) =>
+          b.id.toLowerCase() === lower ||
+          b.code.toLowerCase() === lower ||
+          b.shortName.toLowerCase() === lower ||
+          b.name.toLowerCase() === lower
+      );
+      return found ? found.id : val;
+    };
+
+    transfers
+      .filter((t) => (t.category || 'battery') === category && t.status !== 'received')
+      .forEach((trf) => {
+        (trf.items || []).forEach((it) => {
+          if (it.received) return;
+          const info = {
+            id: trf.id,
+            fromBranchId: trf.fromBranchId,
+            fromBranchName: trf.fromBranchName,
+            toBranchId: trf.toBranchId,
+            toBranchName: trf.toBranchName,
+            date: trf.date,
+          };
+          (it.serialNos || []).forEach((sn) => {
+            const clean = String(sn || '').trim().toUpperCase();
+            if (clean && !pendingBySerial[clean]) pendingBySerial[clean] = info;
+          });
+          (it.serialDetails || []).forEach((d) => {
+            const cleanSn = String(d?.serialNo || '').trim().toUpperCase();
+            if (cleanSn && !pendingBySerial[cleanSn]) pendingBySerial[cleanSn] = info;
+            const cleanChs = String(d?.chassisNo || '').trim().toUpperCase();
+            if (cleanChs && !pendingBySerial[cleanChs]) pendingBySerial[cleanChs] = info;
+          });
+        });
+      });
+
+    const matches: BatterySerialItem[] = [];
+    const relevantPending: typeof pendingBySerial = {};
+
+    Object.values(serialsMap || {}).forEach((item) => {
+      if (!item || !item.serialNo) return;
+      const hist = Array.isArray(item.history) ? [...item.history] : [];
+      hist.sort((a, b) => {
+        const ta = Date.parse(a?.timestamp || '') || 0;
+        const tb = Date.parse(b?.timestamp || '') || 0;
+        return ta - tb;
+      });
+      const latestEvt = hist[hist.length - 1];
+      const resolvedBranchId =
+        matchBranchId(item.branchId) ||
+        matchBranchId(latestEvt?.branchId) ||
+        matchBranchId(latestEvt?.vehicleOrLocation) ||
+        DEFAULT_BRANCH_ID;
+      const branchMeta = BRANCHES.find((b) => b.id === resolvedBranchId);
+
+      const cleanKey = item.serialNo.trim().toUpperCase();
+      const chsKey = item.chassisNo ? item.chassisNo.trim().toUpperCase() : '';
+      const pendingInfo = pendingBySerial[cleanKey] || (chsKey ? pendingBySerial[chsKey] : undefined);
+      const pendingToMeta = pendingInfo
+        ? BRANCHES.find((b) => b.id === pendingInfo.toBranchId)
+        : undefined;
+
+      const haystack = [
+        item.serialNo,
+        item.modelName,
+        item.batchNo,
+        item.chassisNo,
+        item.motorNo,
+        item.controllerNo,
+        item.containerLotNo,
+        item.chassisLotNo,
+        item.motorLotNo,
+        item.controllerLotNo,
+        item.inwardPartner,
+        item.outwardPartner,
+        item.inwardCause,
+        item.outwardCause,
+        item.inwardDate,
+        item.outwardDate,
+        item.inwardBy,
+        item.outwardBy,
+        resolvedBranchId,
+        branchMeta?.shortName,
+        branchMeta?.name,
+        branchMeta?.code,
+        pendingInfo?.toBranchName,
+        pendingToMeta?.shortName,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+
+      if (haystack.includes(q)) {
+        matches.push({ ...item, branchId: resolvedBranchId });
+        if (pendingInfo) {
+          relevantPending[cleanKey] = pendingInfo;
+        }
+      }
+    });
+
+    res.json({
+      success: true,
+      data: matches.slice(0, 100),
+      pendingTransfersBySerial: relevantPending,
+      ...getDbResponseMeta(),
     });
   } catch (err: any) {
     res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
