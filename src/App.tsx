@@ -5890,6 +5890,7 @@ export default function App() {
             chassisSerials={chassisSerials}
             motorSerials={motorSerials}
             controllerSerials={controllerSerials}
+            teamMembers={teamMembers}
           />
         </main>
       ) : allowedCategories.includes(activeCategory) ? (
@@ -6767,6 +6768,7 @@ export default function App() {
             chassisSerials={chassisSerials}
             motorSerials={motorSerials}
             controllerSerials={controllerSerials}
+            teamMembers={teamMembers}
           />
         </main>
       )}

@@ -1,4 +1,5 @@
 import React from 'react';
+import { toPng } from 'html-to-image';
 import {
   ALL_FACTORY_CATEGORIES,
   ALL_STOCK_CATEGORIES,
@@ -10,6 +11,7 @@ import {
   BatteryColumn,
   BatterySerialItem,
   DayRecord,
+  TeamMember,
   VEHICLE_COLOUR_TABLE_SECTIONS,
   getCategoryMeta,
   getSpecialModelLabel,
@@ -17,7 +19,12 @@ import {
   parseBatteryRecordKey,
 } from '../types/stock';
 import { calculateRecordTotals } from '../utils/storage';
-import { toISODateString } from '../utils/date';
+import { getIndianCurrentTime, getIndianTodayDate, toISODateString } from '../utils/date';
+import {
+  DispatchResult,
+  formatPhoneNumber,
+  getWhatsAppUrl,
+} from '../utils/whatsapp';
 import {
   Building2,
   Warehouse,
@@ -49,6 +56,18 @@ import {
   TrendingUp,
   TrendingDown,
   AlertCircle,
+  MessageSquare,
+  Camera,
+  Download,
+  Copy,
+  Check,
+  ExternalLink,
+  Send,
+  Users,
+  Sparkles,
+  Share2,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 
 export interface BranchStockOverviewItem {
@@ -506,6 +525,527 @@ const DashboardDetailModal: React.FC<DashboardDetailModalProps> = ({
   );
 };
 
+interface PortalWhatsAppModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  title: string;
+  subtitle: string;
+  initialMessage: string;
+  downloadFilename: string;
+  teamMembers: TeamMember[];
+  captureNodeRef: React.RefObject<HTMLElement | null>;
+}
+
+const PortalWhatsAppModal: React.FC<PortalWhatsAppModalProps> = ({
+  isOpen,
+  onClose,
+  title,
+  subtitle,
+  initialMessage,
+  downloadFilename,
+  teamMembers,
+  captureNodeRef,
+}) => {
+  const [messageText, setMessageText] = React.useState(initialMessage);
+  const [copiedText, setCopiedText] = React.useState(false);
+  const [copiedImage, setCopiedImage] = React.useState(false);
+  const [photoDataUrl, setPhotoDataUrl] = React.useState<string | null>(null);
+  const [isGeneratingPhoto, setIsGeneratingPhoto] = React.useState(false);
+  const [selectedMemberIds, setSelectedMemberIds] = React.useState<string[]>([]);
+  const [dispatchLogs, setDispatchLogs] = React.useState<DispatchResult[]>([]);
+  const [previewZoom, setPreviewZoom] = React.useState<'fit' | 'full'>('fit');
+  const [customPhone, setCustomPhone] = React.useState('');
+
+  const captureReportPhoto = React.useCallback(async () => {
+    const node = captureNodeRef.current;
+    if (!node) return;
+    setIsGeneratingPhoto(true);
+    try {
+      const fullWidth = Math.max(node.scrollWidth, node.offsetWidth, 820);
+      const fullHeight = Math.max(node.scrollHeight, node.offsetHeight);
+      const dataUrl = await toPng(node, {
+        cacheBust: true,
+        pixelRatio: 2,
+        skipFonts: true,
+        width: fullWidth,
+        height: fullHeight,
+        style: {
+          width: `${fullWidth}px`,
+          minWidth: `${fullWidth}px`,
+          maxWidth: 'none',
+          overflow: 'visible',
+          transform: 'none',
+        },
+        backgroundColor: '#ffffff',
+      });
+      setPhotoDataUrl(dataUrl);
+    } catch (err) {
+      console.error('Failed to capture portal report photo', err);
+    } finally {
+      setIsGeneratingPhoto(false);
+    }
+  }, [captureNodeRef]);
+
+  React.useEffect(() => {
+    if (isOpen) {
+      setMessageText(initialMessage);
+      setSelectedMemberIds(teamMembers.filter((m) => m.active).map((m) => m.id));
+      captureReportPhoto();
+    }
+  }, [isOpen, initialMessage, teamMembers, captureReportPhoto]);
+
+  React.useEffect(() => {
+    if (!isOpen) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [isOpen, onClose]);
+
+  const handleCopyText = async () => {
+    try {
+      await navigator.clipboard.writeText(messageText);
+      setCopiedText(true);
+      setTimeout(() => setCopiedText(false), 2500);
+    } catch (e) {
+      console.error('Failed to copy report text', e);
+    }
+  };
+
+  const handleDownloadPhoto = () => {
+    if (!photoDataUrl) return;
+    const a = document.createElement('a');
+    a.href = photoDataUrl;
+    a.download = downloadFilename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  };
+
+  const handleCopyPhoto = async () => {
+    if (!photoDataUrl) return;
+    try {
+      const res = await fetch(photoDataUrl);
+      const blob = await res.blob();
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      setCopiedImage(true);
+      setTimeout(() => setCopiedImage(false), 2500);
+    } catch (e) {
+      console.error('Failed to copy report image', e);
+      handleDownloadPhoto();
+    }
+  };
+
+  const handleNativeShare = async () => {
+    if (!photoDataUrl || !navigator.share) return;
+    try {
+      const res = await fetch(photoDataUrl);
+      const blob = await res.blob();
+      const file = new File([blob], downloadFilename, { type: 'image/png' });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          title,
+          text: messageText,
+          files: [file],
+        });
+      } else {
+        await navigator.share({
+          title,
+          text: messageText,
+        });
+      }
+    } catch (e) {
+      console.warn('Native share dismissed or unavailable', e);
+    }
+  };
+
+  const toggleSelectMember = (id: string) => {
+    setSelectedMemberIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const selectAllMembers = () => {
+    if (selectedMemberIds.length === teamMembers.length) {
+      setSelectedMemberIds([]);
+    } else {
+      setSelectedMemberIds(teamMembers.map((m) => m.id));
+    }
+  };
+
+  const logDispatch = (memberId: string, memberName: string, phone: string) => {
+    setDispatchLogs((prev) => [
+      {
+        memberId,
+        memberName,
+        phone,
+        timestamp: new Date().toLocaleTimeString(),
+        status: 'sent',
+      },
+      ...prev,
+    ]);
+  };
+
+  const handleSendToAllSelected = () => {
+    const selected = teamMembers.filter((m) => selectedMemberIds.includes(m.id));
+    if (selected.length === 0) return;
+
+    selected.forEach((member, index) => {
+      setTimeout(() => {
+        const url = getWhatsAppUrl(member.phone, messageText);
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }, index * 800);
+    });
+
+    const newLogs: DispatchResult[] = selected.map((m) => ({
+      memberId: m.id,
+      memberName: m.name,
+      phone: m.phone,
+      timestamp: new Date().toLocaleTimeString(),
+      status: 'sent',
+    }));
+    setDispatchLogs((prev) => [...newLogs, ...prev]);
+  };
+
+  const cleanCustomDigits = customPhone.replace(/\D/g, '');
+
+  if (!isOpen) return null;
+
+  return (
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-950/70 backdrop-blur-xs overflow-y-auto"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white rounded-2xl shadow-2xl border-2 border-slate-300 w-full max-w-4xl flex flex-col overflow-y-auto overscroll-contain my-auto ring-1 ring-slate-900/10"
+        style={{ maxHeight: 'min(90vh, calc(100% - 2rem))' }}
+      >
+        <div className="sticky top-0 z-20 flex items-center justify-between px-6 py-4 bg-emerald-600 text-white shrink-0 rounded-t-2xl">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-lg bg-white/20 flex items-center justify-center shadow-xs shrink-0">
+              <MessageSquare className="w-6 h-6 text-white" />
+            </div>
+            <div>
+              <h2 className="text-base sm:text-lg font-bold">{title}</h2>
+              <p className="text-xs text-emerald-100">{subtitle}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close WhatsApp dispatch modal"
+            className="p-1 rounded-lg text-emerald-100 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="p-5 sm:p-6 space-y-6 flex-1">
+          <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div>
+              <div className="flex items-center gap-2 text-emerald-800 font-semibold text-sm">
+                <Sparkles className="w-4 h-4 text-emerald-600" />
+                <span>Stock Report Ready to Send</span>
+              </div>
+              <p className="text-xs text-emerald-700 mt-0.5">
+                Copy the formatted summary or report snapshot, or send directly via WhatsApp below.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleCopyText}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-800 bg-white border border-emerald-300 rounded-lg hover:bg-emerald-50 transition-colors cursor-pointer"
+              >
+                {copiedText ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+                <span>{copiedText ? 'Copied Message!' : 'Copy Message'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleCopyPhoto}
+                disabled={!photoDataUrl || isGeneratingPhoto}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 transition-colors disabled:opacity-50 cursor-pointer shadow-xs"
+              >
+                {copiedImage ? <Check className="w-3.5 h-3.5" /> : <Camera className="w-3.5 h-3.5" />}
+                <span>{copiedImage ? 'Copied Photo!' : 'Copy Photo'}</span>
+              </button>
+
+              {typeof navigator !== 'undefined' && 'share' in navigator && (
+                <button
+                  type="button"
+                  onClick={handleNativeShare}
+                  disabled={!photoDataUrl}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Share2 className="w-3.5 h-3.5 text-slate-600" />
+                  <span>Share</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="flex flex-col space-y-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
+                  <Camera className="w-3.5 h-3.5 text-blue-600" />
+                  <span>Report Snapshot Photo</span>
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewZoom((prev) => (prev === 'full' ? 'fit' : 'full'))}
+                    className="inline-flex items-center gap-1 text-[11px] text-slate-700 bg-white border border-slate-300 px-2 py-0.5 rounded hover:bg-slate-100 font-medium cursor-pointer"
+                  >
+                    {previewZoom === 'full' ? (
+                      <ZoomOut className="w-3 h-3 text-slate-600" />
+                    ) : (
+                      <ZoomIn className="w-3 h-3 text-slate-600" />
+                    )}
+                    <span>{previewZoom === 'full' ? 'Fit' : '100% Zoom'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={captureReportPhoto}
+                    disabled={isGeneratingPhoto}
+                    className="text-[11px] text-blue-600 hover:text-blue-800 font-medium underline cursor-pointer"
+                  >
+                    {isGeneratingPhoto ? 'Refreshing...' : 'Re-capture'}
+                  </button>
+                  <span className="text-slate-300">·</span>
+                  <button
+                    type="button"
+                    onClick={handleDownloadPhoto}
+                    disabled={!photoDataUrl}
+                    className="inline-flex items-center gap-1 text-[11px] text-slate-600 hover:text-slate-900 font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    <Download className="w-3 h-3" />
+                    <span>Download PNG</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="relative border border-slate-300 bg-slate-50 rounded-lg overflow-hidden flex flex-col min-h-[240px] max-h-[340px]">
+                {isGeneratingPhoto ? (
+                  <div className="flex flex-col items-center justify-center flex-1 gap-2 p-6 text-slate-500">
+                    <div className="w-6 h-6 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin"></div>
+                    <span className="text-xs">Capturing report snapshot...</span>
+                  </div>
+                ) : photoDataUrl ? (
+                  <div className="w-full h-full p-2.5 overflow-x-auto overflow-y-auto bg-slate-100 flex flex-col items-start justify-start border border-slate-200 rounded">
+                    <img
+                      src={photoDataUrl}
+                      alt={title}
+                      className={`transition-all duration-150 block shadow-sm border border-slate-300 bg-white rounded ${
+                        previewZoom === 'full'
+                          ? 'min-w-[780px] w-full max-w-none h-auto object-contain cursor-zoom-out'
+                          : 'w-full max-w-full h-auto object-contain cursor-zoom-in'
+                      }`}
+                      onClick={() => setPreviewZoom((prev) => (prev === 'full' ? 'fit' : 'full'))}
+                    />
+                  </div>
+                ) : (
+                  <div className="p-6 text-xs text-slate-400 text-center flex-1 flex items-center justify-center">
+                    Snapshot pending capture. Click Re-capture above.
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-col space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
+                  <MessageSquare className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>WhatsApp Message Text</span>
+                </span>
+                <span className="text-[11px] text-slate-400 font-mono">
+                  {messageText.length} characters
+                </span>
+              </div>
+
+              <textarea
+                value={messageText}
+                onChange={(e) => setMessageText(e.target.value)}
+                rows={11}
+                className="w-full p-3 font-mono text-xs text-slate-800 bg-[#e7f5e8]/40 border border-emerald-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/30 resize-none leading-relaxed"
+                placeholder="WhatsApp report preview..."
+              />
+              <p className="text-[11px] text-slate-500">
+                You can adjust this summary before sending it to your team on WhatsApp.
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-3 pt-2 border-t border-slate-200">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Users className="w-4 h-4 text-slate-700" />
+                <h3 className="text-sm font-bold text-slate-900">Select Relevant Team Members</h3>
+                <span className="text-xs text-slate-500">
+                  ({selectedMemberIds.length} of {teamMembers.length} selected)
+                </span>
+              </div>
+
+              {teamMembers.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={selectAllMembers}
+                    className="text-xs font-medium text-emerald-700 hover:text-emerald-800 underline cursor-pointer"
+                  >
+                    {selectedMemberIds.length === teamMembers.length ? 'Deselect All' : 'Select All'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSendToAllSelected}
+                    disabled={selectedMemberIds.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors disabled:opacity-50 shadow-xs cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>Send to All Selected</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {teamMembers.length > 0 ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {teamMembers.map((member) => {
+                  const isSelected = selectedMemberIds.includes(member.id);
+                  return (
+                    <div
+                      key={member.id}
+                      className={`flex items-center justify-between p-3 rounded-lg border transition-all ${
+                        isSelected
+                          ? 'border-emerald-300 bg-emerald-50/50 shadow-2xs'
+                          : 'border-slate-200 bg-white hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelectMember(member.id)}
+                          className="w-4 h-4 text-emerald-600 rounded border-slate-300 focus:ring-emerald-500 cursor-pointer shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-slate-900 truncate">{member.name}</div>
+                          <div className="text-[11px] text-slate-500 flex items-center gap-1 truncate">
+                            <span>{member.role}</span>
+                            <span>·</span>
+                            <span className="font-mono text-slate-600">
+                              {formatPhoneNumber(member.phone)}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <a
+                        href={getWhatsAppUrl(member.phone, messageText)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() => logDispatch(member.id, member.name, member.phone)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-emerald-700 bg-emerald-100/70 hover:bg-emerald-200/80 rounded transition-colors shrink-0 cursor-pointer"
+                        title="Open WhatsApp chat with report prefilled"
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                        <span>Chat</span>
+                      </a>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-lg p-3">
+                No team members saved yet. Enter a WhatsApp number below or copy the report to share.
+              </p>
+            )}
+
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-1">
+              <div className="relative flex-1">
+                <Phone className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="tel"
+                  value={customPhone}
+                  onChange={(e) => setCustomPhone(e.target.value)}
+                  placeholder="Or enter a 10-digit WhatsApp number to send directly..."
+                  className="w-full pl-8 pr-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                />
+              </div>
+              {cleanCustomDigits.length >= 10 ? (
+                <a
+                  href={getWhatsAppUrl(customPhone, messageText)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => logDispatch('custom', 'Direct Number', customPhone)}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors shrink-0 cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>Send on WhatsApp</span>
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  disabled
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-emerald-600 rounded-lg opacity-50 shrink-0"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>Send on WhatsApp</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {dispatchLogs.length > 0 && (
+            <div className="space-y-2">
+              <span className="text-xs font-bold text-slate-600 uppercase tracking-wider">
+                Recent Dispatch Confirmations
+              </span>
+              <div className="space-y-1.5 max-h-28 overflow-y-auto">
+                {dispatchLogs.map((log, idx) => (
+                  <div
+                    key={idx}
+                    className="flex items-center justify-between p-2 rounded bg-slate-50 border border-slate-200 text-xs text-slate-700"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+                      <span className="font-medium text-slate-900">{log.memberName}</span>
+                      <span className="text-slate-400 font-mono">({log.phone})</span>
+                    </div>
+                    <span className="text-slate-500 text-[11px] font-mono">{log.timestamp}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between px-6 py-3.5 bg-slate-100 border-t-2 border-slate-200 shrink-0 rounded-b-2xl">
+          <div className="text-xs text-slate-500 flex items-center gap-1.5">
+            <Check className="w-4 h-4 text-emerald-600" />
+            <span>Live closing inventory report ready</span>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
+          >
+            Done
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 interface BranchCategoryPortalProps {
   currentBranchId: string;
   currentCategoryId: StockCategoryId;
@@ -537,6 +1077,7 @@ interface BranchCategoryPortalProps {
   chassisSerials?: Record<string, BatterySerialItem>;
   motorSerials?: Record<string, BatterySerialItem>;
   controllerSerials?: Record<string, BatterySerialItem>;
+  teamMembers?: TeamMember[];
 }
 
 export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
@@ -570,12 +1111,16 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
   chassisSerials = {},
   motorSerials = {},
   controllerSerials = {},
+  teamMembers = [],
 }) => {
   const [selectedDetailCategory, setSelectedDetailCategory] = React.useState<StockCategoryId | null>(null);
   const [serialSearchQuery, setSerialSearchQuery] = React.useState<string>('');
   const [branchSerialSearchQuery, setBranchSerialSearchQuery] = React.useState<string>('');
   const [insightFilter, setInsightFilter] = React.useState<'all' | 'battery' | 'charger' | 'vehicle'>('all');
   const [isItemInsightsExpanded, setIsItemInsightsExpanded] = React.useState<boolean>(false);
+  const [whatsAppReportScope, setWhatsAppReportScope] = React.useState<'combined' | 'branch' | null>(null);
+  const combinedSectionRef = React.useRef<HTMLElement>(null);
+  const branchSectionRef = React.useRef<HTMLElement>(null);
   const visibleBranches = React.useMemo(() => {
     if (allowedBranchIds && allowedBranchIds.length > 0) {
       const filtered = BRANCHES.filter((b) => allowedBranchIds.includes(b.id));
@@ -1000,7 +1545,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
       {viewStep === 'branches' ? (
         <div className="space-y-6">
           {stockSummary && visibleBranches.length > 1 && (
-            <section className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+            <section ref={combinedSectionRef} className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
               <div className="px-5 py-4 bg-slate-50 border-b border-slate-200 space-y-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
@@ -1015,8 +1560,19 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                       Live combined closing inventory across your {visibleBranches.length} accessible branches for Batteries, Chargers, and Vehicles
                     </p>
                   </div>
-                  <div className="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-bold font-mono tabular-nums">
-                    Combined Stock: {stockSummary.combined.totalUnits} units
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <div className="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-bold font-mono tabular-nums">
+                      Combined Stock: {stockSummary.combined.totalUnits} units
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setWhatsAppReportScope('combined')}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
+                      title="Send Combined All-Branches Stock Report to WhatsApp"
+                    >
+                      <MessageSquare className="w-3.5 h-3.5" />
+                      <span>Send to WhatsApp</span>
+                    </button>
                   </div>
                 </div>
 
@@ -1593,7 +2149,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
         /* STEP 2: Branch-Only Dashboard + Insights + Stock Category Selection */
         <div className="space-y-6">
           {/* BRANCH-SPECIFIC DASHBOARD & ITEM INSIGHTS */}
-          <section className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+          <section ref={branchSectionRef} className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
             <div className="px-5 py-4 bg-slate-50 border-b border-slate-200 space-y-3.5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -1606,8 +2162,19 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                     {selectedBranchInsights.latestDate ? ` · Latest register: ${selectedBranchInsights.latestDate}` : ''}
                   </p>
                 </div>
-                <div className="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-bold font-mono tabular-nums">
-                  {selectedBranch.shortName} Stock: {selectedBranchInsights.totalUnits} units
+                <div className="flex items-center gap-2 flex-wrap">
+                  <div className="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-bold font-mono tabular-nums">
+                    {selectedBranch.shortName} Stock: {selectedBranchInsights.totalUnits} units
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setWhatsAppReportScope('branch')}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
+                    title={`Send ${selectedBranch.shortName} Stock Report to WhatsApp`}
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    <span>Send to WhatsApp</span>
+                  </button>
                 </div>
               </div>
 
@@ -2808,6 +3375,137 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
     </div>
   );
 
+  const buildCombinedWhatsAppMessage = (): string => {
+    if (!stockSummary) return '';
+    const factoryCats = visibleBranchIdSet.has(FACTORY_BRANCH_ID)
+      ? getCategoriesForBranch(FACTORY_BRANCH_ID)
+      : [];
+    const showFactoryComponents =
+      factoryCats.includes('chassis') ||
+      factoryCats.includes('motor') ||
+      factoryCats.includes('controller');
+
+    const lines: string[] = [
+      `📊 *COMBINED STOCK REPORT (${visibleBranches.length} BRANCHES)*`,
+      `📅 *Date:* ${getIndianTodayDate()}`,
+      `━━━━━━━━━━━━━━━━━━━━━━━━━`,
+      `⚡ *COMBINED TOTAL STOCK:* *${stockSummary.combined.totalUnits}* units`,
+      `  • *Batteries:* *${stockSummary.combined.batteries}* (Std ${stockSummary.combined.batteriesStd} | Repair ${stockSummary.combined.batteriesRepair} | Service ${stockSummary.combined.batteriesService})`,
+      `  • *Chargers:* *${stockSummary.combined.chargers}*`,
+      `  • *Vehicles:* *${stockSummary.combined.vehicles}*`,
+    ];
+
+    if (showFactoryComponents) {
+      lines.push(
+        `  • *Factory Components:* Chassis *${stockSummary.combined.chassis}* | Motor *${stockSummary.combined.motors}* | Controller *${stockSummary.combined.controllers}*`
+      );
+    }
+
+    lines.push(``, `🏢 *BRANCH-BY-BRANCH BREAKDOWN:*`);
+    visibleBranches.forEach((b) => {
+      const row = stockSummary.byBranch[b.id];
+      const dateSuffix = row?.latestDate ? ` _(${row.latestDate})_` : '';
+      lines.push(
+        `  • *${b.shortName}:* *${row?.totalUnits ?? 0}* units (Bat: ${row?.batteries ?? 0}, Chg: ${row?.chargers ?? 0}, Veh: ${row?.vehicles ?? 0})${dateSuffix}`
+      );
+    });
+
+    lines.push(
+      `━━━━━━━━━━━━━━━━━━━━━━━━━`,
+      `📷 *Combined report snapshot photo ready.*`,
+      `⏱ _Updated at: ${getIndianCurrentTime()}_`
+    );
+
+    return lines.join('\n');
+  };
+
+  const buildBranchWhatsAppMessage = (): string => {
+    const lines: string[] = [
+      `📊 *BRANCH STOCK REPORT — ${selectedBranch.name}*`,
+      `📅 *Date:* ${selectedBranchInsights.latestDate || getIndianTodayDate()}`,
+      `━━━━━━━━━━━━━━━━━━━━━━━━━`,
+      `⚡ *TOTAL STOCK IN ${selectedBranch.shortName.toUpperCase()}:* *${selectedBranchInsights.totalUnits}* units`,
+    ];
+
+    selectedBranchInsights.primaryList.forEach((catData) => {
+      const catLabel = getCategoryMeta(catData.category).label;
+      lines.push(``, `📦 *${catLabel.toUpperCase()}:* *${catData.totalClosing}* units`);
+      const nonZeroModels = catData.models.filter((m) => m.closing > 0);
+      if (nonZeroModels.length > 0) {
+        nonZeroModels.forEach((m) => {
+          const colours =
+            catData.category === 'vehicle' ? catData.colourByModel[m.id] || [] : [];
+          const colourText =
+            colours.length > 0
+              ? ` (${colours.map((c) => `${c.colour}: ${c.count}`).join(', ')})`
+              : '';
+          lines.push(`  • *${m.name}:* *${m.closing}*${colourText}`);
+        });
+      }
+      if (catData.repairClosing > 0) {
+        lines.push(
+          `  • *${getSpecialModelLabel('repair', catData.category, 'short')}:* *${catData.repairClosing}*`
+        );
+      }
+      if (catData.serviceClosing > 0) {
+        lines.push(
+          `  • *${getSpecialModelLabel('service', catData.category, 'short')}:* *${catData.serviceClosing}*`
+        );
+      }
+    });
+
+    if (
+      selectedBranch.id === FACTORY_BRANCH_ID &&
+      (selectedBranchInsights.chassis ||
+        selectedBranchInsights.motor ||
+        selectedBranchInsights.controller)
+    ) {
+      lines.push(``, `🏭 *FACTORY COMPONENTS:*`);
+      if (selectedBranchInsights.chassis) {
+        lines.push(`  • *Chassis:* *${selectedBranchInsights.chassis.totalClosing}*`);
+      }
+      if (selectedBranchInsights.motor) {
+        lines.push(`  • *Motor:* *${selectedBranchInsights.motor.totalClosing}*`);
+      }
+      if (selectedBranchInsights.controller) {
+        lines.push(`  • *Controller:* *${selectedBranchInsights.controller.totalClosing}*`);
+      }
+    }
+
+    lines.push(
+      `━━━━━━━━━━━━━━━━━━━━━━━━━`,
+      `📷 *Branch report snapshot photo ready.*`,
+      `⏱ _Updated at: ${getIndianCurrentTime()}_`
+    );
+
+    return lines.join('\n');
+  };
+
+  const whatsAppModal =
+    whatsAppReportScope === 'combined' && stockSummary ? (
+      <PortalWhatsAppModal
+        isOpen={true}
+        onClose={() => setWhatsAppReportScope(null)}
+        title="Send Combined Stock Report to WhatsApp"
+        subtitle={`All ${visibleBranches.length} accessible branches · Total: ${stockSummary.combined.totalUnits} units`}
+        initialMessage={buildCombinedWhatsAppMessage()}
+        downloadFilename={`Combined_Stock_Report_${getIndianTodayDate()}.png`}
+        teamMembers={teamMembers}
+        captureNodeRef={combinedSectionRef}
+      />
+    ) : whatsAppReportScope === 'branch' ? (
+      <PortalWhatsAppModal
+        isOpen={true}
+        onClose={() => setWhatsAppReportScope(null)}
+        title={`Send ${selectedBranch.shortName} Stock Report to WhatsApp`}
+        subtitle={`${selectedBranch.name} · Total: ${selectedBranchInsights.totalUnits} units`}
+        initialMessage={buildBranchWhatsAppMessage()}
+        downloadFilename={`${selectedBranch.shortName.replace(/\s+/g, '_')}_Stock_Report_${selectedBranchInsights.latestDate || getIndianTodayDate()}.png`}
+        teamMembers={teamMembers}
+        captureNodeRef={branchSectionRef}
+      />
+    ) : null;
+
   const detailModal = selectedDetailCategory ? (
     <DashboardDetailModal
       isOpen={Boolean(selectedDetailCategory)}
@@ -2841,6 +3539,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
           </div>
         </div>
         {detailModal}
+        {whatsAppModal}
       </>
     );
   }
@@ -2849,6 +3548,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
     <>
       <div className="py-2">{content}</div>
       {detailModal}
+      {whatsAppModal}
     </>
   );
 };
