@@ -886,10 +886,8 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                       <label className="block font-bold text-slate-800 mb-1">
                         Quantity (Units)
                       </label>
-                      <input
-                        type="number"
-                        min="1"
-                        max={MAX_MFG_UNITS_PER_ROW}
+                      <select
+                        aria-label="Quantity (Units)"
                         value={quantity}
                         onChange={(e) => {
                           const nextQty = Math.min(
@@ -899,8 +897,16 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                           setQuantity(nextQty);
                           setUnits((prev) => ensureMfgUnitsCount(prev, nextQty));
                         }}
-                        className="w-full px-2.5 py-2 border border-slate-300 rounded-lg bg-white text-slate-900 font-bold tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                      />
+                        className="w-full px-2.5 py-2 border border-slate-300 rounded-lg bg-white text-slate-900 font-bold tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
+                      >
+                        {Array.from({ length: MAX_MFG_UNITS_PER_ROW }, (_, i) => i + 1).map(
+                          (num) => (
+                            <option key={num} value={num}>
+                              {num} {num === 1 ? 'Unit' : 'Units'}
+                            </option>
+                          )
+                        )}
+                      </select>
                     </div>
                   </div>
                 </div>
