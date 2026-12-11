@@ -1480,6 +1480,26 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     [controllerSerials, isVehicle, isPrimaryInwardMode, entryType, selectedColId, columns]
   );
 
+  const filterAndRankComponentSerials = (
+    list: BatterySerialItem[],
+    query: string
+  ): BatterySerialItem[] => {
+    const cleanQuery = query.trim().toUpperCase().replace(/\s+/g, '');
+    if (!cleanQuery) return list;
+    return list
+      .filter((item) =>
+        item.serialNo.trim().toUpperCase().replace(/\s+/g, '').includes(cleanQuery)
+      )
+      .sort((a, b) => {
+        const sa = a.serialNo.trim().toUpperCase().replace(/\s+/g, '');
+        const sb = b.serialNo.trim().toUpperCase().replace(/\s+/g, '');
+        const rank = (sn: string) =>
+          sn === cleanQuery ? 0 : sn.endsWith(cleanQuery) ? 1 : sn.startsWith(cleanQuery) ? 2 : 3;
+        const diff = rank(sa) - rank(sb);
+        return diff !== 0 ? diff : a.serialNo.localeCompare(b.serialNo);
+      });
+  };
+
   const isVehicleComponentUsedInAnyUnit = (
     field: keyof VehicleUnitSerials,
     sn: string,
@@ -5377,6 +5397,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                     if (shouldAttachRef) assignedFocusRef = true;
 
                                     const datalistId = `veh-${key}-${idx}`;
+                                    const searchQuery = currentVal.replace(/\s+/g, '');
+                                    const filteredAvailableList = filterAndRankComponentSerials(
+                                      availableList,
+                                      currentVal
+                                    );
 
                                     return (
                                       <div
@@ -5389,7 +5414,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                           </label>
                                           {availableList.length > 0 && (
                                             <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
-                                              {availableList.length} in {activeModelLabel} stock
+                                              {searchQuery
+                                                ? `${filteredAvailableList.length} of ${availableList.length} matching`
+                                                : `${availableList.length} in ${activeModelLabel} stock`}
                                             </span>
                                           )}
                                         </div>
@@ -5400,7 +5427,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                               shouldAttachRef ? firstMissingVehicleInputRef : undefined
                                             }
                                             type="text"
-                                            list={availableList.length > 0 ? datalistId : undefined}
+                                            list={filteredAvailableList.length > 0 ? datalistId : undefined}
                                             required
                                             aria-required="true"
                                             placeholder={placeholder}
@@ -5418,9 +5445,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                                 : 'border-blue-300 focus:ring-blue-500'
                                             }`}
                                           />
-                                          {availableList.length > 0 && (
+                                          {filteredAvailableList.length > 0 && (
                                             <datalist id={datalistId}>
-                                              {availableList.map((s) => (
+                                              {filteredAvailableList.map((s) => (
                                                 <option key={s.serialNo} value={s.serialNo}>
                                                   {s.modelName}
                                                 </option>
@@ -5467,39 +5494,46 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                               Available {shortName} in Stock ({activeModelLabel}) — tap to fill:
                                             </span>
                                             <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto pr-0.5">
-                                              {availableList.map((item) => {
-                                                const sn = item.serialNo.trim().toUpperCase();
-                                                const isSelectedHere = currentVal === sn;
-                                                const isUsedElsewhere = isVehicleComponentUsedInAnyUnit(
-                                                  key,
-                                                  sn,
-                                                  'primary',
-                                                  idx
-                                                );
-                                                return (
-                                                  <button
-                                                    key={sn}
-                                                    type="button"
-                                                    disabled={isUsedElsewhere}
-                                                    onClick={() =>
-                                                      updateVehicleUnitField(
-                                                        idx,
-                                                        key,
-                                                        isSelectedHere ? '' : sn
-                                                      )
-                                                    }
-                                                    className={`px-2 py-0.5 rounded font-mono text-[11px] font-bold border transition-colors ${
-                                                      isUsedElsewhere
-                                                        ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed line-through'
-                                                        : isSelectedHere
-                                                        ? `${chipSelected} cursor-pointer`
-                                                        : `${chipIdle} cursor-pointer`
-                                                    }`}
-                                                  >
-                                                    {isSelectedHere ? `✓ ${sn}` : sn}
-                                                  </button>
-                                                );
-                                              })}
+                                              {filteredAvailableList.length > 0 ? (
+                                                filteredAvailableList.map((item) => {
+                                                  const sn = item.serialNo.trim().toUpperCase();
+                                                  const isSelectedHere = currentVal === sn;
+                                                  const isUsedElsewhere = isVehicleComponentUsedInAnyUnit(
+                                                    key,
+                                                    sn,
+                                                    'primary',
+                                                    idx
+                                                  );
+                                                  return (
+                                                    <button
+                                                      key={sn}
+                                                      type="button"
+                                                      disabled={isUsedElsewhere}
+                                                      onClick={() =>
+                                                        updateVehicleUnitField(
+                                                          idx,
+                                                          key,
+                                                          isSelectedHere ? '' : sn
+                                                        )
+                                                      }
+                                                      className={`px-2 py-0.5 rounded font-mono text-[11px] font-bold border transition-colors ${
+                                                        isUsedElsewhere
+                                                          ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed line-through'
+                                                          : isSelectedHere
+                                                          ? `${chipSelected} cursor-pointer`
+                                                          : `${chipIdle} cursor-pointer`
+                                                      }`}
+                                                    >
+                                                      {isSelectedHere ? `✓ ${sn}` : sn}
+                                                    </button>
+                                                  );
+                                                })
+                                              ) : (
+                                                <span className="text-[10px] opacity-80">
+                                                  No in-stock {shortName.toLowerCase()} serial matching{' '}
+                                                  <strong className="font-mono">&quot;{currentVal}&quot;</strong>.
+                                                </span>
+                                              )}
                                             </div>
                                           </div>
                                         ) : (
@@ -5753,6 +5787,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                             Boolean(extraVal?.invalidCells.has(cellKey)) &&
                                             (!isCellMissing || validationAttempted);
                                           const datalistId = `veh-in-${eIdx}-${key}-${uIdx}`;
+                                          const searchQuery = currentVal.replace(/\s+/g, '');
+                                          const filteredAvailableList = filterAndRankComponentSerials(
+                                            availableList,
+                                            currentVal
+                                          );
 
                                           return (
                                             <div
@@ -5765,14 +5804,16 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                                 </label>
                                                 {availableList.length > 0 && (
                                                   <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
-                                                    {availableList.length} in {extraName} stock
+                                                    {searchQuery
+                                                      ? `${filteredAvailableList.length} of ${availableList.length} matching`
+                                                      : `${availableList.length} in ${extraName} stock`}
                                                   </span>
                                                 )}
                                               </div>
                                               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-1.5 min-w-0">
                                                 <input
                                                   type="text"
-                                                  list={availableList.length > 0 ? datalistId : undefined}
+                                                  list={filteredAvailableList.length > 0 ? datalistId : undefined}
                                                   required
                                                   aria-required="true"
                                                   placeholder={placeholder}
@@ -5791,9 +5832,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                                       : 'border-blue-300 focus:ring-blue-500'
                                                   }`}
                                                 />
-                                                {availableList.length > 0 && (
+                                                {filteredAvailableList.length > 0 && (
                                                   <datalist id={datalistId}>
-                                                    {availableList.map((s) => (
+                                                    {filteredAvailableList.map((s) => (
                                                       <option key={s.serialNo} value={s.serialNo}>
                                                         {s.modelName}
                                                       </option>
@@ -5842,41 +5883,48 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                                     Available {shortName} in Stock ({extraName}) — tap to fill:
                                                   </span>
                                                   <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto pr-0.5">
-                                                    {availableList.map((item) => {
-                                                      const sn = item.serialNo.trim().toUpperCase();
-                                                      const isSelectedHere = currentVal === sn;
-                                                      const isUsedElsewhere =
-                                                        isVehicleComponentUsedInAnyUnit(
-                                                          key,
-                                                          sn,
-                                                          eIdx,
-                                                          uIdx
+                                                    {filteredAvailableList.length > 0 ? (
+                                                      filteredAvailableList.map((item) => {
+                                                        const sn = item.serialNo.trim().toUpperCase();
+                                                        const isSelectedHere = currentVal === sn;
+                                                        const isUsedElsewhere =
+                                                          isVehicleComponentUsedInAnyUnit(
+                                                            key,
+                                                            sn,
+                                                            eIdx,
+                                                            uIdx
+                                                          );
+                                                        return (
+                                                          <button
+                                                            key={sn}
+                                                            type="button"
+                                                            disabled={isUsedElsewhere}
+                                                            onClick={() =>
+                                                              updateExtraInVehicleUnitField(
+                                                                eIdx,
+                                                                uIdx,
+                                                                key,
+                                                                isSelectedHere ? '' : sn
+                                                              )
+                                                            }
+                                                            className={`px-2 py-0.5 rounded font-mono text-[11px] font-bold border transition-colors ${
+                                                              isUsedElsewhere
+                                                                ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed line-through'
+                                                                : isSelectedHere
+                                                                ? `${chipSelected} cursor-pointer`
+                                                                : `${chipIdle} cursor-pointer`
+                                                            }`}
+                                                          >
+                                                            {isSelectedHere ? `✓ ${sn}` : sn}
+                                                          </button>
                                                         );
-                                                      return (
-                                                        <button
-                                                          key={sn}
-                                                          type="button"
-                                                          disabled={isUsedElsewhere}
-                                                          onClick={() =>
-                                                            updateExtraInVehicleUnitField(
-                                                              eIdx,
-                                                              uIdx,
-                                                              key,
-                                                              isSelectedHere ? '' : sn
-                                                            )
-                                                          }
-                                                          className={`px-2 py-0.5 rounded font-mono text-[11px] font-bold border transition-colors ${
-                                                            isUsedElsewhere
-                                                              ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed line-through'
-                                                              : isSelectedHere
-                                                              ? `${chipSelected} cursor-pointer`
-                                                              : `${chipIdle} cursor-pointer`
-                                                          }`}
-                                                        >
-                                                          {isSelectedHere ? `✓ ${sn}` : sn}
-                                                        </button>
-                                                      );
-                                                    })}
+                                                      })
+                                                    ) : (
+                                                      <span className="text-[10px] opacity-80">
+                                                        No in-stock {shortName.toLowerCase()} serial matching{' '}
+                                                        <strong className="font-mono">&quot;{currentVal}&quot;</strong>.
+                                                      </span>
+                                                    )}
                                                   </div>
                                                 </div>
                                               )}

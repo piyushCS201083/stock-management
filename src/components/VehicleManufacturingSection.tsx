@@ -1248,6 +1248,39 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                                   (validationAttempted && f.valueUpper.length < 3);
 
                                 const datalistId = `mfg-${rowIdx}-${uIdx}-${f.key}`;
+                                const searchQuery = f.valueUpper.replace(/\s+/g, '');
+                                const filteredAvailableList = searchQuery
+                                  ? f.availableList
+                                      .filter((s) =>
+                                        s.serialNo
+                                          .trim()
+                                          .toUpperCase()
+                                          .replace(/\s+/g, '')
+                                          .includes(searchQuery)
+                                      )
+                                      .sort((a, b) => {
+                                        const sa = a.serialNo
+                                          .trim()
+                                          .toUpperCase()
+                                          .replace(/\s+/g, '');
+                                        const sb = b.serialNo
+                                          .trim()
+                                          .toUpperCase()
+                                          .replace(/\s+/g, '');
+                                        const rank = (sn: string) =>
+                                          sn === searchQuery
+                                            ? 0
+                                            : sn.endsWith(searchQuery)
+                                            ? 1
+                                            : sn.startsWith(searchQuery)
+                                            ? 2
+                                            : 3;
+                                        const diff = rank(sa) - rank(sb);
+                                        return diff !== 0
+                                          ? diff
+                                          : a.serialNo.localeCompare(b.serialNo);
+                                      })
+                                  : f.availableList;
 
                                 return (
                                   <div
@@ -1286,7 +1319,7 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                                       <input
                                         type="text"
                                         required
-                                        list={f.availableList.length > 0 ? datalistId : undefined}
+                                        list={filteredAvailableList.length > 0 ? datalistId : undefined}
                                         placeholder={`Enter or pick ${row.modelName} ${f.label}`}
                                         value={f.rawVal}
                                         onChange={(e) =>
@@ -1337,9 +1370,9 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                                       </div>
                                     </div>
 
-                                    {f.availableList.length > 0 && (
+                                    {filteredAvailableList.length > 0 && (
                                       <datalist id={datalistId}>
-                                        {f.availableList.map((s) => (
+                                        {filteredAvailableList.map((s) => (
                                           <option key={s.serialNo} value={s.serialNo}>
                                             {s.modelName}
                                           </option>
@@ -1351,45 +1384,54 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                                       <div className={`flex items-center justify-between text-[11px] font-bold ${f.textTone}`}>
                                         <span>Available {f.shortName} in Stock ({row.modelName})</span>
                                         <span className={`px-1.5 py-0.5 rounded border font-mono text-[10px] ${f.badgeTone}`}>
-                                          {f.availableList.length} in stock
+                                          {searchQuery
+                                            ? `${filteredAvailableList.length} of ${f.availableList.length} matching`
+                                            : `${f.availableList.length} in stock`}
                                         </span>
                                       </div>
                                       {f.availableList.length > 0 ? (
                                         <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto pr-1">
-                                          {f.availableList.map((s) => {
-                                            const sn = s.serialNo.trim().toUpperCase();
-                                            const isSelectedHere = f.valueUpper === sn;
-                                            const isUsedElsewhere = isComponentUsedElsewhere(
-                                              f.key,
-                                              sn,
-                                              row.scope,
-                                              uIdx
-                                            );
-                                            return (
-                                              <button
-                                                key={sn}
-                                                type="button"
-                                                disabled={isUsedElsewhere}
-                                                onClick={() =>
-                                                  updateUnitField(
-                                                    row.scope,
-                                                    uIdx,
-                                                    f.key,
-                                                    isSelectedHere ? '' : sn
-                                                  )
-                                                }
-                                                className={`px-2 py-1 rounded-md font-mono text-[11px] font-bold border transition-colors ${
-                                                  isUsedElsewhere
-                                                    ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed line-through'
-                                                    : isSelectedHere
-                                                    ? `${f.chipSelected} cursor-pointer`
-                                                    : `${f.chipIdle} cursor-pointer`
-                                                }`}
-                                              >
-                                                {isSelectedHere ? `✓ ${sn}` : sn}
-                                              </button>
-                                            );
-                                          })}
+                                          {filteredAvailableList.length > 0 ? (
+                                            filteredAvailableList.map((s) => {
+                                              const sn = s.serialNo.trim().toUpperCase();
+                                              const isSelectedHere = f.valueUpper === sn;
+                                              const isUsedElsewhere = isComponentUsedElsewhere(
+                                                f.key,
+                                                sn,
+                                                row.scope,
+                                                uIdx
+                                              );
+                                              return (
+                                                <button
+                                                  key={sn}
+                                                  type="button"
+                                                  disabled={isUsedElsewhere}
+                                                  onClick={() =>
+                                                    updateUnitField(
+                                                      row.scope,
+                                                      uIdx,
+                                                      f.key,
+                                                      isSelectedHere ? '' : sn
+                                                    )
+                                                  }
+                                                  className={`px-2 py-1 rounded-md font-mono text-[11px] font-bold border transition-colors ${
+                                                    isUsedElsewhere
+                                                      ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed line-through'
+                                                      : isSelectedHere
+                                                      ? `${f.chipSelected} cursor-pointer`
+                                                      : `${f.chipIdle} cursor-pointer`
+                                                  }`}
+                                                >
+                                                  {isSelectedHere ? `✓ ${sn}` : sn}
+                                                </button>
+                                              );
+                                            })
+                                          ) : (
+                                            <p className={`text-[11px] opacity-80 ${f.textTone}`}>
+                                              No in-stock {f.shortName.toLowerCase()} serial matching{' '}
+                                              <span className="font-mono font-bold">&quot;{f.valueUpper}&quot;</span>.
+                                            </p>
+                                          )}
                                         </div>
                                       ) : (
                                         <p className={`text-[11px] opacity-80 ${f.textTone}`}>
