@@ -22,6 +22,7 @@ import {
   getSpecialModelLabel,
   getVehicleColoursForModel,
   isFactoryOnlyCategory,
+  normalizeContainerLotNo,
   normalizeVehicleColourName,
   parseBatteryRecordKey,
 } from './types/stock';
@@ -3819,6 +3820,10 @@ export default function App() {
         const cleanChassis = entry.chassisNo?.trim().toUpperCase();
         const cleanMotor = entry.motorNo?.trim().toUpperCase();
         const cleanController = entry.controllerNo?.trim().toUpperCase();
+        const cleanLot = normalizeContainerLotNo(entry.containerLotNo);
+        const cleanChsLot = normalizeContainerLotNo(entry.chassisLotNo);
+        const cleanMtrLot = normalizeContainerLotNo(entry.motorLotNo);
+        const cleanCtlLot = normalizeContainerLotNo(entry.controllerLotNo);
         const prevExisting = updatedSerials[cleanSerial];
         const existing: BatterySerialItem = prevExisting
           ? {
@@ -3830,6 +3835,10 @@ export default function App() {
               ...(cleanChassis ? { chassisNo: cleanChassis } : {}),
               ...(cleanMotor ? { motorNo: cleanMotor } : {}),
               ...(cleanController ? { controllerNo: cleanController } : {}),
+              ...(cleanLot ? { containerLotNo: cleanLot } : {}),
+              ...(cleanChsLot ? { chassisLotNo: cleanChsLot } : {}),
+              ...(cleanMtrLot ? { motorLotNo: cleanMtrLot } : {}),
+              ...(cleanCtlLot ? { controllerLotNo: cleanCtlLot } : {}),
               batchNo: entry.batchNo,
               modelId: entry.modelId,
               modelName: entry.modelName,
@@ -3919,6 +3928,10 @@ export default function App() {
         if (cleanChassis) existing.chassisNo = cleanChassis;
         if (cleanMotor) existing.motorNo = cleanMotor;
         if (cleanController) existing.controllerNo = cleanController;
+        if (cleanLot) existing.containerLotNo = cleanLot;
+        if (cleanChsLot) existing.chassisLotNo = cleanChsLot;
+        if (cleanMtrLot) existing.motorLotNo = cleanMtrLot;
+        if (cleanCtlLot) existing.controllerLotNo = cleanCtlLot;
 
         updatedSerials[cleanSerial] = existing;
         savedList.push(existing);
@@ -4598,6 +4611,22 @@ export default function App() {
               detail?.controllerNo?.trim().toUpperCase() ||
               knownVeh?.controllerNo ||
               knownMfg?.controllerNo;
+            const linkedLot =
+              normalizeContainerLotNo(detail?.containerLotNo) ||
+              normalizeContainerLotNo(knownVeh?.containerLotNo) ||
+              normalizeContainerLotNo(knownMfg?.containerLotNo);
+            const linkedChsLot =
+              normalizeContainerLotNo(detail?.chassisLotNo) ||
+              normalizeContainerLotNo(knownVeh?.chassisLotNo) ||
+              normalizeContainerLotNo(knownMfg?.chassisLotNo);
+            const linkedMtrLot =
+              normalizeContainerLotNo(detail?.motorLotNo) ||
+              normalizeContainerLotNo(knownVeh?.motorLotNo) ||
+              normalizeContainerLotNo(knownMfg?.motorLotNo);
+            const linkedCtlLot =
+              normalizeContainerLotNo(detail?.controllerLotNo) ||
+              normalizeContainerLotNo(knownVeh?.controllerLotNo) ||
+              normalizeContainerLotNo(knownMfg?.controllerLotNo);
             const unitBatch =
               (detail?.batchNo && detail.batchNo.trim()) ||
               knownVeh?.batchNo ||
@@ -4609,6 +4638,10 @@ export default function App() {
               ...(linkedChassis ? { chassisNo: linkedChassis } : {}),
               ...(linkedMotor ? { motorNo: linkedMotor } : {}),
               ...(linkedController ? { controllerNo: linkedController } : {}),
+              ...(linkedLot ? { containerLotNo: linkedLot } : {}),
+              ...(linkedChsLot ? { chassisLotNo: linkedChsLot } : {}),
+              ...(linkedMtrLot ? { motorLotNo: linkedMtrLot } : {}),
+              ...(linkedCtlLot ? { controllerLotNo: linkedCtlLot } : {}),
               batchNo: unitBatch,
               modelId: item.modelId,
               modelName: item.modelName,
@@ -6012,6 +6045,10 @@ export default function App() {
                       chassisNo: mfgMatch.chassisNo,
                       motorNo: mfgMatch.motorNo,
                       controllerNo: mfgMatch.controllerNo,
+                      ...(mfgMatch.containerLotNo ? { containerLotNo: mfgMatch.containerLotNo } : {}),
+                      ...(mfgMatch.chassisLotNo ? { chassisLotNo: mfgMatch.chassisLotNo } : {}),
+                      ...(mfgMatch.motorLotNo ? { motorLotNo: mfgMatch.motorLotNo } : {}),
+                      ...(mfgMatch.controllerLotNo ? { controllerLotNo: mfgMatch.controllerLotNo } : {}),
                       batchNo: mfgMatch.colour,
                       modelId: mfgMatch.modelId,
                       modelName: mfgMatch.modelName,
@@ -7029,6 +7066,39 @@ export default function App() {
                   </span>
                 </div>
               </div>
+
+              {(liveSelectedSerial.containerLotNo ||
+                liveSelectedSerial.chassisLotNo ||
+                liveSelectedSerial.motorLotNo ||
+                liveSelectedSerial.controllerLotNo) && (
+                <div className="p-3 bg-indigo-50/70 border border-indigo-200 rounded-lg space-y-1.5">
+                  <span className="text-[11px] font-bold text-indigo-950 uppercase tracking-wider block">
+                    Container No. / Lot Traceability
+                  </span>
+                  <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
+                    {liveSelectedSerial.containerLotNo && (
+                      <span className="px-2 py-0.5 rounded bg-indigo-600 text-white border border-indigo-700 font-bold">
+                        Lot: {liveSelectedSerial.containerLotNo}
+                      </span>
+                    )}
+                    {liveSelectedSerial.chassisLotNo && (
+                      <span className="px-2 py-0.5 rounded bg-cyan-50 text-cyan-900 border border-cyan-200 font-bold">
+                        Chassis Lot: {liveSelectedSerial.chassisLotNo}
+                      </span>
+                    )}
+                    {liveSelectedSerial.motorLotNo && (
+                      <span className="px-2 py-0.5 rounded bg-purple-50 text-purple-900 border border-purple-200 font-bold">
+                        Motor Lot: {liveSelectedSerial.motorLotNo}
+                      </span>
+                    )}
+                    {liveSelectedSerial.controllerLotNo && (
+                      <span className="px-2 py-0.5 rounded bg-orange-50 text-orange-900 border border-orange-200 font-bold">
+                        Controller Lot: {liveSelectedSerial.controllerLotNo}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {(liveSelectedSerial.chassisNo ||
                 liveSelectedSerial.motorNo ||

@@ -6,6 +6,7 @@ import {
   ManufacturingRecord,
   StockCategoryId,
   getVehicleColoursForModel,
+  normalizeContainerLotNo,
   normalizeVehicleColourName,
 } from '../types/stock';
 import {
@@ -47,6 +48,7 @@ import {
   Search,
   Link2,
   Trash2,
+  Package,
 } from 'lucide-react';
 
 interface VehicleManufacturingUnit {
@@ -124,6 +126,7 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
 }) => {
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [isLogExpanded, setIsLogExpanded] = useState(false);
+  const [isLotBalanceExpanded, setIsLotBalanceExpanded] = useState(false);
 
   const todayIST = getIndianTodayDate();
   const todayISO = getIndianTodayISODate();
@@ -301,6 +304,141 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
     );
   };
 
+  const deriveUnitLots = (u: VehicleManufacturingUnit) => {
+    const cleanC = u.chassisNo.trim().toUpperCase();
+    const cleanM = u.motorNo.trim().toUpperCase();
+    const cleanCtl = u.controllerNo.trim().toUpperCase();
+    const chassisLotNo =
+      (cleanC && normalizeContainerLotNo(chassisSerials[cleanC]?.containerLotNo)) || undefined;
+    const motorLotNo =
+      (cleanM && normalizeContainerLotNo(motorSerials[cleanM]?.containerLotNo)) || undefined;
+    const controllerLotNo =
+      (cleanCtl && normalizeContainerLotNo(controllerSerials[cleanCtl]?.containerLotNo)) ||
+      undefined;
+    const uniqueLots = Array.from(
+      new Set([chassisLotNo, motorLotNo, controllerLotNo].filter((l): l is string => Boolean(l)))
+    );
+    const containerLotNo =
+      uniqueLots.length === 1
+        ? uniqueLots[0]
+        : uniqueLots.length > 1
+        ? uniqueLots.join(' / ')
+        : undefined;
+    return {
+      containerLotNo,
+      chassisLotNo,
+      motorLotNo,
+      controllerLotNo,
+    };
+  };
+
+  const factoryLotBalances = useMemo(() => {
+    const splitLots = (raw?: string | null): string[] => {
+      const clean = normalizeContainerLotNo(raw);
+      if (!clean) return [];
+      return clean
+        .split(/\s*\/\s*/)
+        .map((part) => normalizeContainerLotNo(part))
+        .filter(Boolean);
+    };
+
+    const map = new Map<
+      string,
+      {
+        lotNo: string;
+        chassisTotal: number;
+        chassisInStock: number;
+        motorTotal: number;
+        motorInStock: number;
+        controllerTotal: number;
+        controllerInStock: number;
+        manufacturedCount: number;
+        vehicleInStock: number;
+      }
+    >();
+
+    const getEntry = (lotNo: string) => {
+      let existing = map.get(lotNo);
+      if (!existing) {
+        existing = {
+          lotNo,
+          chassisTotal: 0,
+          chassisInStock: 0,
+          motorTotal: 0,
+          motorInStock: 0,
+          controllerTotal: 0,
+          controllerInStock: 0,
+          manufacturedCount: 0,
+          vehicleInStock: 0,
+        };
+        map.set(lotNo, existing);
+      }
+      return existing;
+    };
+
+    const addComponentMap = (
+      serialMap: Record<string, BatterySerialItem>,
+      type: 'chassis' | 'motor' | 'controller'
+    ) => {
+      Object.values(serialMap).forEach((s) => {
+        if (!s || (s.branchId || FACTORY_BRANCH_ID) !== FACTORY_BRANCH_ID) return;
+        const lot = normalizeContainerLotNo(s.containerLotNo);
+        if (!lot) return;
+        const entry = getEntry(lot);
+        const isInStock = s.status === 'in_stock';
+        if (type === 'chassis') {
+          entry.chassisTotal += 1;
+          if (isInStock) entry.chassisInStock += 1;
+        } else if (type === 'motor') {
+          entry.motorTotal += 1;
+          if (isInStock) entry.motorInStock += 1;
+        } else {
+          entry.controllerTotal += 1;
+          if (isInStock) entry.controllerInStock += 1;
+        }
+      });
+    };
+
+    addComponentMap(chassisSerials, 'chassis');
+    addComponentMap(motorSerials, 'motor');
+    addComponentMap(controllerSerials, 'controller');
+
+    manufacturingLogs.forEach((log) => {
+      const touched = new Set<string>([
+        ...splitLots(log.containerLotNo),
+        ...splitLots(log.chassisLotNo),
+        ...splitLots(log.motorLotNo),
+        ...splitLots(log.controllerLotNo),
+      ]);
+      touched.forEach((lot) => {
+        getEntry(lot).manufacturedCount += 1;
+      });
+    });
+
+    if (vehicleSerials) {
+      Object.values(vehicleSerials).forEach((v) => {
+        if (!v || (v.branchId || FACTORY_BRANCH_ID) !== FACTORY_BRANCH_ID) return;
+        if (v.status !== 'in_stock') return;
+        const touched = new Set<string>([
+          ...splitLots(v.containerLotNo),
+          ...splitLots(v.chassisLotNo),
+          ...splitLots(v.motorLotNo),
+          ...splitLots(v.controllerLotNo),
+        ]);
+        touched.forEach((lot) => {
+          getEntry(lot).vehicleInStock += 1;
+        });
+      });
+    }
+
+    return Array.from(map.values()).sort((a, b) => {
+      const remA = a.chassisInStock + a.motorInStock + a.controllerInStock + a.vehicleInStock;
+      const remB = b.chassisInStock + b.motorInStock + b.controllerInStock + b.vehicleInStock;
+      if ((remA > 0) !== (remB > 0)) return remA > 0 ? -1 : 1;
+      return a.lotNo.localeCompare(b.lotNo);
+    });
+  }, [chassisSerials, motorSerials, controllerSerials, manufacturingLogs, vehicleSerials]);
+
   const filteredManufacturingLogs = useMemo(() => {
     const q = logSearchQuery.trim().toLowerCase();
     if (!q) return manufacturingLogs;
@@ -310,6 +448,10 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
         log.chassisNo,
         log.motorNo,
         log.controllerNo,
+        log.containerLotNo,
+        log.chassisLotNo,
+        log.motorLotNo,
+        log.controllerLotNo,
         log.modelName,
         log.colour,
         log.date,
@@ -508,6 +650,7 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
           return;
         }
 
+        const lots = deriveUnitLots(u);
         payloadItems.push({
           modelId: row.modelId,
           modelName: row.modelName,
@@ -515,6 +658,10 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
           chassisNo: cleanChassis,
           motorNo: cleanMotor,
           controllerNo: cleanController,
+          ...(lots.containerLotNo ? { containerLotNo: lots.containerLotNo } : {}),
+          ...(lots.chassisLotNo ? { chassisLotNo: lots.chassisLotNo } : {}),
+          ...(lots.motorLotNo ? { motorLotNo: lots.motorLotNo } : {}),
+          ...(lots.controllerLotNo ? { controllerLotNo: lots.controllerLotNo } : {}),
         });
       }
     }
@@ -649,6 +796,139 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
         </div>
       </div>
 
+      {/* Factory Container / Lot Remaining Balance Bar */}
+      {factoryLotBalances.length > 0 && (
+        <>
+          <div className="bg-indigo-50/60 px-4 py-2.5 flex items-center justify-between border-t border-indigo-200 text-xs">
+            <button
+              type="button"
+              onClick={() => setIsLotBalanceExpanded((v) => !v)}
+              className="inline-flex items-center gap-2 font-bold text-indigo-950 hover:text-indigo-700 cursor-pointer"
+            >
+              <Package className="w-3.5 h-3.5 text-indigo-700" />
+              <span>
+                Container / Lot Remaining Balance ({factoryLotBalances.length}{' '}
+                {factoryLotBalances.length === 1 ? 'Lot' : 'Lots'})
+              </span>
+              {isLotBalanceExpanded ? (
+                <ChevronUp className="w-3.5 h-3.5 text-indigo-600" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5 text-indigo-600" />
+              )}
+            </button>
+
+            <span className="text-[11px] font-mono text-indigo-900 hidden sm:inline">
+              Remaining Components:{' '}
+              <strong>
+                {factoryLotBalances.reduce(
+                  (s, l) => s + l.chassisInStock + l.motorInStock + l.controllerInStock,
+                  0
+                )}
+              </strong>{' '}
+              ({factoryLotBalances.reduce((s, l) => s + l.chassisInStock, 0)} Chs ·{' '}
+              {factoryLotBalances.reduce((s, l) => s + l.motorInStock, 0)} Mtr ·{' '}
+              {factoryLotBalances.reduce((s, l) => s + l.controllerInStock, 0)} Ctl)
+            </span>
+          </div>
+
+          {isLotBalanceExpanded && (
+            <div className="p-3 sm:p-4 bg-indigo-50/20 border-t border-indigo-200">
+              <div className="overflow-x-auto border border-indigo-200 rounded-xl bg-white">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead>
+                    <tr className="bg-indigo-950 text-white font-bold">
+                      <th className="py-2 px-3">Container / Lot No.</th>
+                      <th className="py-2 px-3 text-center">Chassis (Rem / Total)</th>
+                      <th className="py-2 px-3 text-center">Motor (Rem / Total)</th>
+                      <th className="py-2 px-3 text-center">Controller (Rem / Total)</th>
+                      <th className="py-2 px-3 text-center">Mfgd Vehicles (Factory Stock)</th>
+                      <th className="py-2 px-3 text-right">Trace</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {factoryLotBalances.map((lot) => (
+                      <tr key={lot.lotNo} className="hover:bg-indigo-50/40">
+                        <td className="py-2 px-3 font-mono font-extrabold text-indigo-900 whitespace-nowrap">
+                          <span className="px-2 py-0.5 rounded bg-indigo-100 border border-indigo-200">
+                            {lot.lotNo}
+                          </span>
+                        </td>
+                        <td className="py-2 px-3 text-center font-mono whitespace-nowrap">
+                          {lot.chassisTotal > 0 ? (
+                            <span
+                              className={
+                                lot.chassisInStock > 0
+                                  ? 'font-bold text-cyan-800'
+                                  : 'text-slate-400'
+                              }
+                            >
+                              {lot.chassisInStock} / {lot.chassisTotal}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-center font-mono whitespace-nowrap">
+                          {lot.motorTotal > 0 ? (
+                            <span
+                              className={
+                                lot.motorInStock > 0
+                                  ? 'font-bold text-purple-800'
+                                  : 'text-slate-400'
+                              }
+                            >
+                              {lot.motorInStock} / {lot.motorTotal}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-center font-mono whitespace-nowrap">
+                          {lot.controllerTotal > 0 ? (
+                            <span
+                              className={
+                                lot.controllerInStock > 0
+                                  ? 'font-bold text-orange-800'
+                                  : 'text-slate-400'
+                              }
+                            >
+                              {lot.controllerInStock} / {lot.controllerTotal}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-center font-mono whitespace-nowrap">
+                          <span className="font-bold text-emerald-800">{lot.manufacturedCount}</span>
+                          {lot.vehicleInStock > 0 && (
+                            <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
+                              {lot.vehicleInStock} in factory
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLogSearchQuery(lot.lotNo);
+                              setIsLogExpanded(true);
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-md cursor-pointer"
+                          >
+                            <Search className="w-3 h-3" />
+                            <span>View Vehicles</span>
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
       {/* Manufactured Vehicles Assembly Log Bar */}
       <div className="bg-slate-50 px-4 py-2.5 flex items-center justify-between border-t border-slate-200 text-xs">
         <button
@@ -668,7 +948,8 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
         {manufacturingLogs[0] && (
           <span className="text-[11px] text-slate-500 hidden sm:inline font-mono">
             Latest: <strong className="text-slate-800">{manufacturingLogs[0].vehicleSerialNo}</strong> (
-            {manufacturingLogs[0].modelName} · {manufacturingLogs[0].colour})
+            {manufacturingLogs[0].modelName} · {manufacturingLogs[0].colour}
+            {manufacturingLogs[0].containerLotNo ? ` · Lot: ${manufacturingLogs[0].containerLotNo}` : ''})
           </span>
         )}
       </div>
@@ -688,7 +969,7 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                     type="text"
                     value={logSearchQuery}
                     onChange={(e) => setLogSearchQuery(e.target.value)}
-                    placeholder="Search by Chassis No., Motor No., Controller No., or Model..."
+                    placeholder="Search by Chassis No., Motor No., Controller No., Container / Lot No., or Model..."
                     className="w-full pl-8 pr-8 py-2 text-xs font-mono text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
                   />
                   {logSearchQuery && (
@@ -718,6 +999,7 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                       <tr className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
                         <th className="py-2 px-3">Date</th>
                         <th className="py-2 px-3">Model &amp; Colour</th>
+                        <th className="py-2 px-3">Container / Lot No.</th>
                         <th className="py-2 px-3">Unified Vehicle / Chassis No.</th>
                         <th className="py-2 px-3">Motor No.</th>
                         <th className="py-2 px-3">Controller No.</th>
@@ -734,6 +1016,31 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                               <span className="ml-1.5 px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-bold">
                                 {log.colour}
                               </span>
+                            )}
+                          </td>
+                          <td className="py-2 px-3 whitespace-nowrap">
+                            {log.containerLotNo ? (
+                              <div className="space-y-0.5">
+                                <span className="inline-block px-2 py-0.5 rounded bg-indigo-50 text-indigo-900 border border-indigo-200 font-mono font-bold text-[10px]">
+                                  {log.containerLotNo}
+                                </span>
+                                {(log.chassisLotNo || log.motorLotNo || log.controllerLotNo) &&
+                                  (log.chassisLotNo !== log.containerLotNo ||
+                                    log.motorLotNo !== log.containerLotNo ||
+                                    log.controllerLotNo !== log.containerLotNo) && (
+                                    <div className="text-[9px] font-mono text-slate-500">
+                                      {[
+                                        log.chassisLotNo ? `C:${log.chassisLotNo}` : '',
+                                        log.motorLotNo ? `M:${log.motorLotNo}` : '',
+                                        log.controllerLotNo ? `Ctl:${log.controllerLotNo}` : '',
+                                      ]
+                                        .filter(Boolean)
+                                        .join(' · ')}
+                                    </div>
+                                  )}
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">—</span>
                             )}
                           </td>
                           <td className="py-2 px-3 font-mono font-extrabold whitespace-nowrap">
@@ -1257,13 +1564,20 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                                 const searchQuery = f.valueUpper.replace(/\s+/g, '');
                                 const filteredAvailableList = searchQuery
                                   ? f.availableList
-                                      .filter((s) =>
-                                        s.serialNo
+                                      .filter((s) => {
+                                        const snClean = s.serialNo
                                           .trim()
                                           .toUpperCase()
-                                          .replace(/\s+/g, '')
-                                          .includes(searchQuery)
-                                      )
+                                          .replace(/\s+/g, '');
+                                        const lotClean = normalizeContainerLotNo(s.containerLotNo).replace(
+                                          /\s+/g,
+                                          ''
+                                        );
+                                        return (
+                                          snClean.includes(searchQuery) ||
+                                          (lotClean && lotClean.includes(searchQuery))
+                                        );
+                                      })
                                       .sort((a, b) => {
                                         const sa = a.serialNo
                                           .trim()
@@ -1315,7 +1629,11 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                                             : isAlreadyUsed
                                             ? 'Already Fitted / Dispatched'
                                             : match?.status === 'in_stock'
-                                            ? `In ${f.shortName} Stock (will deduct)`
+                                            ? `In ${f.shortName} Stock${
+                                                match.containerLotNo
+                                                  ? ` · Lot: ${match.containerLotNo}`
+                                                  : ''
+                                              } (will deduct)`
                                             : `New / Auto-deduct from ${f.shortName} Stock`}
                                         </span>
                                       )}
@@ -1420,16 +1738,32 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                                                       isSelectedHere ? '' : sn
                                                     )
                                                   }
-                                                  className={`px-2 py-1 rounded-md font-mono text-[11px] font-bold border transition-colors ${
-                                                    isUsedElsewhere
-                                                      ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed line-through'
-                                                      : isSelectedHere
-                                                      ? `${f.chipSelected} cursor-pointer`
-                                                      : `${f.chipIdle} cursor-pointer`
-                                                  }`}
-                                                >
-                                                  {isSelectedHere ? `✓ ${sn}` : sn}
-                                                </button>
+                                                   className={`px-2 py-1 rounded-md font-mono text-[11px] font-bold border transition-colors ${
+                                                     isUsedElsewhere
+                                                       ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed line-through'
+                                                       : isSelectedHere
+                                                       ? `${f.chipSelected} cursor-pointer`
+                                                       : `${f.chipIdle} cursor-pointer`
+                                                   }`}
+                                                   title={
+                                                     s.containerLotNo
+                                                       ? `Container / Lot: ${s.containerLotNo}`
+                                                       : undefined
+                                                   }
+                                                 >
+                                                   <span>{isSelectedHere ? `✓ ${sn}` : sn}</span>
+                                                   {s.containerLotNo && (
+                                                     <span
+                                                       className={`ml-1 text-[9px] px-1 py-0.2 rounded ${
+                                                         isSelectedHere
+                                                           ? 'bg-white/20 text-white'
+                                                           : 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                                                       }`}
+                                                     >
+                                                       Lot:{s.containerLotNo}
+                                                     </span>
+                                                   )}
+                                                 </button>
                                               );
                                             })
                                           ) : (
@@ -1524,40 +1858,48 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                   </div>
                   <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
                     {allItemRows.flatMap((row, rIdx) =>
-                      row.units.map((u, uIdx) => (
-                        <div
-                          key={`${rIdx}-${uIdx}`}
-                          className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 font-mono text-[11px]"
-                        >
-                          <div className="px-2 py-1 rounded bg-cyan-500/15 border border-cyan-400/30 text-cyan-200 truncate">
-                            <span className="text-[9px] uppercase text-cyan-300/80 block font-sans font-bold">
-                              {totalVehiclesToManufacture > 1
-                                ? `${row.modelName} (${row.colour || '—'}) · `
-                                : ''}
-                              Chassis No.
-                            </span>
-                            <strong className="text-white">
-                              {u.chassisNo.trim().toUpperCase() || 'CHASSIS_NO'}
-                            </strong>
+                      row.units.map((u, uIdx) => {
+                        const unitLots = deriveUnitLots(u);
+                        return (
+                          <div key={`${rIdx}-${uIdx}`} className="space-y-1">
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 font-mono text-[11px]">
+                              <div className="px-2 py-1 rounded bg-cyan-500/15 border border-cyan-400/30 text-cyan-200 truncate">
+                                <span className="text-[9px] uppercase text-cyan-300/80 block font-sans font-bold">
+                                  {totalVehiclesToManufacture > 1
+                                    ? `${row.modelName} (${row.colour || '—'}) · `
+                                    : ''}
+                                  Chassis No.
+                                </span>
+                                <strong className="text-white">
+                                  {u.chassisNo.trim().toUpperCase() || 'CHASSIS_NO'}
+                                </strong>
+                              </div>
+                              <div className="px-2 py-1 rounded bg-purple-500/15 border border-purple-400/30 text-purple-200 truncate">
+                                <span className="text-[9px] uppercase text-purple-300/80 block font-sans font-bold">
+                                  Motor No.
+                                </span>
+                                <strong className="text-white">
+                                  {u.motorNo.trim().toUpperCase() || 'MOTOR_NO'}
+                                </strong>
+                              </div>
+                              <div className="px-2 py-1 rounded bg-orange-500/15 border border-orange-400/30 text-orange-200 truncate">
+                                <span className="text-[9px] uppercase text-orange-300/80 block font-sans font-bold">
+                                  Controller No.
+                                </span>
+                                <strong className="text-white">
+                                  {u.controllerNo.trim().toUpperCase() || 'CONTROLLER_NO'}
+                                </strong>
+                              </div>
+                            </div>
+                            {unitLots.containerLotNo && (
+                              <div className="text-[10px] font-mono text-indigo-300 px-1">
+                                Derived Container / Lot No.:{' '}
+                                <strong className="text-white">{unitLots.containerLotNo}</strong>
+                              </div>
+                            )}
                           </div>
-                          <div className="px-2 py-1 rounded bg-purple-500/15 border border-purple-400/30 text-purple-200 truncate">
-                            <span className="text-[9px] uppercase text-purple-300/80 block font-sans font-bold">
-                              Motor No.
-                            </span>
-                            <strong className="text-white">
-                              {u.motorNo.trim().toUpperCase() || 'MOTOR_NO'}
-                            </strong>
-                          </div>
-                          <div className="px-2 py-1 rounded bg-orange-500/15 border border-orange-400/30 text-orange-200 truncate">
-                            <span className="text-[9px] uppercase text-orange-300/80 block font-sans font-bold">
-                              Controller No.
-                            </span>
-                            <strong className="text-white">
-                              {u.controllerNo.trim().toUpperCase() || 'CONTROLLER_NO'}
-                            </strong>
-                          </div>
-                        </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
                   <p className="text-[10px] text-slate-400 leading-snug">

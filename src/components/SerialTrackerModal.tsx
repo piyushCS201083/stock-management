@@ -9,6 +9,8 @@ import {
   getSpecialModelLabel,
   getVehicleColoursForModel,
   isFactoryOnlyCategory,
+  requiresContainerLot,
+  normalizeContainerLotNo,
 } from '../types/stock';
 import { getIndianTodayDate } from '../utils/date';
 import {
@@ -64,6 +66,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
   const catMeta = getCategoryMeta(category);
   const isCharger = category === 'charger';
   const isVehicle = category === 'vehicle';
+  const requiresLot = requiresContainerLot(category);
   const entityCap = catMeta.label;
   const entityUpper = catMeta.upper;
   const entityLower = catMeta.label.toLowerCase();
@@ -93,12 +96,14 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
   const [newSerialNo, setNewSerialNo] = useState('');
   const [newModelId, setNewModelId] = useState(defaultFallbackModelId);
   const [newBatchNo, setNewBatchNo] = useState('');
+  const [newContainerLotNo, setNewContainerLotNo] = useState('');
   const [newStatus, setNewStatus] = useState<'in_stock' | 'dispatched' | 'in_repair' | 'service_standby'>('in_stock');
 
   useEffect(() => {
     if (isOpen) {
       setStatusFilter(initialStatusFilter);
       setAddSerialError(null);
+      setNewContainerLotNo('');
     }
   }, [isOpen, initialStatusFilter]);
 
@@ -172,6 +177,10 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
         !search ||
         item.serialNo.toLowerCase().includes(search) ||
         (item.batchNo && item.batchNo.toLowerCase().includes(search)) ||
+        (item.containerLotNo && item.containerLotNo.toLowerCase().includes(search)) ||
+        (item.chassisLotNo && item.chassisLotNo.toLowerCase().includes(search)) ||
+        (item.motorLotNo && item.motorLotNo.toLowerCase().includes(search)) ||
+        (item.controllerLotNo && item.controllerLotNo.toLowerCase().includes(search)) ||
         item.modelName.toLowerCase().includes(search) ||
         (item.chassisNo && item.chassisNo.toLowerCase().includes(search)) ||
         (item.motorNo && item.motorNo.toLowerCase().includes(search)) ||
@@ -276,6 +285,14 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
         ? { id: 'service', name: getSpecialModelLabel('service', category, 'short') }
         : columns.find((c) => c.id === newModelId) || { id: newModelId, name: newModelId };
 
+    const cleanLot = normalizeContainerLotNo(newContainerLotNo);
+    if (requiresLot && newStatus !== 'dispatched' && !cleanLot) {
+      setAddSerialError(
+        `Container No. / Lot No. is mandatory for inwarding ${entityLower} stock.`
+      );
+      return;
+    }
+
     if (newStatus !== 'dispatched' && selectedModelClosingStock !== undefined) {
       if (selectedModelClosingStock <= 0) {
         setAddSerialError(
@@ -318,6 +335,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
     const newItem: BatterySerialItem = {
       serialNo: cleanSerial,
       batchNo: newBatchNo.trim() || defaultClr,
+      ...(cleanLot ? { containerLotNo: cleanLot } : {}),
       modelId: col.id,
       modelName: col.name,
       branchId,
@@ -340,6 +358,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
     }
     setNewSerialNo('');
     setNewBatchNo(isVehicle ? defaultClr : '');
+    setNewContainerLotNo('');
     setNewPartner('');
     setNewCause('');
     setAddSerialError(null);
@@ -609,8 +628,13 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                       {/* Model */}
                       <td className="py-2.5 px-3 font-semibold text-slate-900">
                         <div>{item.modelName}</div>
-                        {(item.chassisNo || item.motorNo || item.controllerNo) && (
+                        {(item.containerLotNo || item.chassisNo || item.motorNo || item.controllerNo) && (
                           <div className="mt-1 flex flex-wrap gap-1 font-mono text-[10px] font-bold">
+                            {item.containerLotNo && (
+                              <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200">
+                                Lot: {item.containerLotNo}
+                              </span>
+                            )}
                             {item.chassisNo && (
                               <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
                                 CHS: {item.chassisNo}
@@ -790,6 +814,39 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                   </div>
                 )}
               </div>
+
+              {(selectedSerial.containerLotNo ||
+                selectedSerial.chassisLotNo ||
+                selectedSerial.motorLotNo ||
+                selectedSerial.controllerLotNo) && (
+                <div className="p-3 bg-indigo-50/70 border border-indigo-200 rounded-lg space-y-1.5">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-indigo-950 block">
+                    Container / Lot Source Traceability
+                  </span>
+                  <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
+                    {selectedSerial.containerLotNo && (
+                      <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-900 border border-indigo-300 font-bold">
+                        Lot No: {selectedSerial.containerLotNo}
+                      </span>
+                    )}
+                    {selectedSerial.chassisLotNo && (
+                      <span className="px-2 py-0.5 rounded bg-cyan-50 text-cyan-900 border border-cyan-200 font-bold">
+                        Chassis Lot: {selectedSerial.chassisLotNo}
+                      </span>
+                    )}
+                    {selectedSerial.motorLotNo && (
+                      <span className="px-2 py-0.5 rounded bg-purple-50 text-purple-900 border border-purple-200 font-bold">
+                        Motor Lot: {selectedSerial.motorLotNo}
+                      </span>
+                    )}
+                    {selectedSerial.controllerLotNo && (
+                      <span className="px-2 py-0.5 rounded bg-orange-50 text-orange-900 border border-orange-200 font-bold">
+                        Controller Lot: {selectedSerial.controllerLotNo}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {(selectedSerial.chassisNo || selectedSerial.motorNo || selectedSerial.controllerNo) && (
                 <div className="p-3 bg-emerald-50/70 border border-emerald-200 rounded-lg space-y-1.5">
@@ -1100,6 +1157,25 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                   )}
                 </div>
               </div>
+
+              {requiresLot && (
+                <div>
+                  <label className="block font-medium text-indigo-950 mb-1">
+                    Container No. / Lot No. {newStatus !== 'dispatched' ? '*' : ''}
+                  </label>
+                  <input
+                    type="text"
+                    required={newStatus !== 'dispatched'}
+                    placeholder="Mandatory: e.g. CONT-01 or LOT-NOV26-A"
+                    value={newContainerLotNo}
+                    onChange={(e) => {
+                      setAddSerialError(null);
+                      setNewContainerLotNo(e.target.value.toUpperCase());
+                    }}
+                    className="w-full px-2.5 py-1.5 border border-indigo-300 rounded font-mono font-bold uppercase bg-indigo-50/40 focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                  />
+                </div>
+              )}
 
               <div>
                 <div className="flex items-center justify-between mb-1">

@@ -14,6 +14,8 @@ import {
   normalizeVehicleColourName,
   getSpecialModelLabel,
   isFactoryOnlyCategory,
+  requiresContainerLot,
+  normalizeContainerLotNo,
 } from '../types/stock';
 import { calculateRecordTotals } from '../utils/storage';
 import {
@@ -57,6 +59,10 @@ export interface SerialEntryPayload {
   chassisNo?: string;
   motorNo?: string;
   controllerNo?: string;
+  containerLotNo?: string;
+  chassisLotNo?: string;
+  motorLotNo?: string;
+  controllerLotNo?: string;
   batchNo?: string;
   modelId: string;
   modelName: string;
@@ -209,6 +215,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       modelId: string;
       quantity: number;
       batchNo?: string;
+      containerLotNo?: string;
       isCustomColour?: boolean;
       serialInput?: string;
       vehicleUnits?: VehicleUnitSerials[];
@@ -223,8 +230,12 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   const [inCauseText, setInCauseText] = useState<string>('');
   const [inSerialInput, setInSerialInput] = useState<string>('');
   const [inBatchNo, setInBatchNo] = useState<string>('');
+  const [containerLotNo, setContainerLotNo] = useState<string>('');
+  const [inContainerLotNo, setInContainerLotNo] = useState<string>('');
   const [isCustomColour, setIsCustomColour] = useState<boolean>(false);
   const [isCustomInColour, setIsCustomInColour] = useState<boolean>(false);
+
+  const requiresLot = requiresContainerLot(category);
 
   const [scannerTarget, setScannerTarget] = useState<
     'primary' | 'both_in' | { kind: 'out' | 'in'; index: number }
@@ -244,12 +255,25 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   const [saveError, setSaveError] = useState<string | null>(null);
   const serialInputRef = React.useRef<HTMLInputElement>(null);
   const inSerialInputRef = React.useRef<HTMLInputElement>(null);
+  const containerLotInputRef = React.useRef<HTMLInputElement>(null);
+  const inContainerLotInputRef = React.useRef<HTMLInputElement>(null);
   const firstMissingVehicleInputRef = React.useRef<HTMLInputElement>(null);
   const batchInputRef = React.useRef<HTMLInputElement>(null);
   const excelFileInputRef = React.useRef<HTMLInputElement>(null);
   const isBatchCustomRef = React.useRef<boolean>(false);
   const aiTypingTimerRef = React.useRef<number | null>(null);
   const aiTypingTargetRef = React.useRef<string | null>(null);
+
+  const knownContainerLots = useMemo(() => {
+    const lotSet = new Set<string>();
+    [serials, chassisSerials, motorSerials, controllerSerials].forEach((map) => {
+      Object.values(map || {}).forEach((item) => {
+        const lot = normalizeContainerLotNo(item?.containerLotNo);
+        if (lot) lotSet.add(lot);
+      });
+    });
+    return Array.from(lotSet).sort();
+  }, [serials, chassisSerials, motorSerials, controllerSerials]);
 
   const otherBranches = BRANCHES.filter((b) => b.id !== activeBranch.id);
 
@@ -1021,6 +1045,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       setServiceAction('in');
       setExtraOutItems([]);
       setExtraInItems([]);
+      setContainerLotNo('');
+      setInContainerLotNo('');
       const nextMode: 'in' | 'out' | 'both' | 'repair_in' | 'repair_out' | 'service' =
         initialEntryType === 'transfer' ? 'out' : initialEntryType || 'in';
       if (initialEntryType === 'transfer') {
@@ -1525,6 +1551,26 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     });
   };
 
+  const findComponentLotBySerial = (
+    field: keyof VehicleUnitSerials,
+    sn: string
+  ): string => {
+    const clean = sn.trim().toUpperCase();
+    if (!clean) return '';
+    const map =
+      field === 'chassisNo'
+        ? chassisSerials
+        : field === 'motorNo'
+        ? motorSerials
+        : controllerSerials;
+    const direct = map[clean];
+    if (direct?.containerLotNo) return normalizeContainerLotNo(direct.containerLotNo);
+    const matched = Object.values(map || {}).find(
+      (it) => (it?.serialNo || '').trim().toUpperCase() === clean
+    );
+    return normalizeContainerLotNo(matched?.containerLotNo);
+  };
+
   const updateVehicleUnitField = (
     index: number,
     field: keyof VehicleUnitSerials,
@@ -1533,10 +1579,18 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     setVehicleUnits((prev) =>
       prev.map((unit, idx) => (idx === index ? { ...unit, [field]: value } : unit))
     );
-    if (isVehicle && field === 'chassisNo' && value.trim()) {
-      const associatedColour = getVehicleColourFromSerial(value);
-      if (associatedColour) {
-        applyAutoColourToPrimary(associatedColour, selectedColId);
+    if (isVehicle && value.trim()) {
+      if (field === 'chassisNo') {
+        const associatedColour = getVehicleColourFromSerial(value);
+        if (associatedColour) {
+          applyAutoColourToPrimary(associatedColour, selectedColId);
+        }
+      }
+      if (!containerLotNo.trim()) {
+        const componentLot = findComponentLotBySerial(field, value);
+        if (componentLot) {
+          setContainerLotNo(componentLot);
+        }
       }
     }
   };
@@ -1547,6 +1601,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     field: keyof VehicleUnitSerials,
     value: string
   ) => {
+    const componentLot = isVehicle && value.trim() ? findComponentLotBySerial(field, value) : '';
     setExtraInItems((prev) =>
       prev.map((extra, eIdx) => {
         if (eIdx !== extraIdx) return extra;
@@ -1568,9 +1623,13 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           vehicleUnits: nextUnits,
           batchNo: nextBatch,
           isCustomColour: nextCustom,
+          ...(!extra.containerLotNo && componentLot ? { containerLotNo: componentLot } : {}),
         };
       })
     );
+    if (componentLot && !containerLotNo.trim()) {
+      setContainerLotNo(componentLot);
+    }
   };
 
   const handleScanComplete = (scannedSerial: string, detectedBatch?: string) => {
@@ -2043,6 +2102,25 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     return collected;
   };
 
+  const extractLotFromExcelRows = (rows: unknown[][]): string => {
+    if (!rows || rows.length === 0) return '';
+    const scanLimit = Math.min(rows.length, 10);
+    for (let r = 0; r < scanLimit; r += 1) {
+      const row = Array.isArray(rows[r]) ? rows[r] : [];
+      for (let c = 0; c < row.length; c += 1) {
+        const header = String(row[c] ?? '').trim();
+        if (/^(container|lot|container\s*\/?\s*lot)(\s*(no\.?|number|#))?$/i.test(header)) {
+          for (let rr = r + 1; rr < Math.min(rows.length, r + 15); rr += 1) {
+            const nextRow = Array.isArray(rows[rr]) ? rows[rr] : [];
+            const val = normalizeContainerLotNo(String(nextRow[c] ?? ''));
+            if (val) return val;
+          }
+        }
+      }
+    }
+    return '';
+  };
+
   const handleExcelSerialUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -2053,6 +2131,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       const workbook = XLSX.read(buffer, { type: 'array' });
 
       let extracted: string[] = [];
+      let detectedLot = '';
       for (const sheetName of workbook.SheetNames) {
         const sheet = workbook.Sheets[sheetName];
         if (!sheet) continue;
@@ -2060,6 +2139,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         const found = extractSerialsFromExcelRows(rows, category);
         if (found.length > 0) {
           extracted = found;
+          detectedLot = extractLotFromExcelRows(rows);
           break;
         }
       }
@@ -2075,10 +2155,13 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       cancelAiTyping(false);
       setSerialInput(extracted.join(', '));
       setQuantity(extracted.length);
+      if (detectedLot && !containerLotNo.trim()) {
+        setContainerLotNo(detectedLot);
+      }
       setValidationAttempted(false);
       setExcelImportStatus({
         type: 'success',
-        message: `Fetched ${extracted.length} ${entityLower} serial number${extracted.length === 1 ? '' : 's'} from "${file.name}" — Quantity set to ${extracted.length}.`,
+        message: `Fetched ${extracted.length} ${entityLower} serial number${extracted.length === 1 ? '' : 's'} from "${file.name}"${detectedLot ? ` (Lot: ${detectedLot})` : ''} — Quantity set to ${extracted.length}.`,
       });
     } catch (err) {
       setExcelImportStatus({
@@ -2318,8 +2401,12 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       cancelAiTyping(true);
     }
 
+    const normalizedPrimaryLot = normalizeContainerLotNo(containerLotNo);
+    const normalizedBothInLot = normalizeContainerLotNo(inContainerLotNo);
+
     if (entryType !== 'both') {
       const missingBatch = !batchNo.trim();
+      const missingContainerLot = requiresLot && isPrimaryInwardMode && !normalizedPrimaryLot;
       const extraInMissingBatch =
         entryType === 'in' &&
         extraInItems.some((it) => it.quantity > 0 && !(it.batchNo || '').trim());
@@ -2327,13 +2414,16 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         const extraInVehicleError =
           entryType === 'in' && extraInVehicleValidations.some((v) => v.hasError);
         if (
+          missingContainerLot ||
           vehicleInwardValidation.hasError ||
           missingBatch ||
           extraInMissingBatch ||
           extraInVehicleError
         ) {
           setValidationAttempted(true);
-          if (vehicleInwardValidation.hasError) {
+          if (missingContainerLot) {
+            containerLotInputRef.current?.focus();
+          } else if (vehicleInwardValidation.hasError) {
             firstMissingVehicleInputRef.current?.focus();
           } else if (missingBatch) {
             batchInputRef.current?.focus();
@@ -2356,6 +2446,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         const extraInSerialError =
           entryType === 'in' && extraInSerialValidations.some((v) => v.hasError);
         if (
+          missingContainerLot ||
           missingSerial ||
           missingBatch ||
           dupCheck.hasError ||
@@ -2367,7 +2458,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           extraInSerialError
         ) {
           setValidationAttempted(true);
-          if (missingSerial || dupCheck.hasError || outQtyMismatch) {
+          if (missingContainerLot) {
+            containerLotInputRef.current?.focus();
+          } else if (missingSerial || dupCheck.hasError || outQtyMismatch) {
             serialInputRef.current?.focus();
           } else if (missingBatch) {
             batchInputRef.current?.focus();
@@ -2377,6 +2470,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       }
     } else {
       const bothInDupCheck = validateInwardSerials(inSerialInput);
+      const missingBothContainerLot = requiresLot && !normalizedBothInLot;
       const missingBothVehicleColour = isVehicle && (!inBatchNo.trim() || !batchNo.trim());
       const outQtyMismatch = primarySerialValidation.underQuantity;
       const extraHasSerialError = extraOutSerialValidations.some(
@@ -2386,6 +2480,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         (it) => it.quantity > 0 && !(it.batchNo || '').trim()
       );
       if (
+        missingBothContainerLot ||
         bothInDupCheck.hasError ||
         primarySerialValidation.hasError ||
         outQtyMismatch ||
@@ -2394,7 +2489,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         missingBothVehicleColour
       ) {
         setValidationAttempted(true);
-        if (bothInDupCheck.hasError) {
+        if (missingBothContainerLot) {
+          inContainerLotInputRef.current?.focus();
+        } else if (bothInDupCheck.hasError) {
           inSerialInputRef.current?.focus();
         } else if (primarySerialValidation.hasError || outQtyMismatch) {
           serialInputRef.current?.focus();
@@ -2463,6 +2560,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           ...(chassisNo ? { chassisNo } : {}),
           ...(existingItem?.motorNo ? { motorNo: existingItem.motorNo } : {}),
           ...(existingItem?.controllerNo ? { controllerNo: existingItem.controllerNo } : {}),
+          ...(existingItem?.containerLotNo ? { containerLotNo: existingItem.containerLotNo } : {}),
+          ...(existingItem?.chassisLotNo ? { chassisLotNo: existingItem.chassisLotNo } : {}),
+          ...(existingItem?.motorLotNo ? { motorLotNo: existingItem.motorLotNo } : {}),
+          ...(existingItem?.controllerLotNo ? { controllerLotNo: existingItem.controllerLotNo } : {}),
           ...(resolvedBatch ? { batchNo: resolvedBatch } : {}),
         };
       });
@@ -2516,6 +2617,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       inSerials.forEach((s) => {
         allSerialEntries.push({
           serialNo: s,
+          ...(normalizedBothInLot ? { containerLotNo: normalizedBothInLot } : {}),
           batchNo: inColour,
           modelId: inCol.id,
           modelName: inCol.name,
@@ -2616,6 +2718,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
               : {}),
             ...(existingItem?.motorNo ? { motorNo: existingItem.motorNo } : {}),
             ...(existingItem?.controllerNo ? { controllerNo: existingItem.controllerNo } : {}),
+            ...(existingItem?.containerLotNo ? { containerLotNo: existingItem.containerLotNo } : {}),
+            ...(existingItem?.chassisLotNo ? { chassisLotNo: existingItem.chassisLotNo } : {}),
+            ...(existingItem?.motorLotNo ? { motorLotNo: existingItem.motorLotNo } : {}),
+            ...(existingItem?.controllerLotNo ? { controllerLotNo: existingItem.controllerLotNo } : {}),
             batchNo: outColourForItem,
             modelId: item.modelId,
             modelName: item.modelName,
@@ -2688,6 +2794,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           modelName: string;
           quantity: number;
           batchNo: string;
+          containerLotNo: string;
           providedSerials: string[];
           vehicleUnits: VehicleUnitSerials[];
         }> = [
@@ -2696,6 +2803,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             modelName: primaryInName,
             quantity,
             batchNo: batchNo.trim() || getDefaultBatchName('in', selectedColId),
+            containerLotNo: normalizedPrimaryLot,
             providedSerials: buildSerialList(effectiveSerialInput),
             vehicleUnits: vehicleUnits.slice(0, targetVehicleUnitCount),
           },
@@ -2712,6 +2820,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 batchNo: isVehicle
                   ? (item.batchNo && item.batchNo.trim()) || getDefaultBatchName('in', item.modelId)
                   : (item.batchNo && item.batchNo.trim()) || mName,
+                containerLotNo:
+                  normalizeContainerLotNo(item.containerLotNo) || normalizedPrimaryLot,
                 providedSerials: buildSerialList(item.serialInput || ''),
                 vehicleUnits: ensureVehicleUnitsCount(item.vehicleUnits, unitCount),
               };
@@ -2761,11 +2871,19 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
               const cleanMotor = unit.motorNo.trim().toUpperCase();
               const cleanController = unit.controllerNo.trim().toUpperCase();
               if (!cleanChassis) return;
+              const chsLot = findComponentLotBySerial('chassisNo', cleanChassis);
+              const mtrLot = findComponentLotBySerial('motorNo', cleanMotor);
+              const ctlLot = findComponentLotBySerial('controllerNo', cleanController);
+              const effectiveLot = item.containerLotNo || chsLot || mtrLot || ctlLot;
               allSerialEntries.push({
                 serialNo: cleanChassis,
                 chassisNo: cleanChassis,
                 motorNo: cleanMotor,
                 controllerNo: cleanController,
+                ...(effectiveLot ? { containerLotNo: effectiveLot } : {}),
+                ...((chsLot || effectiveLot) ? { chassisLotNo: chsLot || effectiveLot } : {}),
+                ...((mtrLot || effectiveLot) ? { motorLotNo: mtrLot || effectiveLot } : {}),
+                ...((ctlLot || effectiveLot) ? { controllerLotNo: ctlLot || effectiveLot } : {}),
                 batchNo: item.batchNo,
                 modelId: item.modelId,
                 modelName: item.modelName,
@@ -2788,11 +2906,14 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
               const clean = s.trim().toUpperCase();
               const existingItem =
                 normalizedSerialMap.get(clean) || vehicleComponentMaps.chassisMap.get(clean);
+              const effectiveLot =
+                item.containerLotNo || normalizeContainerLotNo(existingItem?.containerLotNo);
               allSerialEntries.push({
                 serialNo: clean,
                 ...(existingItem?.chassisNo ? { chassisNo: existingItem.chassisNo } : {}),
                 ...(existingItem?.motorNo ? { motorNo: existingItem.motorNo } : {}),
                 ...(existingItem?.controllerNo ? { controllerNo: existingItem.controllerNo } : {}),
+                ...(effectiveLot ? { containerLotNo: effectiveLot } : {}),
                 batchNo: item.batchNo,
                 modelId: item.modelId,
                 modelName: item.modelName,
@@ -2885,6 +3006,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 : {}),
               ...(existingItem?.motorNo ? { motorNo: existingItem.motorNo } : {}),
               ...(existingItem?.controllerNo ? { controllerNo: existingItem.controllerNo } : {}),
+              ...(existingItem?.containerLotNo ? { containerLotNo: existingItem.containerLotNo } : {}),
+              ...(existingItem?.chassisLotNo ? { chassisLotNo: existingItem.chassisLotNo } : {}),
+              ...(existingItem?.motorLotNo ? { motorLotNo: existingItem.motorLotNo } : {}),
+              ...(existingItem?.controllerLotNo ? { controllerLotNo: existingItem.controllerLotNo } : {}),
               batchNo: outColourForItem,
               modelId: item.modelId,
               modelName: item.modelName,
@@ -2994,11 +3119,19 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             const cleanMotor = unit.motorNo.trim().toUpperCase();
             const cleanController = unit.controllerNo.trim().toUpperCase();
             if (!cleanChassis) return;
+            const chsLot = findComponentLotBySerial('chassisNo', cleanChassis);
+            const mtrLot = findComponentLotBySerial('motorNo', cleanMotor);
+            const ctlLot = findComponentLotBySerial('controllerNo', cleanController);
+            const effectiveLot = normalizedPrimaryLot || chsLot || mtrLot || ctlLot;
             allSerialEntries.push({
               serialNo: cleanChassis,
               chassisNo: cleanChassis,
               motorNo: cleanMotor,
               controllerNo: cleanController,
+              ...(effectiveLot ? { containerLotNo: effectiveLot } : {}),
+              ...((chsLot || effectiveLot) ? { chassisLotNo: chsLot || effectiveLot } : {}),
+              ...((mtrLot || effectiveLot) ? { motorLotNo: mtrLot || effectiveLot } : {}),
+              ...((ctlLot || effectiveLot) ? { controllerLotNo: ctlLot || effectiveLot } : {}),
               batchNo: chosenBatch,
               modelId: targetModel.id,
               modelName: targetModel.name,
@@ -3023,6 +3156,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             const clean = s.trim().toUpperCase();
             const existingItem =
               normalizedSerialMap.get(clean) || vehicleComponentMaps.chassisMap.get(clean);
+            const effectiveLot = isPrimaryInwardMode
+              ? normalizedPrimaryLot || normalizeContainerLotNo(existingItem?.containerLotNo)
+              : normalizeContainerLotNo(existingItem?.containerLotNo);
             allSerialEntries.push({
               serialNo: clean,
               ...(existingItem?.chassisNo
@@ -3032,6 +3168,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 : {}),
               ...(existingItem?.motorNo ? { motorNo: existingItem.motorNo } : {}),
               ...(existingItem?.controllerNo ? { controllerNo: existingItem.controllerNo } : {}),
+              ...(effectiveLot ? { containerLotNo: effectiveLot } : {}),
+              ...(existingItem?.chassisLotNo ? { chassisLotNo: existingItem.chassisLotNo } : {}),
+              ...(existingItem?.motorLotNo ? { motorLotNo: existingItem.motorLotNo } : {}),
+              ...(existingItem?.controllerLotNo ? { controllerLotNo: existingItem.controllerLotNo } : {}),
               batchNo: chosenBatch,
               modelId: targetModel.id,
               modelName: targetModel.name,
@@ -3111,6 +3251,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       setTargetBranchId('');
       setExtraOutItems([]);
       setExtraInItems([]);
+      setContainerLotNo('');
+      setInContainerLotNo('');
       setExcelImportStatus(null);
       setValidationAttempted(false);
     } catch (err: any) {
@@ -3406,6 +3548,32 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                         />
                       )}
                     </div>
+                  </div>
+                )}
+
+                {requiresLot && (
+                  <div>
+                    <label className="block text-[11px] font-bold text-emerald-950 mb-1">
+                      Container No. / Lot No. <span className="text-rose-600 font-bold">*</span>
+                    </label>
+                    <input
+                      ref={inContainerLotInputRef}
+                      type="text"
+                      list={knownContainerLots.length > 0 ? 'quick-entry-lot-suggestions' : undefined}
+                      placeholder="Mandatory: e.g. CONT-01 or LOT-NOV26-A"
+                      value={inContainerLotNo}
+                      onChange={(e) => setInContainerLotNo(e.target.value.toUpperCase())}
+                      className={`w-full px-2.5 py-1.5 text-xs font-mono font-bold border rounded-lg bg-white text-slate-900 placeholder-slate-400 focus:outline-none focus:ring-2 ${
+                        validationAttempted && !normalizeContainerLotNo(inContainerLotNo)
+                          ? 'border-rose-500 ring-2 ring-rose-500/20 focus:ring-rose-500'
+                          : 'border-emerald-300 focus:ring-emerald-500'
+                      }`}
+                    />
+                    {validationAttempted && !normalizeContainerLotNo(inContainerLotNo) && (
+                      <p className="mt-1 text-[11px] font-semibold text-rose-600">
+                        Container No. / Lot No. is mandatory for inwarding {entityLower} stock.
+                      </p>
+                    )}
                   </div>
                 )}
 
@@ -4634,6 +4802,37 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                 }`}
                               />
                             )}
+                            {requiresLot && (
+                              <div className="flex items-center gap-2 pt-0.5">
+                                <label className="text-[10px] font-bold text-slate-600 shrink-0">
+                                  Lot Override (optional):
+                                </label>
+                                <input
+                                  type="text"
+                                  list={
+                                    knownContainerLots.length > 0
+                                      ? 'quick-entry-lot-suggestions'
+                                      : undefined
+                                  }
+                                  placeholder={
+                                    normalizeContainerLotNo(containerLotNo)
+                                      ? `Uses main Lot: ${normalizeContainerLotNo(containerLotNo)}`
+                                      : 'Defaults to main Container / Lot No.'
+                                  }
+                                  value={extra.containerLotNo || ''}
+                                  onChange={(e) =>
+                                    setExtraInItems((prev) =>
+                                      prev.map((it, i) =>
+                                        i === idx
+                                          ? { ...it, containerLotNo: e.target.value.toUpperCase() }
+                                          : it
+                                      )
+                                    )
+                                  }
+                                  className="flex-1 min-w-0 px-2 py-1 text-[11px] font-mono font-semibold border border-emerald-200 rounded bg-white text-slate-800"
+                                />
+                              </div>
+                            )}
                           </div>
                         );
                       })}
@@ -5087,6 +5286,71 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                   </div>
                 )}
 
+                {requiresLot && isPrimaryInwardMode && (
+                  <div className="p-2.5 bg-white border border-blue-300 rounded-lg space-y-1.5 min-w-0">
+                    <div className="flex items-center justify-between flex-wrap gap-1.5">
+                      <label className="text-[11px] font-bold text-slate-800">
+                        Container No. / Lot No. <span className="text-rose-600 font-bold">*</span>{' '}
+                        <span className="text-slate-500 font-normal">
+                          (mandatory — tracks lot balance &amp; manufactured vehicles)
+                        </span>
+                      </label>
+                      {knownContainerLots.length > 0 && (
+                        <span className="text-[10px] font-semibold text-indigo-700">
+                          {knownContainerLots.length} existing lot{knownContainerLots.length === 1 ? '' : 's'}
+                        </span>
+                      )}
+                    </div>
+                    <input
+                      ref={containerLotInputRef}
+                      type="text"
+                      required
+                      aria-required="true"
+                      list={knownContainerLots.length > 0 ? 'quick-entry-lot-suggestions' : undefined}
+                      placeholder="Mandatory: e.g. CONT-01, LOT-NOV26-A, or Container #12"
+                      value={containerLotNo}
+                      onChange={(e) => setContainerLotNo(e.target.value.toUpperCase())}
+                      className={`w-full min-w-0 px-2.5 py-2 text-xs font-mono font-bold border rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 shadow-2xs ${
+                        validationAttempted && !normalizeContainerLotNo(containerLotNo)
+                          ? 'border-rose-500 ring-2 ring-rose-500/20 focus:ring-rose-500'
+                          : 'border-blue-300 focus:ring-blue-500'
+                      }`}
+                    />
+                    {knownContainerLots.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                        <span className="text-[10px] text-slate-500 font-semibold">Recent lots:</span>
+                        {knownContainerLots.slice(0, 6).map((lot) => (
+                          <button
+                            key={lot}
+                            type="button"
+                            onClick={() => setContainerLotNo(lot)}
+                            className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-bold border cursor-pointer transition-colors ${
+                              normalizeContainerLotNo(containerLotNo) === lot
+                                ? 'bg-indigo-600 text-white border-indigo-700'
+                                : 'bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100'
+                            }`}
+                          >
+                            {lot}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {validationAttempted && !normalizeContainerLotNo(containerLotNo) && (
+                      <p className="text-[11px] font-semibold text-rose-600">
+                        Container No. / Lot No. is mandatory for inwarding {entityLower} stock.
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {knownContainerLots.length > 0 && (
+                  <datalist id="quick-entry-lot-suggestions">
+                    {knownContainerLots.map((lot) => (
+                      <option key={lot} value={lot} />
+                    ))}
+                  </datalist>
+                )}
+
                 {isPrimaryOutwardMode && (
                   <div className="p-2.5 bg-white border border-blue-200 rounded-lg space-y-2">
                     <div className="flex items-center justify-between flex-wrap gap-1.5">
@@ -5533,6 +5797,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                                       }`}
                                                     >
                                                       {isSelectedHere ? `✓ ${sn}` : sn}
+                                                      {item.containerLotNo ? (
+                                                        <span className="ml-1 text-[9px] font-normal opacity-85">
+                                                          [Lot: {item.containerLotNo}]
+                                                        </span>
+                                                      ) : null}
                                                     </button>
                                                   );
                                                 })
@@ -5924,6 +6193,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                                             }`}
                                                           >
                                                             {isSelectedHere ? `✓ ${sn}` : sn}
+                                                            {item.containerLotNo ? (
+                                                              <span className="ml-1 text-[9px] font-normal opacity-85">
+                                                                [Lot: {item.containerLotNo}]
+                                                              </span>
+                                                            ) : null}
                                                           </button>
                                                         );
                                                       })

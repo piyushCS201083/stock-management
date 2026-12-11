@@ -2142,10 +2142,21 @@ function applySerialActorAttribution(
     (item.status === 'dispatched' && prevItem?.status !== 'dispatched') ||
     (!prevItem?.outwardDate && Boolean(item.outwardDate));
 
+  const cleanLot = (val?: string | null) => {
+    const c = String(val || '')
+      .trim()
+      .toUpperCase()
+      .replace(/\s+/g, ' ');
+    return c || undefined;
+  };
   const resolvedChassisNo = item.chassisNo?.trim().toUpperCase() || prevItem?.chassisNo;
   const resolvedMotorNo = item.motorNo?.trim().toUpperCase() || prevItem?.motorNo;
   const resolvedControllerNo = item.controllerNo?.trim().toUpperCase() || prevItem?.controllerNo;
   const resolvedBatchNo = item.batchNo || prevItem?.batchNo;
+  const resolvedContainerLotNo = cleanLot(item.containerLotNo) || cleanLot(prevItem?.containerLotNo);
+  const resolvedChassisLotNo = cleanLot(item.chassisLotNo) || cleanLot(prevItem?.chassisLotNo);
+  const resolvedMotorLotNo = cleanLot(item.motorLotNo) || cleanLot(prevItem?.motorLotNo);
+  const resolvedControllerLotNo = cleanLot(item.controllerLotNo) || cleanLot(prevItem?.controllerLotNo);
 
   return {
     ...item,
@@ -2153,6 +2164,10 @@ function applySerialActorAttribution(
     ...(resolvedMotorNo ? { motorNo: resolvedMotorNo } : {}),
     ...(resolvedControllerNo ? { controllerNo: resolvedControllerNo } : {}),
     ...(resolvedBatchNo ? { batchNo: resolvedBatchNo } : {}),
+    ...(resolvedContainerLotNo ? { containerLotNo: resolvedContainerLotNo } : {}),
+    ...(resolvedChassisLotNo ? { chassisLotNo: resolvedChassisLotNo } : {}),
+    ...(resolvedMotorLotNo ? { motorLotNo: resolvedMotorLotNo } : {}),
+    ...(resolvedControllerLotNo ? { controllerLotNo: resolvedControllerLotNo } : {}),
     inwardBy:
       isRelocatedToNewBranch && item.status !== 'dispatched'
         ? cleanActor || item.inwardBy || prevItem?.inwardBy
@@ -3450,7 +3465,7 @@ async function enrichVehicleItemsFromMfgLogs(
   items: BatterySerialItem[]
 ): Promise<BatterySerialItem[]> {
   const needsLookup = items.some(
-    (it) => it && (!it.motorNo || !it.controllerNo || !it.chassisNo)
+    (it) => it && (!it.motorNo || !it.controllerNo || !it.chassisNo || !it.containerLotNo)
   );
   if (!needsLookup) return items;
   let logs: Record<string, ManufacturingRecord> = {};
@@ -3477,6 +3492,10 @@ async function enrichVehicleItemsFromMfgLogs(
       motorNo: it.motorNo || mfg.motorNo || undefined,
       controllerNo: it.controllerNo || mfg.controllerNo || undefined,
       batchNo: it.batchNo || mfg.colour || undefined,
+      containerLotNo: it.containerLotNo || mfg.containerLotNo || undefined,
+      chassisLotNo: it.chassisLotNo || mfg.chassisLotNo || undefined,
+      motorLotNo: it.motorLotNo || mfg.motorLotNo || undefined,
+      controllerLotNo: it.controllerLotNo || mfg.controllerLotNo || undefined,
     };
   });
 }
@@ -4309,6 +4328,10 @@ export interface ManufacturingUnitInput {
   chassisNo: string;
   motorNo: string;
   controllerNo: string;
+  containerLotNo?: string;
+  chassisLotNo?: string;
+  motorLotNo?: string;
+  controllerLotNo?: string;
 }
 
 export async function executeVehicleManufacturing(
@@ -4320,6 +4343,7 @@ export async function executeVehicleManufacturing(
     chassisNo?: string;
     motorNo?: string;
     controllerNo?: string;
+    containerLotNo?: string;
     notes?: string;
     items?: ManufacturingUnitInput[];
   },
@@ -4367,6 +4391,7 @@ export async function executeVehicleManufacturing(
             chassisNo: String(input.chassisNo || ''),
             motorNo: String(input.motorNo || ''),
             controllerNo: String(input.controllerNo || ''),
+            ...(input.containerLotNo ? { containerLotNo: String(input.containerLotNo) } : {}),
           },
         ];
 
@@ -4432,6 +4457,14 @@ export async function executeVehicleManufacturing(
         );
       }
 
+      const cleanLot = (val?: string | null) => {
+        const s = String(val || '')
+          .trim()
+          .toUpperCase()
+          .replace(/\s+/g, ' ');
+        return s || undefined;
+      };
+
       return {
         modelId: unitModelId,
         modelName: unitModelName,
@@ -4439,6 +4472,10 @@ export async function executeVehicleManufacturing(
         chassisNo,
         motorNo,
         controllerNo,
+        containerLotNo: cleanLot(unit.containerLotNo),
+        chassisLotNo: cleanLot(unit.chassisLotNo),
+        motorLotNo: cleanLot(unit.motorLotNo),
+        controllerLotNo: cleanLot(unit.controllerLotNo),
       };
     });
 
@@ -4581,11 +4618,15 @@ export async function executeVehicleManufacturing(
       compSerialNo: string,
       vehCol: { id: string; name: string },
       matchedColourKey: string,
-      unit: (typeof normalizedUnits)[number]
+      unit: (typeof normalizedUnits)[number],
+      compLotNo?: string,
+      vehLotNo?: string
     ) => {
       const rec = getOrSeedFactoryLedgerForDate(ledgersMap, date, cols, nowIso);
       rec.outStock[targetCol.id] = Number(rec.outStock[targetCol.id] || 0) - 1;
-      const outRemark = `Fitted into manufactured ${vehCol.name} (${matchedColourKey}) · Veh/Chs: ${unit.chassisNo} [${compSerialNo}]`;
+      const resolvedLot = compLotNo || serialsMap[compSerialNo]?.containerLotNo || vehLotNo;
+      const lotText = resolvedLot ? ` · Lot: ${resolvedLot}` : '';
+      const outRemark = `Fitted into manufactured ${vehCol.name} (${matchedColourKey}) · Veh/Chs: ${unit.chassisNo} [${compSerialNo}]${lotText}`;
       rec.outCause[targetCol.id] = rec.outCause[targetCol.id]
         ? `${rec.outCause[targetCol.id]}\n${outRemark}`
         : outRemark;
@@ -4606,6 +4647,7 @@ export async function executeVehicleManufacturing(
         motorNo: unit.motorNo,
         controllerNo: unit.controllerNo,
         colour: matchedColourKey,
+        ...(resolvedLot ? { containerLotNo: resolvedLot } : {}),
         performedBy: cleanActor,
       };
       rec.transactions = [...(rec.transactions || []), compTx].slice(-500);
@@ -4641,6 +4683,7 @@ export async function executeVehicleManufacturing(
             chassisNo: unit.chassisNo,
             motorNo: unit.motorNo,
             controllerNo: unit.controllerNo,
+            ...(resolvedLot ? { containerLotNo: prevSerial.containerLotNo || resolvedLot } : {}),
             history: [...(prevSerial.history || []), fitEvent],
           }
         : {
@@ -4662,6 +4705,7 @@ export async function executeVehicleManufacturing(
             chassisNo: unit.chassisNo,
             motorNo: unit.motorNo,
             controllerNo: unit.controllerNo,
+            ...(resolvedLot ? { containerLotNo: resolvedLot } : {}),
             history: [
               {
                 id: `evt_mfg_in_${cat}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -4687,10 +4731,41 @@ export async function executeVehicleManufacturing(
       const mtrCol = resolveMatchingColumnForFactory(effMtrCols, vehCol.id, vehCol.name);
       const ctlCol = resolveMatchingColumnForFactory(effCtlCols, vehCol.id, vehCol.name);
 
+      const normalizeLot = (val?: string | null) => {
+        const clean = String(val || '')
+          .trim()
+          .toUpperCase()
+          .replace(/\s+/g, ' ');
+        return clean || undefined;
+      };
+      const chsLot =
+        normalizeLot(chassisSerials[unit.chassisNo]?.containerLotNo) ||
+        unit.chassisLotNo ||
+        unit.containerLotNo;
+      const mtrLot =
+        normalizeLot(motorSerials[unit.motorNo]?.containerLotNo) ||
+        unit.motorLotNo ||
+        unit.containerLotNo;
+      const ctlLot =
+        normalizeLot(controllerSerials[unit.controllerNo]?.containerLotNo) ||
+        unit.controllerLotNo ||
+        unit.containerLotNo;
+      const uniqueLots = Array.from(
+        new Set([chsLot, mtrLot, ctlLot].filter((l): l is string => Boolean(l)))
+      );
+      const derivedContainerLotNo =
+        unit.containerLotNo ||
+        (uniqueLots.length === 1
+          ? uniqueLots[0]
+          : uniqueLots.length > 1
+          ? uniqueLots.join(' / ')
+          : undefined);
+
       // 1. Inward +1 Vehicle into vehicle_factory ledger
       const vehRec = getOrSeedFactoryLedgerForDate(nextVehicleLedgers, date, effVehCols, nowIso);
       vehRec.inStock[vehCol.id] = Number(vehRec.inStock[vehCol.id] || 0) + 1;
-      const vehRemark = `Manufactured ${vehCol.name} (${unit.colour}) · Chs:${unit.chassisNo} · Mtr:${unit.motorNo} · Ctl:${unit.controllerNo}`;
+      const vehLotSuffix = derivedContainerLotNo ? ` · Lot:${derivedContainerLotNo}` : '';
+      const vehRemark = `Manufactured ${vehCol.name} (${unit.colour}) · Chs:${unit.chassisNo} · Mtr:${unit.motorNo} · Ctl:${unit.controllerNo}${vehLotSuffix}`;
       vehRec.inCause[vehCol.id] = vehRec.inCause[vehCol.id]
         ? `${vehRec.inCause[vehCol.id]}\n${vehRemark}`
         : vehRemark;
@@ -4728,6 +4803,10 @@ export async function executeVehicleManufacturing(
         motorNo: unit.motorNo,
         controllerNo: unit.controllerNo,
         colour: matchedColourKey,
+        ...(derivedContainerLotNo ? { containerLotNo: derivedContainerLotNo } : {}),
+        ...(chsLot ? { chassisLotNo: chsLot } : {}),
+        ...(mtrLot ? { motorLotNo: mtrLot } : {}),
+        ...(ctlLot ? { controllerLotNo: ctlLot } : {}),
         performedBy: cleanActor,
       };
       vehRec.transactions = [...(vehRec.transactions || []), vehTx].slice(-500);
@@ -4744,6 +4823,10 @@ export async function executeVehicleManufacturing(
         motorNo: unit.motorNo,
         controllerNo: unit.controllerNo,
         batchNo: matchedColourKey,
+        ...(derivedContainerLotNo ? { containerLotNo: derivedContainerLotNo } : {}),
+        ...(chsLot ? { chassisLotNo: chsLot } : {}),
+        ...(mtrLot ? { motorLotNo: mtrLot } : {}),
+        ...(ctlLot ? { controllerLotNo: ctlLot } : {}),
         modelId: vehCol.id,
         modelName: vehCol.name,
         branchId: FACTORY_BRANCH_ID,
@@ -4781,7 +4864,9 @@ export async function executeVehicleManufacturing(
         unit.chassisNo,
         vehCol,
         matchedColourKey,
-        unit
+        unit,
+        chsLot,
+        derivedContainerLotNo
       );
       lastChassisRec = chsRes.rec;
       updatedChassisSerials.push(chsRes.nextSerial);
@@ -4795,7 +4880,9 @@ export async function executeVehicleManufacturing(
         unit.motorNo,
         vehCol,
         matchedColourKey,
-        unit
+        unit,
+        mtrLot,
+        derivedContainerLotNo
       );
       lastMotorRec = mtrRes.rec;
       updatedMotorSerials.push(mtrRes.nextSerial);
@@ -4809,7 +4896,9 @@ export async function executeVehicleManufacturing(
         unit.controllerNo,
         vehCol,
         matchedColourKey,
-        unit
+        unit,
+        ctlLot,
+        derivedContainerLotNo
       );
       lastControllerRec = ctlRes.rec;
       updatedControllerSerials.push(ctlRes.nextSerial);
@@ -4826,6 +4915,10 @@ export async function executeVehicleManufacturing(
         chassisNo: unit.chassisNo,
         motorNo: unit.motorNo,
         controllerNo: unit.controllerNo,
+        ...(derivedContainerLotNo ? { containerLotNo: derivedContainerLotNo } : {}),
+        ...(chsLot ? { chassisLotNo: chsLot } : {}),
+        ...(mtrLot ? { motorLotNo: mtrLot } : {}),
+        ...(ctlLot ? { controllerLotNo: ctlLot } : {}),
         performedBy: cleanActor,
         notes: cleanNotes || undefined,
       };
@@ -4879,7 +4972,7 @@ export async function executeVehicleManufacturing(
             action: 'MANUFACTURE_VEHICLE',
             date,
             performedBy: cleanActor,
-            details: `${rec.modelName} (${rec.colour}) Chs:${rec.chassisNo} Mtr:${rec.motorNo} Ctl:${rec.controllerNo}`,
+            details: `${rec.modelName} (${rec.colour}) Chs:${rec.chassisNo} Mtr:${rec.motorNo} Ctl:${rec.controllerNo}${rec.containerLotNo ? ` Lot:${rec.containerLotNo}` : ''}`,
             timestamp: nowIso,
           });
         });
@@ -4896,6 +4989,7 @@ export async function executeVehicleManufacturing(
           chassisNo: rec.chassisNo,
           motorNo: rec.motorNo,
           controllerNo: rec.controllerNo,
+          containerLotNo: rec.containerLotNo,
           performedBy: cleanActor,
         });
       }
@@ -5695,14 +5789,20 @@ export async function backupPermanentCodebase(
 
 function transferItemNeedsDetailHydration(
   item: BranchTransferItem,
-  category: StockCategoryId
+  category: StockCategoryId,
+  checkLot = false
 ): boolean {
   const serialCount = Array.isArray(item.serialNos) ? item.serialNos.length : 0;
   if (serialCount === 0) return false;
   const details = Array.isArray(item.serialDetails) ? item.serialDetails : [];
   if (details.length < serialCount) return true;
   if (category === 'vehicle') {
-    return details.some((d) => !d?.chassisNo || !d?.motorNo || !d?.controllerNo);
+    return details.some(
+      (d) => !d?.chassisNo || !d?.motorNo || !d?.controllerNo || (checkLot && !d?.containerLotNo)
+    );
+  }
+  if (checkLot && (category === 'chassis' || category === 'motor' || category === 'controller')) {
+    return details.some((d) => !d?.containerLotNo);
   }
   return false;
 }
@@ -5720,7 +5820,7 @@ async function hydrateBranchTransfersListServer(
     const cat: StockCategoryId = ALL_FACTORY_CATEGORIES.includes(trf.category as StockCategoryId)
       ? (trf.category as StockCategoryId)
       : 'battery';
-    if (trf.items.some((it) => transferItemNeedsDetailHydration(it, cat))) {
+    if (trf.items.some((it) => transferItemNeedsDetailHydration(it, cat, !onlyPending))) {
       neededCats.add(cat);
     }
   });
@@ -5794,6 +5894,10 @@ async function hydrateBranchTransfersListServer(
           ...(d.motorNo ? { motorNo: d.motorNo.trim().toUpperCase() } : {}),
           ...(d.controllerNo ? { controllerNo: d.controllerNo.trim().toUpperCase() } : {}),
           ...(d.batchNo ? { batchNo: d.batchNo.trim() } : {}),
+          ...(d.containerLotNo ? { containerLotNo: d.containerLotNo.trim().toUpperCase() } : {}),
+          ...(d.chassisLotNo ? { chassisLotNo: d.chassisLotNo.trim().toUpperCase() } : {}),
+          ...(d.motorLotNo ? { motorLotNo: d.motorLotNo.trim().toUpperCase() } : {}),
+          ...(d.controllerLotNo ? { controllerLotNo: d.controllerLotNo.trim().toUpperCase() } : {}),
         });
       });
 
@@ -5814,12 +5918,20 @@ async function hydrateBranchTransfersListServer(
         const motorNo = clientDet?.motorNo || ser?.motorNo || mfg?.motorNo;
         const controllerNo = clientDet?.controllerNo || ser?.controllerNo || mfg?.controllerNo;
         const batchNo = clientDet?.batchNo || ser?.batchNo || mfg?.colour || item.batchNo;
+        const containerLotNo = clientDet?.containerLotNo || ser?.containerLotNo || mfg?.containerLotNo;
+        const chassisLotNo = clientDet?.chassisLotNo || ser?.chassisLotNo || mfg?.chassisLotNo;
+        const motorLotNo = clientDet?.motorLotNo || ser?.motorLotNo || mfg?.motorLotNo;
+        const controllerLotNo = clientDet?.controllerLotNo || ser?.controllerLotNo || mfg?.controllerLotNo;
         return {
           serialNo: sn,
           ...(chassisNo ? { chassisNo } : {}),
           ...(motorNo ? { motorNo } : {}),
           ...(controllerNo ? { controllerNo } : {}),
           ...(batchNo ? { batchNo } : {}),
+          ...(containerLotNo ? { containerLotNo } : {}),
+          ...(chassisLotNo ? { chassisLotNo } : {}),
+          ...(motorLotNo ? { motorLotNo } : {}),
+          ...(controllerLotNo ? { controllerLotNo } : {}),
         };
       });
 
@@ -5960,6 +6072,10 @@ export async function createBranchTransfer(
               ...(d.motorNo ? { motorNo: d.motorNo.trim().toUpperCase() } : {}),
               ...(d.controllerNo ? { controllerNo: d.controllerNo.trim().toUpperCase() } : {}),
               ...(d.batchNo ? { batchNo: d.batchNo.trim() } : {}),
+              ...(d.containerLotNo ? { containerLotNo: d.containerLotNo.trim().toUpperCase() } : {}),
+              ...(d.chassisLotNo ? { chassisLotNo: d.chassisLotNo.trim().toUpperCase() } : {}),
+              ...(d.motorLotNo ? { motorLotNo: d.motorLotNo.trim().toUpperCase() } : {}),
+              ...(d.controllerLotNo ? { controllerLotNo: d.controllerLotNo.trim().toUpperCase() } : {}),
             }))
         : undefined;
       return {

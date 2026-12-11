@@ -6,6 +6,8 @@ import {
   getCategoryMeta,
   getSpecialModelLabel,
   getVehicleColoursForModel,
+  requiresContainerLot,
+  normalizeContainerLotNo,
 } from '../types/stock';
 import {
   X,
@@ -57,6 +59,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
 }) => {
   const catMeta = getCategoryMeta(category);
   const isVehicle = category === 'vehicle';
+  const requiresLot = requiresContainerLot(category);
   const serialPrefix = catMeta.prefix;
   const entityCap = catMeta.label;
   const entityLower = catMeta.label.toLowerCase();
@@ -76,12 +79,14 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
   const inStockSerials = currentStock > 0 ? rawInStockSerials.slice(0, currentStock) : [];
   const missingCount = Math.max(0, currentStock - inStockSerials.length);
   const [formError, setFormError] = useState<string | null>(null);
+  const [bulkContainerLotNo, setBulkContainerLotNo] = useState<string>('');
 
   // New serials form inputs
   const [newSerials, setNewSerials] = useState<
     Array<{
       serialNo: string;
       batchNo: string;
+      containerLotNo: string;
       chassisNo: string;
       motorNo: string;
       controllerNo: string;
@@ -95,6 +100,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
   const [editForm, setEditForm] = useState<{
     newSerialNo: string;
     batchNo: string;
+    containerLotNo: string;
     chassisNo: string;
     motorNo: string;
     controllerNo: string;
@@ -108,6 +114,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
   }>({
     newSerialNo: '',
     batchNo: '',
+    containerLotNo: '',
     chassisNo: '',
     motorNo: '',
     controllerNo: '',
@@ -158,6 +165,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
         {
           serialNo: trimmed,
           batchNo: isVehicle ? defaultVehicleColour : modelName,
+          containerLotNo: normalizeContainerLotNo(bulkContainerLotNo),
           chassisNo: isVehicle ? trimmed : '',
           motorNo: '',
           controllerNo: '',
@@ -171,6 +179,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
   // Initialize new serial input rows when modal opens or missingCount changes
   useEffect(() => {
     if (isOpen) {
+      setBulkContainerLotNo('');
       if (missingCount > 0) {
         const cleanPrefix = modelName
           .replace(/[×x\s]/g, '')
@@ -183,6 +192,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
           return {
             serialNo: defaultSn,
             batchNo: isVehicle ? defaultVehicleColour : modelName,
+            containerLotNo: '',
             chassisNo: isVehicle ? defaultSn : '',
             motorNo: '',
             controllerNo: '',
@@ -226,6 +236,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
       {
         serialNo: nextSn,
         batchNo: isVehicle ? defaultVehicleColour : modelName,
+        containerLotNo: normalizeContainerLotNo(bulkContainerLotNo),
         chassisNo: isVehicle ? nextSn : '',
         motorNo: '',
         controllerNo: '',
@@ -300,6 +311,11 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
         setFormError(`Please choose or enter a colour for serial "${cleanSn}".`);
         return;
       }
+      const cleanLot = normalizeContainerLotNo(r.containerLotNo);
+      if (requiresLot && !cleanLot) {
+        setFormError(`Please enter Container No. / Lot No. for serial "${cleanSn}".`);
+        return;
+      }
     }
 
     const nowIso = new Date().toISOString();
@@ -319,12 +335,14 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
       };
 
       const cleanSn = r.serialNo.trim().toUpperCase();
+      const cleanLot = normalizeContainerLotNo(r.containerLotNo);
       const cleanChassis = r.chassisNo.trim().toUpperCase() || (isVehicle ? cleanSn : '');
       const cleanMotor = r.motorNo.trim().toUpperCase();
       const cleanController = r.controllerNo.trim().toUpperCase();
       return {
         serialNo: cleanSn,
         batchNo: r.batchNo.trim() || (isVehicle ? defaultVehicleColour : modelName),
+        ...(cleanLot ? { containerLotNo: cleanLot } : {}),
         ...(cleanChassis ? { chassisNo: cleanChassis } : {}),
         ...(cleanMotor ? { motorNo: cleanMotor } : {}),
         ...(cleanController ? { controllerNo: cleanController } : {}),
@@ -354,6 +372,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
     setEditForm({
       newSerialNo: item.serialNo,
       batchNo: item.batchNo || (isVehicle ? defaultVehicleColour : modelName),
+      containerLotNo: item.containerLotNo || '',
       chassisNo: item.chassisNo || '',
       motorNo: item.motorNo || '',
       controllerNo: item.controllerNo || '',
@@ -429,6 +448,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
       ...editingSerial,
       serialNo: finalSerialNo,
       batchNo: editForm.batchNo.trim() || editingSerial.batchNo,
+      containerLotNo: normalizeContainerLotNo(editForm.containerLotNo) || undefined,
       chassisNo: editForm.chassisNo.trim().toUpperCase() || undefined,
       motorNo: editForm.motorNo.trim().toUpperCase() || undefined,
       controllerNo: editForm.controllerNo.trim().toUpperCase() || undefined,
@@ -583,6 +603,11 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
                       <span className="font-bold text-[11px] text-emerald-900 block">
                         {s.serialNo}
                       </span>
+                      {s.containerLotNo && (
+                        <span className="block text-[9px] font-bold text-indigo-700">
+                          Lot: {s.containerLotNo}
+                        </span>
+                      )}
                       {hasComponents && (
                         <span className="block text-[9px] font-medium text-slate-600">
                           {[
@@ -645,6 +670,35 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {requiresLot && newSerials.length > 0 && (
+                  <div className="p-2.5 rounded-lg bg-indigo-50/70 border border-indigo-200 flex flex-col sm:flex-row sm:items-center gap-2">
+                    <div className="flex-1">
+                      <label className="text-[10px] font-bold text-indigo-950 uppercase block mb-0.5">
+                        Container No. / Lot No. (Apply to All Rows) *
+                      </label>
+                      <input
+                        type="text"
+                        value={bulkContainerLotNo}
+                        onChange={(e) => setBulkContainerLotNo(e.target.value.toUpperCase())}
+                        placeholder="e.g. CONT-01 or LOT-NOV26-A"
+                        className="w-full px-2.5 py-1.5 text-xs font-mono font-bold text-slate-900 bg-white border border-indigo-300 rounded focus:border-indigo-500 focus:outline-none uppercase"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cleanLot = normalizeContainerLotNo(bulkContainerLotNo);
+                        if (!cleanLot) return;
+                        setFormError(null);
+                        setNewSerials((prev) => prev.map((r) => ({ ...r, containerLotNo: cleanLot })));
+                      }}
+                      className="px-3 py-1.5 sm:mt-4 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-md cursor-pointer shrink-0"
+                    >
+                      Apply Lot to All ({newSerials.length})
+                    </button>
+                  </div>
+                )}
 
                 <div className="space-y-2">
                   {newSerials.map((row, idx) => (
@@ -759,6 +813,24 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
                         </div>
                       </div>
 
+                      {requiresLot && (
+                        <div className="sm:pl-8">
+                          <label className="text-[10px] font-bold text-indigo-900 uppercase block mb-0.5">
+                            Container No. / Lot No. *
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={row.containerLotNo}
+                            onChange={(e) =>
+                              handleRowChange(idx, 'containerLotNo', e.target.value.toUpperCase())
+                            }
+                            placeholder="Mandatory: e.g. CONT-01 or LOT-NOV26-A"
+                            className="w-full px-2.5 py-1 text-xs font-mono font-bold text-indigo-950 bg-white border border-indigo-300 rounded focus:border-indigo-500 focus:outline-none uppercase"
+                          />
+                        </div>
+                      )}
+
                       {isVehicle && (
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 sm:pl-8">
                           <div>
@@ -861,6 +933,11 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
                             {isVehicle && item.batchNo && item.batchNo !== item.modelName && (
                               <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
                                 {item.batchNo}
+                              </span>
+                            )}
+                            {item.containerLotNo && (
+                              <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-indigo-50 text-indigo-800 border border-indigo-200">
+                                Lot: {item.containerLotNo}
                               </span>
                             )}
                             <span
@@ -1051,6 +1128,26 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
                         className="w-full px-2.5 py-1.5 font-mono font-semibold text-violet-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-500 uppercase"
                       />
                     </div>
+                  </div>
+                )}
+
+                {requiresLot && (
+                  <div>
+                    <label className="text-[11px] font-semibold text-indigo-900 block mb-1">
+                      Container No. / Lot No.
+                    </label>
+                    <input
+                      type="text"
+                      value={editForm.containerLotNo}
+                      onChange={(e) =>
+                        setEditForm({
+                          ...editForm,
+                          containerLotNo: e.target.value.toUpperCase(),
+                        })
+                      }
+                      placeholder="e.g. CONT-01 or LOT-NOV26-A"
+                      className="w-full px-3 py-1.5 font-mono font-bold text-indigo-950 border border-indigo-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-indigo-500 uppercase"
+                    />
                   </div>
                 )}
 

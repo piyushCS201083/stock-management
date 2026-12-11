@@ -110,6 +110,17 @@ export function isFactoryOnlyCategory(category?: string | null): boolean {
   return category === 'chassis' || category === 'motor' || category === 'controller';
 }
 
+export function requiresContainerLot(category?: string | null): boolean {
+  return category === 'vehicle' || isFactoryOnlyCategory(category);
+}
+
+export function normalizeContainerLotNo(raw?: string | null): string {
+  return String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, ' ');
+}
+
 export interface StockCategoryInfo {
   id: StockCategoryId;
   name: string;
@@ -423,6 +434,10 @@ export interface StockTransactionEntry {
   motorNo?: string;
   controllerNo?: string;
   colour?: string;
+  containerLotNo?: string;
+  chassisLotNo?: string;
+  motorLotNo?: string;
+  controllerLotNo?: string;
   performedBy: string; // authoritative loginId that recorded the transaction
 }
 
@@ -438,6 +453,10 @@ export interface ManufacturingRecord {
   chassisNo: string;
   motorNo: string;
   controllerNo: string;
+  containerLotNo?: string;
+  chassisLotNo?: string;
+  motorLotNo?: string;
+  controllerLotNo?: string;
   performedBy: string;
   notes?: string;
 }
@@ -513,6 +532,10 @@ export interface BatterySerialItem {
   chassisNo?: string;
   motorNo?: string;
   controllerNo?: string;
+  containerLotNo?: string;
+  chassisLotNo?: string;
+  motorLotNo?: string;
+  controllerLotNo?: string;
   history: BatteryMovementEvent[];
 }
 
@@ -522,6 +545,10 @@ export interface BranchTransferSerialDetail {
   motorNo?: string;
   controllerNo?: string;
   batchNo?: string;
+  containerLotNo?: string;
+  chassisLotNo?: string;
+  motorLotNo?: string;
+  controllerLotNo?: string;
 }
 
 export interface BranchTransferItem {

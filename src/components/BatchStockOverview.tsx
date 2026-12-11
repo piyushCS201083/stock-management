@@ -10,6 +10,8 @@ import {
   getVehicleColoursForModel,
   getSpecialModelLabel,
   isFactoryOnlyCategory,
+  normalizeContainerLotNo,
+  requiresContainerLot,
 } from '../types/stock';
 import { VehicleColourClosingTable, getColourClosingForRecord } from './VehicleColourClosingTable';
 import { resolveSerialColumnIdClient } from '../utils/storage';
@@ -39,6 +41,7 @@ import {
   Lock,
   Palette,
   MapPin,
+  Package,
 } from 'lucide-react';
 
 interface BatchStockOverviewProps {
@@ -94,8 +97,11 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
     'all' | 'in_stock' | 'dispatched' | 'missing' | 'repair'
   >('all');
   const [copiedSerial, setCopiedSerial] = useState<string | null>(null);
+  const isLotTrackedCategory = requiresContainerLot(category);
   const [isBatchCardsExpanded, setIsBatchCardsExpanded] = useState(false);
   const [isVehicleColourExpanded, setIsVehicleColourExpanded] = useState(false);
+  const [isLotTrackerExpanded, setIsLotTrackerExpanded] = useState(false);
+  const [lotStatusFilter, setLotStatusFilter] = useState<'all' | 'remaining' | 'depleted'>('all');
   const [vehicleStockViewMode, setVehicleStockViewMode] = useState<'table' | 'serial_list'>('table');
   const [detailedViewMode, setDetailedViewMode] = useState<'batch' | 'serial_wise'>('batch');
   const [serialStockFilter, setSerialStockFilter] = useState<'in_stock' | 'all' | 'dispatched' | 'in_repair'>('in_stock');
@@ -108,6 +114,90 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
       ),
     [serialList, activeBranchId]
   );
+
+  const activeBranchMeta = useMemo(
+    () => BRANCHES.find((b) => b.id === activeBranchId),
+    [activeBranchId]
+  );
+  const activeBranchName = activeBranchMeta?.shortName || activeBranchMeta?.name || activeBranchId;
+
+  const lotOverview = useMemo(() => {
+    if (!isLotTrackedCategory) {
+      return { allLots: [], totalLots: 0, totalRemaining: 0, totalTracked: 0 };
+    }
+    const groups = new Map<
+      string,
+      {
+        lotNo: string;
+        isUnspecified: boolean;
+        total: number;
+        inStock: number;
+        inRepairOrStandby: number;
+        dispatched: number;
+        models: Map<string, { label: string; total: number; inStock: number; dispatched: number }>;
+      }
+    >();
+
+    branchSerialList.forEach((item) => {
+      const normalizedLot = normalizeContainerLotNo(item.containerLotNo);
+      const key = normalizedLot || '__UNSPECIFIED__';
+      let group = groups.get(key);
+      if (!group) {
+        group = {
+          lotNo: normalizedLot || 'No Lot Assigned',
+          isUnspecified: !normalizedLot,
+          total: 0,
+          inStock: 0,
+          inRepairOrStandby: 0,
+          dispatched: 0,
+          models: new Map(),
+        };
+        groups.set(key, group);
+      }
+      group.total += 1;
+      if (item.status === 'in_stock') {
+        group.inStock += 1;
+      } else if (item.status === 'dispatched') {
+        group.dispatched += 1;
+      } else {
+        group.inRepairOrStandby += 1;
+      }
+
+      const modelLabel =
+        isVehicle && item.batchNo && item.batchNo !== item.modelName
+          ? `${item.modelName} (${item.batchNo})`
+          : item.modelName;
+      const mEntry = group.models.get(modelLabel) || {
+        label: modelLabel,
+        total: 0,
+        inStock: 0,
+        dispatched: 0,
+      };
+      mEntry.total += 1;
+      if (item.status === 'in_stock') mEntry.inStock += 1;
+      if (item.status === 'dispatched') mEntry.dispatched += 1;
+      group.models.set(modelLabel, mEntry);
+    });
+
+    const allLots = Array.from(groups.values())
+      .map((g) => ({
+        ...g,
+        modelBreakdown: Array.from(g.models.values()).sort((a, b) => a.label.localeCompare(b.label)),
+      }))
+      .sort((a, b) => {
+        if (a.isUnspecified !== b.isUnspecified) return a.isUnspecified ? 1 : -1;
+        if ((a.inStock > 0) !== (b.inStock > 0)) return a.inStock > 0 ? -1 : 1;
+        return a.lotNo.localeCompare(b.lotNo);
+      });
+
+    const namedLots = allLots.filter((l) => !l.isUnspecified);
+    return {
+      allLots,
+      totalLots: namedLots.length,
+      totalRemaining: namedLots.reduce((sum, l) => sum + l.inStock, 0),
+      totalTracked: namedLots.reduce((sum, l) => sum + l.total, 0),
+    };
+  }, [isLotTrackedCategory, branchSerialList, isVehicle]);
 
   // Combine standard columns and special columns (Repair & Service) into the complete Batches / Models list
   const allBatches = useMemo(() => {
@@ -211,6 +301,11 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
       const matchChassis = item.chassisNo && item.chassisNo.toLowerCase().includes(q);
       const matchMotor = item.motorNo && item.motorNo.toLowerCase().includes(q);
       const matchController = item.controllerNo && item.controllerNo.toLowerCase().includes(q);
+      const matchLot =
+        (item.containerLotNo && item.containerLotNo.toLowerCase().includes(q)) ||
+        (item.chassisLotNo && item.chassisLotNo.toLowerCase().includes(q)) ||
+        (item.motorLotNo && item.motorLotNo.toLowerCase().includes(q)) ||
+        (item.controllerLotNo && item.controllerLotNo.toLowerCase().includes(q));
       const matchInPartner = item.inwardPartner && item.inwardPartner.toLowerCase().includes(q);
       const matchOutPartner = item.outwardPartner && item.outwardPartner.toLowerCase().includes(q);
       const matchInCause = item.inwardCause && item.inwardCause.toLowerCase().includes(q);
@@ -234,6 +329,7 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
         matchChassis ||
         matchMotor ||
         matchController ||
+        matchLot ||
         matchInPartner ||
         matchOutPartner ||
         matchInCause ||
@@ -302,9 +398,9 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                 isCharger
                   ? 'Search Charger Serial No. (e.g. CHG-48V3AH-101), Customer Vehicle, Dealer (e.g. Sonu Bhaiya, Morar, Luvkush)...'
                   : isVehicle
-                  ? 'Search Vehicle / Chassis / Motor / Controller No., Colour, Customer, Dealer...'
+                  ? 'Search Vehicle / Chassis / Motor / Controller No., Container / Lot No., Colour, Customer, Dealer...'
                   : isFactoryOnlyCategory(category)
-                  ? `Search ${entityCap} Serial No., Linked Chassis / Motor / Controller No., Fitting Remarks...`
+                  ? `Search ${entityCap} Serial No., Container / Lot No., Linked Chassis / Motor / Controller No., Fitting Remarks...`
                   : 'Search Battery Serial No. (e.g. BAT-6024F-101), Customer Vehicle, Dealer (e.g. Sonu Bhaiya, Morar, Luvkush)...'
               }
               className="w-full pl-10 pr-9 py-2.5 text-xs sm:text-sm bg-slate-800/90 hover:bg-slate-800 focus:bg-slate-950 text-white placeholder-slate-400 border border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-400 font-mono tracking-wide"
@@ -476,6 +572,11 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                             CTRL: {item.controllerNo}
                           </span>
                         )}
+                        {item.containerLotNo && (
+                          <span className="text-[11px] font-mono font-bold text-indigo-900 px-2.5 py-0.5 rounded bg-indigo-50 border border-indigo-200">
+                            Lot: {item.containerLotNo}
+                          </span>
+                        )}
                       </div>
 
                       {/* Status badge */}
@@ -558,22 +659,34 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                       </div>
                     </div>
 
-                    {(item.chassisNo || item.motorNo || item.controllerNo) && (
+                    {(item.chassisNo || item.motorNo || item.controllerNo || item.containerLotNo) && (
                       <div className="p-2.5 rounded-lg bg-indigo-50/70 border border-indigo-200 space-y-1.5">
-                        <div className="text-[10px] font-extrabold uppercase tracking-wider text-indigo-900">
-                          Grouped Vehicle Serials (Chassis · Motor · Controller)
+                        <div className="flex items-center justify-between flex-wrap gap-1.5">
+                          <div className="text-[10px] font-extrabold uppercase tracking-wider text-indigo-900">
+                            Grouped Vehicle Serials &amp; Container / Lot Origin
+                          </div>
+                          {item.containerLotNo && (
+                            <span className="text-[10px] font-mono font-extrabold px-2 py-0.5 rounded bg-indigo-600 text-white">
+                              Container / Lot: {item.containerLotNo}
+                            </span>
+                          )}
                         </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 font-mono text-[11px]">
-                          <div className="px-2.5 py-1 rounded bg-cyan-50 border border-cyan-200 text-cyan-950 font-bold truncate">
-                            Chassis: {item.chassisNo || item.serialNo}
+                        {(item.chassisNo || item.motorNo || item.controllerNo) && (
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 font-mono text-[11px]">
+                            <div className="px-2.5 py-1 rounded bg-cyan-50 border border-cyan-200 text-cyan-950 font-bold truncate">
+                              Chassis: {item.chassisNo || item.serialNo}
+                              {item.chassisLotNo ? ` (${item.chassisLotNo})` : ''}
+                            </div>
+                            <div className="px-2.5 py-1 rounded bg-purple-50 border border-purple-200 text-purple-950 font-bold truncate">
+                              Motor: {item.motorNo || '—'}
+                              {item.motorLotNo ? ` (${item.motorLotNo})` : ''}
+                            </div>
+                            <div className="px-2.5 py-1 rounded bg-orange-50 border border-orange-200 text-orange-950 font-bold truncate">
+                              Controller: {item.controllerNo || '—'}
+                              {item.controllerLotNo ? ` (${item.controllerLotNo})` : ''}
+                            </div>
                           </div>
-                          <div className="px-2.5 py-1 rounded bg-purple-50 border border-purple-200 text-purple-950 font-bold truncate">
-                            Motor: {item.motorNo || '—'}
-                          </div>
-                          <div className="px-2.5 py-1 rounded bg-orange-50 border border-orange-200 text-orange-950 font-bold truncate">
-                            Controller: {item.controllerNo || '—'}
-                          </div>
-                        </div>
+                        )}
                       </div>
                     )}
 
@@ -681,6 +794,217 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
           </div>
         )}
       </div>
+
+      {/* =========================================================================
+          SECTION 1.2 (VEHICLE & COMPONENTS): CONTAINER / LOT REMAINING TRACKER
+         ========================================================================= */}
+      {isLotTrackedCategory && lotOverview.allLots.length > 0 && (() => {
+        const visibleLots = lotOverview.allLots.filter((l) => {
+          if (lotStatusFilter === 'remaining') return l.inStock > 0;
+          if (lotStatusFilter === 'depleted') return l.inStock === 0;
+          return true;
+        });
+
+        return (
+          <div className="bg-white rounded-xl border border-indigo-200 shadow-xs overflow-hidden">
+            <div
+              role="button"
+              tabIndex={0}
+              onClick={() => setIsLotTrackerExpanded((prev) => !prev)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  setIsLotTrackerExpanded((prev) => !prev);
+                }
+              }}
+              className={`p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer hover:bg-indigo-50/40 transition-colors select-none ${
+                isLotTrackerExpanded ? 'border-b border-indigo-100 bg-indigo-50/30' : ''
+              }`}
+            >
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Package className="w-4 h-4 text-indigo-700 shrink-0" />
+                  <h2 className="text-xs sm:text-sm font-bold text-slate-900 uppercase tracking-wide">
+                    Container / Lot Remaining Tracker ({activeBranchName})
+                  </h2>
+                  <span className="text-[11px] px-2 py-0.5 rounded font-mono font-bold bg-indigo-50 text-indigo-900 border border-indigo-200">
+                    {lotOverview.totalLots} {lotOverview.totalLots === 1 ? 'Lot' : 'Lots'} Tracked
+                  </span>
+                  <span className="text-[11px] px-2 py-0.5 rounded font-mono font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                    {lotOverview.totalRemaining} Remaining in Lot(s)
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {isLotTrackerExpanded
+                    ? `Track how much of each Container / Lot No. is remaining in stock vs used/dispatched at ${activeBranchName}.`
+                    : `Click to view how much stock is remaining in each Container / Lot No. at ${activeBranchName}.`}
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0 self-start sm:self-center">
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold text-indigo-900 bg-indigo-50 border border-indigo-200">
+                  <span>{isLotTrackerExpanded ? 'Minimise' : 'View Lots'}</span>
+                  {isLotTrackerExpanded ? (
+                    <ChevronUp className="w-4 h-4" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4" />
+                  )}
+                </span>
+              </div>
+            </div>
+
+            {isLotTrackerExpanded && (
+              <div className="p-3 sm:p-5 space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap text-[11px]">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {[
+                      { id: 'all' as const, label: `All (${lotOverview.allLots.length})` },
+                      {
+                        id: 'remaining' as const,
+                        label: `Has Remaining (${lotOverview.allLots.filter((l) => l.inStock > 0).length})`,
+                      },
+                      {
+                        id: 'depleted' as const,
+                        label: `0 Remaining / Used (${lotOverview.allLots.filter((l) => l.inStock === 0).length})`,
+                      },
+                    ].map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setLotStatusFilter(tab.id)}
+                        className={`px-2.5 py-1 rounded-md font-bold border transition-colors cursor-pointer ${
+                          lotStatusFilter === tab.id
+                            ? 'bg-indigo-600 text-white border-indigo-700'
+                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <span className="text-slate-500 font-medium">
+                    Click &quot;View Serials&quot; on any lot to trace every unit in it.
+                  </span>
+                </div>
+
+                {visibleLots.length === 0 ? (
+                  <div className="p-5 text-center bg-slate-50 rounded-xl border border-slate-200 text-xs text-slate-500">
+                    No container / lot records matching this filter.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                    <table className="w-full text-left text-xs border-collapse">
+                      <thead>
+                        <tr className="bg-slate-900 text-white font-bold">
+                          <th className="py-2.5 px-3">Container / Lot No.</th>
+                          <th className="py-2.5 px-3 text-center">Total Inwarded</th>
+                          <th className="py-2.5 px-3 text-center">Remaining In Stock</th>
+                          <th className="py-2.5 px-3 text-center">Used / Dispatched</th>
+                          <th className="py-2.5 px-3">Model Breakdown (Rem / Total)</th>
+                          <th className="py-2.5 px-3 text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 bg-white">
+                        {visibleLots.map((lot) => {
+                          const remPct =
+                            lot.total > 0 ? Math.round((lot.inStock / lot.total) * 100) : 0;
+                          return (
+                            <tr key={lot.lotNo} className="hover:bg-slate-50 transition-colors">
+                              <td className="py-2.5 px-3 whitespace-nowrap">
+                                <div className="flex flex-col gap-1">
+                                  <span
+                                    className={`inline-block w-fit px-2 py-0.5 rounded font-mono font-extrabold text-xs border ${
+                                      lot.isUnspecified
+                                        ? 'bg-slate-100 text-slate-600 border-slate-200'
+                                        : 'bg-indigo-50 text-indigo-900 border-indigo-200'
+                                    }`}
+                                  >
+                                    {lot.lotNo}
+                                  </span>
+                                  <div className="w-24 h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                                    <div
+                                      className={`h-full rounded-full ${
+                                        lot.inStock > 0 ? 'bg-emerald-500' : 'bg-slate-400'
+                                      }`}
+                                      style={{ width: `${remPct}%` }}
+                                    />
+                                  </div>
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 text-center font-mono font-bold text-slate-900 whitespace-nowrap">
+                                {lot.total}
+                              </td>
+                              <td className="py-2.5 px-3 text-center font-mono whitespace-nowrap">
+                                <span
+                                  className={`px-2 py-0.5 rounded-full font-extrabold text-xs border ${
+                                    lot.inStock > 0
+                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                      : 'bg-slate-100 text-slate-500 border-slate-200'
+                                  }`}
+                                >
+                                  {lot.inStock}
+                                </span>
+                                {lot.inRepairOrStandby > 0 && (
+                                  <span className="ml-1 text-[10px] text-amber-700 font-semibold">
+                                    (+{lot.inRepairOrStandby} rep)
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 text-center font-mono font-semibold text-slate-600 whitespace-nowrap">
+                                {lot.dispatched}
+                              </td>
+                              <td className="py-2.5 px-3">
+                                <div className="flex flex-wrap gap-1">
+                                  {lot.modelBreakdown.map((m) => (
+                                    <span
+                                      key={m.label}
+                                      className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                                        m.inStock > 0
+                                          ? 'bg-blue-50 text-blue-900 border-blue-200'
+                                          : 'bg-slate-50 text-slate-500 border-slate-200'
+                                      }`}
+                                    >
+                                      {m.label}: <strong className="font-mono">{m.inStock}/{m.total}</strong>
+                                    </span>
+                                  ))}
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                {!lot.isUnspecified ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedQuickFilter('all');
+                                      setSearchQuery(lot.lotNo);
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-md cursor-pointer"
+                                  >
+                                    <Search className="w-3 h-3" />
+                                    <span>View Serials</span>
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenSerialTrackerModal('in_stock')}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-md cursor-pointer"
+                                  >
+                                    <span>Assign Lot</span>
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* =========================================================================
           SECTION 1.5 (VEHICLE ONLY): MINIMISED BY DEFAULT — TABLE OR SERIAL LIST VIEW
@@ -800,6 +1124,7 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                           <th className="py-2.5 px-3">Serial No.</th>
                           <th className="py-2.5 px-3">Model</th>
                           <th className="py-2.5 px-3">Colour</th>
+                          <th className="py-2.5 px-3">Container / Lot No.</th>
                           <th className="py-2.5 px-3">Chassis No.</th>
                           <th className="py-2.5 px-3">Motor No.</th>
                           <th className="py-2.5 px-3">Controller No.</th>
@@ -840,6 +1165,15 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                                 {colourText !== '—' ? (
                                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold text-[11px]">
                                     {colourText}
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-400">—</span>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 whitespace-nowrap">
+                                {item.containerLotNo ? (
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded bg-indigo-50 text-indigo-900 border border-indigo-200 font-mono font-bold text-[11px]">
+                                    {item.containerLotNo}
                                   </span>
                                 ) : (
                                   <span className="text-slate-400">—</span>
@@ -1101,6 +1435,7 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                                   s.chassisNo || s.motorNo || s.controllerNo
                                 );
                                 const detailTitle = [
+                                  s.containerLotNo ? `Container / Lot: ${s.containerLotNo}` : '',
                                   s.chassisNo ? `Chassis: ${s.chassisNo}` : '',
                                   s.motorNo ? `Motor: ${s.motorNo}` : '',
                                   s.controllerNo ? `Controller: ${s.controllerNo}` : '',
@@ -1121,6 +1456,7 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                                   >
                                     <span className="font-bold text-[10px] text-blue-800 block truncate">
                                       {s.serialNo}
+                                      {s.containerLotNo ? ` · Lot:${s.containerLotNo}` : ''}
                                     </span>
                                     {isVehicle && hasVehicleComponents && (
                                       <span className="block text-[9px] font-medium text-slate-600 truncate">
@@ -1271,7 +1607,14 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                               </div>
                             </td>
                             <td className="py-2.5 px-3 font-bold text-slate-900 whitespace-nowrap">
-                              <div>{item.modelName}</div>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span>{item.modelName}</span>
+                                {item.containerLotNo && (
+                                  <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200">
+                                    Lot: {item.containerLotNo}
+                                  </span>
+                                )}
+                              </div>
                               {isVehicle && item.batchNo && item.batchNo !== item.modelName && (
                                 <div className="text-[10px] font-semibold text-emerald-700">
                                   Colour: {item.batchNo}

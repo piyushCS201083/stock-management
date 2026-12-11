@@ -9,6 +9,8 @@ import {
   getCategoryMeta,
   getVehicleColoursForModel,
   getSpecialModelLabel,
+  requiresContainerLot,
+  normalizeContainerLotNo,
 } from '../types/stock';
 import {
   Barcode,
@@ -101,6 +103,7 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
 }) => {
   const catMeta = getCategoryMeta(category);
   const isVehicle = category === 'vehicle';
+  const requiresLot = requiresContainerLot(category);
   const serialPrefix = catMeta.prefix;
   const entityCap = catMeta.label;
   const entityUpper = catMeta.upper;
@@ -145,11 +148,19 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
         (item.serialDetails || []).forEach((d) => {
           if (!d?.serialNo) return;
           const clean = d.serialNo.trim().toUpperCase();
+          const cleanLot = normalizeContainerLotNo(d.containerLotNo);
+          const cleanChsLot = normalizeContainerLotNo(d.chassisLotNo);
+          const cleanMtrLot = normalizeContainerLotNo(d.motorLotNo);
+          const cleanCtlLot = normalizeContainerLotNo(d.controllerLotNo);
           incomingDetailsMap.set(clean, {
             serialNo: clean,
             ...(d.chassisNo ? { chassisNo: d.chassisNo.trim().toUpperCase() } : {}),
             ...(d.motorNo ? { motorNo: d.motorNo.trim().toUpperCase() } : {}),
             ...(d.controllerNo ? { controllerNo: d.controllerNo.trim().toUpperCase() } : {}),
+            ...(cleanLot ? { containerLotNo: cleanLot } : {}),
+            ...(cleanChsLot ? { chassisLotNo: cleanChsLot } : {}),
+            ...(cleanMtrLot ? { motorLotNo: cleanMtrLot } : {}),
+            ...(cleanCtlLot ? { controllerLotNo: cleanCtlLot } : {}),
             ...(d.batchNo ? { batchNo: d.batchNo.trim() } : {}),
           });
         });
@@ -170,6 +181,10 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
             ...(d?.chassisNo ? { chassisNo: d.chassisNo } : isVehicle ? { chassisNo: sn } : {}),
             ...(d?.motorNo ? { motorNo: d.motorNo } : {}),
             ...(d?.controllerNo ? { controllerNo: d.controllerNo } : {}),
+            ...(d?.containerLotNo ? { containerLotNo: d.containerLotNo } : {}),
+            ...(d?.chassisLotNo ? { chassisLotNo: d.chassisLotNo } : {}),
+            ...(d?.motorLotNo ? { motorLotNo: d.motorLotNo } : {}),
+            ...(d?.controllerLotNo ? { controllerLotNo: d.controllerLotNo } : {}),
             batchNo: d?.batchNo || resolvedBatch,
           };
         });
@@ -317,10 +332,15 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
   const updateSerialDetailField = (
     itemIdx: number,
     serialNo: string,
-    field: 'chassisNo' | 'motorNo' | 'controllerNo' | 'batchNo',
+    field: 'chassisNo' | 'motorNo' | 'controllerNo' | 'containerLotNo' | 'batchNo',
     value: string
   ) => {
-    const cleanVal = field === 'batchNo' ? value : value.trim().toUpperCase();
+    const cleanVal =
+      field === 'batchNo'
+        ? value
+        : field === 'containerLotNo'
+        ? normalizeContainerLotNo(value)
+        : value.trim().toUpperCase();
     setItems((prev) =>
       prev.map((it, idx) => {
         if (idx !== itemIdx) return it;
@@ -704,10 +724,10 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
                     className="w-full px-2.5 py-1.5 text-xs font-mono border border-blue-200 rounded-lg bg-white text-slate-900"
                   />
 
-                  {isVehicle && item.serialDetails.length > 0 && (
+                  {(isVehicle || requiresLot) && item.serialDetails.length > 0 && (
                     <div className="space-y-1.5 pt-1 border-t border-blue-200/80">
                       <div className="text-[10px] font-extrabold uppercase tracking-wide text-blue-900">
-                        Associated Vehicle Serials Relocating to {activeBranch.shortName} ({item.serialDetails.length})
+                        Associated {entityCap} Serials &amp; Lot Relocating to {activeBranch.shortName} ({item.serialDetails.length})
                       </div>
                       <div className="space-y-1.5 max-h-52 overflow-y-auto pr-0.5">
                         {item.serialDetails.map((det, dIdx) => (
@@ -715,57 +735,82 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
                             key={det.serialNo}
                             className="p-2 rounded-lg bg-white border border-blue-200 space-y-1.5"
                           >
-                            <div className="flex items-center justify-between gap-2 text-[10px]">
+                            <div className="flex items-center justify-between gap-2 flex-wrap text-[10px]">
                               <span className="font-mono font-extrabold text-blue-900">
                                 #{dIdx + 1} Serial: {det.serialNo}
                               </span>
-                              {det.batchNo && det.batchNo !== item.modelName && (
-                                <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold">
-                                  Colour: {det.batchNo}
-                                </span>
-                              )}
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                {det.containerLotNo && (
+                                  <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 font-mono font-bold">
+                                    Lot: {det.containerLotNo}
+                                  </span>
+                                )}
+                                {det.batchNo && det.batchNo !== item.modelName && (
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold">
+                                    Colour: {det.batchNo}
+                                  </span>
+                                )}
+                              </div>
                             </div>
-                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                            <div className={`grid grid-cols-1 ${isVehicle ? 'sm:grid-cols-4' : 'sm:grid-cols-1'} gap-1.5`}>
+                              {isVehicle && (
+                                <>
+                                  <div>
+                                    <label className="block text-[9px] font-bold text-slate-600 mb-0.5">
+                                      Chassis No.
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={det.chassisNo || ''}
+                                      onChange={(e) =>
+                                        updateSerialDetailField(idx, det.serialNo, 'chassisNo', e.target.value)
+                                      }
+                                      placeholder="Chassis No."
+                                      className="w-full px-2 py-1 text-[11px] font-mono font-semibold border border-slate-300 rounded bg-slate-50 focus:bg-white text-slate-900"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-[9px] font-bold text-cyan-800 mb-0.5">
+                                      Motor No.
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={det.motorNo || ''}
+                                      onChange={(e) =>
+                                        updateSerialDetailField(idx, det.serialNo, 'motorNo', e.target.value)
+                                      }
+                                      placeholder="Motor No."
+                                      className="w-full px-2 py-1 text-[11px] font-mono font-semibold border border-cyan-200 rounded bg-cyan-50/40 focus:bg-white text-slate-900"
+                                    />
+                                  </div>
+                                  <div>
+                                    <label className="block text-[9px] font-bold text-violet-800 mb-0.5">
+                                      Controller No.
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={det.controllerNo || ''}
+                                      onChange={(e) =>
+                                        updateSerialDetailField(idx, det.serialNo, 'controllerNo', e.target.value)
+                                      }
+                                      placeholder="Controller No."
+                                      className="w-full px-2 py-1 text-[11px] font-mono font-semibold border border-violet-200 rounded bg-violet-50/40 focus:bg-white text-slate-900"
+                                    />
+                                  </div>
+                                </>
+                              )}
                               <div>
-                                <label className="block text-[9px] font-bold text-slate-600 mb-0.5">
-                                  Chassis No.
+                                <label className="block text-[9px] font-bold text-indigo-800 mb-0.5">
+                                  Container / Lot No.
                                 </label>
                                 <input
                                   type="text"
-                                  value={det.chassisNo || ''}
+                                  value={det.containerLotNo || ''}
                                   onChange={(e) =>
-                                    updateSerialDetailField(idx, det.serialNo, 'chassisNo', e.target.value)
+                                    updateSerialDetailField(idx, det.serialNo, 'containerLotNo', e.target.value)
                                   }
-                                  placeholder="Chassis No."
-                                  className="w-full px-2 py-1 text-[11px] font-mono font-semibold border border-slate-300 rounded bg-slate-50 focus:bg-white text-slate-900"
-                                />
-                              </div>
-                              <div>
-                                <label className="block text-[9px] font-bold text-cyan-800 mb-0.5">
-                                  Motor No.
-                                </label>
-                                <input
-                                  type="text"
-                                  value={det.motorNo || ''}
-                                  onChange={(e) =>
-                                    updateSerialDetailField(idx, det.serialNo, 'motorNo', e.target.value)
-                                  }
-                                  placeholder="Motor No."
-                                  className="w-full px-2 py-1 text-[11px] font-mono font-semibold border border-cyan-200 rounded bg-cyan-50/40 focus:bg-white text-slate-900"
-                                />
-                              </div>
-                              <div>
-                                <label className="block text-[9px] font-bold text-violet-800 mb-0.5">
-                                  Controller No.
-                                </label>
-                                <input
-                                  type="text"
-                                  value={det.controllerNo || ''}
-                                  onChange={(e) =>
-                                    updateSerialDetailField(idx, det.serialNo, 'controllerNo', e.target.value)
-                                  }
-                                  placeholder="Controller No."
-                                  className="w-full px-2 py-1 text-[11px] font-mono font-semibold border border-violet-200 rounded bg-violet-50/40 focus:bg-white text-slate-900"
+                                  placeholder="Container / Lot No."
+                                  className="w-full px-2 py-1 text-[11px] font-mono font-semibold border border-indigo-200 rounded bg-indigo-50/40 focus:bg-white text-slate-900 uppercase"
                                 />
                               </div>
                             </div>

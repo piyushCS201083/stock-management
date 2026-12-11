@@ -5296,6 +5296,10 @@ export interface ManufacturingUnitPayload {
   chassisNo: string;
   motorNo: string;
   controllerNo: string;
+  containerLotNo?: string;
+  chassisLotNo?: string;
+  motorLotNo?: string;
+  controllerLotNo?: string;
 }
 
 export interface ExecuteManufacturingPayload {
