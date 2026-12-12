@@ -43,7 +43,7 @@ import {
 } from 'lucide-react';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
 import { AiSerialCameraModal } from './AiSerialCameraModal';
-import { AiSerialScanResult } from '../services/api';
+import { AiSerialScanResult, apiCheckActiveSerialsAcrossBranches } from '../services/api';
 import {
   toISODateString,
   fromISODateString,
@@ -303,7 +303,14 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     return map;
   }, [serials]);
 
-  const validateInwardSerials = (raw: string) => {
+  const [remoteActiveConflictMap, setRemoteActiveConflictMap] = useState<
+    Map<string, BatterySerialItem>
+  >(new Map());
+
+  const validateInwardSerials = (
+    raw: string,
+    activeRemoteOverride?: Map<string, BatterySerialItem>
+  ) => {
     const tokens = raw
       .split(/[\n,;]+/)
       .map((s) => s.trim().toUpperCase())
@@ -312,6 +319,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     const seen = new Set<string>();
     const dupSet = new Set<string>();
     const conflictMap = new Map<string, BatterySerialItem>();
+    const remoteMap = activeRemoteOverride || remoteActiveConflictMap;
 
     tokens.forEach((sn) => {
       if (seen.has(sn)) {
@@ -319,7 +327,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       } else {
         seen.add(sn);
       }
-      const existing = normalizedSerialMap.get(sn);
+      const remoteMatch = remoteMap.get(sn);
+      const localMatch = normalizedSerialMap.get(sn);
+      const existing =
+        (remoteMatch && remoteMatch.status !== 'dispatched' ? remoteMatch : undefined) ||
+        (localMatch && localMatch.status !== 'dispatched' ? localMatch : undefined);
       if (existing && !conflictMap.has(sn)) {
         conflictMap.set(sn, existing);
       }
@@ -346,6 +358,87 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   const maxVehicleUnitsPerEntry = 100;
   const targetVehicleUnitCount = Math.min(Math.max(1, quantity), maxVehicleUnitsPerEntry);
 
+  const collectInwardTokensForActiveCheck = (): string[] => {
+    const tokenSet = new Set<string>();
+    if (entryType === 'both') {
+      inSerialInput
+        .split(/[\n,;]+/)
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean)
+        .forEach((t) => tokenSet.add(t));
+    } else if (isPrimaryInwardMode) {
+      if (isVehicle) {
+        vehicleUnits.slice(0, targetVehicleUnitCount).forEach((u) => {
+          if (u.chassisNo.trim()) tokenSet.add(u.chassisNo.trim().toUpperCase());
+          if (u.motorNo.trim()) tokenSet.add(u.motorNo.trim().toUpperCase());
+          if (u.controllerNo.trim()) tokenSet.add(u.controllerNo.trim().toUpperCase());
+        });
+        if (entryType === 'in') {
+          extraInItems.forEach((extra) => {
+            const count = Math.min(Math.max(1, extra.quantity), maxVehicleUnitsPerEntry);
+            (extra.vehicleUnits || []).slice(0, count).forEach((u) => {
+              if (u.chassisNo.trim()) tokenSet.add(u.chassisNo.trim().toUpperCase());
+              if (u.motorNo.trim()) tokenSet.add(u.motorNo.trim().toUpperCase());
+              if (u.controllerNo.trim()) tokenSet.add(u.controllerNo.trim().toUpperCase());
+            });
+          });
+        }
+      } else {
+        serialInput
+          .split(/[\n,;]+/)
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean)
+          .forEach((t) => tokenSet.add(t));
+        if (entryType === 'in') {
+          extraInItems.forEach((extra) => {
+            (extra.serialInput || '')
+              .split(/[\n,;]+/)
+              .map((s) => s.trim().toUpperCase())
+              .filter(Boolean)
+              .forEach((t) => tokenSet.add(t));
+          });
+        }
+      }
+    }
+    return Array.from(tokenSet);
+  };
+
+  const inwardTokensCheckKey = isOpen
+    ? collectInwardTokensForActiveCheck().sort().join('|')
+    : '';
+
+  useEffect(() => {
+    if (!isOpen || !inwardTokensCheckKey) {
+      setRemoteActiveConflictMap(new Map());
+      return;
+    }
+    const tokens = inwardTokensCheckKey.split('|').filter(Boolean);
+    if (tokens.length === 0) {
+      setRemoteActiveConflictMap(new Map());
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      const activeByToken = await apiCheckActiveSerialsAcrossBranches(
+        category,
+        tokens,
+        controller.signal
+      );
+      if (controller.signal.aborted) return;
+      const nextMap = new Map<string, BatterySerialItem>();
+      Object.entries(activeByToken).forEach(([tok, item]) => {
+        if (item && item.status !== 'dispatched') {
+          nextMap.set(tok.trim().toUpperCase(), item);
+        }
+      });
+      setRemoteActiveConflictMap(nextMap);
+    }, 200);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [isOpen, category, inwardTokensCheckKey]);
+
   useEffect(() => {
     if (!isOpen || !isVehicle || !isPrimaryInwardMode) return;
     setVehicleUnits((prev) => {
@@ -365,14 +458,16 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     const chassisMap = new Map<string, BatterySerialItem>();
     const motorMap = new Map<string, BatterySerialItem>();
     const controllerMap = new Map<string, BatterySerialItem>();
+    const shouldPreferItem = (prev: BatterySerialItem | undefined, next: BatterySerialItem) =>
+      !prev || (prev.status === 'dispatched' && next.status !== 'dispatched');
     Object.entries(serials).forEach(([key, item]) => {
       if (!item) return;
       const chs = (item.chassisNo || item.serialNo || key || '').trim().toUpperCase();
       const mtr = (item.motorNo || '').trim().toUpperCase();
       const ctl = (item.controllerNo || '').trim().toUpperCase();
-      if (chs && !chassisMap.has(chs)) chassisMap.set(chs, item);
-      if (mtr && !motorMap.has(mtr)) motorMap.set(mtr, item);
-      if (ctl && !controllerMap.has(ctl)) controllerMap.set(ctl, item);
+      if (chs && shouldPreferItem(chassisMap.get(chs), item)) chassisMap.set(chs, item);
+      if (mtr && shouldPreferItem(motorMap.get(mtr), item)) motorMap.set(mtr, item);
+      if (ctl && shouldPreferItem(controllerMap.get(ctl), item)) controllerMap.set(ctl, item);
     });
     return { chassisMap, motorMap, controllerMap };
   }, [serials]);
@@ -398,7 +493,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     activeUnits: VehicleUnitSerials[],
     otherRowChassis: Set<string>,
     otherRowMotor: Set<string>,
-    otherRowController: Set<string>
+    otherRowController: Set<string>,
+    activeRemoteOverride?: Map<string, BatterySerialItem>
   ) => {
     let hasMissing = false;
     const seenChassis = new Set<string>();
@@ -414,6 +510,17 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     }> = [];
     const conflictKeySeen = new Set<string>();
     const invalidCells = new Set<string>();
+    const remoteMap = activeRemoteOverride || remoteActiveConflictMap;
+
+    const pickActiveConflict = (
+      token: string,
+      localCandidate: BatterySerialItem | undefined
+    ): BatterySerialItem | undefined => {
+      const remoteMatch = remoteMap.get(token);
+      if (remoteMatch && remoteMatch.status !== 'dispatched') return remoteMatch;
+      if (localCandidate && localCandidate.status !== 'dispatched') return localCandidate;
+      return undefined;
+    };
 
     activeUnits.forEach((unit, idx) => {
       const chs = unit.chassisNo.trim().toUpperCase();
@@ -451,8 +558,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           crossRowDupSet.add(`Chassis: ${chs}`);
           invalidCells.add(`${idx}:chassisNo`);
         }
-        const existing =
-          vehicleComponentMaps.chassisMap.get(chs) || normalizedSerialMap.get(chs);
+        const existing = pickActiveConflict(
+          chs,
+          vehicleComponentMaps.chassisMap.get(chs) || normalizedSerialMap.get(chs)
+        );
         if (existing) {
           invalidCells.add(`${idx}:chassisNo`);
           const cKey = `chassis:${chs}`;
@@ -474,7 +583,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           crossRowDupSet.add(`Motor: ${mtr}`);
           invalidCells.add(`${idx}:motorNo`);
         }
-        const existing = vehicleComponentMaps.motorMap.get(mtr);
+        const existing = pickActiveConflict(mtr, vehicleComponentMaps.motorMap.get(mtr));
         if (existing) {
           invalidCells.add(`${idx}:motorNo`);
           const cKey = `motor:${mtr}`;
@@ -496,7 +605,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           crossRowDupSet.add(`Controller: ${ctl}`);
           invalidCells.add(`${idx}:controllerNo`);
         }
-        const existing = vehicleComponentMaps.controllerMap.get(ctl);
+        const existing = pickActiveConflict(ctl, vehicleComponentMaps.controllerMap.get(ctl));
         if (existing) {
           invalidCells.add(`${idx}:controllerNo`);
           const cKey = `controller:${ctl}`;
@@ -581,6 +690,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     extraInItems,
     vehicleComponentMaps,
     normalizedSerialMap,
+    remoteActiveConflictMap,
   ]);
 
   const extraInVehicleValidations = useMemo(() => {
@@ -624,6 +734,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     targetVehicleUnitCount,
     vehicleComponentMaps,
     normalizedSerialMap,
+    remoteActiveConflictMap,
   ]);
 
   const extraInSerialValidations = useMemo(() => {
@@ -654,7 +765,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         hasError: check.hasError || crossRowDuplicates.length > 0,
       };
     });
-  }, [isVehicle, entryType, extraInItems, serialInput, normalizedSerialMap]);
+  }, [isVehicle, entryType, extraInItems, serialInput, normalizedSerialMap, remoteActiveConflictMap]);
 
   const isPrimaryOutwardMode =
     entryType === 'out' ||
@@ -955,26 +1066,24 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       };
     }
     return validateInwardSerials(inSerialInput);
-  }, [entryType, inSerialInput, normalizedSerialMap]);
+  }, [entryType, inSerialInput, normalizedSerialMap, remoteActiveConflictMap]);
 
   const formatConflictStatus = (item: BatterySerialItem): string => {
-    const branchShort =
-      BRANCHES.find((b) => b.id === (item.branchId || DEFAULT_BRANCH_ID))?.shortName ||
-      item.branchId ||
-      'Branch 1';
+    const branchObj = BRANCHES.find((b) => b.id === (item.branchId || DEFAULT_BRANCH_ID));
+    const branchLabel = branchObj?.name || branchObj?.shortName || item.branchId || 'Branch 1';
     const statusText =
       item.status === 'in_stock'
-        ? 'Already in stock'
+        ? 'Currently in stock'
         : item.status === 'in_repair'
         ? isVehicle
-          ? 'Already in stock (Old Vehicle)'
-          : 'Already in stock (Repair)'
+          ? 'Currently in stock (Old Vehicle)'
+          : 'Currently in stock (Repair)'
         : item.status === 'service_standby'
         ? isVehicle
-          ? 'Already in stock (Own Vehicle)'
-          : 'Already in stock (Service)'
-        : 'Already inwarded & dispatched';
-    return `${statusText} · ${item.modelName} · ${branchShort}${
+          ? 'Currently in stock (Own Vehicle)'
+          : 'Currently in stock (Service)'
+        : 'Already dispatched';
+    return `${statusText} · ${item.modelName} · ${branchLabel}${
       item.inwardDate ? ` · Inward: ${item.inwardDate}` : ''
     }`;
   };
@@ -2404,6 +2513,24 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     const normalizedPrimaryLot = normalizeContainerLotNo(containerLotNo);
     const normalizedBothInLot = normalizeContainerLotNo(inContainerLotNo);
 
+    // Fresh cross-branch active serial check so serials currently present in any branch are blocked even before debounce
+    let latestRemoteMap = remoteActiveConflictMap;
+    const allInwardTokensToVerify = collectInwardTokensForActiveCheck();
+    if (allInwardTokensToVerify.length > 0) {
+      const freshActive = await apiCheckActiveSerialsAcrossBranches(
+        category,
+        allInwardTokensToVerify
+      );
+      const nextMap = new Map<string, BatterySerialItem>();
+      Object.entries(freshActive).forEach(([tok, item]) => {
+        if (item && item.status !== 'dispatched') {
+          nextMap.set(tok.trim().toUpperCase(), item);
+        }
+      });
+      latestRemoteMap = nextMap;
+      setRemoteActiveConflictMap(nextMap);
+    }
+
     if (entryType !== 'both') {
       const missingBatch = !batchNo.trim();
       const missingContainerLot = requiresLot && isPrimaryInwardMode && !normalizedPrimaryLot;
@@ -2411,11 +2538,33 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         entryType === 'in' &&
         extraInItems.some((it) => it.quantity > 0 && !(it.batchNo || '').trim());
       if (isVehicle && isPrimaryInwardMode) {
+        const hasRemoteVehicleConflict = vehicleUnits
+          .slice(0, targetVehicleUnitCount)
+          .some(
+            (u) =>
+              (u.chassisNo.trim() && latestRemoteMap.has(u.chassisNo.trim().toUpperCase())) ||
+              (u.motorNo.trim() && latestRemoteMap.has(u.motorNo.trim().toUpperCase())) ||
+              (u.controllerNo.trim() && latestRemoteMap.has(u.controllerNo.trim().toUpperCase()))
+          );
+        const hasExtraRemoteVehicleConflict =
+          entryType === 'in' &&
+          extraInItems.some((extra) =>
+            (extra.vehicleUnits || [])
+              .slice(0, Math.min(Math.max(1, extra.quantity), maxVehicleUnitsPerEntry))
+              .some(
+                (u) =>
+                  (u.chassisNo.trim() && latestRemoteMap.has(u.chassisNo.trim().toUpperCase())) ||
+                  (u.motorNo.trim() && latestRemoteMap.has(u.motorNo.trim().toUpperCase())) ||
+                  (u.controllerNo.trim() && latestRemoteMap.has(u.controllerNo.trim().toUpperCase()))
+              )
+          );
         const extraInVehicleError =
-          entryType === 'in' && extraInVehicleValidations.some((v) => v.hasError);
+          entryType === 'in' &&
+          (extraInVehicleValidations.some((v) => v.hasError) || hasExtraRemoteVehicleConflict);
         if (
           missingContainerLot ||
           vehicleInwardValidation.hasError ||
+          hasRemoteVehicleConflict ||
           missingBatch ||
           extraInMissingBatch ||
           extraInVehicleError
@@ -2423,7 +2572,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           setValidationAttempted(true);
           if (missingContainerLot) {
             containerLotInputRef.current?.focus();
-          } else if (vehicleInwardValidation.hasError) {
+          } else if (vehicleInwardValidation.hasError || hasRemoteVehicleConflict) {
             firstMissingVehicleInputRef.current?.focus();
           } else if (missingBatch) {
             batchInputRef.current?.focus();
@@ -2432,8 +2581,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         }
       } else {
         const missingSerial = buildSerialList(effectiveSerialInput).length === 0;
-        const dupCheck = primarySerialValidation;
-        const outQtyMismatch = isPrimaryOutwardMode && dupCheck.underQuantity;
+        const dupCheck = isPrimaryInwardMode
+          ? validateInwardSerials(effectiveSerialInput, latestRemoteMap)
+          : primarySerialValidation;
+        const outQtyMismatch = isPrimaryOutwardMode && primarySerialValidation.underQuantity;
         const extraHasSerialError =
           entryType === 'out' &&
           extraOutSerialValidations.some((v) => v.hasError || v.underQuantity);
@@ -2444,7 +2595,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           entryType === 'in' &&
           extraInItems.some((it) => it.quantity > 0 && buildSerialList(it.serialInput || '').length === 0);
         const extraInSerialError =
-          entryType === 'in' && extraInSerialValidations.some((v) => v.hasError);
+          entryType === 'in' &&
+          (extraInSerialValidations.some((v) => v.hasError) ||
+            extraInItems.some(
+              (it) => validateInwardSerials(it.serialInput || '', latestRemoteMap).hasError
+            ));
         if (
           missingContainerLot ||
           missingSerial ||
@@ -2469,7 +2624,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         }
       }
     } else {
-      const bothInDupCheck = validateInwardSerials(inSerialInput);
+      const bothInDupCheck = validateInwardSerials(inSerialInput, latestRemoteMap);
       const missingBothContainerLot = requiresLot && !normalizedBothInLot;
       const missingBothVehicleColour = isVehicle && (!inBatchNo.trim() || !batchNo.trim());
       const outQtyMismatch = primarySerialValidation.underQuantity;

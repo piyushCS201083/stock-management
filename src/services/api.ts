@@ -6069,3 +6069,38 @@ export async function apiTraceSerialsAcrossBranches(
     return { items: [], pendingTransfersBySerial: {} };
   }
 }
+
+export async function apiCheckActiveSerialsAcrossBranches(
+  category: StockCategoryId,
+  tokens: string[],
+  signal?: AbortSignal
+): Promise<Record<string, BatterySerialItem>> {
+  const cleanTokens = Array.from(
+    new Set(tokens.map((t) => String(t || '').trim().toUpperCase()).filter(Boolean))
+  );
+  if (cleanTokens.length === 0 || !activeBranchToken) {
+    return {};
+  }
+  try {
+    const baseUrl = getApiBaseUrl();
+    const res = await fetch(`${baseUrl}/api/serials/check-active`, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: buildBranchHeaders(true),
+      body: JSON.stringify({ category, tokens: cleanTokens }),
+      signal,
+    });
+    handleMaybeUnauthorized(res);
+    if (!res.ok) {
+      return {};
+    }
+    const data = await safeParseJsonResponse(res);
+    if (!data?.success || !data?.activeByToken || typeof data.activeByToken !== 'object') {
+      return {};
+    }
+    return data.activeByToken as Record<string, BatterySerialItem>;
+  } catch {
+    return {};
+  }
+}
+

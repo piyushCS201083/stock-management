@@ -264,13 +264,9 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
     const existingChassisLog = new Set<string>();
     const existingMotorLog = new Set<string>();
     const existingControllerLog = new Set<string>();
-    Object.values(manufacturingLogs).forEach((log) => {
-      if (log.chassisNo) existingChassisLog.add(log.chassisNo.trim().toUpperCase());
-      if (log.motorNo) existingMotorLog.add(log.motorNo.trim().toUpperCase());
-      if (log.controllerNo) existingControllerLog.add(log.controllerNo.trim().toUpperCase());
-    });
     if (vehicleSerials) {
       Object.values(vehicleSerials).forEach((v) => {
+        if (!v || v.status === 'dispatched') return;
         if (v.serialNo) existingChassisLog.add(v.serialNo.trim().toUpperCase());
         if (v.chassisNo) existingChassisLog.add(v.chassisNo.trim().toUpperCase());
         if (v.motorNo) existingMotorLog.add(v.motorNo.trim().toUpperCase());
@@ -286,7 +282,7 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
       existingMotorLog,
       existingControllerLog,
     };
-  }, [allItemRows, manufacturingLogs, vehicleSerials]);
+  }, [allItemRows, vehicleSerials]);
 
   const isComponentUsedElsewhere = (
     field: ComponentFieldKey,
@@ -637,16 +633,28 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
           setFormError(`Duplicate Controller No. ${cleanController} entered more than once${unitLabel}`);
           return;
         }
-        if (batchValidation.existingChassisLog.has(cleanChassis) || chassisSerials[cleanChassis]?.status === 'dispatched') {
-          setFormError(`Chassis No. ${cleanChassis} is already assembled / dispatched${unitLabel}`);
+        if (batchValidation.existingChassisLog.has(cleanChassis)) {
+          setFormError(`Chassis No. ${cleanChassis} is currently present in an active vehicle stock${unitLabel}`);
           return;
         }
-        if (batchValidation.existingMotorLog.has(cleanMotor) || motorSerials[cleanMotor]?.status === 'dispatched') {
-          setFormError(`Motor No. ${cleanMotor} is already fitted / dispatched${unitLabel}`);
+        if (chassisSerials[cleanChassis]?.status === 'dispatched') {
+          setFormError(`Chassis No. ${cleanChassis} is out of stock — please inward it first via Chassis + IN before manufacturing${unitLabel}`);
           return;
         }
-        if (batchValidation.existingControllerLog.has(cleanController) || controllerSerials[cleanController]?.status === 'dispatched') {
-          setFormError(`Controller No. ${cleanController} is already fitted / dispatched${unitLabel}`);
+        if (batchValidation.existingMotorLog.has(cleanMotor)) {
+          setFormError(`Motor No. ${cleanMotor} is currently fitted in an active vehicle stock${unitLabel}`);
+          return;
+        }
+        if (motorSerials[cleanMotor]?.status === 'dispatched') {
+          setFormError(`Motor No. ${cleanMotor} is out of stock — please inward it first via Motor + IN before manufacturing${unitLabel}`);
+          return;
+        }
+        if (batchValidation.existingControllerLog.has(cleanController)) {
+          setFormError(`Controller No. ${cleanController} is currently fitted in an active vehicle stock${unitLabel}`);
+          return;
+        }
+        if (controllerSerials[cleanController]?.status === 'dispatched') {
+          setFormError(`Controller No. ${cleanController} is out of stock — please inward it first via Controller + IN before manufacturing${unitLabel}`);
           return;
         }
 
@@ -1626,8 +1634,10 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                                             ? 'Duplicate in Batch'
                                             : isSameVehicleDup
                                             ? 'Must Differ From Other Fields'
+                                            : f.existingSet.has(f.valueUpper)
+                                            ? 'In Active Vehicle Stock'
                                             : isAlreadyUsed
-                                            ? 'Already Fitted / Dispatched'
+                                            ? 'Out of Stock — Inward via + IN First'
                                             : match?.status === 'in_stock'
                                             ? `In ${f.shortName} Stock${
                                                 match.containerLotNo

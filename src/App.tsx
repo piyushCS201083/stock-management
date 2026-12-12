@@ -3241,21 +3241,38 @@ export default function App() {
   ): Promise<boolean> => {
     const bundle = getCategoryBundle(targetCategory);
     const actorLoginId = branchSessionRef.current?.loginId || '';
+    const currentSerialMap = bundle.serialsRef.current || {};
     const stamped = newItems.map((it) => {
+      const cleanSn = it.serialNo.trim().toUpperCase();
+      const prevExisting = currentSerialMap[cleanSn];
       const targetBranch = isFactoryOnlyCategory(targetCategory)
         ? FACTORY_BRANCH_ID
         : it.branchId || activeBranchId;
+      const incomingHistory = (it.history || []).map((evt) => ({
+        ...evt,
+        branchId: evt.branchId || targetBranch,
+        performedBy: evt.performedBy || actorLoginId || undefined,
+      }));
+      const prevHistory = Array.isArray(prevExisting?.history) ? prevExisting!.history : [];
+      const seenEvtIds = new Set(incomingHistory.map((e) => e.id));
+      const mergedHistory = [
+        ...incomingHistory,
+        ...prevHistory.filter((e) => e && !seenEvtIds.has(e.id)),
+      ];
+      const isReInward = prevExisting?.status === 'dispatched' && it.status !== 'dispatched';
       return {
         ...it,
-        serialNo: it.serialNo.trim().toUpperCase(),
+        serialNo: cleanSn,
         branchId: targetBranch,
-        inwardBy: it.inwardBy || actorLoginId || undefined,
+        inwardBy: isReInward
+          ? actorLoginId || it.inwardBy || prevExisting?.inwardBy
+          : it.inwardBy || actorLoginId || undefined,
+        outwardDate: it.status !== 'dispatched' ? undefined : it.outwardDate,
+        outwardPartner: it.status !== 'dispatched' ? undefined : it.outwardPartner,
+        outwardCause: it.status !== 'dispatched' ? undefined : it.outwardCause,
+        outwardBy: it.status !== 'dispatched' ? undefined : it.outwardBy,
         lastUpdatedBy: actorLoginId || it.lastUpdatedBy || undefined,
-        history: (it.history || []).map((evt) => ({
-          ...evt,
-          branchId: evt.branchId || targetBranch,
-          performedBy: evt.performedBy || actorLoginId || undefined,
-        })),
+        history: mergedHistory,
       };
     });
 
@@ -3886,6 +3903,7 @@ export default function App() {
         const isRelocatedBranch = Boolean(
           prevExisting?.branchId && prevExisting.branchId.trim() !== targetBranch
         );
+        const isReInwardFromDispatched = prevExisting?.status === 'dispatched';
         existing.history = [movement, ...(existing.history || [])];
         existing.branchId = targetBranch;
         existing.lastUpdatedBy = actorLoginId || existing.lastUpdatedBy;
@@ -3898,7 +3916,7 @@ export default function App() {
           existing.inwardCause = entry.cause;
           existing.inwardPartner = entry.partner;
           existing.inwardBy =
-            isRelocatedBranch
+            isRelocatedBranch || isReInwardFromDispatched
               ? actorLoginId || existing.inwardBy
               : existing.inwardBy || actorLoginId || undefined;
           existing.outwardDate = undefined;
@@ -3913,24 +3931,32 @@ export default function App() {
           existing.outwardBy = actorLoginId || existing.outwardBy;
         } else if (entry.type === 'repair_in') {
           existing.status = 'in_repair';
-          existing.inwardDate = isRelocatedBranch ? updated.date : existing.inwardDate || updated.date;
+          existing.inwardDate =
+            isRelocatedBranch || isReInwardFromDispatched
+              ? updated.date
+              : existing.inwardDate || updated.date;
           existing.inwardCause = entry.cause || existing.inwardCause;
           existing.inwardPartner = entry.partner || existing.inwardPartner;
-          existing.inwardBy = isRelocatedBranch
-            ? actorLoginId || existing.inwardBy
-            : existing.inwardBy || actorLoginId || undefined;
+          existing.inwardBy =
+            isRelocatedBranch || isReInwardFromDispatched
+              ? actorLoginId || existing.inwardBy
+              : existing.inwardBy || actorLoginId || undefined;
           existing.outwardDate = undefined;
           existing.outwardCause = undefined;
           existing.outwardPartner = undefined;
           existing.outwardBy = undefined;
         } else if (entry.type === 'service') {
           existing.status = 'service_standby';
-          existing.inwardDate = isRelocatedBranch ? updated.date : existing.inwardDate || updated.date;
+          existing.inwardDate =
+            isRelocatedBranch || isReInwardFromDispatched
+              ? updated.date
+              : existing.inwardDate || updated.date;
           existing.inwardCause = entry.cause || existing.inwardCause;
           existing.inwardPartner = entry.partner || existing.inwardPartner;
-          existing.inwardBy = isRelocatedBranch
-            ? actorLoginId || existing.inwardBy
-            : existing.inwardBy || actorLoginId || undefined;
+          existing.inwardBy =
+            isRelocatedBranch || isReInwardFromDispatched
+              ? actorLoginId || existing.inwardBy
+              : existing.inwardBy || actorLoginId || undefined;
           existing.outwardDate = undefined;
           existing.outwardCause = undefined;
           existing.outwardPartner = undefined;

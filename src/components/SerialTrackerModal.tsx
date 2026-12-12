@@ -3,6 +3,7 @@ import {
   BatteryColumn,
   BatterySerialItem,
   BatteryMovementEvent,
+  BRANCHES,
   DEFAULT_BRANCH_ID,
   StockCategoryId,
   getCategoryMeta,
@@ -35,6 +36,7 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
+import { apiCheckActiveSerialsAcrossBranches } from '../services/api';
 
 interface SerialTrackerModalProps {
   isOpen: boolean;
@@ -268,14 +270,33 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
     const cleanSerial = newSerialNo.trim().toUpperCase();
     if (!cleanSerial) return;
 
-    if (
+    const existingLocal =
       serials[cleanSerial] ||
-      serialList.some((s) => s.serialNo.trim().toUpperCase() === cleanSerial)
-    ) {
+      serialList.find((s) => s.serialNo.trim().toUpperCase() === cleanSerial);
+    if (existingLocal && existingLocal.status !== 'dispatched') {
+      const bName =
+        BRANCHES.find((b) => b.id === (existingLocal.branchId || DEFAULT_BRANCH_ID))?.name ||
+        existingLocal.branchId ||
+        'stock';
       setAddSerialError(
-        `Serial No. "${cleanSerial}" already exists! Each serial number acts as a primary key and cannot be inwarded twice.`
+        `Serial No. "${cleanSerial}" is currently in stock at ${bName} and cannot be inwarded again until dispatched.`
       );
       return;
+    }
+
+    if (newStatus !== 'dispatched') {
+      const remoteActive = await apiCheckActiveSerialsAcrossBranches(category, [cleanSerial]);
+      const activeOther = remoteActive[cleanSerial];
+      if (activeOther && activeOther.status !== 'dispatched') {
+        const bName =
+          BRANCHES.find((b) => b.id === (activeOther.branchId || DEFAULT_BRANCH_ID))?.name ||
+          activeOther.branchId ||
+          'another branch';
+        setAddSerialError(
+          `Serial No. "${cleanSerial}" is currently in stock at ${bName} and cannot be inwarded again until dispatched.`
+        );
+        return;
+      }
     }
 
     const col =
@@ -332,7 +353,11 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
       branchId,
     };
 
+    const priorHistory =
+      existingLocal && Array.isArray(existingLocal.history) ? existingLocal.history : [];
+
     const newItem: BatterySerialItem = {
+      ...(existingLocal || {}),
       serialNo: cleanSerial,
       batchNo: newBatchNo.trim() || defaultClr,
       ...(cleanLot ? { containerLotNo: cleanLot } : {}),
@@ -346,7 +371,8 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
       outwardDate: newStatus === 'dispatched' ? today : undefined,
       outwardPartner: newStatus === 'dispatched' ? (newPartner.trim() || undefined) : undefined,
       outwardCause: newStatus === 'dispatched' ? (newCause.trim() || undefined) : undefined,
-      history: [event],
+      outwardBy: newStatus === 'dispatched' ? existingLocal?.outwardBy : undefined,
+      history: [event, ...priorHistory],
     };
 
     const savedOk = await onSaveSerial(newItem);

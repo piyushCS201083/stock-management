@@ -61,6 +61,7 @@ import {
   bulkSaveVehicleSerials,
   bulkSaveVehicleSerialsWithStatus,
   deleteVehicleSerial,
+  findActiveSerialsByTokensServer,
   getComponentColumns,
   saveComponentColumnsWithStatus,
   getAllComponentLedgers,
@@ -1664,6 +1665,32 @@ app.get('/api/serials/trace', requireBranchAccess, async (req: express.Request &
   }
 });
 
+// Cross-branch active serial check (returns ONLY serials currently active in any branch)
+app.post('/api/serials/check-active', requireBranchAccess, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+  try {
+    const category = normalizeCategoryId(
+      typeof req.body?.category === 'string' ? req.body.category : 'battery'
+    );
+    if (!isCategoryAllowed(req.branchAccess, category)) {
+      return res.status(403).json({
+        success: false,
+        error: `Access denied: your account does not have permission for ${category} stock.`,
+      });
+    }
+    const tokens = Array.isArray(req.body?.tokens)
+      ? req.body.tokens.map((t: any) => String(t || '').trim().toUpperCase()).filter(Boolean)
+      : [];
+    const activeByToken = await findActiveSerialsByTokensServer(category, tokens);
+    res.json({
+      success: true,
+      activeByToken,
+      ...getDbResponseMeta(),
+    });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+  }
+});
+
 // Battery Serial & Batch Tracker Routes (Branch-Scoped & Category-Scoped)
 app.get('/api/serials', requireBranchAccess, requireBranchCategory('battery'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
@@ -1712,8 +1739,11 @@ app.post('/api/serials', requireBranchAccess, requireBranchCategory('battery'), 
     if (!isBranchAllowed(req.branchAccess, targetBranch)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
+    const rejectIfCurrentlyActive =
+      req.query.rejectActive === '1' || req.headers['x-reject-active-serials'] === '1';
     const result = await saveSerialWithStatus(item, req.branchAccess?.loginId, {
       enforceStockCapacity: true,
+      rejectIfCurrentlyActive,
     });
     const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
@@ -1753,8 +1783,11 @@ app.post('/api/serials/bulk', requireBranchAccess, requireBranchCategory('batter
       }
       targetBranches.add(bId);
     }
+    const rejectIfCurrentlyActive =
+      req.query.rejectActive === '1' || req.headers['x-reject-active-serials'] === '1';
     const result = await bulkSaveSerialsWithStatus(items, req.branchAccess?.loginId, {
       enforceStockCapacity: true,
+      rejectIfCurrentlyActive,
     });
     const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
@@ -2013,8 +2046,11 @@ app.post('/api/charger-serials', requireBranchAccess, requireBranchCategory('cha
     if (!isBranchAllowed(req.branchAccess, targetBranch)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
+    const rejectIfCurrentlyActive =
+      req.query.rejectActive === '1' || req.headers['x-reject-active-serials'] === '1';
     const result = await saveChargerSerialWithStatus(item, req.branchAccess?.loginId, {
       enforceStockCapacity: true,
+      rejectIfCurrentlyActive,
     });
     const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
@@ -2054,8 +2090,11 @@ app.post('/api/charger-serials/bulk', requireBranchAccess, requireBranchCategory
       }
       targetBranches.add(bId);
     }
+    const rejectIfCurrentlyActive =
+      req.query.rejectActive === '1' || req.headers['x-reject-active-serials'] === '1';
     const result = await bulkSaveChargerSerialsWithStatus(items, req.branchAccess?.loginId, {
       enforceStockCapacity: true,
+      rejectIfCurrentlyActive,
     });
     const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
@@ -2314,8 +2353,11 @@ app.post('/api/vehicle-serials', requireBranchAccess, requireBranchCategory('veh
     if (!isBranchAllowed(req.branchAccess, targetBranch)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
+    const rejectIfCurrentlyActive =
+      req.query.rejectActive === '1' || req.headers['x-reject-active-serials'] === '1';
     const result = await saveVehicleSerialWithStatus(item, req.branchAccess?.loginId, {
       enforceStockCapacity: true,
+      rejectIfCurrentlyActive,
     });
     const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
@@ -2355,8 +2397,11 @@ app.post('/api/vehicle-serials/bulk', requireBranchAccess, requireBranchCategory
       }
       targetBranches.add(bId);
     }
+    const rejectIfCurrentlyActive =
+      req.query.rejectActive === '1' || req.headers['x-reject-active-serials'] === '1';
     const result = await bulkSaveVehicleSerialsWithStatus(items, req.branchAccess?.loginId, {
       enforceStockCapacity: true,
+      rejectIfCurrentlyActive,
     });
     const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
@@ -2779,11 +2824,13 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
         if (!item || !item.serialNo) {
           return res.status(400).json({ success: false, error: 'serialNo is required' });
         }
+        const rejectIfCurrentlyActive =
+          req.query.rejectActive === '1' || req.headers['x-reject-active-serials'] === '1';
         const result = await saveComponentSerialWithStatus(
           componentCategory,
           { ...item, branchId: FACTORY_BRANCH_ID },
           req.branchAccess?.loginId,
-          { enforceStockCapacity: true }
+          { enforceStockCapacity: true, rejectIfCurrentlyActive }
         );
         const dbMeta = getDbResponseMeta();
         const remoteRequired = isStrictRemoteRequired();
@@ -2824,11 +2871,13 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           return res.status(400).json({ success: false, error: 'Items must be an array' });
         }
         const normalized = items.map((it) => ({ ...it, branchId: FACTORY_BRANCH_ID }));
+        const rejectIfCurrentlyActive =
+          req.query.rejectActive === '1' || req.headers['x-reject-active-serials'] === '1';
         const result = await bulkSaveComponentSerialsWithStatus(
           componentCategory,
           normalized,
           req.branchAccess?.loginId,
-          { enforceStockCapacity: true }
+          { enforceStockCapacity: true, rejectIfCurrentlyActive }
         );
         const dbMeta = getDbResponseMeta();
         const remoteRequired = isStrictRemoteRequired();

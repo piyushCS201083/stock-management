@@ -2134,7 +2134,12 @@ function applySerialActorAttribution(
   });
 
   const mergedHistory = Array.from(mergedEventsMap.values());
-  const isNewInward = !prevItem || (!prevItem.inwardDate && Boolean(item.inwardDate));
+  const isReInwardFromDispatched =
+    prevItem?.status === 'dispatched' && item.status !== 'dispatched';
+  const isNewInward =
+    !prevItem ||
+    isReInwardFromDispatched ||
+    (!prevItem.inwardDate && Boolean(item.inwardDate));
   const isRelocatedToNewBranch = Boolean(
     item.branchId && prevItem?.branchId && item.branchId.trim() !== prevItem.branchId.trim()
   );
@@ -2158,6 +2163,8 @@ function applySerialActorAttribution(
   const resolvedMotorLotNo = cleanLot(item.motorLotNo) || cleanLot(prevItem?.motorLotNo);
   const resolvedControllerLotNo = cleanLot(item.controllerLotNo) || cleanLot(prevItem?.controllerLotNo);
 
+  const isPresentlyActive = item.status !== 'dispatched';
+
   return {
     ...item,
     ...(resolvedChassisNo ? { chassisNo: resolvedChassisNo } : {}),
@@ -2169,10 +2176,15 @@ function applySerialActorAttribution(
     ...(resolvedMotorLotNo ? { motorLotNo: resolvedMotorLotNo } : {}),
     ...(resolvedControllerLotNo ? { controllerLotNo: resolvedControllerLotNo } : {}),
     inwardBy:
-      isRelocatedToNewBranch && item.status !== 'dispatched'
+      (isRelocatedToNewBranch || isReInwardFromDispatched) && isPresentlyActive
         ? cleanActor || item.inwardBy || prevItem?.inwardBy
         : prevItem?.inwardBy || (isNewInward ? cleanActor || item.inwardBy : item.inwardBy),
-    outwardBy: becameDispatched
+    outwardDate: isPresentlyActive ? undefined : item.outwardDate || prevItem?.outwardDate,
+    outwardCause: isPresentlyActive ? undefined : item.outwardCause || prevItem?.outwardCause,
+    outwardPartner: isPresentlyActive ? undefined : item.outwardPartner || prevItem?.outwardPartner,
+    outwardBy: isPresentlyActive
+      ? undefined
+      : becameDispatched
       ? cleanActor || item.outwardBy || prevItem?.outwardBy
       : item.outwardBy || prevItem?.outwardBy,
     lastUpdatedBy: cleanActor || item.lastUpdatedBy || prevItem?.lastUpdatedBy,
@@ -2183,7 +2195,7 @@ function applySerialActorAttribution(
 export async function saveSerialWithStatus(
   item: BatterySerialItem,
   actorLoginId?: string,
-  options?: { enforceStockCapacity?: boolean }
+  options?: { enforceStockCapacity?: boolean; rejectIfCurrentlyActive?: boolean }
 ): Promise<{ item: BatterySerialItem; persistedToRemote: boolean; remoteError?: string }> {
   if (!item || typeof item.serialNo !== 'string' || !item.serialNo.trim()) {
     throw new Error('Valid serialNo is required');
@@ -2199,9 +2211,16 @@ export async function saveSerialWithStatus(
       (normalizedSerial !== item.serialNo ? await getSerial(item.serialNo) : null);
     const attributedItem = applySerialActorAttribution(normalizedItem, prevItem, actorLoginId);
 
-    if (options?.enforceStockCapacity && attributedItem.status !== 'dispatched') {
-      const existingAll = await getAllSerials();
-      await assertSerialStockCapacityServer('battery', [attributedItem], existingAll);
+    if (attributedItem.status !== 'dispatched') {
+      const existingAll = options?.enforceStockCapacity
+        ? await getAllSerials()
+        : prevItem
+        ? { [prevItem.serialNo.trim().toUpperCase()]: prevItem }
+        : {};
+      assertNoActiveSerialConflictServer('battery', [attributedItem], existingAll, options);
+      if (options?.enforceStockCapacity) {
+        await assertSerialStockCapacityServer('battery', [attributedItem], existingAll);
+      }
     }
 
     let persistedToRemote = false;
@@ -2278,7 +2297,7 @@ export async function saveSerial(
 export async function bulkSaveSerialsWithStatus(
   items: BatterySerialItem[],
   actorLoginId?: string,
-  options?: { enforceStockCapacity?: boolean }
+  options?: { enforceStockCapacity?: boolean; rejectIfCurrentlyActive?: boolean }
 ): Promise<{ items: BatterySerialItem[]; persistedToRemote: boolean; remoteError?: string }> {
   const validItems = items
     .filter((item) => item && typeof item.serialNo === 'string' && item.serialNo.trim())
@@ -2300,6 +2319,7 @@ export async function bulkSaveSerialsWithStatus(
       applySerialActorAttribution(item, existingByUpper[item.serialNo], actorLoginId)
     );
 
+    assertNoActiveSerialConflictServer('battery', attributedItems, existingAll, options);
     if (options?.enforceStockCapacity) {
       await assertSerialStockCapacityServer('battery', attributedItems, existingAll);
     }
@@ -2978,7 +2998,7 @@ export async function getChargerSerial(serialNo: string): Promise<BatterySerialI
 export async function saveChargerSerialWithStatus(
   item: BatterySerialItem,
   actorLoginId?: string,
-  options?: { enforceStockCapacity?: boolean }
+  options?: { enforceStockCapacity?: boolean; rejectIfCurrentlyActive?: boolean }
 ): Promise<{ item: BatterySerialItem; persistedToRemote: boolean; remoteError?: string }> {
   if (!item || typeof item.serialNo !== 'string' || !item.serialNo.trim()) {
     throw new Error('Valid serialNo is required');
@@ -2991,6 +3011,7 @@ export async function saveChargerSerialWithStatus(
     const prevItem = existingAll[normalizedSerial] || existingAll[item.serialNo];
     const attributedItem = applySerialActorAttribution(normalizedItem, prevItem, actorLoginId);
 
+    assertNoActiveSerialConflictServer('charger', [attributedItem], existingAll, options);
     if (options?.enforceStockCapacity && attributedItem.status !== 'dispatched') {
       await assertSerialStockCapacityServer('charger', [attributedItem], existingAll);
     }
@@ -3025,7 +3046,7 @@ export async function saveChargerSerial(
 export async function bulkSaveChargerSerialsWithStatus(
   items: BatterySerialItem[],
   actorLoginId?: string,
-  options?: { enforceStockCapacity?: boolean }
+  options?: { enforceStockCapacity?: boolean; rejectIfCurrentlyActive?: boolean }
 ): Promise<{ items: BatterySerialItem[]; persistedToRemote: boolean; remoteError?: string }> {
   const validItems = items
     .filter((item) => item && typeof item.serialNo === 'string' && item.serialNo.trim())
@@ -3044,6 +3065,7 @@ export async function bulkSaveChargerSerialsWithStatus(
     const attributedItems = validItems.map((item) =>
       applySerialActorAttribution(item, existingByUpper[item.serialNo], actorLoginId)
     );
+    assertNoActiveSerialConflictServer('charger', attributedItems, existingAll, options);
     if (options?.enforceStockCapacity) {
       await assertSerialStockCapacityServer('charger', attributedItems, existingAll);
     }
@@ -3503,7 +3525,7 @@ async function enrichVehicleItemsFromMfgLogs(
 export async function saveVehicleSerialWithStatus(
   item: BatterySerialItem,
   actorLoginId?: string,
-  options?: { enforceStockCapacity?: boolean }
+  options?: { enforceStockCapacity?: boolean; rejectIfCurrentlyActive?: boolean }
 ): Promise<{ item: BatterySerialItem; persistedToRemote: boolean; remoteError?: string }> {
   if (!item || typeof item.serialNo !== 'string' || !item.serialNo.trim()) {
     throw new Error('Valid serialNo is required');
@@ -3519,6 +3541,7 @@ export async function saveVehicleSerialWithStatus(
     ]);
     const attributedItem = enrichedItem;
 
+    assertNoActiveSerialConflictServer('vehicle', [attributedItem], existingAll, options);
     if (options?.enforceStockCapacity && attributedItem.status !== 'dispatched') {
       await assertSerialStockCapacityServer('vehicle', [attributedItem], existingAll);
     }
@@ -3553,7 +3576,7 @@ export async function saveVehicleSerial(
 export async function bulkSaveVehicleSerialsWithStatus(
   items: BatterySerialItem[],
   actorLoginId?: string,
-  options?: { enforceStockCapacity?: boolean }
+  options?: { enforceStockCapacity?: boolean; rejectIfCurrentlyActive?: boolean }
 ): Promise<{ items: BatterySerialItem[]; persistedToRemote: boolean; remoteError?: string }> {
   const validItems = items
     .filter((item) => item && typeof item.serialNo === 'string' && item.serialNo.trim())
@@ -3577,6 +3600,7 @@ export async function bulkSaveVehicleSerialsWithStatus(
         )
       )
     );
+    assertNoActiveSerialConflictServer('vehicle', attributedItems, existingAll, options);
     if (options?.enforceStockCapacity) {
       await assertSerialStockCapacityServer('vehicle', attributedItems, existingAll);
     }
@@ -4021,7 +4045,7 @@ export async function saveComponentSerialWithStatus(
   category: FactoryComponentCategoryId,
   item: BatterySerialItem,
   actorLoginId?: string,
-  options?: { enforceStockCapacity?: boolean }
+  options?: { enforceStockCapacity?: boolean; rejectIfCurrentlyActive?: boolean }
 ): Promise<{ item: BatterySerialItem; persistedToRemote: boolean; remoteError?: string }> {
   if (!item || typeof item.serialNo !== 'string' || !item.serialNo.trim()) {
     throw new Error('Valid serialNo is required');
@@ -4039,6 +4063,7 @@ export async function saveComponentSerialWithStatus(
     const prevItem = existingAll[normalizedSerial];
     const attributedItem = applySerialActorAttribution(normalizedItem, prevItem, actorLoginId);
 
+    assertNoActiveSerialConflictServer(category, [attributedItem], existingAll, options);
     if (options?.enforceStockCapacity && attributedItem.status !== 'dispatched') {
       await assertSerialStockCapacityServer(category, [attributedItem], existingAll);
     }
@@ -4066,7 +4091,7 @@ export async function bulkSaveComponentSerialsWithStatus(
   category: FactoryComponentCategoryId,
   items: BatterySerialItem[],
   actorLoginId?: string,
-  options?: { enforceStockCapacity?: boolean }
+  options?: { enforceStockCapacity?: boolean; rejectIfCurrentlyActive?: boolean }
 ): Promise<{ items: BatterySerialItem[]; persistedToRemote: boolean; remoteError?: string }> {
   const cfg = COMPONENT_META_KEYS[category];
   const validItems = items
@@ -4086,6 +4111,7 @@ export async function bulkSaveComponentSerialsWithStatus(
     const attributedItems = validItems.map((item) =>
       applySerialActorAttribution(item, existingAll[item.serialNo], actorLoginId)
     );
+    assertNoActiveSerialConflictServer(category, attributedItems, existingAll, options);
     if (options?.enforceStockCapacity) {
       await assertSerialStockCapacityServer(category, attributedItems, existingAll);
     }
@@ -4535,51 +4561,38 @@ export async function executeVehicleManufacturing(
       getAllManufacturingLogs(),
     ]);
 
-    // Reject duplicates across already-manufactured vehicles & assembly logs
+    // Reject duplicates only against currently active (non-dispatched) vehicles in any branch
     for (const u of normalizedUnits) {
-      const existingLogMatch = Object.values(manufacturingLogs).find(
-        (log) =>
-          log.chassisNo?.toUpperCase() === u.chassisNo ||
-          log.motorNo?.toUpperCase() === u.motorNo ||
-          log.controllerNo?.toUpperCase() === u.controllerNo
-      );
-      if (existingLogMatch) {
-        if (existingLogMatch.chassisNo?.toUpperCase() === u.chassisNo) {
-          throw new Error(
-            `Chassis No. ${u.chassisNo} is already assembled into vehicle ${existingLogMatch.modelName} (${existingLogMatch.date})`
-          );
-        }
-        if (existingLogMatch.motorNo?.toUpperCase() === u.motorNo) {
-          throw new Error(
-            `Motor No. ${u.motorNo} is already fitted into vehicle ${existingLogMatch.chassisNo}`
-          );
-        }
-        throw new Error(
-          `Controller No. ${u.controllerNo} is already fitted into vehicle ${existingLogMatch.chassisNo}`
-        );
-      }
-
       const existingVehConflict = Object.values(vehicleSerials).find(
         (v) =>
-          v.serialNo?.toUpperCase() === u.chassisNo ||
-          v.chassisNo?.toUpperCase() === u.chassisNo ||
-          v.motorNo?.toUpperCase() === u.motorNo ||
-          v.controllerNo?.toUpperCase() === u.controllerNo
+          v &&
+          v.status !== 'dispatched' &&
+          (v.serialNo?.toUpperCase() === u.chassisNo ||
+            v.chassisNo?.toUpperCase() === u.chassisNo ||
+            v.motorNo?.toUpperCase() === u.motorNo ||
+            v.controllerNo?.toUpperCase() === u.controllerNo)
       );
       if (existingVehConflict) {
+        const conflictBranch = existingVehConflict.branchId || 'another branch';
         throw new Error(
-          `One of Chassis (${u.chassisNo}), Motor (${u.motorNo}), or Controller (${u.controllerNo}) is already registered on vehicle ${existingVehConflict.serialNo}`
+          `One of Chassis (${u.chassisNo}), Motor (${u.motorNo}), or Controller (${u.controllerNo}) is currently in stock on vehicle ${existingVehConflict.serialNo} (${conflictBranch})`
         );
       }
 
       if (chassisSerials[u.chassisNo]?.status === 'dispatched') {
-        throw new Error(`Chassis No. ${u.chassisNo} is already marked dispatched / fitted`);
+        throw new Error(
+          `Chassis No. ${u.chassisNo} is out of stock — please inward it first via Chassis + IN before manufacturing`
+        );
       }
       if (motorSerials[u.motorNo]?.status === 'dispatched') {
-        throw new Error(`Motor No. ${u.motorNo} is already marked dispatched / fitted`);
+        throw new Error(
+          `Motor No. ${u.motorNo} is out of stock — please inward it first via Motor + IN before manufacturing`
+        );
       }
       if (controllerSerials[u.controllerNo]?.status === 'dispatched') {
-        throw new Error(`Controller No. ${u.controllerNo} is already marked dispatched / fitted`);
+        throw new Error(
+          `Controller No. ${u.controllerNo} is out of stock — please inward it first via Controller + IN before manufacturing`
+        );
       }
     }
 
@@ -4817,6 +4830,10 @@ export async function executeVehicleManufacturing(
       lastVehicleRec = vehRec;
 
       // 2. Unified Vehicle Serial Identity
+      const prevDispatchedVehicle = nextVehicleSerials[unit.chassisNo];
+      const priorVehHistory = Array.isArray(prevDispatchedVehicle?.history)
+        ? prevDispatchedVehicle.history
+        : [];
       const vehicleSerial: BatterySerialItem = {
         serialNo: unit.chassisNo,
         chassisNo: unit.chassisNo,
@@ -4837,6 +4854,7 @@ export async function executeVehicleManufacturing(
         inwardBy: cleanActor,
         lastUpdatedBy: cleanActor,
         history: [
+          ...priorVehHistory,
           {
             id: `evt_mfg_veh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
             timestamp: nowIso,
@@ -7725,6 +7743,157 @@ function createSerialCapacityError(message: string): Error & { statusCode: numbe
   const err = new Error(message) as Error & { statusCode: number };
   err.statusCode = 400;
   return err;
+}
+
+function resolveSerialBranchIdServer(
+  item: BatterySerialItem,
+  category: StockCategoryId
+): string {
+  if (isFactoryComponentCategory(category)) return FACTORY_BRANCH_ID;
+  const matchBranch = (raw?: string | null): string => {
+    const val = String(raw || '').trim();
+    if (!val) return '';
+    const lower = val.toLowerCase();
+    const found = BRANCHES.find(
+      (b) =>
+        b.id.toLowerCase() === lower ||
+        b.code.toLowerCase() === lower ||
+        b.shortName.toLowerCase() === lower ||
+        b.name.toLowerCase() === lower
+    );
+    return found ? found.id : val;
+  };
+  const direct = matchBranch(item.branchId);
+  if (direct) return direct;
+  const hist = Array.isArray(item.history) ? [...item.history] : [];
+  hist.sort((a, b) => (Date.parse(a?.timestamp || '') || 0) - (Date.parse(b?.timestamp || '') || 0));
+  const latest = hist[hist.length - 1];
+  return (
+    matchBranch(latest?.branchId) ||
+    matchBranch(latest?.vehicleOrLocation) ||
+    DEFAULT_BRANCH_ID
+  );
+}
+
+function assertNoActiveSerialConflictServer(
+  category: StockCategoryId,
+  incomingItems: BatterySerialItem[],
+  existingAll: Record<string, BatterySerialItem>,
+  options?: { rejectIfCurrentlyActive?: boolean }
+): void {
+  const activeIncoming = incomingItems.filter((it) => it && it.status !== 'dispatched');
+  if (activeIncoming.length === 0) return;
+
+  const activeBySerial = new Map<string, BatterySerialItem>();
+  const activeByChassis = new Map<string, BatterySerialItem>();
+  const activeByMotor = new Map<string, BatterySerialItem>();
+  const activeByController = new Map<string, BatterySerialItem>();
+
+  Object.entries(existingAll || {}).forEach(([k, item]) => {
+    if (!item || item.status === 'dispatched') return;
+    const normSn = (item.serialNo || k || '').trim().toUpperCase();
+    if (normSn && !activeBySerial.has(normSn)) activeBySerial.set(normSn, item);
+    if (category === 'vehicle') {
+      const chs = (item.chassisNo || normSn).trim().toUpperCase();
+      const mtr = (item.motorNo || '').trim().toUpperCase();
+      const ctl = (item.controllerNo || '').trim().toUpperCase();
+      if (chs && !activeByChassis.has(chs)) activeByChassis.set(chs, item);
+      if (mtr && !activeByMotor.has(mtr)) activeByMotor.set(mtr, item);
+      if (ctl && !activeByController.has(ctl)) activeByController.set(ctl, item);
+    }
+  });
+
+  const getBranchLabel = (bId: string) =>
+    BRANCHES.find((b) => b.id === bId)?.name ||
+    BRANCHES.find((b) => b.id === bId)?.shortName ||
+    bId;
+
+  for (const item of activeIncoming) {
+    const normSn = (item.serialNo || '').trim().toUpperCase();
+    if (!normSn) continue;
+    const incomingBranch = resolveSerialBranchIdServer(item, category);
+
+    const existingActive = activeBySerial.get(normSn);
+    if (existingActive) {
+      const prevBranch = resolveSerialBranchIdServer(existingActive, category);
+      if (prevBranch !== incomingBranch) {
+        throw createSerialCapacityError(
+          `Serial "${normSn}" is currently in stock at ${getBranchLabel(prevBranch)} and cannot be inwarded at ${getBranchLabel(incomingBranch)} until dispatched.`
+        );
+      }
+      if (options?.rejectIfCurrentlyActive) {
+        throw createSerialCapacityError(
+          `Serial "${normSn}" is already present in stock at ${getBranchLabel(prevBranch)} and cannot be inwarded again until dispatched.`
+        );
+      }
+    }
+
+    if (category === 'vehicle') {
+      const chs = (item.chassisNo || normSn).trim().toUpperCase();
+      const mtr = (item.motorNo || '').trim().toUpperCase();
+      const ctl = (item.controllerNo || '').trim().toUpperCase();
+      const checks: Array<{ label: string; token: string; match?: BatterySerialItem }> = [
+        { label: 'Chassis No.', token: chs, match: chs ? activeByChassis.get(chs) || activeBySerial.get(chs) : undefined },
+        { label: 'Motor No.', token: mtr, match: mtr ? activeByMotor.get(mtr) : undefined },
+        { label: 'Controller No.', token: ctl, match: ctl ? activeByController.get(ctl) : undefined },
+      ];
+      for (const chk of checks) {
+        if (!chk.match) continue;
+        const matchSn = (chk.match.serialNo || '').trim().toUpperCase();
+        const isDifferentSerial = matchSn !== normSn;
+        if (isDifferentSerial || options?.rejectIfCurrentlyActive) {
+          const prevBranch = resolveSerialBranchIdServer(chk.match, category);
+          throw createSerialCapacityError(
+            `${chk.label} "${chk.token}" is currently in stock at ${getBranchLabel(prevBranch)} and cannot be inwarded until dispatched.`
+          );
+        }
+      }
+    }
+  }
+}
+
+export async function findActiveSerialsByTokensServer(
+  category: StockCategoryId,
+  tokens: string[]
+): Promise<Record<string, BatterySerialItem>> {
+  const normalizedTokens = Array.from(
+    new Set(
+      (Array.isArray(tokens) ? tokens : [])
+        .map((t) => String(t || '').trim().toUpperCase())
+        .filter(Boolean)
+    )
+  );
+  const activeByToken: Record<string, BatterySerialItem> = {};
+  if (normalizedTokens.length === 0) return activeByToken;
+
+  const serialsMap: Record<string, BatterySerialItem> =
+    category === 'battery'
+      ? await getAllSerials()
+      : category === 'charger'
+      ? await getAllChargerSerials()
+      : category === 'vehicle'
+      ? await getAllVehicleSerials()
+      : await getAllComponentSerials(category as FactoryComponentCategoryId);
+
+  const tokenSet = new Set(normalizedTokens);
+  Object.entries(serialsMap || {}).forEach(([k, item]) => {
+    if (!item || item.status === 'dispatched') return;
+    const resolvedBranch = resolveSerialBranchIdServer(item, category);
+    const enriched: BatterySerialItem = { ...item, branchId: resolvedBranch };
+    const sn = (item.serialNo || k || '').trim().toUpperCase();
+    if (sn && tokenSet.has(sn) && !activeByToken[sn]) {
+      activeByToken[sn] = enriched;
+    }
+    if (category === 'vehicle') {
+      const chs = (item.chassisNo || '').trim().toUpperCase();
+      const mtr = (item.motorNo || '').trim().toUpperCase();
+      const ctl = (item.controllerNo || '').trim().toUpperCase();
+      if (chs && tokenSet.has(chs) && !activeByToken[chs]) activeByToken[chs] = enriched;
+      if (mtr && tokenSet.has(mtr) && !activeByToken[mtr]) activeByToken[mtr] = enriched;
+      if (ctl && tokenSet.has(ctl) && !activeByToken[ctl]) activeByToken[ctl] = enriched;
+    }
+  });
+  return activeByToken;
 }
 
 async function assertSerialStockCapacityServer(

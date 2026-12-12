@@ -2,6 +2,8 @@ import React, { useState, useEffect } from 'react';
 import {
   BatterySerialItem,
   BatteryMovementEvent,
+  BRANCHES,
+  DEFAULT_BRANCH_ID,
   StockCategoryId,
   getCategoryMeta,
   getSpecialModelLabel,
@@ -24,6 +26,7 @@ import {
   Camera,
 } from 'lucide-react';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
+import { apiCheckActiveSerialsAcrossBranches } from '../services/api';
 
 interface AssignSerialModalProps {
   isOpen: boolean;
@@ -260,18 +263,27 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
     });
   };
 
-  const isDuplicateSerialInInventory = (cleanSerial: string, ignoreSerial?: string): boolean => {
+  const isDuplicateSerialInInventory = (
+    cleanSerial: string,
+    ignoreSerial?: string,
+    allowDispatched = false
+  ): BatterySerialItem | null => {
     const cleanIgnore = ignoreSerial ? ignoreSerial.trim().toUpperCase() : '';
-    if (cleanSerial === cleanIgnore) return false;
+    if (cleanSerial === cleanIgnore) return null;
     if (allSerials) {
-      if (allSerials[cleanSerial]) return true;
-      if (
-        Object.keys(allSerials).some((k) => k.trim().toUpperCase() === cleanSerial)
-      ) {
-        return true;
+      const direct = allSerials[cleanSerial];
+      if (direct && (!allowDispatched || direct.status !== 'dispatched')) return direct;
+      const foundKey = Object.keys(allSerials).find(
+        (k) => k.trim().toUpperCase() === cleanSerial
+      );
+      if (foundKey && allSerials[foundKey]) {
+        const match = allSerials[foundKey];
+        if (!allowDispatched || match.status !== 'dispatched') return match;
       }
     }
-    return existingSerials.some((s) => s.serialNo.trim().toUpperCase() === cleanSerial);
+    const inList = existingSerials.find((s) => s.serialNo.trim().toUpperCase() === cleanSerial);
+    if (inList && (!allowDispatched || inList.status !== 'dispatched')) return inList;
+    return null;
   };
 
   const handleSaveNewSerials = async (e: React.FormEvent) => {
@@ -294,6 +306,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
     }
 
     const seenInBatch = new Set<string>();
+    const tokensToCheck: string[] = [];
     for (const r of validRows) {
       const cleanSn = r.serialNo.trim().toUpperCase();
       if (seenInBatch.has(cleanSn)) {
@@ -301,9 +314,15 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
         return;
       }
       seenInBatch.add(cleanSn);
-      if (isDuplicateSerialInInventory(cleanSn)) {
+      tokensToCheck.push(cleanSn);
+      const localActive = isDuplicateSerialInInventory(cleanSn, undefined, true);
+      if (localActive) {
+        const bName =
+          BRANCHES.find((b) => b.id === (localActive.branchId || DEFAULT_BRANCH_ID))?.name ||
+          localActive.branchId ||
+          'stock';
         setFormError(
-          `Serial No. "${cleanSn}" already exists in stock records! Each serial number acts as a primary key and cannot be duplicated.`
+          `Serial No. "${cleanSn}" is currently in stock at ${bName} and cannot be inwarded again until dispatched.`
         );
         return;
       }
@@ -316,6 +335,22 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
         setFormError(`Please enter Container No. / Lot No. for serial "${cleanSn}".`);
         return;
       }
+    }
+
+    const remoteActive = await apiCheckActiveSerialsAcrossBranches(category, tokensToCheck);
+    const firstRemoteToken = tokensToCheck.find(
+      (t) => remoteActive[t] && remoteActive[t].status !== 'dispatched'
+    );
+    if (firstRemoteToken) {
+      const item = remoteActive[firstRemoteToken];
+      const bName =
+        BRANCHES.find((b) => b.id === (item.branchId || DEFAULT_BRANCH_ID))?.name ||
+        item.branchId ||
+        'another branch';
+      setFormError(
+        `Serial No. "${firstRemoteToken}" is currently in stock at ${bName} and cannot be inwarded again until dispatched.`
+      );
+      return;
     }
 
     const nowIso = new Date().toISOString();
