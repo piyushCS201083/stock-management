@@ -13,7 +13,6 @@ import {
   getVehicleColoursForModel,
   normalizeVehicleColourName,
   getSpecialModelLabel,
-  hasLeadAcidPool,
   isFactoryOnlyCategory,
   requiresContainerLot,
   normalizeContainerLotNo,
@@ -53,7 +52,7 @@ import {
   isAfterTodayIST,
 } from '../utils/date';
 
-export type QuickEntryType = 'in' | 'out' | 'both' | 'repair_in' | 'repair_out' | 'service' | 'lead_acid' | 'transfer';
+export type QuickEntryType = 'in' | 'out' | 'both' | 'repair_in' | 'repair_out' | 'service' | 'transfer';
 
 export interface SerialEntryPayload {
   serialNo: string;
@@ -67,7 +66,7 @@ export interface SerialEntryPayload {
   batchNo?: string;
   modelId: string;
   modelName: string;
-  type: 'in' | 'out' | 'repair_in' | 'repair_out' | 'service' | 'lead_acid';
+  type: 'in' | 'out' | 'repair_in' | 'repair_out' | 'service';
   cause: string;
   partner?: string;
   vehicle?: string;
@@ -161,7 +160,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   const catMeta = getCategoryMeta(category);
   const isCharger = category === 'charger';
   const isVehicle = category === 'vehicle';
-  const showLeadAcid = hasLeadAcidPool(category);
   const serialPrefix = catMeta.prefix;
   const entityCap = catMeta.label;
   const entityUpper = catMeta.upper;
@@ -176,12 +174,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       ? `${category}_std`
       : '60x24_old');
 
-  const [entryType, setEntryType] = useState<'in' | 'out' | 'both' | 'repair_in' | 'repair_out' | 'service' | 'lead_acid'>(
-    initialEntryType === 'transfer'
-      ? 'out'
-      : initialEntryType === 'lead_acid' && !hasLeadAcidPool(category)
-      ? 'in'
-      : initialEntryType
+  const [entryType, setEntryType] = useState<'in' | 'out' | 'both' | 'repair_in' | 'repair_out' | 'service'>(
+    initialEntryType === 'transfer' ? 'out' : initialEntryType
   );
 
   // Primary fields (used for IN / OUT / Repair / Service, and as OUT side when entryType === 'both')
@@ -229,7 +223,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     }>
   >([]);
   const [serviceAction, setServiceAction] = useState<'in' | 'out'>('in');
-  const [leadAcidAction, setLeadAcidAction] = useState<'in' | 'out'>('in');
 
   // Additional INWARD fields used exclusively when entryType === 'both'
   const [inColId, setInColId] = useState<string>(defaultFallbackColId);
@@ -297,12 +290,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       ? {
           id: 'service',
           name: getSpecialModelLabel('service', category, 'short'),
-          isSpecial: true,
-        }
-      : id === 'lead_acid' && showLeadAcid
-      ? {
-          id: 'lead_acid',
-          name: getSpecialModelLabel('lead_acid', category, 'short'),
           isSpecial: true,
         }
       : columns.find((c) => c.id === id);
@@ -381,8 +368,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   const isPrimaryInwardMode =
     entryType === 'in' ||
     entryType === 'repair_in' ||
-    (entryType === 'service' && serviceAction === 'in') ||
-    (entryType === 'lead_acid' && leadAcidAction === 'in');
+    (entryType === 'service' && serviceAction === 'in');
 
   const maxVehicleUnitsPerEntry = 100;
   const targetVehicleUnitCount = Math.min(Math.max(1, quantity), maxVehicleUnitsPerEntry);
@@ -799,8 +785,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   const isPrimaryOutwardMode =
     entryType === 'out' ||
     entryType === 'repair_out' ||
-    (entryType === 'service' && serviceAction === 'out') ||
-    (entryType === 'lead_acid' && leadAcidAction === 'out');
+    (entryType === 'service' && serviceAction === 'out');
 
   const isAnyOutwardMode = isPrimaryOutwardMode || entryType === 'both';
 
@@ -889,8 +874,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         ? 'repair'
         : entryType === 'service' && serviceAction === 'out'
         ? 'service'
-        : entryType === 'lead_acid' && leadAcidAction === 'out'
-        ? 'lead_acid'
         : selectedColId;
     const outCol = resolveModel(outModelId);
     const normSelectedColour = isVehicle ? normalizeVehicleColourName(batchNo) : '';
@@ -900,8 +883,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           ? s.status === 'in_repair' || s.status === 'in_stock'
           : outModelId === 'service'
           ? s.status === 'in_stock' || s.status === 'service_standby'
-          : outModelId === 'lead_acid'
-          ? s.status === 'in_stock' || s.status === 'lead_acid'
           : s.status === 'in_stock';
       if (!statusOk) return false;
       if ((s.branchId || DEFAULT_BRANCH_ID) !== activeBranch.id) return false;
@@ -959,7 +940,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     vehicleComponentMaps,
     entryType,
     serviceAction,
-    leadAcidAction,
     selectedColId,
     batchNo,
     serials,
@@ -1014,8 +994,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             ? s.status === 'in_repair' || s.status === 'in_stock'
             : extraItem?.modelId === 'service'
             ? s.status === 'in_stock' || s.status === 'service_standby'
-            : extraItem?.modelId === 'lead_acid'
-            ? s.status === 'in_stock' || s.status === 'lead_acid'
             : s.status === 'in_stock';
         if (!statusOk) return false;
         if ((s.branchId || DEFAULT_BRANCH_ID) !== activeBranch.id) return false;
@@ -1138,8 +1116,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         ? isVehicle
           ? 'Currently in stock (Own Vehicle)'
           : 'Currently in stock (Service)'
-        : item.status === 'lead_acid'
-        ? 'Currently in stock (Lead Acid Battery)'
         : 'Already dispatched';
     return `${statusText} · ${item.modelName} · ${branchLabel}${
       item.inwardDate ? ` · Inward: ${item.inwardDate}` : ''
@@ -1163,7 +1139,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   };
 
   const getDefaultBatchName = (
-    mode: 'in' | 'out' | 'both' | 'repair_in' | 'repair_out' | 'service' | 'lead_acid',
+    mode: 'in' | 'out' | 'both' | 'repair_in' | 'repair_out' | 'service',
     colId: string
   ): string => {
     const effId =
@@ -1171,8 +1147,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         ? 'repair'
         : mode === 'service'
         ? 'service'
-        : mode === 'lead_acid'
-        ? 'lead_acid'
         : colId;
     if (isVehicle) {
       return getVehicleColoursForModel(effId, resolveModel(effId)?.name)[0] || '';
@@ -1182,9 +1156,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     }
     if (mode === 'service') {
       return getSpecialModelLabel('service', category, 'short');
-    }
-    if (mode === 'lead_acid') {
-      return getSpecialModelLabel('lead_acid', category, 'short');
     }
     return resolveModel(colId)?.name || '';
   };
@@ -1215,17 +1186,12 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       setIsCustomColour(false);
       setIsCustomInColour(false);
       setServiceAction('in');
-      setLeadAcidAction('in');
       setExtraOutItems([]);
       setExtraInItems([]);
       setContainerLotNo('');
       setInContainerLotNo('');
-      const nextMode: 'in' | 'out' | 'both' | 'repair_in' | 'repair_out' | 'service' | 'lead_acid' =
-        initialEntryType === 'transfer'
-          ? 'out'
-          : initialEntryType === 'lead_acid' && !showLeadAcid
-          ? 'in'
-          : initialEntryType || 'in';
+      const nextMode: 'in' | 'out' | 'both' | 'repair_in' | 'repair_out' | 'service' =
+        initialEntryType === 'transfer' ? 'out' : initialEntryType || 'in';
       if (initialEntryType === 'transfer') {
         setEntryType('out');
         setTargetBranchId((prev) => prev || otherBranches[0]?.id || '');
@@ -1236,7 +1202,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       const effectiveColId =
         selectedColId === 'repair' ||
         selectedColId === 'service' ||
-        (showLeadAcid && selectedColId === 'lead_acid') ||
         columns.some((c) => c.id === selectedColId)
           ? selectedColId
           : columns[0]?.id || selectedColId;
@@ -1247,23 +1212,18 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       const effectiveInColId =
         inColId === 'repair' ||
         inColId === 'service' ||
-        (showLeadAcid && inColId === 'lead_acid') ||
         columns.some((c) => c.id === inColId)
           ? inColId
           : columns[0]?.id || inColId;
       setInBatchNo(getDefaultBatchName('in', effectiveInColId));
     }
-  }, [isOpen, initialEntryType, showLeadAcid]);
+  }, [isOpen, initialEntryType]);
 
   useEffect(() => {
     if (!isOpen) return;
-    if (!showLeadAcid && entryType === 'lead_acid') {
-      setEntryType('in');
-    }
     if (
       selectedColId !== 'repair' &&
       selectedColId !== 'service' &&
-      !(showLeadAcid && selectedColId === 'lead_acid') &&
       !columns.some((c) => c.id === selectedColId) &&
       columns[0]?.id
     ) {
@@ -1273,7 +1233,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     if (
       inColId !== 'repair' &&
       inColId !== 'service' &&
-      !(showLeadAcid && inColId === 'lead_acid') &&
       !columns.some((c) => c.id === inColId) &&
       columns[0]?.id
     ) {
@@ -1303,15 +1262,13 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         setInBatchNo(options[0] || '');
       }
     }
-  }, [isOpen, entryType, selectedColId, inColId, columns, isVehicle, showLeadAcid]);
+  }, [isOpen, entryType, selectedColId, inColId, columns, isVehicle]);
 
   const effectiveOutSerialModelId =
     entryType === 'repair_out'
       ? 'repair'
       : entryType === 'service' && serviceAction === 'out'
       ? 'service'
-      : entryType === 'lead_acid' && leadAcidAction === 'out'
-      ? 'lead_acid'
       : selectedColId;
 
   const getInStockSerialsForModel = (modelId: string, colourFilter?: string): BatterySerialItem[] => {
@@ -1324,8 +1281,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             ? s.status === 'in_repair' || s.status === 'in_stock'
             : modelId === 'service'
             ? s.status === 'in_stock' || s.status === 'service_standby'
-            : modelId === 'lead_acid'
-            ? s.status === 'in_stock' || s.status === 'lead_acid'
             : s.status === 'in_stock') &&
           (s.branchId || DEFAULT_BRANCH_ID) === activeBranch.id &&
           (s.modelId === modelId ||
@@ -1421,12 +1376,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     }
 
     const usedModels = new Set<string>([selectedColId, ...extraOutItems.map((it) => it.modelId)]);
-    const candidateModels = [
-      ...columns.map((c) => c.id),
-      'repair',
-      'service',
-      ...(showLeadAcid ? ['lead_acid'] : []),
-    ];
+    const candidateModels = [...columns.map((c) => c.id), 'repair', 'service'];
     const nextColId =
       candidateModels.find((id) => !usedModels.has(id)) ||
       columns[1]?.id ||
@@ -1479,12 +1429,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     }
 
     const usedModels = new Set<string>([selectedColId, ...extraInItems.map((it) => it.modelId)]);
-    const candidateModels = [
-      ...columns.map((c) => c.id),
-      'repair',
-      'service',
-      ...(showLeadAcid ? ['lead_acid'] : []),
-    ];
+    const candidateModels = [...columns.map((c) => c.id), 'repair', 'service'];
     const nextColId =
       candidateModels.find((id) => !usedModels.has(id)) ||
       columns[1]?.id ||
@@ -2389,7 +2334,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     modelId: string;
     modelName: string;
     qty: number;
-    mode: 'in' | 'out' | 'repair_in' | 'repair_out' | 'service' | 'lead_acid';
+    mode: 'in' | 'out' | 'repair_in' | 'repair_out' | 'service';
     alreadyAllocated: Set<string>;
     preferredColour?: string;
   }): string[] => {
@@ -2415,9 +2360,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             }
             if (modelId === 'service') {
               return s.status === 'service_standby' || s.status === 'in_stock';
-            }
-            if (modelId === 'lead_acid') {
-              return s.status === 'lead_acid' || s.status === 'in_stock';
             }
             return s.status === 'in_stock';
           })
@@ -2697,8 +2639,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           ? isVehicle
             ? `Own Vehicle added (+${inQuantity})`
             : `Service standby pool (+${inQuantity})`
-          : inColId === 'lead_acid'
-          ? `Lead Acid Battery pool (+${inQuantity})`
           : `Inward stock (+${inQuantity})`);
 
       updated.inStock[inColId] = (updated.inStock[inColId] || 0) + inQuantity;
@@ -2717,13 +2657,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       }
 
       const inMode: SerialEntryPayload['type'] =
-        inColId === 'repair'
-          ? 'repair_in'
-          : inColId === 'service'
-          ? 'service'
-          : inColId === 'lead_acid'
-          ? 'lead_acid'
-          : 'in';
+        inColId === 'repair' ? 'repair_in' : inColId === 'service' ? 'service' : 'in';
 
       const inSerials = allocateSerialsForMovement({
         providedSerials: buildSerialList(inSerialInput),
@@ -2878,9 +2812,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       }
     } else {
       const isServiceOut = entryType === 'service' && serviceAction === 'out';
-      const isLeadAcidOut = entryType === 'lead_acid' && leadAcidAction === 'out';
       const locationPart =
-        (entryType === 'out' || entryType === 'repair_out' || isServiceOut || isLeadAcidOut) && targetBranch
+        (entryType === 'out' || entryType === 'repair_out' || isServiceOut) && targetBranch
           ? `Sent to ${targetBranch.name}`
           : vehicleOrLocation.trim();
       const parts = [locationPart, partnerName.trim(), cause.trim()].filter(Boolean);
@@ -2905,10 +2838,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           ? isVehicle
             ? `Old Vehicle dispatched (-${quantity})`
             : `Sent for repair (-${quantity})`
-          : entryType === 'lead_acid'
-          ? isLeadAcidOut
-            ? `Lead Acid ${entityLower} dispatched (-${quantity})`
-            : `Lead Acid Battery pool (+${quantity})`
           : isServiceOut
           ? isVehicle
             ? `Own Vehicle dispatched (-${quantity})`
@@ -2969,8 +2898,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
               ? isVehicle
                 ? `Own Vehicle added (+${item.quantity})`
                 : `Service standby pool (+${item.quantity})`
-              : item.modelId === 'lead_acid'
-              ? `Lead Acid Battery pool (+${item.quantity})`
               : `Inward stock (+${item.quantity})`;
           const itemCause = parts.join(' , ') || itemDefaultCause;
 
@@ -2996,8 +2923,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
               ? 'repair_in'
               : item.modelId === 'service'
               ? 'service'
-              : item.modelId === 'lead_acid'
-              ? 'lead_acid'
               : 'in';
 
           if (isVehicle) {
@@ -3233,27 +3158,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             0
           );
         }
-      } else if (entryType === 'lead_acid') {
-        const laLabel = getSpecialModelLabel('lead_acid', category, 'short');
-        if (leadAcidAction === 'out') {
-          updated.outStock['lead_acid'] = (updated.outStock['lead_acid'] || 0) - quantity;
-          updated.outCause['lead_acid'] = updated.outCause['lead_acid']
-            ? `${updated.outCause['lead_acid']}\n${fullCause}`
-            : fullCause;
-          const laLine = `${laLabel}: ${fullCause}`;
-          updated.totalOutCause = updated.totalOutCause
-            ? `${updated.totalOutCause}\n${laLine}`
-            : laLine;
-        } else {
-          updated.inStock['lead_acid'] = (updated.inStock['lead_acid'] || 0) + quantity;
-          updated.inCause['lead_acid'] = updated.inCause['lead_acid']
-            ? `${updated.inCause['lead_acid']}\n${fullCause}`
-            : fullCause;
-          const laLine = `${laLabel}: ${fullCause}`;
-          updated.totalInCause = updated.totalInCause
-            ? `${updated.totalInCause}\n${laLine}`
-            : laLine;
-        }
       }
 
       if (entryType !== 'out' && entryType !== 'in') {
@@ -3262,13 +3166,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             ? { id: 'repair', name: getSpecialModelLabel('repair', category, 'short') }
             : entryType === 'service'
             ? { id: 'service', name: getSpecialModelLabel('service', category, 'short') }
-            : entryType === 'lead_acid'
-            ? { id: 'lead_acid', name: getSpecialModelLabel('lead_acid', category, 'short') }
             : resolveModel(selectedColId) || { id: selectedColId, name: selectedColId };
 
         const resolvedSerialType: SerialEntryPayload['type'] =
-          (entryType === 'service' && serviceAction === 'out') ||
-          (entryType === 'lead_acid' && leadAcidAction === 'out')
+          entryType === 'service' && serviceAction === 'out'
             ? 'out'
             : entryType;
 
@@ -3343,7 +3244,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           });
         }
 
-        if ((entryType === 'repair_out' || isServiceOut || isLeadAcidOut) && targetBranch && onCreateBranchTransfer) {
+        if ((entryType === 'repair_out' || isServiceOut) && targetBranch && onCreateBranchTransfer) {
           const transferSerials = allSerialEntries.map((e) => e.serialNo);
           transferPayload = {
             clientTransferId: sessionTransferIdRef.current || undefined,
@@ -3492,7 +3393,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             <label className="block text-xs font-semibold text-slate-700 mb-1.5 sm:mb-2">
               Transaction Category:
             </label>
-            <div className={`grid grid-cols-2 sm:grid-cols-3 ${showLeadAcid ? 'lg:grid-cols-7' : 'lg:grid-cols-6'} gap-1.5 sm:gap-2`}>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5 sm:gap-2">
               <button
                 type="button"
                 onClick={() => {
@@ -3607,27 +3508,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                   {isVehicle ? 'Own Pool' : 'Standby Pool'}
                 </span>
               </button>
-
-              {showLeadAcid && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEntryType('lead_acid');
-                    setTargetBranchId('');
-                    setExtraOutItems([]);
-                    setExtraInItems([]);
-                  }}
-                  className={`flex flex-col items-center justify-center p-2.5 rounded-lg border text-xs font-semibold transition-all cursor-pointer ${
-                    entryType === 'lead_acid'
-                      ? 'border-teal-500 bg-teal-50 text-teal-800 shadow-xs ring-1 ring-teal-500/30'
-                      : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-                  }`}
-                >
-                  <BatteryCharging className="w-5 h-5 text-teal-600 mb-1" />
-                  <span>Lead Acid</span>
-                  <span className="text-[10px] text-teal-600 font-normal">Lead Acid Pool</span>
-                </button>
-              )}
             </div>
           </div>
 
@@ -3671,11 +3551,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                       <option value="service">
                         {getSpecialModelLabel('service', category, 'short')} (Closing: {getModelCurrentClosing('service')} units)
                       </option>
-                      {showLeadAcid && (
-                        <option value="lead_acid">
-                          {getSpecialModelLabel('lead_acid', category, 'short')} (Closing: {getModelCurrentClosing('lead_acid')} units)
-                        </option>
-                      )}
                     </select>
                   </div>
                   <div>
@@ -3891,11 +3766,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                       <option value="service">
                         {getSpecialModelLabel('service', category, 'short')} (Closing: {getModelCurrentClosing('service')} units)
                       </option>
-                      {showLeadAcid && (
-                        <option value="lead_acid">
-                          {getSpecialModelLabel('lead_acid', category, 'short')} (Closing: {getModelCurrentClosing('lead_acid')} units)
-                        </option>
-                      )}
                     </select>
                   </div>
                   <div>
@@ -4043,11 +3913,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                               <option value="service">
                                 {getSpecialModelLabel('service', category, 'short')} (Closing: {getModelCurrentClosing('service')})
                               </option>
-                              {showLeadAcid && (
-                                <option value="lead_acid">
-                                  {getSpecialModelLabel('lead_acid', category, 'short')} (Closing: {getModelCurrentClosing('lead_acid')})
-                                </option>
-                              )}
                             </select>
                             {isVehicle && (
                               <select
@@ -4540,40 +4405,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 </div>
               )}
 
-              {/* If Lead Acid Battery selected, choose In vs Out */}
-              {entryType === 'lead_acid' && showLeadAcid && (
-                <div className="flex flex-wrap items-center gap-2 p-2 bg-teal-50 border border-teal-200 rounded-lg text-xs">
-                  <span className="font-semibold text-teal-900">Lead Acid Battery Action:</span>
-                  <button
-                    type="button"
-                    onClick={() => setLeadAcidAction('in')}
-                    className={`px-2.5 sm:px-3 py-1 rounded font-medium cursor-pointer ${
-                      leadAcidAction === 'in'
-                        ? 'bg-teal-600 text-white'
-                        : 'bg-white text-teal-800 border border-teal-300'
-                    }`}
-                  >
-                    Add Lead Acid (+In)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setLeadAcidAction('out')}
-                    className={`px-2.5 sm:px-3 py-1 rounded font-medium cursor-pointer ${
-                      leadAcidAction === 'out'
-                        ? 'bg-teal-600 text-white'
-                        : 'bg-white text-teal-800 border border-teal-300'
-                    }`}
-                  >
-                    Dispatch Lead Acid (-Out)
-                  </button>
-                </div>
-              )}
-
               {/* Model & Quantity Selection (for In/Out) */}
-              {entryType !== 'repair_in' &&
-                entryType !== 'repair_out' &&
-                entryType !== 'service' &&
-                entryType !== 'lead_acid' && (
+              {entryType !== 'repair_in' && entryType !== 'repair_out' && entryType !== 'service' && (
                 <div className="space-y-2.5">
                   {(entryType === 'out' || entryType === 'in') && isVehicle ? (
                     <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
@@ -4604,11 +4437,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                             <option value="service">
                               {getSpecialModelLabel('service', category, 'short')} (Closing: {getModelCurrentClosing('service')} units)
                             </option>
-                            {showLeadAcid && (
-                              <option value="lead_acid">
-                                {getSpecialModelLabel('lead_acid', category, 'short')} (Closing: {getModelCurrentClosing('lead_acid')} units)
-                              </option>
-                            )}
                           </select>
                         </div>
 
@@ -4724,11 +4552,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                           <option value="service">
                             {getSpecialModelLabel('service', category, 'short')} (Closing: {getModelCurrentClosing('service')} units)
                           </option>
-                          {showLeadAcid && (
-                            <option value="lead_acid">
-                              {getSpecialModelLabel('lead_acid', category, 'short')} (Closing: {getModelCurrentClosing('lead_acid')} units)
-                            </option>
-                          )}
                         </select>
                       </div>
 
@@ -4800,11 +4623,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                 <option value="service">
                                   {getSpecialModelLabel('service', category, 'short')} (Closing: {getModelCurrentClosing('service')} units)
                                 </option>
-                                {showLeadAcid && (
-                                  <option value="lead_acid">
-                                    {getSpecialModelLabel('lead_acid', category, 'short')} (Closing: {getModelCurrentClosing('lead_acid')} units)
-                                  </option>
-                                )}
                               </select>
                               {isVehicle && (
                                 <select
@@ -4962,11 +4780,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                 <option value="service">
                                   {getSpecialModelLabel('service', category, 'short')} (Closing: {getModelCurrentClosing('service')} units)
                                 </option>
-                                {showLeadAcid && (
-                                  <option value="lead_acid">
-                                    {getSpecialModelLabel('lead_acid', category, 'short')} (Closing: {getModelCurrentClosing('lead_acid')} units)
-                                  </option>
-                                )}
                               </select>
                               {isVehicle && (
                                 <select
@@ -5139,11 +4952,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 </div>
               )}
 
-              {/* Quantity input for Repair / Service / Lead Acid */}
-              {(entryType === 'repair_in' ||
-                entryType === 'repair_out' ||
-                entryType === 'service' ||
-                entryType === 'lead_acid') && (
+              {/* Quantity input for Repair / Service */}
+              {(entryType === 'repair_in' || entryType === 'repair_out' || entryType === 'service') && (
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                     Quantity (Units):
@@ -5159,11 +4969,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 </div>
               )}
 
-              {/* Inter-Branch Transfer Option when OUT, Repair OUT, Own/Service OUT, or Lead Acid OUT */}
+              {/* Inter-Branch Transfer Option when OUT, Repair OUT, or Own/Service OUT */}
               {(entryType === 'out' ||
                 entryType === 'repair_out' ||
-                (entryType === 'service' && serviceAction === 'out') ||
-                (entryType === 'lead_acid' && leadAcidAction === 'out')) && (
+                (entryType === 'service' && serviceAction === 'out')) && (
                 <div className="p-3 bg-amber-50/80 border border-amber-300 rounded-xl space-y-2.5">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <label className="flex items-center gap-1.5 text-xs font-bold text-amber-950">
@@ -5193,10 +5002,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
               )}
 
               {/* Live Preview Box */}
-              {entryType !== 'repair_in' &&
-              entryType !== 'repair_out' &&
-              entryType !== 'service' &&
-              entryType !== 'lead_acid' ? (
+              {entryType !== 'repair_in' && entryType !== 'repair_out' && entryType !== 'service' ? (
                 <div className="p-2.5 sm:p-3 bg-blue-50/70 border border-blue-200 rounded-lg space-y-2 text-xs min-w-0">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0">
                     <span className="text-slate-700 font-semibold flex flex-wrap items-center gap-1.5">
@@ -5360,7 +5166,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                     })()}
                   </div>
                 </div>
-              ) : entryType === 'service' ? (
+              ) : (
                 <div className="p-2.5 sm:p-3 bg-indigo-50/70 border border-indigo-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs min-w-0">
                   <span className="text-indigo-900 font-semibold flex items-center gap-1.5">
                     <span className="w-2 h-2 rounded-full bg-indigo-600 animate-pulse shrink-0"></span>
@@ -5380,32 +5186,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                             {serviceAction === 'out'
                               ? serviceClosing - quantity
                               : serviceClosing + quantity}
-                          </span>
-                        </>
-                      );
-                    })()}
-                  </div>
-                </div>
-              ) : (
-                <div className="p-2.5 sm:p-3 bg-teal-50/70 border border-teal-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs min-w-0">
-                  <span className="text-teal-900 font-semibold flex items-center gap-1.5">
-                    <span className="w-2 h-2 rounded-full bg-teal-600 animate-pulse shrink-0"></span>
-                    <span>Lead Acid Battery Pool Impact:</span>
-                  </span>
-                  <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 font-mono">
-                    {(() => {
-                      const leadAcidClosing = getModelCurrentClosing('lead_acid');
-                      return (
-                        <>
-                          <span className="text-slate-600 bg-white px-2 sm:px-2.5 py-1 rounded border border-teal-200 text-[11px] sm:text-xs">
-                            Current: <strong className="text-slate-900">{leadAcidClosing}</strong>
-                          </span>
-                          <ArrowRight className="w-3.5 h-3.5 text-teal-600 shrink-0" />
-                          <span className="font-bold px-2 sm:px-2.5 py-1 rounded border border-teal-300 bg-teal-100 text-teal-900 text-[11px] sm:text-xs">
-                            New Closing:{' '}
-                            {leadAcidAction === 'out'
-                              ? leadAcidClosing - quantity
-                              : leadAcidClosing + quantity}
                           </span>
                         </>
                       );
@@ -7473,8 +7253,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                     (entryType === 'out' ||
                       entryType === 'both' ||
                       entryType === 'repair_out' ||
-                      (entryType === 'service' && serviceAction === 'out') ||
-                      (entryType === 'lead_acid' && leadAcidAction === 'out'))
+                      (entryType === 'service' && serviceAction === 'out'))
                   ? 'Save & Send'
                   : 'Update Excel'}
               </span>
@@ -7515,8 +7294,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             ? getSpecialModelLabel('repair', category, 'short')
             : entryType === 'service'
             ? getSpecialModelLabel('service', category, 'short')
-            : entryType === 'lead_acid'
-            ? getSpecialModelLabel('lead_acid', category, 'short')
             : selectedCol?.name
         }
         category={
@@ -7560,8 +7337,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             ? getSpecialModelLabel('repair', category, 'short')
             : entryType === 'service'
             ? getSpecialModelLabel('service', category, 'short')
-            : entryType === 'lead_acid'
-            ? getSpecialModelLabel('lead_acid', category, 'short')
             : selectedCol?.name
         }
       />

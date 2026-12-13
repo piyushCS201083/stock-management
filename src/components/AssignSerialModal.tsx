@@ -7,7 +7,6 @@ import {
   StockCategoryId,
   getCategoryMeta,
   getSpecialModelLabel,
-  hasLeadAcidPool,
   getVehicleColoursForModel,
   requiresContainerLot,
   normalizeContainerLotNo,
@@ -70,16 +69,13 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
   const entityPluralCap = catMeta.plural;
   const modelColours = getVehicleColoursForModel(modelId, modelName);
   const defaultVehicleColour = modelColours[0] || modelName;
-  // In-stock serials for this model (including repair / service / lead_acid pools for special models)
+  // In-stock serials for this model (including repair / service pools for special models)
   const rawInStockSerials = existingSerials.filter((s) => {
     if (modelId === 'repair') {
       return s.status === 'in_repair' || (s.status === 'in_stock' && s.modelId === 'repair');
     }
     if (modelId === 'service') {
       return s.status === 'service_standby' || (s.status === 'in_stock' && s.modelId === 'service');
-    }
-    if (modelId === 'lead_acid' && hasLeadAcidPool(category)) {
-      return s.status === 'lead_acid' || (s.status === 'in_stock' && s.modelId === 'lead_acid');
     }
     return s.status === 'in_stock';
   });
@@ -353,21 +349,9 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
 
     const nowIso = new Date().toISOString();
     const targetEventType: BatteryMovementEvent['type'] =
-      modelId === 'repair'
-        ? 'repair_in'
-        : modelId === 'service'
-        ? 'service'
-        : modelId === 'lead_acid' && hasLeadAcidPool(category)
-        ? 'lead_acid'
-        : 'in';
+      modelId === 'repair' ? 'repair_in' : modelId === 'service' ? 'service' : 'in';
     const targetStatus: BatterySerialItem['status'] =
-      modelId === 'repair'
-        ? 'in_repair'
-        : modelId === 'service'
-        ? 'service_standby'
-        : modelId === 'lead_acid' && hasLeadAcidPool(category)
-        ? 'lead_acid'
-        : 'in_stock';
+      modelId === 'repair' ? 'in_repair' : modelId === 'service' ? 'service_standby' : 'in_stock';
 
     const itemsToSave: BatterySerialItem[] = validRows.map((r, i) => {
       const event: BatteryMovementEvent = {
@@ -478,8 +462,6 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
           ? 'repair_in'
           : editForm.status === 'service_standby'
           ? 'service'
-          : editForm.status === 'lead_acid'
-          ? 'lead_acid'
           : 'in',
       cause:
         editForm.status === 'dispatched'
@@ -995,8 +977,6 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
                                   ? 'bg-slate-100 text-slate-700 border border-slate-200'
                                   : item.status === 'in_repair'
                                   ? 'bg-amber-50 text-amber-800 border border-amber-200'
-                                  : item.status === 'lead_acid'
-                                  ? 'bg-teal-50 text-teal-800 border border-teal-200'
                                   : 'bg-blue-50 text-blue-800 border border-blue-200'
                               }`}
                             >
@@ -1221,11 +1201,6 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
                         ? getSpecialModelLabel('service', category)
                         : `Service Standby (Temporary swap ${entityLower})`}
                     </option>
-                    {hasLeadAcidPool(category) && (
-                      <option value="lead_acid">
-                        {getSpecialModelLabel('lead_acid', category, 'short')} (Lead Acid Battery Pool)
-                      </option>
-                    )}
                   </select>
                 </div>
 

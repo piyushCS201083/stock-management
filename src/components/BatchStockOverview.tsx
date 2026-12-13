@@ -12,7 +12,6 @@ import {
   getCategoryMeta,
   getVehicleColoursForModel,
   getSpecialModelLabel,
-  hasLeadAcidPool,
   isFactoryOnlyCategory,
   normalizeContainerLotNo,
   requiresContainerLot,
@@ -66,7 +65,7 @@ interface BatchStockOverviewProps {
     initialTab?: 'assign_missing' | 'manage_existing'
   ) => void;
   onOpenSerialTrackerModal: (
-    initialFilter?: 'all' | 'in_stock' | 'dispatched' | 'in_repair' | 'service_standby' | 'lead_acid'
+    initialFilter?: 'all' | 'in_stock' | 'dispatched' | 'in_repair' | 'service_standby'
   ) => void;
   onDownloadSerialExcel?: () => void;
   isAdminAuthenticated?: boolean;
@@ -146,7 +145,7 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
   const [lotStatusFilter, setLotStatusFilter] = useState<'all' | 'remaining' | 'depleted'>('all');
   const [vehicleStockViewMode, setVehicleStockViewMode] = useState<'table' | 'serial_list'>('table');
   const [detailedViewMode, setDetailedViewMode] = useState<'batch' | 'serial_wise'>('batch');
-  const [serialStockFilter, setSerialStockFilter] = useState<'in_stock' | 'all' | 'dispatched' | 'in_repair' | 'lead_acid'>('in_stock');
+  const [serialStockFilter, setSerialStockFilter] = useState<'in_stock' | 'all' | 'dispatched' | 'in_repair'>('in_stock');
 
   const serialList = useMemo(() => Object.values(serials), [serials]);
   const branchSerialList = useMemo(
@@ -241,7 +240,7 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
     };
   }, [isLotTrackedCategory, branchSerialList, isVehicle]);
 
-  // Combine standard columns and special columns (Repair, Service, and Battery-only Lead Acid) into the complete Batches / Models list
+  // Combine standard columns and special columns (Repair & Service) into the complete Batches / Models list
   const allBatches = useMemo(() => {
     const list: Array<{ id: string; name: string; isSpecial?: boolean }> = [
       ...columns.map((c) => ({ id: c.id, name: c.name, isSpecial: false })),
@@ -255,15 +254,6 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
         name: getSpecialModelLabel('service', category, 'full'),
         isSpecial: true,
       },
-      ...(hasLeadAcidPool(category)
-        ? [
-            {
-              id: 'lead_acid',
-              name: getSpecialModelLabel('lead_acid', category, 'full'),
-              isSpecial: true,
-            },
-          ]
-        : []),
     ];
     return list;
   }, [columns, category]);
@@ -291,8 +281,6 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
           ? s.status === 'in_repair' || s.status === 'in_stock'
           : batch.id === 'service'
           ? s.status === 'service_standby' || s.status === 'in_stock'
-          : batch.id === 'lead_acid'
-          ? s.status === 'lead_acid' || s.status === 'in_stock'
           : s.status === 'in_stock'
       );
       // Serials can only be present in stock when stock quantity is present
@@ -399,10 +387,7 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
       // If latest history event explicitly indicates movement into another branch matching current active status, trust it
       const evtIsIn =
         latestEvt &&
-        (latestEvt.type === 'in' ||
-          latestEvt.type === 'repair_in' ||
-          latestEvt.type === 'service' ||
-          latestEvt.type === 'lead_acid');
+        (latestEvt.type === 'in' || latestEvt.type === 'repair_in' || latestEvt.type === 'service');
       if (evtBranchMeta && evtIsIn && item.status !== 'dispatched' && evtBranchMeta.id !== itemBranchMeta.id) {
         resolvedMeta = evtBranchMeta;
       } else {
@@ -873,12 +858,6 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                             SERVICE STANDBY · {locBranchName}
                           </span>
                         )}
-                        {item.status === 'lead_acid' && (
-                          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-teal-50 text-teal-900 border border-teal-200">
-                            <BatteryCharging className="w-3.5 h-3.5 text-teal-600" />
-                            LEAD ACID BATTERY · {locBranchName}
-                          </span>
-                        )}
                       </div>
                     </div>
 
@@ -891,8 +870,6 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                           ? 'bg-amber-50/80 border-amber-200 text-amber-950'
                           : item.status === 'service_standby'
                           ? 'bg-purple-50/80 border-purple-200 text-purple-950'
-                          : item.status === 'lead_acid'
-                          ? 'bg-teal-50/80 border-teal-200 text-teal-950'
                           : loc.isInTransit
                           ? 'bg-blue-50/80 border-blue-200 text-blue-950'
                           : 'bg-slate-100 border-slate-300 text-slate-800'
@@ -907,8 +884,6 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                               ? 'text-amber-700'
                               : item.status === 'service_standby'
                               ? 'text-purple-700'
-                              : item.status === 'lead_acid'
-                              ? 'text-teal-700'
                               : loc.isInTransit
                               ? 'text-blue-700'
                               : 'text-slate-600'
@@ -922,8 +897,6 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                               ? ' (In Repair / Old)'
                               : item.status === 'service_standby'
                               ? ' (Service Standby / Own)'
-                              : item.status === 'lead_acid'
-                              ? ' (Lead Acid Battery)'
                               : ''}
                           </span>
                         ) : loc.isInTransit ? (
@@ -1621,14 +1594,6 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                       id: 'in_repair' as const,
                       label: `In Repair (${branchSerialList.filter((s) => s.status === 'in_repair').length})`,
                     },
-                    ...(hasLeadAcidPool(category)
-                      ? [
-                          {
-                            id: 'lead_acid' as const,
-                            label: `Lead Acid (${branchSerialList.filter((s) => s.status === 'lead_acid').length})`,
-                          },
-                        ]
-                      : []),
                     {
                       id: 'all' as const,
                       label: `All (${branchSerialList.length})`,
@@ -1950,10 +1915,6 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                               ) : item.status === 'in_repair' ? (
                                 <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
                                   IN REPAIR
-                                </span>
-                              ) : item.status === 'lead_acid' ? (
-                                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-teal-100 text-teal-900 border border-teal-300">
-                                  LEAD ACID
                                 </span>
                               ) : (
                                 <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-100 text-indigo-900 border border-indigo-300">

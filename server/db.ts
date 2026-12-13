@@ -37,11 +37,9 @@ import {
   DEFAULT_TEAM_MEMBERS,
   DEFAULT_VEHICLE_COLUMNS,
   FACTORY_BRANCH_ID,
-  LEAD_ACID_GROUP_SIZE,
   getBatteryRecordKey,
   getCategoryMeta,
   getSpecialModelLabel,
-  normalizeLeadAcidGroupNo,
   normalizeVehicleColourName,
   parseBatteryRecordKey,
 } from '../src/types/stock.ts';
@@ -155,9 +153,6 @@ function buildEmptyServerDayRecord(
   stock['service'] = 0;
   inStock['service'] = 0;
   outStock['service'] = 0;
-  stock['lead_acid'] = 0;
-  inStock['lead_acid'] = 0;
-  outStock['lead_acid'] = 0;
 
   return {
     date,
@@ -1588,7 +1583,6 @@ export async function saveRecordWithStatus(
     ...(columns.length > 0 ? columns : DEFAULT_BATTERY_COLUMNS).map((c) => ({ id: c.id, name: c.name })),
     { id: 'repair', name: 'OLD BATTERY FOR REPAIR' },
     { id: 'service', name: 'SERVICE BATTERY' },
-    { id: 'lead_acid', name: 'LEAD ACID BATTERY' },
   ];
 
   const hasNewTxFor = (modelId: string, isOut: boolean) =>
@@ -1618,14 +1612,7 @@ export async function saveRecordWithStatus(
           date: record.date,
           branchId,
           category: 'battery',
-          action:
-            m.id === 'repair'
-              ? 'repair_in'
-              : m.id === 'service'
-              ? 'service'
-              : m.id === 'lead_acid'
-              ? 'lead_acid'
-              : 'in',
+          action: m.id === 'repair' ? 'repair_in' : m.id === 'service' ? 'service' : 'in',
           modelId: m.id,
           modelName: m.name,
           quantity: deltaIn,
@@ -1664,14 +1651,7 @@ export async function saveRecordWithStatus(
           date: record.date,
           branchId,
           category: 'battery',
-          action:
-            m.id === 'repair'
-              ? 'repair_out'
-              : m.id === 'service'
-              ? 'service'
-              : m.id === 'lead_acid'
-              ? 'lead_acid'
-              : 'out',
+          action: m.id === 'repair' ? 'repair_out' : m.id === 'service' ? 'service' : 'out',
           modelId: m.id,
           modelName: m.name,
           quantity: deltaOut,
@@ -2193,19 +2173,9 @@ function applySerialActorAttribution(
   const resolvedControllerLotNo = cleanLot(item.controllerLotNo) || cleanLot(prevItem?.controllerLotNo);
 
   const isPresentlyActive = item.status !== 'dispatched';
-  const hasExplicitGroupProp = Object.prototype.hasOwnProperty.call(item, 'leadAcidGroupNo');
-  const explicitGroupNo = normalizeLeadAcidGroupNo(item.leadAcidGroupNo).slice(0, 64);
-  const resolvedLeadAcidGroupNo = !isPresentlyActive
-    ? undefined
-    : hasExplicitGroupProp
-    ? explicitGroupNo || undefined
-    : isReInwardFromDispatched || isRelocatedToNewBranch
-    ? undefined
-    : normalizeLeadAcidGroupNo(prevItem?.leadAcidGroupNo).slice(0, 64) || undefined;
-  const { leadAcidGroupNo: _ignoredGroupNo, ...restItem } = item;
 
   return {
-    ...restItem,
+    ...item,
     ...(resolvedChassisNo ? { chassisNo: resolvedChassisNo } : {}),
     ...(resolvedMotorNo ? { motorNo: resolvedMotorNo } : {}),
     ...(resolvedControllerNo ? { controllerNo: resolvedControllerNo } : {}),
@@ -2214,7 +2184,6 @@ function applySerialActorAttribution(
     ...(resolvedChassisLotNo ? { chassisLotNo: resolvedChassisLotNo } : {}),
     ...(resolvedMotorLotNo ? { motorLotNo: resolvedMotorLotNo } : {}),
     ...(resolvedControllerLotNo ? { controllerLotNo: resolvedControllerLotNo } : {}),
-    ...(resolvedLeadAcidGroupNo ? { leadAcidGroupNo: resolvedLeadAcidGroupNo } : {}),
     inwardBy:
       (isRelocatedToNewBranch || isReInwardFromDispatched) && isPresentlyActive
         ? cleanActor || item.inwardBy || prevItem?.inwardBy
@@ -2441,276 +2410,6 @@ export async function bulkSaveSerials(
 ): Promise<BatterySerialItem[]> {
   const res = await bulkSaveSerialsWithStatus(items, actorLoginId);
   return res.items;
-}
-
-export async function manageLeadAcidGroupServer(
-  params: {
-    branchId: string;
-    action: 'group' | 'ungroup';
-    groupNo?: string;
-    serialNos?: string[];
-  },
-  actorLoginId?: string
-): Promise<{
-  items: BatterySerialItem[];
-  action: 'group' | 'ungroup';
-  groupNo?: string;
-  persistedToRemote: boolean;
-  remoteError?: string;
-}> {
-  const cleanBranchId = String(params?.branchId || '').trim() || DEFAULT_BRANCH_ID;
-  if (!BRANCHES.some((b) => b.id === cleanBranchId)) {
-    throw createSerialCapacityError(`Invalid branch "${cleanBranchId}".`);
-  }
-  const action = params?.action;
-  if (action !== 'group' && action !== 'ungroup') {
-    throw createSerialCapacityError('Action must be "group" or "ungroup".');
-  }
-  const cleanGroupNo = normalizeLeadAcidGroupNo(params?.groupNo);
-  if (cleanGroupNo.length > 64) {
-    throw createSerialCapacityError('Group No. must be 64 characters or fewer.');
-  }
-  const rawSerials = Array.isArray(params?.serialNos)
-    ? params.serialNos.map((s) => String(s || '').trim().toUpperCase()).filter(Boolean)
-    : [];
-  const dedupSerials = Array.from(new Set(rawSerials));
-  const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
-
-  return withDbKeyLock('serials:bulk', async () => {
-    await assertRemoteDbReadyIfConfigured();
-
-    const existingAll = await getAllSerials();
-    const byUpper = new Map<string, BatterySerialItem>();
-    Object.entries(existingAll || {}).forEach(([k, v]) => {
-      if (!v) return;
-      const sn = String(v.serialNo || k || '').trim().toUpperCase();
-      if (sn) byUpper.set(sn, v);
-    });
-
-    const nowIso = new Date().toISOString();
-    const todayIST = getIndianTodayDateServer();
-    const branchLabel = BRANCHES.find((b) => b.id === cleanBranchId)?.shortName || cleanBranchId;
-    const updatedItems: BatterySerialItem[] = [];
-
-    if (action === 'group') {
-      if (!cleanGroupNo) {
-        throw createSerialCapacityError('Group No. is required to group 5 Lead Acid batteries.');
-      }
-      if (dedupSerials.length !== LEAD_ACID_GROUP_SIZE) {
-        throw createSerialCapacityError(
-          `Exactly ${LEAD_ACID_GROUP_SIZE} Lead Acid battery serials are required per group (selected: ${dedupSerials.length}).`
-        );
-      }
-      const selectedSet = new Set(dedupSerials);
-
-      for (const [, existingItem] of byUpper.entries()) {
-        if (!existingItem || existingItem.status === 'dispatched') continue;
-        const sn = String(existingItem.serialNo || '').trim().toUpperCase();
-        const existingGroup = normalizeLeadAcidGroupNo(existingItem.leadAcidGroupNo);
-        if (existingGroup === cleanGroupNo && !selectedSet.has(sn)) {
-          const otherBranch = BRANCHES.find((b) => b.id === (existingItem.branchId || DEFAULT_BRANCH_ID))?.shortName || existingItem.branchId || DEFAULT_BRANCH_ID;
-          throw createSerialCapacityError(
-            `Group No. "${cleanGroupNo}" is already used by active Lead Acid batteries (${sn} at ${otherBranch}). Please choose another Group No.`
-          );
-        }
-      }
-
-      for (const sn of dedupSerials) {
-        if (isSyntheticSerialToken(sn)) {
-          throw createSerialCapacityError(
-            `Strict rule: synthetic/auto-generated serial "${sn}" cannot be grouped.`
-          );
-        }
-        const existingItem = byUpper.get(sn);
-        if (!existingItem) {
-          throw createSerialCapacityError(`Lead Acid serial "${sn}" was not found in stock.`);
-        }
-        const itemBranch = existingItem.branchId || DEFAULT_BRANCH_ID;
-        if (existingItem.status === 'dispatched') {
-          throw createSerialCapacityError(
-            `Serial "${sn}" is already dispatched and cannot be placed in a Lead Acid group.`
-          );
-        }
-        if (itemBranch !== cleanBranchId) {
-          const actualBranchName = BRANCHES.find((b) => b.id === itemBranch)?.shortName || itemBranch;
-          throw createSerialCapacityError(
-            `Serial "${sn}" is at ${actualBranchName}, not ${branchLabel}. Only Lead Acid batteries in the same branch can be grouped together.`
-          );
-        }
-        if (existingItem.status !== 'lead_acid' && existingItem.modelId !== 'lead_acid') {
-          throw createSerialCapacityError(
-            `Serial "${sn}" belongs to "${existingItem.modelName}", not Lead Acid Battery stock.`
-          );
-        }
-        const currentGroup = normalizeLeadAcidGroupNo(existingItem.leadAcidGroupNo);
-        if (currentGroup && currentGroup !== cleanGroupNo) {
-          throw createSerialCapacityError(
-            `Serial "${sn}" is already in Group "${currentGroup}". Ungroup it first before assigning a new Group No.`
-          );
-        }
-      }
-
-      dedupSerials.forEach((sn, idx) => {
-        const prev = byUpper.get(sn)!;
-        const evt: BatteryMovementEvent = {
-          id: `evt_grp_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
-          timestamp: nowIso,
-          date: todayIST,
-          type: 'lead_acid',
-          cause: `Grouped ${LEAD_ACID_GROUP_SIZE} Lead Acid batteries under Group ${cleanGroupNo}`,
-          branchId: cleanBranchId,
-          ...(cleanActor ? { performedBy: cleanActor } : {}),
-        };
-        updatedItems.push({
-          ...prev,
-          serialNo: sn,
-          leadAcidGroupNo: cleanGroupNo,
-          lastUpdatedBy: cleanActor || prev.lastUpdatedBy,
-          history: [evt, ...(Array.isArray(prev.history) ? prev.history : [])],
-        });
-      });
-    } else {
-      if (!cleanGroupNo && dedupSerials.length === 0) {
-        throw createSerialCapacityError('Provide a Group No. or serial numbers to ungroup.');
-      }
-      const matched: BatterySerialItem[] = [];
-      if (dedupSerials.length > 0) {
-        for (const sn of dedupSerials) {
-          const item = byUpper.get(sn);
-          if (!item) continue;
-          const itemBranch = item.branchId || DEFAULT_BRANCH_ID;
-          if (itemBranch !== cleanBranchId || item.status === 'dispatched') continue;
-          if (item.status !== 'lead_acid' && item.modelId !== 'lead_acid') continue;
-          const grp = normalizeLeadAcidGroupNo(item.leadAcidGroupNo);
-          if (!grp) continue;
-          if (cleanGroupNo && grp !== cleanGroupNo) continue;
-          matched.push(item);
-        }
-      } else {
-        for (const [, item] of byUpper.entries()) {
-          if (!item || item.status === 'dispatched') continue;
-          const itemBranch = item.branchId || DEFAULT_BRANCH_ID;
-          if (itemBranch !== cleanBranchId) continue;
-          if (item.status !== 'lead_acid' && item.modelId !== 'lead_acid') continue;
-          if (normalizeLeadAcidGroupNo(item.leadAcidGroupNo) === cleanGroupNo) {
-            matched.push(item);
-          }
-        }
-      }
-
-      if (matched.length === 0) {
-        throw createSerialCapacityError(
-          cleanGroupNo
-            ? `No active Lead Acid batteries found in Group "${cleanGroupNo}" at ${branchLabel}.`
-            : `No grouped Lead Acid batteries matched the selected serials at ${branchLabel}.`
-        );
-      }
-
-      matched.forEach((prev, idx) => {
-        const sn = String(prev.serialNo || '').trim().toUpperCase();
-        const prevGrp = normalizeLeadAcidGroupNo(prev.leadAcidGroupNo);
-        const { leadAcidGroupNo: _removed, ...rest } = prev;
-        const evt: BatteryMovementEvent = {
-          id: `evt_ungrp_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
-          timestamp: nowIso,
-          date: todayIST,
-          type: 'lead_acid',
-          cause: `Ungrouped from Lead Acid Group ${prevGrp || cleanGroupNo}`,
-          branchId: cleanBranchId,
-          ...(cleanActor ? { performedBy: cleanActor } : {}),
-        };
-        updatedItems.push({
-          ...rest,
-          serialNo: sn,
-          lastUpdatedBy: cleanActor || prev.lastUpdatedBy,
-          history: [evt, ...(Array.isArray(prev.history) ? prev.history : [])],
-        });
-      });
-    }
-
-    let persistedToRemote = false;
-    let remoteError: string | undefined;
-
-    if (isPostgresConnected && pgPool) {
-      const client = await pgPool.connect();
-      try {
-        await client.query('BEGIN');
-        for (const item of updatedItems) {
-          const pgRes = await client.query(
-            `INSERT INTO battery_serials (serial_no, data, updated_at)
-             VALUES ($1, $2, NOW())
-             ON CONFLICT (serial_no) DO UPDATE SET data = $2, updated_at = NOW()
-             RETURNING serial_no`,
-            [item.serialNo, JSON.stringify(item)]
-          );
-          if ((pgRes.rowCount || 0) < 1) {
-            throw new Error(`PostgreSQL manageLeadAcidGroup failed for ${item.serialNo}`);
-          }
-        }
-        await client.query('COMMIT');
-        persistedToRemote = true;
-        lastVerifiedAt = new Date().toISOString();
-        supabaseLastError = '';
-      } catch (err: any) {
-        await client.query('ROLLBACK').catch(() => {});
-        remoteError = markRemoteDbFailure('postgresql', err);
-        console.error('[DBMS] PG manageLeadAcidGroup error:', remoteError);
-      } finally {
-        client.release();
-      }
-    } else if (isSupabaseReady && supabaseClient) {
-      try {
-        const rows = updatedItems.map((item) => ({
-          serial_no: item.serialNo,
-          data: item,
-          updated_at: new Date().toISOString(),
-        }));
-        const { data, error } = await supabaseClient
-          .from('battery_serials')
-          .upsert(rows, { onConflict: 'serial_no' })
-          .select('serial_no');
-        if (!error && Array.isArray(data) && data.length === rows.length) {
-          persistedToRemote = true;
-          lastVerifiedAt = new Date().toISOString();
-          supabaseLastError = '';
-        } else {
-          remoteError = markRemoteDbFailure(
-            'supabase',
-            error || new Error('Supabase manageLeadAcidGroup did not confirm all rows')
-          );
-          console.error('[DBMS] Supabase manageLeadAcidGroup error:', remoteError);
-        }
-      } catch (err: any) {
-        remoteError = markRemoteDbFailure('supabase', err);
-        console.error('[DBMS] Supabase manageLeadAcidGroup exception:', remoteError);
-      }
-    }
-
-    if (!isStrictRemoteRequired() || persistedToRemote) {
-      mirrorToLocalFile((local) => {
-        local.serials = local.serials || {};
-        updatedItems.forEach((item) => {
-          local.serials[item.serialNo] = item;
-        });
-      });
-      await logAudit('MANAGE_LEAD_ACID_GROUP', {
-        action,
-        branchId: cleanBranchId,
-        groupNo: cleanGroupNo || undefined,
-        serialNos: updatedItems.map((it) => it.serialNo),
-        performedBy: cleanActor || 'system',
-      });
-      scheduleCloudSpaceBackup(`leadAcidGroup:${action}:${updatedItems.length}`);
-    }
-
-    return {
-      items: updatedItems,
-      action,
-      groupNo: cleanGroupNo || undefined,
-      persistedToRemote,
-      remoteError,
-    };
-  });
 }
 
 export async function deleteSerial(serialNo: string): Promise<{
@@ -4563,10 +4262,6 @@ function getOrSeedFactoryLedgerForDate(
     Number(prev.stock?.['service'] || 0) +
     Number(prev.inStock?.['service'] || 0) +
     Number(prev.outStock?.['service'] || 0);
-  nextStock['lead_acid'] =
-    Number(prev.stock?.['lead_acid'] || 0) +
-    Number(prev.inStock?.['lead_acid'] || 0) +
-    Number(prev.outStock?.['lead_acid'] || 0);
 
   let nextColourLedger: DayRecord['colourLedger'] | undefined;
   if (prev.colourLedger) {
@@ -4600,7 +4295,6 @@ function cascadeFactoryLedgerForward(
     ...columns.map((c) => c.id),
     'repair',
     'service',
-    'lead_acid',
   ];
 
   const factoryEntries = Object.entries(ledgersMap)
@@ -6234,7 +5928,6 @@ async function hydrateBranchTransfersListServer(
           ...(d.chassisLotNo ? { chassisLotNo: d.chassisLotNo.trim().toUpperCase() } : {}),
           ...(d.motorLotNo ? { motorLotNo: d.motorLotNo.trim().toUpperCase() } : {}),
           ...(d.controllerLotNo ? { controllerLotNo: d.controllerLotNo.trim().toUpperCase() } : {}),
-          ...(d.leadAcidGroupNo ? { leadAcidGroupNo: normalizeLeadAcidGroupNo(d.leadAcidGroupNo) } : {}),
         });
       });
 
@@ -6259,10 +5952,6 @@ async function hydrateBranchTransfersListServer(
         const chassisLotNo = clientDet?.chassisLotNo || ser?.chassisLotNo || mfg?.chassisLotNo;
         const motorLotNo = clientDet?.motorLotNo || ser?.motorLotNo || mfg?.motorLotNo;
         const controllerLotNo = clientDet?.controllerLotNo || ser?.controllerLotNo || mfg?.controllerLotNo;
-        const leadAcidGroupNo =
-          cat === 'battery'
-            ? normalizeLeadAcidGroupNo(clientDet?.leadAcidGroupNo || ser?.leadAcidGroupNo)
-            : '';
         return {
           serialNo: sn,
           ...(chassisNo ? { chassisNo } : {}),
@@ -6273,7 +5962,6 @@ async function hydrateBranchTransfersListServer(
           ...(chassisLotNo ? { chassisLotNo } : {}),
           ...(motorLotNo ? { motorLotNo } : {}),
           ...(controllerLotNo ? { controllerLotNo } : {}),
-          ...(leadAcidGroupNo ? { leadAcidGroupNo } : {}),
         };
       });
 
@@ -6519,9 +6207,6 @@ export async function createBranchTransfer(
               ...(d.chassisLotNo ? { chassisLotNo: d.chassisLotNo.trim().toUpperCase() } : {}),
               ...(d.motorLotNo ? { motorLotNo: d.motorLotNo.trim().toUpperCase() } : {}),
               ...(d.controllerLotNo ? { controllerLotNo: d.controllerLotNo.trim().toUpperCase() } : {}),
-              ...(transferCategory === 'battery' && d.leadAcidGroupNo
-                ? { leadAcidGroupNo: normalizeLeadAcidGroupNo(d.leadAcidGroupNo) }
-                : {}),
             }))
         : undefined;
       return {
@@ -6979,7 +6664,6 @@ const VALID_MOVEMENT_TYPES: Array<BatteryMovementEvent['type']> = [
   'repair_in',
   'repair_out',
   'service',
-  'lead_acid',
 ];
 
 function isFactoryComponentCategory(cat: StockCategoryId): cat is FactoryComponentCategoryId {
@@ -7002,23 +6686,13 @@ function recomputeSerialFromHistory(
     if (latest.type === 'out' || latest.type === 'repair_out') status = 'dispatched';
     else if (latest.type === 'repair_in') status = 'in_repair';
     else if (latest.type === 'service') status = 'service_standby';
-    else if (latest.type === 'lead_acid') status = 'lead_acid';
     else status = 'in_stock';
   }
   const firstIn =
-    sorted.find((e) => e.type === 'in') ||
-    sorted.find((e) => e.type === 'repair_in') ||
-    sorted.find((e) => e.type === 'service') ||
-    sorted.find((e) => e.type === 'lead_acid');
+    sorted.find((e) => e.type === 'in') || sorted.find((e) => e.type === 'repair_in');
   const lastOut = [...sorted]
     .reverse()
-    .find(
-      (e) =>
-        e.type === 'out' ||
-        e.type === 'repair_out' ||
-        e.type === 'service' ||
-        e.type === 'lead_acid'
-    );
+    .find((e) => e.type === 'out' || e.type === 'repair_out' || e.type === 'service');
 
   const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
   return {
@@ -7248,12 +6922,6 @@ function resolveCategoryColumnKeyServer(
   ) {
     return 'service';
   }
-  if (
-    lowerId === 'lead_acid' ||
-    (action === 'lead_acid' && (!cleanId || lowerName.includes('lead acid')))
-  ) {
-    return 'lead_acid';
-  }
 
   const exactId = columns.find((c) => c.id === cleanId);
   if (exactId) return exactId.id;
@@ -7306,15 +6974,6 @@ function resolveCategoryColumnKeyServer(
   ) {
     return 'service';
   }
-  if (
-    lowerName === 'lead_acid' ||
-    lowerName === 'lead acid' ||
-    lowerName === 'lead acid battery' ||
-    lowerName === 'lead acid battery total' ||
-    lowerName.startsWith('lead acid')
-  ) {
-    return 'lead_acid';
-  }
 
   return cleanId || columns[0]?.id || 'repair';
 }
@@ -7329,7 +6988,7 @@ function cascadeBranchLedgerForwardServer(
 ): DayRecord[] {
   const normalizedBranch = branchId && branchId.trim() ? branchId.trim() : DEFAULT_BRANCH_ID;
   const fromIso = toIsoDateServer(fromDate);
-  const allCols = [...columns.map((c) => c.id), 'repair', 'service', 'lead_acid'];
+  const allCols = [...columns.map((c) => c.id), 'repair', 'service'];
 
   const branchEntries = Object.entries(ledgersMap)
     .filter(([k, rec]) => {
@@ -7679,12 +7338,12 @@ async function reverseBranchLedgerDeltaServer(input: {
     }
 
     const totalInRemaining = Object.entries(nextInStock)
-      .filter(([k]) => k !== 'repair' && k !== 'service' && k !== 'lead_acid')
+      .filter(([k]) => k !== 'repair' && k !== 'service')
       .reduce((sum, [, v]) => sum + Number(v || 0), 0);
     if (totalInRemaining === 0) nextTotalInCause = '';
 
     const totalOutRemaining = Object.entries(nextOutStock)
-      .filter(([k]) => k !== 'repair' && k !== 'service' && k !== 'lead_acid')
+      .filter(([k]) => k !== 'repair' && k !== 'service')
       .reduce((sum, [, v]) => sum + Math.abs(Number(v || 0)), 0);
     if (totalOutRemaining === 0) nextTotalOutCause = '';
 
@@ -7863,7 +7522,7 @@ async function applyBranchLedgerDeltaServer(input: {
         .sort(([, a], [, b]) => toIsoDateServer(a.date).localeCompare(toIsoDateServer(b.date)));
       const prev = earlierEntries[earlierEntries.length - 1]?.[1];
       const openingStock: Record<string, number> = {};
-      [...columns.map((c) => c.id), 'repair', 'service', 'lead_acid'].forEach((colId) => {
+      [...columns.map((c) => c.id), 'repair', 'service'].forEach((colId) => {
         openingStock[colId] = prev
           ? Number(prev.stock?.[colId] || 0) +
             Number(prev.inStock?.[colId] || 0) +
@@ -7985,13 +7644,7 @@ async function applyBranchLedgerDeltaServer(input: {
     const resolvedModelName =
       input.modelName?.trim() ||
       columns.find((c) => c.id === colKey)?.name ||
-      (colKey === 'repair'
-        ? 'OLD / REPAIR'
-        : colKey === 'service'
-        ? 'SERVICE / OWN'
-        : colKey === 'lead_acid'
-        ? 'LEAD ACID BATTERY'
-        : colKey);
+      (colKey === 'repair' ? 'OLD / REPAIR' : colKey === 'service' ? 'SERVICE / OWN' : colKey);
 
     const txAction: StockTransactionEntry['action'] =
       colKey === 'repair'
@@ -8000,8 +7653,6 @@ async function applyBranchLedgerDeltaServer(input: {
           : 'repair_out'
         : input.action === 'service' || colKey === 'service'
         ? 'service'
-        : input.action === 'lead_acid' || colKey === 'lead_acid'
-        ? 'lead_acid'
         : applyDirection;
 
     const nextTransactions: StockTransactionEntry[] = Array.isArray(existing.transactions)
@@ -8257,7 +7908,7 @@ function computeLatestClosingStockByBranchServer(
     }
   });
 
-  const allColIds = Array.from(new Set([...columns.map((c) => c.id), 'repair', 'service', 'lead_acid']));
+  const allColIds = Array.from(new Set([...columns.map((c) => c.id), 'repair', 'service']));
   const result = new Map<string, Record<string, number>>();
   latestByBranch.forEach(({ rec }, bId) => {
     const closingMap: Record<string, number> = {};
@@ -8287,9 +7938,6 @@ function resolveSerialModelColumnForCapacity(
   const lowerId = mId.toLowerCase();
   if (item.status === 'in_repair' || lowerId === 'repair') return 'repair';
   if (item.status === 'service_standby' || lowerId === 'service') return 'service';
-  if (category === 'battery' && (item.status === 'lead_acid' || lowerId === 'lead_acid')) {
-    return 'lead_acid';
-  }
 
   const mName = String(item.modelName || '').trim().toLowerCase();
   const bNo = String(item.batchNo || '').trim().toLowerCase();
@@ -8308,12 +7956,6 @@ function resolveSerialModelColumnForCapacity(
     val === 'service charger total' ||
     val === 'own vehicle' ||
     val.startsWith('service ');
-  const isLeadAcidText = (val: string) =>
-    val === 'lead_acid' ||
-    val === 'lead acid' ||
-    val === 'lead acid battery' ||
-    val === 'lead acid battery total' ||
-    val.startsWith('lead acid');
 
   const exactId = columns.find((c) => c.id === mId);
   if (exactId) return exactId.id;
@@ -8330,9 +7972,6 @@ function resolveSerialModelColumnForCapacity(
   }
   if (isServiceText(mName) || (category !== 'vehicle' && isServiceText(bNo))) {
     return 'service';
-  }
-  if (category === 'battery' && (isLeadAcidText(mName) || isLeadAcidText(bNo))) {
-    return 'lead_acid';
   }
   return resolveCategoryColumnKeyServer(columns, item.modelId, item.modelName);
 }
@@ -8999,7 +8638,7 @@ export async function purgeSerialLessStockServer(options?: {
       });
 
       const changedRecords = new Map<string, DayRecord>();
-      const baseColIds = Array.from(new Set([...columns.map((c) => c.id), 'repair', 'service', 'lead_acid']));
+      const baseColIds = Array.from(new Set([...columns.map((c) => c.id), 'repair', 'service']));
       const nowIso = new Date().toISOString();
 
       entriesByBranch.forEach((branchList, branchId) => {
@@ -9392,9 +9031,6 @@ export async function adminUpdateSerialMovement(input: {
     } else if (reqModelId.toLowerCase() === 'service') {
       nextModelId = 'service';
       nextModelName = reqModelName || 'SERVICE / OWN';
-    } else if (category === 'battery' && reqModelId.toLowerCase() === 'lead_acid') {
-      nextModelId = 'lead_acid';
-      nextModelName = reqModelName || 'LEAD ACID BATTERY';
     } else {
       const matchedCol = categoryColumns.find(
         (c) =>
@@ -9885,11 +9521,9 @@ export async function adminDeleteLedgerTransaction(input: {
         ? ['repair_out', 'out']
         : tx.action === 'service'
         ? ['service', 'in', 'out']
-        : tx.action === 'lead_acid'
-        ? ['lead_acid', 'in', 'out']
         : tx.quantity < 0
-        ? ['out', 'repair_out', 'service', 'lead_acid']
-        : ['in', 'repair_in', 'service', 'lead_acid'];
+        ? ['out', 'repair_out', 'service']
+        : ['in', 'repair_in', 'service'];
 
     for (const sn of tx.serialNos || []) {
       const sRes = await removeSerialMovementEventForUndo(category, sn, {
@@ -9996,7 +9630,7 @@ export async function adminDeleteBranchTransferWithUndo(transferId: string): Pro
           .find(
             (e) =>
               (e.branchId || DEFAULT_BRANCH_ID) === target.toBranchId &&
-              (e.type === 'in' || e.type === 'repair_in' || e.type === 'service' || e.type === 'lead_acid') &&
+              (e.type === 'in' || e.type === 'repair_in' || e.type === 'service') &&
               toIsoDateServer(e.date) >= toIsoDateServer(target.date)
           );
         if (matchEvt?.date) {
@@ -10049,8 +9683,6 @@ export async function adminDeleteBranchTransferWithUndo(transferId: string): Pro
           ? 'repair_in'
           : item.modelId === 'service'
           ? 'service'
-          : item.modelId === 'lead_acid'
-          ? 'lead_acid'
           : 'in';
 
       const rcvUndo = await reverseBranchLedgerDeltaServer({
@@ -10077,7 +9709,7 @@ export async function adminDeleteBranchTransferWithUndo(transferId: string): Pro
         const sRes = await removeSerialMovementEventForUndo(category, sn, {
           date: receiverDate,
           branchId: target.toBranchId,
-          types: ['in', 'repair_in', 'service', 'lead_acid'],
+          types: ['in', 'repair_in', 'service'],
         });
         if (!sRes.persistedToRemote) {
           allRemoteOk = false;
@@ -10099,8 +9731,6 @@ export async function adminDeleteBranchTransferWithUndo(transferId: string): Pro
           ? 'repair_out'
           : item.modelId === 'service'
           ? 'service'
-          : item.modelId === 'lead_acid'
-          ? 'lead_acid'
           : 'out';
 
       const sendUndo = await reverseBranchLedgerDeltaServer({
@@ -10127,7 +9757,7 @@ export async function adminDeleteBranchTransferWithUndo(transferId: string): Pro
         const sRes = await removeSerialMovementEventForUndo(category, sn, {
           date: target.date,
           branchId: target.fromBranchId,
-          types: ['out', 'repair_out', 'service', 'lead_acid'],
+          types: ['out', 'repair_out', 'service'],
         });
         if (!sRes.persistedToRemote) {
           allRemoteOk = false;
@@ -12414,14 +12044,12 @@ export async function getBackendAnalyticsSnapshot() {
     dispatched: 0,
     in_repair: 0,
     service_standby: 0,
-    lead_acid: 0,
   };
   serialList.forEach((s) => {
     if (s.status === 'in_stock') serialStatusCounts.in_stock += 1;
     else if (s.status === 'dispatched') serialStatusCounts.dispatched += 1;
     else if (s.status === 'in_repair') serialStatusCounts.in_repair += 1;
     else if (s.status === 'service_standby') serialStatusCounts.service_standby += 1;
-    else if (s.status === 'lead_acid') serialStatusCounts.lead_acid += 1;
   });
 
   // Group records by branch
@@ -12467,12 +12095,6 @@ export async function getBackendAnalyticsSnapshot() {
     const sClose = sOpen + sIn + sOut;
     closingByCol['service'] = sClose;
 
-    const lOpen = Number(rec.stock?.['lead_acid'] || 0);
-    const lIn = Number(rec.inStock?.['lead_acid'] || 0);
-    const lOut = Number(rec.outStock?.['lead_acid'] || 0);
-    const lClose = lOpen + lIn + lOut;
-    closingByCol['lead_acid'] = lClose;
-
     return {
       open,
       inQty,
@@ -12484,9 +12106,6 @@ export async function getBackendAnalyticsSnapshot() {
       serviceIn: sIn,
       serviceOut: sOut,
       serviceClose: sClose,
-      leadAcidIn: lIn,
-      leadAcidOut: lOut,
-      leadAcidClose: lClose,
       closingByCol,
     };
   };
@@ -12567,7 +12186,6 @@ export async function getBackendAnalyticsSnapshot() {
   let totalStandardClosing = 0;
   let totalRepairClosing = 0;
   let totalServiceClosing = 0;
-  let totalLeadAcidClosing = 0;
   let cumulativeInward = 0;
   let cumulativeOutward = 0;
   let totalUnserializedGap = 0;
@@ -12585,12 +12203,8 @@ export async function getBackendAnalyticsSnapshot() {
     let branchCumOut = 0;
     recs.forEach((r) => {
       const t = computeTotals(r);
-      branchCumIn += t.inQty + t.repairIn + t.serviceIn + t.leadAcidIn;
-      branchCumOut +=
-        Math.abs(t.outQty) +
-        Math.abs(t.repairOut) +
-        Math.abs(t.serviceOut) +
-        Math.abs(t.leadAcidOut);
+      branchCumIn += t.inQty + t.repairIn + t.serviceIn;
+      branchCumOut += Math.abs(t.outQty) + Math.abs(t.repairOut) + Math.abs(t.serviceOut);
     });
 
     cumulativeInward += branchCumIn;
@@ -12604,7 +12218,6 @@ export async function getBackendAnalyticsSnapshot() {
       totalStandardClosing += latestTotals.close;
       totalRepairClosing += latestTotals.repairClose;
       totalServiceClosing += latestTotals.serviceClose;
-      totalLeadAcidClosing += latestTotals.leadAcidClose;
     }
 
     const branchSerials = serialList.filter(
@@ -12614,14 +12227,12 @@ export async function getBackendAnalyticsSnapshot() {
     const sDispatched = branchSerials.filter((s) => s.status === 'dispatched').length;
     const sInRepair = branchSerials.filter((s) => s.status === 'in_repair').length;
     const sStandby = branchSerials.filter((s) => s.status === 'service_standby').length;
-    const sLeadAcid = branchSerials.filter((s) => s.status === 'lead_acid').length;
 
     const branchPhysicalTotal =
       (latestTotals?.close || 0) +
       (latestTotals?.repairClose || 0) +
-      (latestTotals?.serviceClose || 0) +
-      (latestTotals?.leadAcidClose || 0);
-    const branchTrackedAvailable = sInStock + sInRepair + sStandby + sLeadAcid;
+      (latestTotals?.serviceClose || 0);
+    const branchTrackedAvailable = sInStock + sInRepair + sStandby;
     const unserializedGap = Math.max(0, branchPhysicalTotal - branchTrackedAvailable);
     totalUnserializedGap += unserializedGap;
 
@@ -12663,14 +12274,12 @@ export async function getBackendAnalyticsSnapshot() {
       latestClosing: latestTotals?.close || 0,
       latestRepairClosing: latestTotals?.repairClose || 0,
       latestServiceClosing: latestTotals?.serviceClose || 0,
-      latestLeadAcidClosing: latestTotals?.leadAcidClose || 0,
       cumulativeIn: branchCumIn,
       cumulativeOut: branchCumOut,
       serialsInStock: sInStock,
       serialsDispatched: sDispatched,
       serialsInRepair: sInRepair,
       serialsServiceStandby: sStandby,
-      serialsLeadAcid: sLeadAcid,
       serialsTotal: branchSerials.length,
       unserializedGap,
       incomingPendingTransfers: incomingPending.length,
@@ -12686,7 +12295,6 @@ export async function getBackendAnalyticsSnapshot() {
     ...allCols.map((c) => ({ id: c.id, name: c.name, isSpecial: false })),
     { id: 'repair', name: 'OLD BATTERY FOR REPAIR', isSpecial: true },
     { id: 'service', name: 'SERVICE BATTERY', isSpecial: true },
-    { id: 'lead_acid', name: 'LEAD ACID BATTERY', isSpecial: true },
   ];
 
   const modelAnalytics = modelCatalog.map((model) => {
@@ -12713,8 +12321,7 @@ export async function getBackendAnalyticsSnapshot() {
         s.modelId === model.id ||
         s.modelName === model.name ||
         s.batchNo === model.name ||
-        (model.id === 'service' && s.modelName.toUpperCase().includes('SERVICE')) ||
-        (model.id === 'lead_acid' && s.modelName.toUpperCase().includes('LEAD ACID'))
+        (model.id === 'service' && s.modelName.toUpperCase().includes('SERVICE'))
     );
     const inStockSerials = matchingSerials.filter((s) => s.status === 'in_stock').length;
     const dispatchedSerials = matchingSerials.filter((s) => s.status === 'dispatched').length;
@@ -12722,15 +12329,12 @@ export async function getBackendAnalyticsSnapshot() {
     const serviceStandbySerials = matchingSerials.filter(
       (s) => s.status === 'service_standby'
     ).length;
-    const leadAcidSerials = matchingSerials.filter((s) => s.status === 'lead_acid').length;
 
     const trackedAvailable =
       model.id === 'repair'
         ? inStockSerials + inRepairSerials
         : model.id === 'service'
         ? inStockSerials + serviceStandbySerials
-        : model.id === 'lead_acid'
-        ? inStockSerials + leadAcidSerials
         : inStockSerials;
 
     const unserializedGap = Math.max(0, currentClosingQty - trackedAvailable);
@@ -12749,7 +12353,6 @@ export async function getBackendAnalyticsSnapshot() {
       dispatchedSerials,
       inRepairSerials,
       serviceStandbySerials,
-      leadAcidSerials,
       totalSerials: matchingSerials.length,
       unserializedGap,
       stockStatus,
@@ -12783,13 +12386,9 @@ export async function getBackendAnalyticsSnapshot() {
       closingBalance: 0,
       branches: new Set<string>(),
     };
-    existing.totalIn += t.inQty + t.repairIn + t.serviceIn + t.leadAcidIn;
-    existing.totalOut +=
-      Math.abs(t.outQty) +
-      Math.abs(t.repairOut) +
-      Math.abs(t.serviceOut) +
-      Math.abs(t.leadAcidOut);
-    existing.closingBalance += t.close + t.repairClose + t.serviceClose + t.leadAcidClose;
+    existing.totalIn += t.inQty + t.repairIn + t.serviceIn;
+    existing.totalOut += Math.abs(t.outQty) + Math.abs(t.repairOut) + Math.abs(t.serviceOut);
+    existing.closingBalance += t.close + t.repairClose + t.serviceClose;
     existing.branches.add(branchId);
     dailyMap.set(rec.date, existing);
   });
@@ -13008,9 +12607,8 @@ export async function getBackendAnalyticsSnapshot() {
       totalStandardClosing,
       totalRepairClosing,
       totalServiceClosing,
-      totalLeadAcidClosing,
       totalGrandBatteryClosing:
-        totalStandardClosing + totalRepairClosing + totalServiceClosing + totalLeadAcidClosing,
+        totalStandardClosing + totalRepairClosing + totalServiceClosing,
       cumulativeInward,
       cumulativeOutward,
       totalTrackedSerials: serialList.length,

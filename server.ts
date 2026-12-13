@@ -32,7 +32,6 @@ import {
   saveSerialWithStatus,
   bulkSaveSerials,
   bulkSaveSerialsWithStatus,
-  manageLeadAcidGroupServer,
   deleteSerial,
   getAllChargerLedgers,
   getChargerLedger,
@@ -1794,54 +1793,6 @@ app.post('/api/serials', requireBranchAccess, requireBranchCategory('battery'), 
     });
   } catch (err: any) {
     res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
-  }
-});
-
-app.post('/api/serials/lead-acid-group', requireBranchAccess, requireBranchCategory('battery'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
-  try {
-    const rawBranch = typeof req.body?.branchId === 'string' && req.body.branchId.trim()
-      ? req.body.branchId.trim()
-      : DEFAULT_BRANCH_ID;
-    if (!isBranchAllowed(req.branchAccess, rawBranch)) {
-      return res.status(403).json({ success: false, error: `Access denied for branch ${rawBranch}` });
-    }
-    const action = req.body?.action;
-    if (action !== 'group' && action !== 'ungroup') {
-      return res.status(400).json({ success: false, error: 'action must be "group" or "ungroup"' });
-    }
-    const groupNo = typeof req.body?.groupNo === 'string' ? req.body.groupNo : undefined;
-    const serialNos = Array.isArray(req.body?.serialNos) ? req.body.serialNos : undefined;
-
-    const result = await manageLeadAcidGroupServer(
-      { branchId: rawBranch, action, groupNo, serialNos },
-      req.branchAccess?.loginId
-    );
-    const dbMeta = getDbResponseMeta();
-    if (isStrictRemoteRequired() && !result.persistedToRemote) {
-      return res.status(503).json({
-        success: false,
-        data: result.items,
-        ...dbMeta,
-        persistedToRemote: false,
-        error: result.remoteError || 'Remote database write failed; please retry',
-      });
-    }
-    broadcastRealtime('SERIALS_BULK_UPDATED', result.items, [rawBranch]);
-    res.json({
-      success: true,
-      action: result.action,
-      groupNo: result.groupNo,
-      data: result.items,
-      ...dbMeta,
-      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
-      remoteError: result.remoteError,
-    });
-  } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({
-      success: false,
-      ...getDbResponseMeta(),
-      error: err?.message || 'Lead Acid group operation failed',
-    });
   }
 });
 

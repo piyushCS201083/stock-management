@@ -15,7 +15,6 @@ import {
   VEHICLE_COLOUR_TABLE_SECTIONS,
   getCategoryMeta,
   getSpecialModelLabel,
-  hasLeadAcidPool,
   normalizeVehicleColourName,
   parseBatteryRecordKey,
 } from '../types/stock';
@@ -77,7 +76,6 @@ export interface BranchStockOverviewItem {
   batteriesStd: number;
   batteriesRepair: number;
   batteriesService: number;
-  batteriesLeadAcid: number;
   batteries: number;
   chargers: number;
   vehicles: number;
@@ -90,7 +88,6 @@ export interface AllBranchesStockSummary {
     batteriesStd: number;
     batteriesRepair: number;
     batteriesService: number;
-    batteriesLeadAcid: number;
     batteries: number;
     chargers: number;
     vehicles: number;
@@ -194,15 +191,6 @@ const DashboardDetailModal: React.FC<DashboardDetailModalProps> = ({
       branchBreakdown: {},
       isSpecial: true,
     };
-    if (hasLeadAcidPool(category)) {
-      map['lead_acid'] = {
-        id: 'lead_acid',
-        name: getSpecialModelLabel('lead_acid', category, 'full'),
-        stock: 0,
-        branchBreakdown: {},
-        isSpecial: true,
-      };
-    }
 
     branches.forEach((branch) => {
       const latestRec = getLatestBranchRec(activeLedgers, branch.id);
@@ -225,13 +213,6 @@ const DashboardDetailModal: React.FC<DashboardDetailModalProps> = ({
       if (serviceClosing > 0) {
         map['service'].stock += serviceClosing;
         map['service'].branchBreakdown[branch.shortName] = serviceClosing;
-      }
-      if (hasLeadAcidPool(category) && map['lead_acid']) {
-        const leadAcidClosing = Math.max(0, totals.leadAcid?.closing || 0);
-        if (leadAcidClosing > 0) {
-          map['lead_acid'].stock += leadAcidClosing;
-          map['lead_acid'].branchBreakdown[branch.shortName] = leadAcidClosing;
-        }
       }
     });
 
@@ -1329,28 +1310,23 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
         };
       });
 
-      const showLeadAcid = hasLeadAcidPool(cat);
       const repairClosing = Math.max(0, Number(totals?.repair.closing || 0));
       const serviceClosing = Math.max(0, Number(totals?.service.closing || 0));
-      const leadAcidClosing = showLeadAcid ? Math.max(0, Number(totals?.leadAcid?.closing || 0)) : 0;
       const stdClosing = models.reduce((s, m) => s + m.closing, 0);
-      const totalClosing = stdClosing + repairClosing + serviceClosing + leadAcidClosing;
+      const totalClosing = stdClosing + repairClosing + serviceClosing;
 
       const openingTotal =
         Math.max(0, Number(totals?.openingStockTotal || 0)) +
         Math.max(0, Number(totals?.repair.open || 0)) +
-        Math.max(0, Number(totals?.service.open || 0)) +
-        (showLeadAcid ? Math.max(0, Number(totals?.leadAcid?.open || 0)) : 0);
+        Math.max(0, Number(totals?.service.open || 0));
       const inwardTotal =
         Math.max(0, Number(totals?.inStockTotal || 0)) +
         Math.max(0, Number(totals?.repair.in || 0)) +
-        Math.max(0, Number(totals?.service.in || 0)) +
-        (showLeadAcid ? Math.max(0, Number(totals?.leadAcid?.in || 0)) : 0);
+        Math.max(0, Number(totals?.service.in || 0));
       const outwardTotal =
         Math.abs(Number(totals?.outStockTotal || 0)) +
         Math.abs(Number(totals?.repair.out || 0)) +
-        Math.abs(Number(totals?.service.out || 0)) +
-        (showLeadAcid ? Math.abs(Number(totals?.leadAcid?.out || 0)) : 0);
+        Math.abs(Number(totals?.service.out || 0));
 
       const branchSerials = Object.values(serMap || {}).filter(
         (s) => s && s.serialNo && (s.branchId || DEFAULT_BRANCH_ID) === branchId
@@ -1358,9 +1334,6 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
       const inStockSerials = branchSerials.filter((s) => s.status === 'in_stock').length;
       const repairSerials = branchSerials.filter((s) => s.status === 'in_repair').length;
       const serviceSerials = branchSerials.filter((s) => s.status === 'service_standby').length;
-      const leadAcidSerials = showLeadAcid
-        ? branchSerials.filter((s) => s.status === 'lead_acid').length
-        : 0;
 
       // Vehicle model-by-colour stock in this branch only
       const colourByModel: Record<string, Array<{ colour: string; count: number }>> = {};
@@ -1392,14 +1365,12 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
         stdClosing,
         repairClosing,
         serviceClosing,
-        leadAcidClosing,
         totalClosing,
         models,
         zeroStockModels: models.filter((m) => m.closing === 0).map((m) => m.name),
         inStockSerials,
         repairSerials,
         serviceSerials,
-        leadAcidSerials,
         colourByModel,
       };
     };
@@ -1436,7 +1407,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
     const totalInwardLatest = primaryList.reduce((s, c) => s + c.inwardTotal, 0);
     const totalOutwardLatest = primaryList.reduce((s, c) => s + c.outwardTotal, 0);
     const totalRepairAndService = primaryList.reduce(
-      (s, c) => s + c.repairClosing + c.serviceClosing + c.leadAcidClosing,
+      (s, c) => s + c.repairClosing + c.serviceClosing,
       0
     );
     const totalTrackedInStockSerials = primaryList.reduce((s, c) => s + c.inStockSerials, 0);
@@ -1663,11 +1634,6 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                                     label: 'Service Standby',
                                     cls: 'bg-indigo-100 text-indigo-800 border-indigo-200',
                                   }
-                                : item.status === 'lead_acid'
-                                ? {
-                                    label: 'Lead Acid Battery',
-                                    cls: 'bg-teal-100 text-teal-800 border-teal-200',
-                                  }
                                 : {
                                     label: 'Dispatched / Out',
                                     cls: 'bg-rose-100 text-rose-800 border-rose-200',
@@ -1781,8 +1747,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                       <span className="text-[11px] text-slate-600 font-medium tabular-nums">
                         Std {stockSummary.combined.batteriesStd} · Repair{' '}
                         {stockSummary.combined.batteriesRepair} · Service{' '}
-                        {stockSummary.combined.batteriesService} · Lead Acid{' '}
-                        {stockSummary.combined.batteriesLeadAcid}
+                        {stockSummary.combined.batteriesService}
                       </span>
                       <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-blue-700 group-hover:translate-x-0.5 transition-transform shrink-0">
                         <span>Details</span>
@@ -2260,8 +2225,6 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                               ? { label: 'In Repair', cls: 'bg-amber-100 text-amber-800 border-amber-200' }
                               : item.status === 'service_standby'
                               ? { label: 'Service Standby', cls: 'bg-indigo-100 text-indigo-800 border-indigo-200' }
-                              : item.status === 'lead_acid'
-                              ? { label: 'Lead Acid Battery', cls: 'bg-teal-100 text-teal-800 border-teal-200' }
                               : { label: 'Dispatched / Out', cls: 'bg-rose-100 text-rose-800 border-rose-200' };
                           return (
                             <div
@@ -2351,8 +2314,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                         <span className="text-[11px] text-slate-600 font-medium tabular-nums">
                           Std {selectedBranchInsights.battery.stdClosing} · Repair{' '}
                           {selectedBranchInsights.battery.repairClosing} · Service{' '}
-                          {selectedBranchInsights.battery.serviceClosing} · Lead Acid{' '}
-                          {selectedBranchInsights.battery.leadAcidClosing}
+                          {selectedBranchInsights.battery.serviceClosing}
                         </span>
                         <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-blue-700 group-hover:translate-x-0.5 transition-transform shrink-0">
                           <span>Details</span>
@@ -2732,8 +2694,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                           1,
                           ...catData.models.map((m) => m.closing),
                           catData.repairClosing,
-                          catData.serviceClosing,
-                          catData.leadAcidClosing
+                          catData.serviceClosing
                         );
 
                         return (
@@ -2870,22 +2831,6 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                                     Service standby: {catData.serviceSerials}
                                   </div>
                                 </div>
-
-                                {hasLeadAcidPool(catData.category as StockCategoryId) && (
-                                  <div className="p-2.5 rounded-lg border border-teal-200 bg-teal-50/50 text-xs space-y-1.5">
-                                    <div className="flex items-center justify-between gap-1">
-                                      <span className="font-bold text-teal-800 truncate text-[11px]">
-                                        {getSpecialModelLabel('lead_acid', catData.category as StockCategoryId, 'short')}
-                                      </span>
-                                      <span className="font-mono font-black text-sm text-teal-950 tabular-nums">
-                                        {catData.leadAcidClosing}
-                                      </span>
-                                    </div>
-                                    <div className="text-[10px] text-teal-700">
-                                      Lead acid units: {catData.leadAcidSerials}
-                                    </div>
-                                  </div>
-                                )}
                               </div>
 
                               <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-slate-500 border-t border-slate-100">
@@ -3445,7 +3390,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
       `📅 *Date:* ${getIndianTodayDate()}`,
       `━━━━━━━━━━━━━━━━━━━━━━━━━`,
       `⚡ *COMBINED TOTAL STOCK:* *${stockSummary.combined.totalUnits}* units`,
-      `  • *Batteries:* *${stockSummary.combined.batteries}* (Std ${stockSummary.combined.batteriesStd} | Repair ${stockSummary.combined.batteriesRepair} | Service ${stockSummary.combined.batteriesService} | Lead Acid ${stockSummary.combined.batteriesLeadAcid})`,
+      `  • *Batteries:* *${stockSummary.combined.batteries}* (Std ${stockSummary.combined.batteriesStd} | Repair ${stockSummary.combined.batteriesRepair} | Service ${stockSummary.combined.batteriesService})`,
       `  • *Chargers:* *${stockSummary.combined.chargers}*`,
       `  • *Vehicles:* *${stockSummary.combined.vehicles}*`,
     ];
@@ -3505,11 +3450,6 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
       if (catData.serviceClosing > 0) {
         lines.push(
           `  • *${getSpecialModelLabel('service', catData.category, 'short')}:* *${catData.serviceClosing}*`
-        );
-      }
-      if (hasLeadAcidPool(catData.category) && catData.leadAcidClosing > 0) {
-        lines.push(
-          `  • *${getSpecialModelLabel('lead_acid', catData.category, 'short')}:* *${catData.leadAcidClosing}*`
         );
       }
     });

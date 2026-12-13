@@ -8,7 +8,6 @@ import {
   StockCategoryId,
   getCategoryMeta,
   getSpecialModelLabel,
-  hasLeadAcidPool,
   getVehicleColoursForModel,
   isFactoryOnlyCategory,
   requiresContainerLot,
@@ -46,7 +45,7 @@ interface SerialTrackerModalProps {
   columns: BatteryColumn[];
   activeBranchId?: string;
   onSaveSerial: (item: BatterySerialItem) => Promise<boolean> | boolean | void;
-  initialStatusFilter?: 'all' | 'in_stock' | 'dispatched' | 'in_repair' | 'service_standby' | 'lead_acid';
+  initialStatusFilter?: 'all' | 'in_stock' | 'dispatched' | 'in_repair' | 'service_standby';
   onDownloadSerialExcel?: () => void;
   isAdminAuthenticated?: boolean;
   category?: StockCategoryId;
@@ -87,11 +86,59 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
       : '60x24_flat');
 
   const [searchTerm, setSearchTerm] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'in_stock' | 'dispatched' | 'in_repair' | 'service_standby' | 'lead_acid'>(initialStatusFilter);
+  const [statusFilter, setStatusFilter] = useState<'all' | 'in_stock' | 'dispatched' | 'in_repair' | 'service_standby'>(initialStatusFilter);
   const [modelFilter, setModelFilter] = useState<string>('all');
   const [batchFilter, setBatchFilter] = useState<string>('all');
   const [selectedSerial, setSelectedSerial] = useState<BatterySerialItem | null>(null);
   const [copiedSerial, setCopiedSerial] = useState<string | null>(null);
+
+  // Grouping state for batteries (sets of 5)
+  const [selectedForGrouping, setSelectedForGrouping] = useState<string[]>([]);
+  const [showGroupModal, setShowGroupModal] = useState(false);
+  const [inputGroupNo, setInputGroupNo] = useState('');
+  const [groupingError, setGroupingError] = useState<string | null>(null);
+
+  const handleToggleSelectSerial = (serialNo: string) => {
+    setSelectedForGrouping((prev) =>
+      prev.includes(serialNo) ? prev.filter((s) => s !== serialNo) : [...prev, serialNo]
+    );
+  };
+
+  const handleCreateGroup = async () => {
+    setGroupingError(null);
+    const cleanGroupNo = inputGroupNo.trim().toUpperCase();
+    if (!cleanGroupNo) {
+      setGroupingError('Please enter a valid Group Number.');
+      return;
+    }
+    if (selectedForGrouping.length === 0) {
+      setGroupingError('Please select at least one serial number to group.');
+      return;
+    }
+
+    for (const sn of selectedForGrouping) {
+      const item = serials[sn];
+      if (item) {
+        const updated: BatterySerialItem = {
+          ...item,
+          groupNo: cleanGroupNo,
+        };
+        await onSaveSerial(updated);
+      }
+    }
+
+    setSelectedForGrouping([]);
+    setInputGroupNo('');
+    setShowGroupModal(false);
+  };
+
+  const handleUngroupSerial = async (item: BatterySerialItem) => {
+    const updated: BatterySerialItem = {
+      ...item,
+      groupNo: undefined,
+    };
+    await onSaveSerial(updated);
+  };
 
   // New Serial Quick Add Form
   const [showAddModal, setShowAddModal] = useState(false);
@@ -100,7 +147,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
   const [newModelId, setNewModelId] = useState(defaultFallbackModelId);
   const [newBatchNo, setNewBatchNo] = useState('');
   const [newContainerLotNo, setNewContainerLotNo] = useState('');
-  const [newStatus, setNewStatus] = useState<'in_stock' | 'dispatched' | 'in_repair' | 'service_standby' | 'lead_acid'>('in_stock');
+  const [newStatus, setNewStatus] = useState<'in_stock' | 'dispatched' | 'in_repair' | 'service_standby'>('in_stock');
 
   useEffect(() => {
     if (isOpen) {
@@ -115,7 +162,6 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
     if (
       newModelId !== 'repair' &&
       newModelId !== 'service' &&
-      !(hasLeadAcidPool(category) && newModelId === 'lead_acid') &&
       !columns.some((c) => c.id === newModelId)
     ) {
       const nextId = defaultFallbackModelId;
@@ -253,8 +299,6 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
         ? getSpecialModelLabel('repair', category)
         : newModelId === 'service'
         ? getSpecialModelLabel('service', category, 'short')
-        : newModelId === 'lead_acid' && hasLeadAcidPool(category)
-        ? getSpecialModelLabel('lead_acid', category, 'short')
         : columns.find((c) => c.id === newModelId)?.name || newModelId;
     return serialList.filter((s) => {
       if (!s || s.status === 'dispatched') return false;
@@ -308,8 +352,6 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
         ? { id: 'repair', name: getSpecialModelLabel('repair', category) }
         : newModelId === 'service'
         ? { id: 'service', name: getSpecialModelLabel('service', category, 'short') }
-        : newModelId === 'lead_acid' && hasLeadAcidPool(category)
-        ? { id: 'lead_acid', name: getSpecialModelLabel('lead_acid', category, 'short') }
         : columns.find((c) => c.id === newModelId) || { id: newModelId, name: newModelId };
 
     const cleanLot = normalizeContainerLotNo(newContainerLotNo);
@@ -347,8 +389,6 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
         ? 'repair_in'
         : newStatus === 'service_standby'
         ? 'service'
-        : newStatus === 'lead_acid'
-        ? 'lead_acid'
         : 'in';
 
     const event: BatteryMovementEvent = {
@@ -441,6 +481,19 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                 {!isAdminAuthenticated && <Lock className="w-3 h-3" />}
                 <FileSpreadsheet className="w-3.5 h-3.5" />
                 <span>Download Serials & History Excel (.xlsx)</span>
+              </button>
+            )}
+            {category === 'battery' && selectedForGrouping.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setInputGroupNo(`GRP-${Math.floor(Math.random() * 90000 + 10000)}`);
+                  setShowGroupModal(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-purple-600 hover:bg-purple-700 rounded-lg transition-colors cursor-pointer shadow-xs animate-pulse"
+                title="Group selected batteries into a set (Group No.)"
+              >
+                <span>📦 Group Selected ({selectedForGrouping.length})</span>
               </button>
             )}
             <button
@@ -588,14 +641,6 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                 id: 'service_standby',
                 label: `${isVehicle ? 'Own Vehicle' : 'Service Standby'} (${serialList.filter((s) => s.status === 'service_standby').length})`,
               },
-              ...(hasLeadAcidPool(category)
-                ? [
-                    {
-                      id: 'lead_acid',
-                      label: `Lead Acid (${serialList.filter((s) => s.status === 'lead_acid').length})`,
-                    },
-                  ]
-                : []),
             ].map((tab) => (
               <button
                 key={tab.id}
@@ -635,6 +680,26 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
               <table className="w-full text-left text-xs border-collapse">
                 <thead>
                   <tr className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
+                    {category === 'battery' && (
+                      <th className="py-2.5 px-3 w-10 text-center">
+                        <input
+                          type="checkbox"
+                          title="Select all filtered serials"
+                          checked={
+                            filteredSerials.length > 0 &&
+                            filteredSerials.every((s) => selectedForGrouping.includes(s.serialNo))
+                          }
+                          onChange={(e) => {
+                            if (e.target.checked) {
+                              setSelectedForGrouping(filteredSerials.map((s) => s.serialNo));
+                            } else {
+                              setSelectedForGrouping([]);
+                            }
+                          }}
+                          className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                        />
+                      </th>
+                    )}
                     <th className="py-2.5 px-3">Serial No.</th>
                     <th className="py-2.5 px-3">Model</th>
                     <th className="py-2.5 px-3">{batchOrColourLabel}</th>
@@ -647,9 +712,19 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                 <tbody className="divide-y divide-slate-100 font-medium text-slate-800">
                   {filteredSerials.map((item) => (
                     <tr key={item.serialNo} className="hover:bg-slate-50/80 transition-colors">
+                      {category === 'battery' && (
+                        <td className="py-2.5 px-3 text-center">
+                          <input
+                            type="checkbox"
+                            checked={selectedForGrouping.includes(item.serialNo)}
+                            onChange={() => handleToggleSelectSerial(item.serialNo)}
+                            className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                          />
+                        </td>
+                      )}
                       {/* Serial No. */}
                       <td className="py-2.5 px-3">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-mono font-bold text-blue-700 text-[12.5px]">
                             {item.serialNo}
                           </span>
@@ -664,6 +739,22 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                               <Copy className="w-3 h-3" />
                             )}
                           </button>
+                          {item.groupNo && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-bold bg-purple-50 text-purple-800 border border-purple-200">
+                              <span>Group: {item.groupNo}</span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleUngroupSerial(item);
+                                }}
+                                className="text-purple-600 hover:text-purple-900 font-bold ml-0.5 cursor-pointer"
+                                title="Ungroup this battery"
+                              >
+                                ×
+                              </button>
+                            </span>
+                          )}
                         </div>
                       </td>
 
@@ -725,12 +816,6 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-blue-50 text-blue-800 border border-blue-200">
                             <BatteryCharging className="w-3 h-3 text-blue-600" />
                             Service Standby
-                          </span>
-                        )}
-                        {item.status === 'lead_acid' && (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-teal-50 text-teal-800 border border-teal-200">
-                            <BatteryCharging className="w-3 h-3 text-teal-600" />
-                            Lead Acid
                           </span>
                         )}
                       </td>
@@ -846,6 +931,24 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
 
             <div className="p-6 space-y-4 text-xs">
               {/* Quick Status Pill */}
+              {selectedSerial.groupNo && (
+                <div className="p-3 bg-purple-50 border border-purple-200 rounded-lg flex items-center justify-between">
+                  <div>
+                    <span className="text-purple-900 font-bold block text-[11px]">Battery Group Set No:</span>
+                    <span className="font-mono font-bold text-sm text-purple-950">{selectedSerial.groupNo}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleUngroupSerial(selectedSerial);
+                      setSelectedSerial({ ...selectedSerial, groupNo: undefined });
+                    }}
+                    className="px-2.5 py-1 text-xs font-semibold text-white bg-purple-600 hover:bg-purple-700 rounded cursor-pointer"
+                  >
+                    Ungroup
+                  </button>
+                </div>
+              )}
               <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between">
                 <div>
                   <span className="text-slate-500 block text-[11px]">Current Status:</span>
@@ -1138,9 +1241,6 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                     ))}
                     <option value="repair">{getSpecialModelLabel('repair', category)}</option>
                     <option value="service">{getSpecialModelLabel('service', category, 'short')}</option>
-                    {hasLeadAcidPool(category) && (
-                      <option value="lead_acid">{getSpecialModelLabel('lead_acid', category, 'short')}</option>
-                    )}
                   </select>
                 </div>
 
@@ -1263,9 +1363,6 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                   <option value="service_standby">
                     {isVehicle ? 'Own Vehicle' : 'Service Standby Pool'}
                   </option>
-                  {hasLeadAcidPool(category) && (
-                    <option value="lead_acid">Lead Acid Battery Pool</option>
-                  )}
                 </select>
               </div>
 
@@ -1311,6 +1408,65 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Grouping Modal Dialog for Battery Sets */}
+      {showGroupModal && (
+        <div className="fixed inset-0 z-70 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-md p-6 space-y-4 animate-in fade-in zoom-in-95">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <span>📦 Group Batteries into Set (Group No.)</span>
+              </h3>
+              <button
+                onClick={() => setShowGroupModal(false)}
+                className="p-1 rounded text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-600">
+              You have selected <strong className="text-blue-700">{selectedForGrouping.length}</strong> battery serial(s). Lead-acid batteries typically come in sets of 5. Enter or confirm the Group No. below:
+            </p>
+
+            {groupingError && (
+              <div className="p-2.5 bg-rose-50 border border-rose-300 rounded text-xs text-rose-800 font-semibold">
+                {groupingError}
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <label className="text-[11px] font-bold text-slate-700 uppercase">
+                Group Number / Set ID *
+              </label>
+              <input
+                type="text"
+                value={inputGroupNo}
+                onChange={(e) => setInputGroupNo(e.target.value.toUpperCase())}
+                placeholder="e.g. GRP-2026-001"
+                className="w-full px-3 py-2 text-xs font-mono font-bold uppercase border border-slate-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:outline-none"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowGroupModal(false)}
+                className="px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-100 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleCreateGroup}
+                className="px-4 py-1.5 text-xs font-bold text-white bg-purple-600 hover:bg-purple-700 rounded-lg shadow-xs cursor-pointer"
+              >
+                Confirm Group ({selectedForGrouping.length} batteries)
+              </button>
+            </div>
           </div>
         </div>
       )}

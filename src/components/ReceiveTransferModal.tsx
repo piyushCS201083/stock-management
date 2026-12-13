@@ -14,7 +14,6 @@ import {
   getSpecialModelLabel,
   requiresContainerLot,
   normalizeContainerLotNo,
-  normalizeLeadAcidGroupNo,
 } from '../types/stock';
 import {
   AlertCircle,
@@ -160,7 +159,6 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
           const cleanChsLot = normalizeContainerLotNo(d.chassisLotNo);
           const cleanMtrLot = normalizeContainerLotNo(d.motorLotNo);
           const cleanCtlLot = normalizeContainerLotNo(d.controllerLotNo);
-          const cleanLeadAcidGroupNo = normalizeLeadAcidGroupNo(d.leadAcidGroupNo);
           incomingDetailsMap.set(clean, {
             serialNo: clean,
             ...(d.chassisNo ? { chassisNo: d.chassisNo.trim().toUpperCase() } : {}),
@@ -170,7 +168,6 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
             ...(cleanChsLot ? { chassisLotNo: cleanChsLot } : {}),
             ...(cleanMtrLot ? { motorLotNo: cleanMtrLot } : {}),
             ...(cleanCtlLot ? { controllerLotNo: cleanCtlLot } : {}),
-            ...(cleanLeadAcidGroupNo ? { leadAcidGroupNo: cleanLeadAcidGroupNo } : {}),
             ...(d.batchNo ? { batchNo: d.batchNo.trim() } : {}),
           });
         });
@@ -195,7 +192,6 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
             ...(d?.chassisLotNo ? { chassisLotNo: d.chassisLotNo } : {}),
             ...(d?.motorLotNo ? { motorLotNo: d.motorLotNo } : {}),
             ...(d?.controllerLotNo ? { controllerLotNo: d.controllerLotNo } : {}),
-            ...(d?.leadAcidGroupNo ? { leadAcidGroupNo: d.leadAcidGroupNo } : {}),
             batchNo: d?.batchNo || resolvedBatch,
           };
         });
@@ -233,8 +229,6 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
       resolvedName = getSpecialModelLabel('repair', category, 'short');
     } else if (newModelId === 'service') {
       resolvedName = getSpecialModelLabel('service', category, 'short');
-    } else if (newModelId === 'lead_acid' && category === 'battery') {
-      resolvedName = getSpecialModelLabel('lead_acid', category, 'short');
     } else {
       const found = columns.find((c) => c.id === newModelId);
       if (found) resolvedName = found.name;
@@ -608,9 +602,6 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
                       ))}
                       <option value="repair">{getSpecialModelLabel('repair', category, 'short')}</option>
                       <option value="service">{getSpecialModelLabel('service', category, 'short')}</option>
-                      {category === 'battery' && (
-                        <option value="lead_acid">{getSpecialModelLabel('lead_acid', category, 'short')}</option>
-                      )}
                     </select>
                   </div>
 
@@ -789,36 +780,6 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
                         : 'border-blue-200'
                     }`}
                   />
-
-                  {category === 'battery' &&
-                    item.modelId === 'lead_acid' &&
-                    item.serialDetails.some((d) => Boolean(normalizeLeadAcidGroupNo(d.leadAcidGroupNo))) && (
-                      <div className="p-2 rounded-lg bg-teal-50 border border-teal-200 space-y-1">
-                        <div className="text-[10px] font-extrabold uppercase tracking-wide text-teal-900">
-                          Lead Acid Battery Groups (Preserved in {activeBranch.shortName} Stock)
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {Array.from(
-                            item.serialDetails.reduce<Map<string, string[]>>((acc, det) => {
-                              const grp = normalizeLeadAcidGroupNo(det.leadAcidGroupNo);
-                              if (!grp) return acc;
-                              const list = acc.get(grp) || [];
-                              list.push(det.serialNo);
-                              acc.set(grp, list);
-                              return acc;
-                            }, new Map())
-                          ).map(([grp, sns]) => (
-                            <span
-                              key={grp}
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white text-teal-900 border border-teal-300 font-mono text-[10px] font-bold"
-                            >
-                              <span>Group: {grp}</span>
-                              <span className="text-teal-700">({sns.length} batteries)</span>
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                    )}
 
                   {(isVehicle || requiresLot) && item.serialDetails.length > 0 && (
                     <div className="space-y-1.5 pt-1 border-t border-blue-200/80">

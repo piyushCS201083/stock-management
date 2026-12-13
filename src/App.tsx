@@ -21,10 +21,8 @@ import {
   getCategoryMeta,
   getSpecialModelLabel,
   getVehicleColoursForModel,
-  hasLeadAcidPool,
   isFactoryOnlyCategory,
   normalizeContainerLotNo,
-  normalizeLeadAcidGroupNo,
   normalizeVehicleColourName,
   parseBatteryRecordKey,
 } from './types/stock';
@@ -99,7 +97,6 @@ import {
   apiFetchSerials,
   apiSaveSerialWithMeta,
   apiBulkSaveSerialsWithMeta,
-  apiManageLeadAcidGroup,
   apiDeleteSerial,
   flushPendingSerialsToServer,
   getPendingSerialSyncKeys,
@@ -1051,7 +1048,7 @@ export default function App() {
   const [isCloudModalOpen, setIsCloudModalOpen] = useState(false);
   const [isSerialModalOpen, setIsSerialModalOpen] = useState(false);
   const [serialModalInitialFilter, setSerialModalInitialFilter] = useState<
-    'all' | 'in_stock' | 'dispatched' | 'in_repair' | 'service_standby' | 'lead_acid'
+    'all' | 'in_stock' | 'dispatched' | 'in_repair' | 'service_standby'
   >('all');
   const [isBarcodeScannerOpen, setIsBarcodeScannerOpen] = useState(false);
   const [assignModal, setAssignModal] = useState<{
@@ -3199,24 +3196,12 @@ export default function App() {
       unassigned += Math.max(0, totals.service.closing - serviceInStock);
     }
 
-    // Check lead_acid (battery category only)
-    if (hasLeadAcidPool(activeLedgerCategory) && (totals.leadAcid?.closing ?? 0) > 0) {
-      const leadAcidInStock = serialList.filter(
-        (s) =>
-          (s.modelId === 'lead_acid' || s.modelName.toUpperCase().includes('LEAD ACID')) &&
-          (s.status === 'lead_acid' || s.status === 'in_stock')
-      ).length;
-      unassigned += Math.max(0, (totals.leadAcid?.closing ?? 0) - leadAcidInStock);
-    }
-
     return unassigned;
   }, [
     activeColumns,
-    activeLedgerCategory,
     totals.closingStock,
     totals.repair.closing,
     totals.service.closing,
-    totals.leadAcid?.closing,
     activeSerialsMap,
     activeBranchId,
     isVehicleMode,
@@ -3230,7 +3215,6 @@ export default function App() {
     const mId = String(item.modelId || '').trim();
     if (mId === 'repair') return 'repair';
     if (mId === 'service') return 'service';
-    if (mId === 'lead_acid' && hasLeadAcidPool(cat)) return 'lead_acid';
     const exact = cols.find((c) => c.id === mId);
     if (exact) return exact.id;
     const lowerId = mId.toLowerCase();
@@ -3498,41 +3482,6 @@ export default function App() {
     return true;
   };
 
-  const handleManageLeadAcidGroup = async (params: {
-    action: 'group' | 'ungroup';
-    groupNo?: string;
-    serialNos?: string[];
-    branchId?: string;
-  }): Promise<{ ok: boolean; error?: string; items?: BatterySerialItem[] }> => {
-    const branchId = params.branchId || activeBranchId;
-    const res = await apiManageLeadAcidGroup({
-      branchId,
-      action: params.action,
-      groupNo: params.groupNo,
-      serialNos: params.serialNos,
-    });
-    if (!res.success) {
-      showToast(`❌ ${res.error || 'Failed to update Lead Acid group'}`);
-      return { ok: false, error: res.error };
-    }
-    const updatedMap = { ...serialsRef.current };
-    res.items.forEach((it) => {
-      if (it?.serialNo) {
-        updatedMap[it.serialNo.trim().toUpperCase()] = it;
-      }
-    });
-    serialsRef.current = updatedMap;
-    setSerials(updatedMap);
-    saveLocalSerials(updatedMap);
-    const grpLabel = res.groupNo ? ` "${res.groupNo}"` : '';
-    showToast(
-      params.action === 'group'
-        ? `✓ Grouped ${res.items.length} Lead Acid batteries into Group${grpLabel}`
-        : `✓ Ungrouped ${res.items.length} Lead Acid battery serial(s)${grpLabel}`
-    );
-    return { ok: true, items: res.items };
-  };
-
   // Update records in state, localStorage, cascade closing stock forward, and persist to Cloud DBMS
   const handleUpdateRecord = async (
     updatedInput: DayRecord,
@@ -3573,14 +3522,6 @@ export default function App() {
           id: 'service',
           name: getSpecialModelLabel('service', targetCategory, 'short'),
         },
-        ...(hasLeadAcidPool(targetCategory)
-          ? [
-              {
-                id: 'lead_acid',
-                name: getSpecialModelLabel('lead_acid', targetCategory, 'short'),
-              },
-            ]
-          : []),
       ];
       trackedModelsForTx.forEach((col) => {
         const prevIn = Number(prevRecordSnapshot?.inStock?.[col.id] || 0);
@@ -3600,14 +3541,7 @@ export default function App() {
             date: updatedInput.date,
             branchId: targetBranch,
             category: targetCategory,
-            action:
-              col.id === 'repair'
-                ? 'repair_in'
-                : col.id === 'service'
-                ? 'service'
-                : col.id === 'lead_acid'
-                ? 'lead_acid'
-                : 'in',
+            action: col.id === 'repair' ? 'repair_in' : col.id === 'service' ? 'service' : 'in',
             modelId: col.id,
             modelName: col.name,
             quantity: deltaIn,
@@ -3642,14 +3576,7 @@ export default function App() {
             date: updatedInput.date,
             branchId: targetBranch,
             category: targetCategory,
-            action:
-              col.id === 'repair'
-                ? 'repair_out'
-                : col.id === 'service'
-                ? 'service'
-                : col.id === 'lead_acid'
-                ? 'lead_acid'
-                : 'out',
+            action: col.id === 'repair' ? 'repair_out' : col.id === 'service' ? 'service' : 'out',
             modelId: col.id,
             modelName: col.name,
             quantity: deltaOut,
@@ -3773,14 +3700,6 @@ export default function App() {
           id: 'service',
           name: getSpecialModelLabel('service', targetCategory, 'short'),
         },
-        ...(hasLeadAcidPool(targetCategory)
-          ? [
-              {
-                id: 'lead_acid',
-                name: getSpecialModelLabel('lead_acid', targetCategory, 'short'),
-              },
-            ]
-          : []),
       ];
       const allocatedNow = new Set<string>();
 
@@ -3836,7 +3755,6 @@ export default function App() {
               if (!modelMatch) return false;
               if (col.id === 'repair') return s.status === 'in_repair' || s.status === 'in_stock';
               if (col.id === 'service') return s.status === 'service_standby' || s.status === 'in_stock';
-              if (col.id === 'lead_acid') return s.status === 'lead_acid' || s.status === 'in_stock';
               return s.status === 'in_stock';
             })
             .sort((a, b) =>
@@ -3915,11 +3833,7 @@ export default function App() {
         const cleanChsLot = normalizeContainerLotNo(entry.chassisLotNo);
         const cleanMtrLot = normalizeContainerLotNo(entry.motorLotNo);
         const cleanCtlLot = normalizeContainerLotNo(entry.controllerLotNo);
-        const cleanLeadAcidGroup =
-          targetCategory === 'battery' ? normalizeLeadAcidGroupNo(entry.leadAcidGroupNo) : '';
         const prevExisting = updatedSerials[cleanSerial];
-        const prevGroupNo =
-          targetCategory === 'battery' ? normalizeLeadAcidGroupNo(prevExisting?.leadAcidGroupNo) : '';
         const existing: BatterySerialItem = prevExisting
           ? {
               ...prevExisting,
@@ -3934,7 +3848,6 @@ export default function App() {
               ...(cleanChsLot ? { chassisLotNo: cleanChsLot } : {}),
               ...(cleanMtrLot ? { motorLotNo: cleanMtrLot } : {}),
               ...(cleanCtlLot ? { controllerLotNo: cleanCtlLot } : {}),
-              ...(cleanLeadAcidGroup ? { leadAcidGroupNo: cleanLeadAcidGroup } : {}),
               batchNo: entry.batchNo,
               modelId: entry.modelId,
               modelName: entry.modelName,
@@ -3946,8 +3859,6 @@ export default function App() {
                   ? 'in_repair'
                   : entry.type === 'service'
                   ? 'service_standby'
-                  : entry.type === 'lead_acid'
-                  ? 'lead_acid'
                   : 'in_stock',
               inwardDate: updated.date,
               inwardCause: entry.cause,
@@ -3956,20 +3867,12 @@ export default function App() {
               history: [],
             };
 
-        const dispatchGroupSuffix =
-          (entry.type === 'out' || entry.type === 'repair_out') &&
-          prevGroupNo &&
-          !String(entry.cause || '').toUpperCase().includes(prevGroupNo)
-            ? ` (Group ${prevGroupNo})`
-            : '';
-        const effectiveCause = `${entry.cause}${dispatchGroupSuffix}`;
-
         const movement = {
           id: `evt_${Date.now()}_${idx}_${Math.random().toString(36).substr(2, 4)}`,
           timestamp: new Date().toISOString(),
           date: updated.date,
           type: entry.type,
-          cause: effectiveCause,
+          cause: entry.cause,
           partner: entry.partner,
           vehicleOrLocation: entry.vehicle,
           branchId: targetBranch,
@@ -3999,18 +3902,12 @@ export default function App() {
           existing.outwardCause = undefined;
           existing.outwardPartner = undefined;
           existing.outwardBy = undefined;
-          if (cleanLeadAcidGroup) {
-            existing.leadAcidGroupNo = cleanLeadAcidGroup;
-          } else if (isReInwardFromDispatched || isRelocatedBranch) {
-            delete existing.leadAcidGroupNo;
-          }
         } else if (entry.type === 'out' || entry.type === 'repair_out') {
           existing.status = 'dispatched';
           existing.outwardDate = updated.date;
-          existing.outwardCause = effectiveCause;
+          existing.outwardCause = entry.cause;
           existing.outwardPartner = entry.partner || entry.vehicle;
           existing.outwardBy = actorLoginId || existing.outwardBy;
-          delete existing.leadAcidGroupNo;
         } else if (entry.type === 'repair_in') {
           existing.status = 'in_repair';
           existing.inwardDate =
@@ -4027,7 +3924,6 @@ export default function App() {
           existing.outwardCause = undefined;
           existing.outwardPartner = undefined;
           existing.outwardBy = undefined;
-          delete existing.leadAcidGroupNo;
         } else if (entry.type === 'service') {
           existing.status = 'service_standby';
           existing.inwardDate =
@@ -4044,28 +3940,6 @@ export default function App() {
           existing.outwardCause = undefined;
           existing.outwardPartner = undefined;
           existing.outwardBy = undefined;
-          delete existing.leadAcidGroupNo;
-        } else if (entry.type === 'lead_acid') {
-          existing.status = 'lead_acid';
-          existing.inwardDate =
-            isRelocatedBranch || isReInwardFromDispatched
-              ? updated.date
-              : existing.inwardDate || updated.date;
-          existing.inwardCause = entry.cause || existing.inwardCause;
-          existing.inwardPartner = entry.partner || existing.inwardPartner;
-          existing.inwardBy =
-            isRelocatedBranch || isReInwardFromDispatched
-              ? actorLoginId || existing.inwardBy
-              : existing.inwardBy || actorLoginId || undefined;
-          existing.outwardDate = undefined;
-          existing.outwardCause = undefined;
-          existing.outwardPartner = undefined;
-          existing.outwardBy = undefined;
-          if (cleanLeadAcidGroup) {
-            existing.leadAcidGroupNo = cleanLeadAcidGroup;
-          } else if (isReInwardFromDispatched || isRelocatedBranch) {
-            delete existing.leadAcidGroupNo;
-          }
         }
 
         if (entry.batchNo) existing.batchNo = entry.batchNo;
@@ -4751,11 +4625,6 @@ export default function App() {
             : causeStr;
         } else if (item.modelId === 'service') {
           updatedRecord.inStock['service'] = (updatedRecord.inStock['service'] || 0) + item.quantity;
-        } else if (item.modelId === 'lead_acid' && hasLeadAcidPool(trfCategory)) {
-          updatedRecord.inStock['lead_acid'] = (updatedRecord.inStock['lead_acid'] || 0) + item.quantity;
-          updatedRecord.inCause['lead_acid'] = updatedRecord.inCause['lead_acid']
-            ? `${updatedRecord.inCause['lead_acid']}\n${causeStr}`
-            : causeStr;
         } else {
           updatedRecord.inStock[item.modelId] =
             (updatedRecord.inStock[item.modelId] || 0) + item.quantity;
@@ -4871,8 +4740,6 @@ export default function App() {
               knownMfg?.colour ||
               item.batchNo ||
               item.modelName;
-            const linkedGroup =
-              trfCategory === 'battery' ? normalizeLeadAcidGroupNo(detail?.leadAcidGroupNo) : '';
             serialEntriesToSave.push({
               serialNo: cleanSn,
               ...(linkedChassis ? { chassisNo: linkedChassis } : {}),
@@ -4882,19 +4749,11 @@ export default function App() {
               ...(linkedChsLot ? { chassisLotNo: linkedChsLot } : {}),
               ...(linkedMtrLot ? { motorLotNo: linkedMtrLot } : {}),
               ...(linkedCtlLot ? { controllerLotNo: linkedCtlLot } : {}),
-              ...(linkedGroup ? { leadAcidGroupNo: linkedGroup } : {}),
               batchNo: unitBatch,
               modelId: item.modelId,
               modelName: item.modelName,
-              type:
-                item.modelId === 'repair'
-                  ? 'repair_in'
-                  : item.modelId === 'service'
-                  ? 'service'
-                  : item.modelId === 'lead_acid' && hasLeadAcidPool(trfCategory)
-                  ? 'lead_acid'
-                  : 'in',
-              cause: linkedGroup ? `${causeStr} [Group: ${linkedGroup}]` : causeStr,
+              type: item.modelId === 'repair' ? 'repair_in' : item.modelId === 'service' ? 'service' : 'in',
+              cause: causeStr,
               partner: payload.partner || item.fromBranchName,
               vehicle: activeBranch.name,
             });
@@ -5044,12 +4903,7 @@ export default function App() {
     if (existingNext) {
       const prevTotals = calculateRecordTotals(currentRecord, activeColumns);
       const updatedStock: Record<string, number> = { ...existingNext.stock };
-      [
-        ...activeColumns.map((c) => c.id),
-        'repair',
-        'service',
-        ...(hasLeadAcidPool(activeLedgerCategory) ? ['lead_acid'] : []),
-      ].forEach((id) => {
+      [...activeColumns.map((c) => c.id), 'repair', 'service'].forEach((id) => {
         updatedStock[id] = prevTotals.closingStock[id] || 0;
       });
       let updatedColourLedger = existingNext.colourLedger;
@@ -5610,7 +5464,6 @@ export default function App() {
       batteriesStd: 0,
       batteriesRepair: 0,
       batteriesService: 0,
-      batteriesLeadAcid: 0,
       batteries: 0,
       chargers: 0,
       vehicles: 0,
@@ -5628,8 +5481,7 @@ export default function App() {
       const batteriesStd = Math.max(0, batteryTotals?.closingStockTotal || 0);
       const batteriesRepair = Math.max(0, batteryTotals?.repair.closing || 0);
       const batteriesService = Math.max(0, batteryTotals?.service.closing || 0);
-      const batteriesLeadAcid = Math.max(0, batteryTotals?.leadAcid?.closing || 0);
-      const batteries = batteriesStd + batteriesRepair + batteriesService + batteriesLeadAcid;
+      const batteries = batteriesStd + batteriesRepair + batteriesService;
 
       const latestChargerRec = getLatestBranchRecord(chargerLedgers, branch.id);
       const chargerTotals = latestChargerRec
@@ -5669,7 +5521,6 @@ export default function App() {
         batteriesStd,
         batteriesRepair,
         batteriesService,
-        batteriesLeadAcid,
         batteries,
         chargers,
         vehicles,
@@ -5679,7 +5530,6 @@ export default function App() {
       combined.batteriesStd += batteriesStd;
       combined.batteriesRepair += batteriesRepair;
       combined.batteriesService += batteriesService;
-      combined.batteriesLeadAcid += batteriesLeadAcid;
       combined.batteries += batteries;
       combined.chargers += chargers;
       combined.vehicles += vehicles;
@@ -6557,13 +6407,7 @@ export default function App() {
             </div>
 
             {/* KPI Summary Strip */}
-            <div
-              className={`grid grid-cols-2 sm:grid-cols-3 ${
-                !isVehicleMode && hasLeadAcidPool(activeLedgerCategory)
-                  ? 'lg:grid-cols-7'
-                  : 'lg:grid-cols-6'
-              } gap-2 sm:gap-3 pt-3 border-t border-slate-100`}
-            >
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 sm:gap-3 pt-3 border-t border-slate-100">
               <div
                 onClick={() => setDetailedModalState({ isOpen: true, metricType: 'opening', metricTitle: 'Opening Stock' })}
                 className="p-2.5 sm:p-3 bg-slate-50 rounded-lg border border-slate-200 cursor-pointer hover:shadow-md hover:border-blue-400 transition-all group"
@@ -6653,30 +6497,6 @@ export default function App() {
                 </span>
                 <span className="text-[10px] sm:text-[11px] text-indigo-600/80 block mt-0.5">Total pool units</span>
               </div>
-
-              {!isVehicleMode && hasLeadAcidPool(activeLedgerCategory) && (
-                <div
-                  onClick={() =>
-                    setDetailedModalState({
-                      isOpen: true,
-                      metricType: 'lead_acid',
-                      metricTitle: 'Lead Acid Battery',
-                    })
-                  }
-                  className="p-2.5 sm:p-3 bg-teal-50/60 rounded-lg border border-teal-200 cursor-pointer hover:shadow-md hover:border-teal-400 transition-all group"
-                  title="Click to view detailed breakdown for lead acid batteries"
-                >
-                  <span className="text-[10px] sm:text-[11px] font-semibold text-teal-800 uppercase tracking-wide block group-hover:text-teal-950">
-                    Lead Acid Battery 🔍
-                  </span>
-                  <span className="text-lg sm:text-xl font-extrabold text-teal-900 tabular-nums">
-                    {totals.leadAcid?.closing ?? 0}
-                  </span>
-                  <span className="text-[10px] sm:text-[11px] text-teal-700/80 block mt-0.5">
-                    In: +{totals.leadAcid?.in ?? 0} | Out: {totals.leadAcid?.out ?? 0}
-                  </span>
-                </div>
-              )}
             </div>
           </div>
 
@@ -6708,9 +6528,6 @@ export default function App() {
             isAdminAuthenticated={Boolean(adminToken)}
             onUpdateSerial={(item) => handleUpdateSingleSerial(item, undefined, activeLedgerCategory)}
             onSelectSerialHistory={(item) => setSelectedSerialHistory(item)}
-            onManageLeadAcidGroup={
-              activeLedgerCategory === 'battery' ? handleManageLeadAcidGroup : undefined
-            }
           />
 
         {/* The Excel Spreadsheet (Exact replica of user's photo) */}
@@ -7240,9 +7057,6 @@ export default function App() {
           ) || totals.closingStock
         }
         onSaveSerial={(item) => handleUpdateSingleSerial(item, undefined, activeLedgerCategory)}
-        onManageLeadAcidGroup={
-          activeLedgerCategory === 'battery' ? handleManageLeadAcidGroup : undefined
-        }
       />
 
       <AssignSerialModal
@@ -7255,8 +7069,6 @@ export default function App() {
             ? totals.repair.closing
             : assignModal.modelId === 'service'
             ? totals.service.closing
-            : assignModal.modelId === 'lead_acid'
-            ? totals.leadAcid?.closing ?? 0
             : totals.closingStock[assignModal.modelId] ?? assignModal.currentStock
         }
         initialTab={assignModal.initialTab}
@@ -7276,9 +7088,6 @@ export default function App() {
         onSaveSerials={(items) => handleBulkSaveSerials(items, activeLedgerCategory)}
         onUpdateSerial={(item, prevSn) =>
           handleUpdateSingleSerial(item, prevSn, activeLedgerCategory)
-        }
-        onManageLeadAcidGroup={
-          activeLedgerCategory === 'battery' ? handleManageLeadAcidGroup : undefined
         }
         category={activeLedgerCategory}
       />
