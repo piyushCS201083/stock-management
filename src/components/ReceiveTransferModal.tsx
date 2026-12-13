@@ -1,10 +1,13 @@
 import React, { useState, useEffect } from 'react';
 import {
   BatteryColumn,
+  BatterySerialItem,
+  BRANCHES,
   BranchInfo,
   BranchTransfer,
   BranchTransferItem,
   BranchTransferSerialDetail,
+  DEFAULT_BRANCH_ID,
   StockCategoryId,
   getCategoryMeta,
   getVehicleColoursForModel,
@@ -13,12 +16,12 @@ import {
   normalizeContainerLotNo,
 } from '../types/stock';
 import {
+  AlertCircle,
   Barcode,
   Calendar,
   Camera,
   CheckCircle2,
   PackageCheck,
-  Sparkles,
   Truck,
   ArrowRight,
   X,
@@ -78,17 +81,20 @@ interface ReceiveTransferModalProps {
   isSubmitting?: boolean;
   onConfirmSave: (payload: ReceiveTransferConfirmPayload) => Promise<void>;
   category?: StockCategoryId;
+  serials?: Record<string, BatterySerialItem>;
 }
 
-const parseSerials = (raw: string): string[] =>
-  Array.from(
-    new Set(
-      raw
-        .split(/[\n,;]+/)
-        .map((s) => s.trim().toUpperCase())
-        .filter(Boolean)
-    )
-  );
+const isSyntheticSerial = (sn: string): boolean =>
+  /-(?:OUT|REP|SVC|RCV)-[A-Z0-9]+$/i.test(sn.trim()) ||
+  /direct\s*(?:spreadsheet|grid)/i.test(sn);
+
+const parseSerialTokensRaw = (raw: string): string[] =>
+  raw
+    .split(/[\n,;]+/)
+    .map((s) => s.trim().toUpperCase())
+    .filter(Boolean);
+
+const parseSerials = (raw: string): string[] => Array.from(new Set(parseSerialTokensRaw(raw)));
 
 export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
   isOpen,
@@ -100,13 +106,12 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
   isSubmitting = false,
   onConfirmSave,
   category = 'battery',
+  serials = {},
 }) => {
   const catMeta = getCategoryMeta(category);
   const isVehicle = category === 'vehicle';
   const requiresLot = requiresContainerLot(category);
-  const serialPrefix = catMeta.prefix;
   const entityCap = catMeta.label;
-  const entityUpper = catMeta.upper;
   const entityLower = catMeta.label.toLowerCase();
   const todayIST = getIndianTodayDate();
   const todayISO = getIndianTodayISODate();
@@ -115,12 +120,14 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
   const [partner, setPartner] = useState<string>('');
   const [generalNotes, setGeneralNotes] = useState<string>('');
   const [items, setItems] = useState<EditableReceiveItem[]>([]);
+  const [validationError, setValidationError] = useState<string | null>(null);
 
   // Barcode scanner target item index
   const [scannerItemIndex, setScannerItemIndex] = useState<number | null>(null);
 
   useEffect(() => {
     if (!isOpen || pendingItems.length === 0) return;
+    setValidationError(null);
 
     const firstTransfer = pendingItems[0].transfer;
     const initialDate =
@@ -272,45 +279,11 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
     });
   };
 
-  const handleAutoFillSerials = (index: number) => {
-    const target = items[index];
-    if (!target) return;
-    const existing = parseSerials(target.serialInput);
-    const needed = Math.max(0, target.quantity - existing.length);
-    if (needed <= 0) return;
-
-    const cleanModel = (target.modelName || serialPrefix)
-      .replace(/[^A-Za-z0-9]/g, '')
-      .toUpperCase()
-      .slice(0, 6);
-    const stamp = Date.now().toString().slice(-4);
-    const generated = Array.from(
-      { length: needed },
-      (_, idx) => `${serialPrefix}-${cleanModel}-${stamp}${idx + 1}`
-    );
-
-    const combined = [...existing, ...generated];
-    setItems((prev) =>
-      prev.map((it, i) =>
-        i === index
-          ? {
-              ...it,
-              serialInput: combined.join(', '),
-              serialDetails: syncSerialDetailsWithList(
-                combined,
-                it.serialDetails,
-                it.batchNo || it.modelName
-              ),
-            }
-          : it
-      )
-    );
-  };
-
   const handleScanComplete = (serialNo: string) => {
     if (scannerItemIndex === null) return;
     const clean = serialNo.trim().toUpperCase();
     if (!clean) return;
+    setValidationError(null);
     setItems((prev) =>
       prev.map((it, i) => {
         if (i !== scannerItemIndex) return it;
@@ -360,6 +333,83 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmitting || items.length === 0) return;
+    setValidationError(null);
+
+    const activeSerialLookup = new Map<string, BatterySerialItem>();
+    Object.entries(serials || {}).forEach(([k, item]) => {
+      if (!item || item.status === 'dispatched') return;
+      const sn = (item.serialNo || k || '').trim().toUpperCase();
+      if (sn) activeSerialLookup.set(sn, item);
+      if (isVehicle && item.chassisNo) {
+        const chs = item.chassisNo.trim().toUpperCase();
+        if (chs) activeSerialLookup.set(chs, item);
+      }
+    });
+
+    const seenAcrossReceipt = new Set<string>();
+    const editedItems = items.map((it) => {
+      const qty = Math.max(1, Math.floor(it.quantity || 1));
+      const rawTokens = parseSerialTokensRaw(it.serialInput);
+      const parsedSerials = Array.from(new Set(rawTokens));
+      const syncedDetails = syncSerialDetailsWithList(
+        parsedSerials,
+        it.serialDetails,
+        it.batchNo.trim() || it.modelName
+      );
+      return {
+        it,
+        qty,
+        rawTokens,
+        parsedSerials,
+        syncedDetails,
+      };
+    });
+
+    for (const entry of editedItems) {
+      const { it, qty, rawTokens, parsedSerials, syncedDetails } = entry;
+      if (rawTokens.length !== parsedSerials.length) {
+        setValidationError(`Duplicate serial number entered for ${it.modelName}. Each unit must have a unique serial number.`);
+        return;
+      }
+      if (parsedSerials.length !== qty) {
+        setValidationError(
+          `Strict rule: "${it.modelName}" cannot be inwarded without serial numbers. Required ${qty} serial(s), currently ${parsedSerials.length} entered.`
+        );
+        return;
+      }
+      for (const sn of parsedSerials) {
+        if (isSyntheticSerial(sn)) {
+          setValidationError(
+            `Strict rule: "${sn}" is an auto-generated placeholder serial and cannot be inwarded. Enter the real serial number.`
+          );
+          return;
+        }
+        if (seenAcrossReceipt.has(sn)) {
+          setValidationError(`Duplicate serial "${sn}" cannot be received twice in the same receipt.`);
+          return;
+        }
+        seenAcrossReceipt.add(sn);
+
+        const activeConflict = activeSerialLookup.get(sn);
+        if (activeConflict) {
+          const curBranch = (activeConflict.branchId || DEFAULT_BRANCH_ID).trim();
+          if (curBranch === activeBranch.id || curBranch !== it.fromBranchId) {
+            const branchName = BRANCHES.find((b) => b.id === curBranch)?.shortName || curBranch;
+            setValidationError(
+              `Serial "${sn}" is already in stock at ${branchName} and cannot be inwarded again.`
+            );
+            return;
+          }
+        }
+      }
+      if (isVehicle) {
+        const missingChassis = syncedDetails.find((d) => !(d.chassisNo || d.serialNo || '').trim());
+        if (missingChassis) {
+          setValidationError(`Vehicle Chassis No. is mandatory for every unit in ${it.modelName}.`);
+          return;
+        }
+      }
+    }
 
     const grouped = new Map<string, string[]>();
     items.forEach((it) => {
@@ -378,27 +428,19 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
       partner: partner.trim(),
       notes: generalNotes.trim(),
       selections,
-      editedItems: items.map((it) => {
-        const parsedSerials = parseSerials(it.serialInput);
-        const syncedDetails = syncSerialDetailsWithList(
-          parsedSerials,
-          it.serialDetails,
-          it.batchNo.trim() || it.modelName
-        );
-        return {
-          transferId: it.transferId,
-          itemId: it.itemId,
-          fromBranchId: it.fromBranchId,
-          fromBranchName: it.fromBranchName,
-          modelId: it.modelId,
-          modelName: it.modelName,
-          quantity: Math.max(1, Math.floor(it.quantity || 1)),
-          batchNo: it.batchNo.trim() || it.modelName,
-          serialNos: parsedSerials,
-          serialDetails: syncedDetails,
-          notes: it.notes.trim(),
-        };
-      }),
+      editedItems: editedItems.map(({ it, qty, parsedSerials, syncedDetails }) => ({
+        transferId: it.transferId,
+        itemId: it.itemId,
+        fromBranchId: it.fromBranchId,
+        fromBranchName: it.fromBranchName,
+        modelId: it.modelId,
+        modelName: it.modelName,
+        quantity: qty,
+        batchNo: it.batchNo.trim() || it.modelName,
+        serialNos: parsedSerials,
+        serialDetails: syncedDetails,
+        notes: it.notes.trim(),
+      })),
     });
   };
 
@@ -677,9 +719,26 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
                   <div className="flex items-center justify-between flex-wrap gap-2">
                     <label className="text-[11px] font-bold text-blue-900 flex items-center gap-1.5">
                       <Barcode className="w-3.5 h-3.5 text-blue-700" />
-                      <span>{entityCap} Serial No.(s) (Comma separated)</span>
+                      <span>
+                        {entityCap} Serial No.(s) <span className="text-rose-600">*</span> (Comma separated)
+                      </span>
                     </label>
                     <div className="flex items-center gap-2">
+                      {(() => {
+                        const count = parseSerials(item.serialInput).length;
+                        const match = count === item.quantity;
+                        return (
+                          <span
+                            className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border ${
+                              match
+                                ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                : 'bg-rose-100 text-rose-800 border-rose-300'
+                            }`}
+                          >
+                            {count} / {item.quantity} serials
+                          </span>
+                        );
+                      })()}
                       <button
                         type="button"
                         onClick={() => setScannerItemIndex(idx)}
@@ -688,22 +747,16 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
                         <Camera className="w-3 h-3" />
                         <span>Scan</span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => handleAutoFillSerials(idx)}
-                        className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-700 hover:text-blue-900 underline cursor-pointer"
-                      >
-                        <Sparkles className="w-3 h-3" />
-                        <span>Auto-fill</span>
-                      </button>
                     </div>
                   </div>
                   <input
                     type="text"
+                    required
                     value={item.serialInput}
                     onChange={(e) => {
                       const nextRaw = e.target.value;
                       const parsed = parseSerials(nextRaw);
+                      setValidationError(null);
                       setItems((prev) =>
                         prev.map((it, i) =>
                           i === idx
@@ -720,8 +773,12 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
                         )
                       );
                     }}
-                    placeholder={`Enter or scan ${entityLower} serial number(s)...`}
-                    className="w-full px-2.5 py-1.5 text-xs font-mono border border-blue-200 rounded-lg bg-white text-slate-900"
+                    placeholder={`Required: enter or scan ${item.quantity} real ${entityLower} serial number(s)...`}
+                    className={`w-full px-2.5 py-1.5 text-xs font-mono border rounded-lg bg-white text-slate-900 ${
+                      parseSerials(item.serialInput).length !== item.quantity
+                        ? 'border-rose-400 focus:ring-2 focus:ring-rose-500/30 focus:outline-none'
+                        : 'border-blue-200'
+                    }`}
                   />
 
                   {(isVehicle || requiresLot) && item.serialDetails.length > 0 && (
@@ -823,6 +880,16 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
               </div>
             ))}
           </div>
+
+          {validationError && (
+            <div
+              role="alert"
+              className="p-3 bg-rose-50 border border-rose-300 rounded-xl text-xs font-semibold text-rose-900 flex items-start gap-2"
+            >
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <span>{validationError}</span>
+            </div>
+          )}
         </div>
 
         {/* Footer */}

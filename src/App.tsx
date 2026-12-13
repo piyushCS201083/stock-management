@@ -3502,7 +3502,6 @@ export default function App() {
     const setSerialsState = bundle.setSerialsState;
     const saveSerialsLocal = bundle.saveSerialsLocal;
     const apiBulkSaveSerialsFn = bundle.apiBulkSaveSerials;
-    const serialTagPrefix = getCategoryMeta(targetCategory).prefix;
 
     const targetBranch = updatedInput.branchId || activeBranchId;
     const timestamp = new Date().toISOString();
@@ -3688,7 +3687,8 @@ export default function App() {
     const savedList: BatterySerialItem[] = [];
     let effectiveSerialEntries: SerialEntryPayload[] = serialEntries ? [...serialEntries] : [];
 
-    // When user edits cells directly in the ExcelGrid without serialEntries, derive tracked serial movements from quantity deltas
+    // When user edits cells directly in the ExcelGrid without serialEntries, allow outward from existing FIFO in-stock serials only; block unserialed inward/outward
+    let unserialedViolation: string | null = null;
     if (effectiveSerialEntries.length === 0) {
       const trackedModels: Array<{ id: string; name: string }> = [
         ...targetCols.map((c) => ({ id: c.id, name: c.name })),
@@ -3702,33 +3702,14 @@ export default function App() {
         },
       ];
       const allocatedNow = new Set<string>();
-      const makeUniqueSerial = (prefixName: string, tag: string) => {
-        const cleanPrefix =
-          prefixName
-            .replace(/[×x\s]/g, '')
-            .replace(/[^A-Za-z0-9]/g, '')
-            .toUpperCase()
-            .slice(0, 6) || serialTagPrefix;
-        let n = Math.floor(1000 + Math.random() * 9000);
-        while (
-          allocatedNow.has(`${serialTagPrefix}-${cleanPrefix}-${tag}${n}`) ||
-          updatedSerials[`${serialTagPrefix}-${cleanPrefix}-${tag}${n}`]
-        ) {
-          n += 1;
-        }
-        const sn = `${serialTagPrefix}-${cleanPrefix}-${tag}${n}`;
-        allocatedNow.add(sn);
-        return sn;
-      };
 
-      trackedModels.forEach((col) => {
+      for (const col of trackedModels) {
         const defaultVehicleClr = isVeh
           ? getVehicleColoursForModel(col.id, col.name)[0] || col.name
           : col.name;
 
         const prevModelColours = prevRecordSnapshot?.colourLedger?.[col.id] || {};
         const nextModelColours = updated.colourLedger?.[col.id] || {};
-        const inColourQueue: string[] = [];
         const outColourQueue: string[] = [];
 
         if (isVeh) {
@@ -3739,10 +3720,6 @@ export default function App() {
           allClrKeys.forEach((clr) => {
             const p = prevModelColours[clr] || { opening: 0, in: 0, out: 0 };
             const n = nextModelColours[clr] || { opening: 0, in: 0, out: 0 };
-            const clrInDelta = Number(n.in || 0) - Number(p.in || 0);
-            for (let cIdx = 0; cIdx < clrInDelta; cIdx++) {
-              inColourQueue.push(clr);
-            }
             const clrOutDelta = Math.abs(Number(n.out || 0)) - Math.abs(Number(p.out || 0));
             for (let cIdx = 0; cIdx < clrOutDelta; cIdx++) {
               outColourQueue.push(clr);
@@ -3754,23 +3731,8 @@ export default function App() {
         const nextIn = Number(updated.inStock?.[col.id] || 0);
         const inDelta = nextIn - prevIn;
         if (inDelta > 0) {
-          const inCause =
-            (col.id === 'repair' ? updated.repairInCause : updated.inCause?.[col.id]) ||
-            updated.totalInCause ||
-            `Direct spreadsheet IN (+${inDelta})`;
-          const moveType: SerialEntryPayload['type'] =
-            col.id === 'repair' ? 'repair_in' : col.id === 'service' ? 'service' : 'in';
-          const tag = col.id === 'repair' ? 'REP-' : col.id === 'service' ? 'SVC-' : '';
-          for (let i = 0; i < inDelta; i++) {
-            effectiveSerialEntries.push({
-              serialNo: makeUniqueSerial(col.name, tag),
-              batchNo: isVeh ? (inColourQueue[i] || defaultVehicleClr) : col.name,
-              modelId: col.id,
-              modelName: col.name,
-              type: moveType,
-              cause: inCause,
-            });
-          }
+          unserialedViolation = `Strict rule: ${col.name} cannot be inwarded (+${inDelta}) without real serial numbers. Use IN / Quick Entry to scan or type serial numbers.`;
+          break;
         }
 
         const prevOutMag = Math.abs(Number(prevRecordSnapshot?.outStock?.[col.id] || 0));
@@ -3825,18 +3787,35 @@ export default function App() {
                 cause: outCause,
               });
             } else {
-              effectiveSerialEntries.push({
-                serialNo: makeUniqueSerial(col.name, 'OUT-'),
-                batchNo: isVeh ? (preferredClr || defaultVehicleClr) : col.name,
-                modelId: col.id,
-                modelName: col.name,
-                type: moveType,
-                cause: outCause,
-              });
+              unserialedViolation = `Strict rule: ${col.name} cannot dispatch ${outDelta} unit(s) without available in-stock serial numbers.`;
+              break;
             }
           }
+          if (unserialedViolation) break;
         }
-      });
+      }
+    }
+
+    if (!unserialedViolation) {
+      const badSynthetic = effectiveSerialEntries.find((e) =>
+        /-(?:OUT|REP|SVC|RCV)-[A-Z0-9]+$/i.test(String(e.serialNo || '').trim())
+      );
+      if (badSynthetic) {
+        unserialedViolation = `Strict rule: synthetic placeholder serial "${badSynthetic.serialNo}" is not allowed.`;
+      }
+    }
+
+    if (unserialedViolation) {
+      inFlightRecSet.delete(recordKey);
+      cascadedChanged.forEach((rec) =>
+        inFlightRecSet.delete(getBatteryRecordKey(rec.branchId || targetBranch, rec.date))
+      );
+      bundle.recordsRef.current = currentRecsMap;
+      saveRecsLocal(currentRecsMap);
+      setRecsState(currentRecsMap);
+      setSaveState('saved');
+      showToast(`❌ ${unserialedViolation}`);
+      return { ok: false, persistedToRemote: false, isLocalMode: false, error: unserialedViolation };
     }
 
     const prevSerialsSnapshot = { ...currentSerialsMap };
@@ -4371,6 +4350,7 @@ export default function App() {
   // Create Inter-Branch Stock Transfer from QuickEntryModal
   const handleCreateBranchTransfer = async (payload: BranchTransferDispatchPayload) => {
     const res = await apiCreateTransfer({
+      clientTransferId: payload.clientTransferId,
       fromBranchId: activeBranchId,
       toBranchId: payload.toBranchId,
       date: payload.date,
@@ -4487,10 +4467,77 @@ export default function App() {
           : recordsRef.current,
         activeBranchId
       );
-      const prefixTag = trfCatMeta.prefix;
+      const invalidEditedItem = payload.editedItems.find(
+        (it) =>
+          !Array.isArray(it.serialNos) ||
+          it.serialNos.length !== it.quantity ||
+          it.serialNos.some((sn) => /-(?:OUT|REP|SVC|RCV)-[A-Z0-9]+$/i.test(String(sn || '').trim()))
+      );
+      if (invalidEditedItem) {
+        showToast(
+          `❌ Strict rule: "${invalidEditedItem.modelName}" requires exact ${invalidEditedItem.quantity} real serial number(s).`
+        );
+        return;
+      }
 
-      const receiveRes = await apiReceiveTransfersWithMeta(payload.selections, activeBranch.name);
+      const categorySerialMap = compHooks
+        ? compHooks.serialsRef.current
+        : isChgTrf
+        ? chargerSerialsRef.current
+        : isVehTrf
+        ? vehicleSerialsRef.current
+        : serialsRef.current;
+
+      const activeSerialConflictLookup = new Map<string, BatterySerialItem>();
+      Object.entries(categorySerialMap || {}).forEach(([k, item]) => {
+        if (!item || item.status === 'dispatched') return;
+        const sn = (item.serialNo || k || '').trim().toUpperCase();
+        if (sn) activeSerialConflictLookup.set(sn, item);
+        if (isVehTrf && item.chassisNo) {
+          const ch = item.chassisNo.trim().toUpperCase();
+          if (ch) activeSerialConflictLookup.set(ch, item);
+        }
+      });
+
+      for (const item of payload.editedItems) {
+        for (const sn of item.serialNos) {
+          const cleanSn = sn.trim().toUpperCase();
+          const conflict = activeSerialConflictLookup.get(cleanSn);
+          if (conflict) {
+            const curBranch = (conflict.branchId || DEFAULT_BRANCH_ID).trim();
+            if (curBranch === activeBranchId || curBranch !== item.fromBranchId) {
+              const curBranchName = BRANCHES.find((b) => b.id === curBranch)?.shortName || curBranch;
+              showToast(
+                `❌ Serial "${cleanSn}" is already in stock at ${curBranchName} and cannot be inwarded twice.`
+              );
+              return;
+            }
+          }
+        }
+      }
+
+      const receivedItemsMeta = payload.editedItems.map((it) => ({
+        transferId: it.transferId,
+        itemId: it.itemId,
+        quantity: it.quantity,
+        serialNos: it.serialNos,
+        serialDetails: it.serialDetails,
+      }));
+
+      const receiveRes = await apiReceiveTransfersWithMeta(
+        payload.selections,
+        activeBranch.name,
+        receivedItemsMeta
+      );
       if (!receiveRes.persistedToServer) {
+        if (receiveRes.alreadyReceived) {
+          if (Array.isArray(receiveRes.transfers)) {
+            setTransfers(receiveRes.transfers);
+          }
+          setReceiveModalState({ isOpen: false, items: [] });
+          showToast('⚠ Transfer was already received earlier — duplicate inward blocked.');
+          return;
+        }
         const errMsg = receiveRes.error || 'Supabase database unavailable';
         setDbSyncError(errMsg);
         setSaveState('error');
@@ -4498,6 +4545,27 @@ export default function App() {
         return;
       }
       setTransfers(receiveRes.transfers);
+
+      if (receiveRes.alreadyReceived || !receiveRes.newlyReceived || receiveRes.newlyReceived.length === 0) {
+        setReceiveModalState({ isOpen: false, items: [] });
+        showToast('⚠ Transfer was already received earlier — duplicate inward blocked.');
+        return;
+      }
+
+      const newlyReceivedKeySet = new Set<string>();
+      receiveRes.newlyReceived.forEach((nr) => {
+        (nr.items || []).forEach((it) => {
+          newlyReceivedKeySet.add(`${nr.transfer.id}::${it.id}`);
+        });
+      });
+      const itemsToApply = payload.editedItems.filter((item) =>
+        newlyReceivedKeySet.has(`${item.transferId}::${item.itemId}`)
+      );
+      if (itemsToApply.length === 0) {
+        setReceiveModalState({ isOpen: false, items: [] });
+        showToast('⚠ No unreceived transfer items remained to add to stock.');
+        return;
+      }
 
       const targetDate = payload.receivingDate || currentDate;
       let baseRecord = targetBranchRecords[targetDate];
@@ -4540,7 +4608,7 @@ export default function App() {
       const serialEntriesToSave: SerialEntryPayload[] = [];
       let totalReceivedUnits = 0;
 
-      payload.editedItems.forEach((item) => {
+      itemsToApply.forEach((item) => {
         totalReceivedUnits += item.quantity;
         const causeStr = [
           item.notes || `Received from ${item.fromBranchName}`,
@@ -4690,26 +4758,6 @@ export default function App() {
               vehicle: activeBranch.name,
             });
           });
-        } else {
-          const cleanPrefix =
-            item.modelName
-              .replace(/[×x\s]/g, '')
-              .replace(/[^A-Za-z0-9]/g, '')
-              .toUpperCase()
-              .slice(0, 6) || prefixTag;
-          const randBase = Math.floor(1000 + Math.random() * 9000);
-          for (let i = 0; i < item.quantity; i++) {
-            serialEntriesToSave.push({
-              serialNo: `${prefixTag}-${cleanPrefix}-RCV-${randBase + i}`,
-              batchNo: item.batchNo || item.modelName,
-              modelId: item.modelId,
-              modelName: item.modelName,
-              type: item.modelId === 'repair' ? 'repair_in' : item.modelId === 'service' ? 'service' : 'in',
-              cause: causeStr,
-              partner: payload.partner || item.fromBranchName,
-              vehicle: activeBranch.name,
-            });
-          }
         }
       });
 
@@ -6928,6 +6976,15 @@ export default function App() {
           if (modalCat === 'motor') return motorColumns;
           if (modalCat === 'controller') return controllerColumns;
           return columns;
+        })()}
+        serials={(() => {
+          const modalCat = receiveModalState.items[0]?.transfer.category || activeLedgerCategory;
+          if (modalCat === 'charger') return chargerSerials;
+          if (modalCat === 'vehicle') return vehicleSerials;
+          if (modalCat === 'chassis') return chassisSerials;
+          if (modalCat === 'motor') return motorSerials;
+          if (modalCat === 'controller') return controllerSerials;
+          return serials;
         })()}
         defaultReceivingDate={currentDate}
         isSubmitting={isReceivingGoods}

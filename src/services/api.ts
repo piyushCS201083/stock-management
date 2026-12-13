@@ -4,6 +4,7 @@ import {
   BranchAuthSession,
   BranchCredentialSummary,
   BranchTransfer,
+  BranchTransferItem,
   BranchTransferSerialDetail,
   DayRecord,
   DEFAULT_BRANCH_ID,
@@ -4267,6 +4268,8 @@ export async function apiCreateTransfer(payload: {
 
 export interface ReceiveTransfersResult {
   transfers: BranchTransfer[];
+  newlyReceived?: Array<{ transfer: BranchTransfer; items: BranchTransferItem[] }>;
+  alreadyReceived?: boolean;
   persistedToServer: boolean;
   persistedToRemote: boolean;
   isLocalMode?: boolean;
@@ -4277,14 +4280,21 @@ export interface ReceiveTransfersResult {
 
 export async function apiReceiveTransfersWithMeta(
   selections: Array<{ transferId: string; itemIds?: string[] }>,
-  receivedBy?: string
+  receivedBy?: string,
+  receivedItemsMeta?: Array<{
+    transferId: string;
+    itemId: string;
+    quantity?: number;
+    serialNos?: string[];
+    serialDetails?: BranchTransferSerialDetail[];
+  }>
 ): Promise<ReceiveTransfersResult> {
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/transfers/receive`, {
       method: 'POST',
       headers: buildBranchHeaders(true),
-      body: JSON.stringify({ selections, receivedBy }),
+      body: JSON.stringify({ selections, receivedBy, receivedItemsMeta }),
     });
     handleMaybeUnauthorized(res);
     const json = await safeParseJsonResponse(res);
@@ -4294,10 +4304,14 @@ export async function apiReceiveTransfersWithMeta(
       isLocalMode,
       connectionState,
     } = evaluateServerPersistence(res.ok, json);
-    if (persistedToServer && Array.isArray(json?.data)) {
+    if (Array.isArray(json?.data)) {
       saveLocalTransfers(json.data);
+    }
+    if (persistedToServer && Array.isArray(json?.data)) {
       return {
         transfers: json.data,
+        newlyReceived: Array.isArray(json.newlyReceived) ? json.newlyReceived : undefined,
+        alreadyReceived: Boolean(json.alreadyReceived),
         persistedToServer: true,
         persistedToRemote,
         isLocalMode,
@@ -4307,7 +4321,9 @@ export async function apiReceiveTransfersWithMeta(
       };
     }
     return {
-      transfers: loadLocalTransfers(),
+      transfers: Array.isArray(json?.data) ? json.data : loadLocalTransfers(),
+      newlyReceived: Array.isArray(json?.newlyReceived) ? json.newlyReceived : [],
+      alreadyReceived: Boolean(json?.alreadyReceived || res.status === 409),
       persistedToServer: false,
       persistedToRemote: false,
       isLocalMode: false,
@@ -4319,6 +4335,8 @@ export async function apiReceiveTransfersWithMeta(
     console.warn('[API] Receive transfers failed:', err);
     return {
       transfers: loadLocalTransfers(),
+      newlyReceived: [],
+      alreadyReceived: false,
       persistedToServer: false,
       persistedToRemote: false,
       isLocalMode: false,
@@ -4330,9 +4348,16 @@ export async function apiReceiveTransfersWithMeta(
 
 export async function apiReceiveTransfers(
   selections: Array<{ transferId: string; itemIds?: string[] }>,
-  receivedBy?: string
+  receivedBy?: string,
+  receivedItemsMeta?: Array<{
+    transferId: string;
+    itemId: string;
+    quantity?: number;
+    serialNos?: string[];
+    serialDetails?: BranchTransferSerialDetail[];
+  }>
 ): Promise<BranchTransfer[]> {
-  const res = await apiReceiveTransfersWithMeta(selections, receivedBy);
+  const res = await apiReceiveTransfersWithMeta(selections, receivedBy, receivedItemsMeta);
   return res.transfers;
 }
 

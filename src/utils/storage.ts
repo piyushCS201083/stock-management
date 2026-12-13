@@ -1357,6 +1357,7 @@ function getClientSerialKeepPriorityScore(item: BatterySerialItem): number {
     sn.includes('-OUT-') ||
     sn.includes('-REP-') ||
     sn.includes('-SVC-') ||
+    sn.includes('-RCV-') ||
     cause.startsWith('direct spreadsheet') ||
     cause.startsWith('direct grid');
   const iso = item.inwardDate ? toISODateString(item.inwardDate) : '';

@@ -79,6 +79,7 @@ interface VehicleUnitSerials {
 }
 
 export interface BranchTransferDispatchPayload {
+  clientTransferId?: string;
   toBranchId: string;
   date: string;
   items: Array<{
@@ -263,6 +264,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   const isBatchCustomRef = React.useRef<boolean>(false);
   const aiTypingTimerRef = React.useRef<number | null>(null);
   const aiTypingTargetRef = React.useRef<string | null>(null);
+  const sessionTransferIdRef = React.useRef<string>('');
 
   const knownContainerLots = useMemo(() => {
     const lotSet = new Set<string>();
@@ -307,6 +309,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     Map<string, BatterySerialItem>
   >(new Map());
 
+  const isSyntheticSerialTokenUI = (sn: string): boolean =>
+    /-(?:OUT|REP|SVC|RCV)-[A-Z0-9]+$/i.test(sn.trim()) ||
+    /direct\s*(?:spreadsheet|grid)/i.test(sn);
+
   const validateInwardSerials = (
     raw: string,
     activeRemoteOverride?: Map<string, BatterySerialItem>
@@ -318,10 +324,14 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
     const seen = new Set<string>();
     const dupSet = new Set<string>();
+    const syntheticSet = new Set<string>();
     const conflictMap = new Map<string, BatterySerialItem>();
     const remoteMap = activeRemoteOverride || remoteActiveConflictMap;
 
     tokens.forEach((sn) => {
+      if (isSyntheticSerialTokenUI(sn)) {
+        syntheticSet.add(sn);
+      }
       if (seen.has(sn)) {
         dupSet.add(sn);
       } else {
@@ -338,6 +348,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     });
 
     const duplicateInInput = Array.from(dupSet);
+    const syntheticTokens = Array.from(syntheticSet);
     const existingConflicts = Array.from(conflictMap.entries()).map(([serialNo, item]) => ({
       serialNo,
       item,
@@ -345,8 +356,12 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
     return {
       duplicateInInput,
+      syntheticTokens,
       existingConflicts,
-      hasError: duplicateInInput.length > 0 || existingConflicts.length > 0,
+      hasError:
+        duplicateInInput.length > 0 ||
+        syntheticTokens.length > 0 ||
+        existingConflicts.length > 0,
     };
   };
 
@@ -905,6 +920,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
     return {
       duplicateInInput: check.duplicateInInput,
+      syntheticTokens: check.syntheticTokens,
       existingConflicts: [] as Array<{ serialNo: string; item: BatterySerialItem }>,
       notInStockSerials,
       exceedsQuantity,
@@ -912,6 +928,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       selectedCount,
       hasError:
         check.duplicateInInput.length > 0 ||
+        check.syntheticTokens.length > 0 ||
         notInStockSerials.length > 0 ||
         exceedsQuantity,
     };
@@ -1061,12 +1078,29 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     if (entryType !== 'both') {
       return {
         duplicateInInput: [] as string[],
+        syntheticTokens: [] as string[],
         existingConflicts: [] as Array<{ serialNo: string; item: BatterySerialItem }>,
+        selectedCount: 0,
+        qtyMismatch: false,
         hasError: false,
       };
     }
-    return validateInwardSerials(inSerialInput);
-  }, [entryType, inSerialInput, normalizedSerialMap, remoteActiveConflictMap]);
+    const check = validateInwardSerials(inSerialInput);
+    const uniqueCount = Array.from(
+      new Set(
+        inSerialInput
+          .split(/[\n,;]+/)
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean)
+      )
+    ).length;
+    const qtyMismatch = uniqueCount !== inQuantity;
+    return {
+      ...check,
+      selectedCount: uniqueCount,
+      qtyMismatch,
+    };
+  }, [entryType, inSerialInput, inQuantity, normalizedSerialMap, remoteActiveConflictMap]);
 
   const formatConflictStatus = (item: BatterySerialItem): string => {
     const branchObj = BRANCHES.find((b) => b.id === (item.branchId || DEFAULT_BRANCH_ID));
@@ -1891,6 +1925,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       setIsAiCameraOpen(false);
       setVehicleScanTarget(null);
       setVehicleAiTarget(null);
+      sessionTransferIdRef.current = '';
+    } else if (!sessionTransferIdRef.current) {
+      sessionTransferIdRef.current = `xfr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     }
     return () => {
       if (aiTypingTimerRef.current !== null) {
@@ -2282,122 +2319,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleAutoGenerateSerials = (
-    colId: string,
-    qty: number,
-    target: 'primary' | 'both_in' | { kind: 'out' | 'in'; index: number }
-  ) => {
-    const resolvedId =
-      target === 'primary' && (entryType === 'repair_in' || entryType === 'repair_out')
-        ? 'repair'
-        : target === 'primary' && entryType === 'service'
-        ? 'service'
-        : colId;
-    const colName = resolveModel(resolvedId)?.name || serialPrefix;
-    const cleanPrefix = colName.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6).toUpperCase();
-
-    if (
-      isVehicle &&
-      isPrimaryInwardMode &&
-      (target === 'primary' || (typeof target === 'object' && target.kind === 'in'))
-    ) {
-      const unitCount = Math.min(Math.max(1, qty), maxVehicleUnitsPerEntry);
-      const nextUnits: VehicleUnitSerials[] = [];
-      const usedSet = new Set<string>();
-      vehicleUnits.forEach((u) => {
-        if (u.chassisNo.trim()) usedSet.add(u.chassisNo.trim().toUpperCase());
-        if (u.motorNo.trim()) usedSet.add(u.motorNo.trim().toUpperCase());
-        if (u.controllerNo.trim()) usedSet.add(u.controllerNo.trim().toUpperCase());
-      });
-      extraInItems.forEach((extra, eIdx) => {
-        if (typeof target === 'object' && target.index === eIdx) return;
-        (extra.vehicleUnits || []).forEach((u) => {
-          if (u.chassisNo.trim()) usedSet.add(u.chassisNo.trim().toUpperCase());
-          if (u.motorNo.trim()) usedSet.add(u.motorNo.trim().toUpperCase());
-          if (u.controllerNo.trim()) usedSet.add(u.controllerNo.trim().toUpperCase());
-        });
-      });
-      let num = Math.floor(1000 + Math.random() * 9000);
-
-      const nextCode = (
-        partTag: string,
-        existingMap: Map<string, BatterySerialItem>,
-        extraMap?: Map<string, BatterySerialItem>
-      ) => {
-        while (true) {
-          const candidate = `${cleanPrefix}-${partTag}-${num}`;
-          num += 1;
-          if (
-            !usedSet.has(candidate) &&
-            !existingMap.has(candidate) &&
-            (!extraMap || !extraMap.has(candidate))
-          ) {
-            usedSet.add(candidate);
-            return candidate;
-          }
-        }
-      };
-
-      for (let i = 0; i < unitCount; i += 1) {
-        nextUnits.push({
-          chassisNo: nextCode('CHS', vehicleComponentMaps.chassisMap, normalizedSerialMap),
-          motorNo: nextCode('MTR', vehicleComponentMaps.motorMap),
-          controllerNo: nextCode('CTL', vehicleComponentMaps.controllerMap),
-        });
-      }
-      if (target === 'primary') {
-        setVehicleUnits(nextUnits);
-      } else {
-        setExtraInItems((prev) =>
-          prev.map((it, idx) => (idx === target.index ? { ...it, vehicleUnits: nextUnits } : it))
-        );
-      }
-      return;
-    }
-
-    const alreadyTyped = new Set<string>(
-      [
-        serialInput,
-        ...extraOutItems.map((it) => it.serialInput || ''),
-        ...extraInItems.map((it) => it.serialInput || ''),
-      ]
-        .join(',')
-        .split(/[\n,;]+/)
-        .map((s) => s.trim().toUpperCase())
-        .filter(Boolean)
-    );
-
-    const generated: string[] = [];
-    const generatedSet = new Set<string>();
-    let candidateNum = Math.floor(1000 + Math.random() * 9000);
-    while (generated.length < qty) {
-      const candidate = `${cleanPrefix}-${candidateNum}`;
-      candidateNum += 1;
-      if (
-        !generatedSet.has(candidate) &&
-        !normalizedSerialMap.has(candidate) &&
-        !alreadyTyped.has(candidate)
-      ) {
-        generatedSet.add(candidate);
-        generated.push(candidate);
-      }
-    }
-    if (target === 'both_in') {
-      setInSerialInput(generated.join(', '));
-    } else if (typeof target === 'object' && target.kind === 'out') {
-      updateExtraOutSerialInput(target.index, generated.join(', '));
-    } else if (typeof target === 'object' && target.kind === 'in') {
-      setExtraInItems((prev) =>
-        prev.map((it, idx) =>
-          idx === target.index ? { ...it, serialInput: generated.join(', ') } : it
-        )
-      );
-    } else {
-      cancelAiTyping(false);
-      setSerialInput(generated.join(', '));
-    }
-  };
-
   const buildSerialList = (raw: string): string[] =>
     Array.from(
       new Set(
@@ -2449,7 +2370,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
     for (const s of providedSerials) {
       const clean = s.trim().toUpperCase();
-      if (!clean) continue;
+      if (!clean || isSyntheticSerialTokenUI(clean)) continue;
       if (isOutwardAllocation) {
         const matchedItem = resolveInStockItemForToken(clean, inStockCandidates);
         if (!matchedItem) continue;
@@ -2475,33 +2396,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       }
     }
 
-    // Never invent synthetic OUT-xxxx serial numbers on outward entries; only real in-stock serials can be dispatched.
-    if (result.length < qty && !isOutwardAllocation) {
-      const cleanPrefix =
-        modelName
-          .replace(/[×x\s]/g, '')
-          .replace(/[^A-Za-z0-9]/g, '')
-          .toUpperCase()
-          .slice(0, 6) || serialPrefix;
-      const suffixTag =
-        mode === 'repair_in' || (mode === 'in' && modelId === 'repair')
-          ? 'REP-'
-          : mode === 'service' || (mode === 'in' && modelId === 'service')
-          ? 'SVC-'
-          : '';
-      let counter = 0;
-      let randomBase = Math.floor(1000 + Math.random() * 9000);
-      while (result.length < qty) {
-        const candidate = `${serialPrefix}-${cleanPrefix}-${suffixTag}${randomBase + counter}`;
-        counter += 1;
-        if (!alreadyAllocated.has(candidate) && !normalizedSerialMap.has(candidate)) {
-          result.push(candidate);
-          alreadyAllocated.add(candidate);
-        }
-      }
-    }
-
-    return result;
+    // Strict rule: never invent synthetic serial numbers on inward or outward entries.
+    return result.slice(0, qty);
   };
 
   const handleSave = async (andSendWhatsApp = false) => {
@@ -2580,7 +2476,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           return;
         }
       } else {
-        const missingSerial = buildSerialList(effectiveSerialInput).length === 0;
+        const primaryTokens = buildSerialList(effectiveSerialInput);
+        const missingSerial =
+          primaryTokens.length === 0 || (isPrimaryInwardMode && primaryTokens.length !== quantity);
         const dupCheck = isPrimaryInwardMode
           ? validateInwardSerials(effectiveSerialInput, latestRemoteMap)
           : primarySerialValidation;
@@ -2593,7 +2491,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           extraOutItems.some((it) => it.quantity > 0 && !(it.batchNo || '').trim());
         const extraInMissingSerial =
           entryType === 'in' &&
-          extraInItems.some((it) => it.quantity > 0 && buildSerialList(it.serialInput || '').length === 0);
+          extraInItems.some(
+            (it) => it.quantity > 0 && buildSerialList(it.serialInput || '').length !== it.quantity
+          );
         const extraInSerialError =
           entryType === 'in' &&
           (extraInSerialValidations.some((v) => v.hasError) ||
@@ -2625,6 +2525,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       }
     } else {
       const bothInDupCheck = validateInwardSerials(inSerialInput, latestRemoteMap);
+      const bothInTokens = buildSerialList(inSerialInput);
+      const missingBothInSerial = bothInTokens.length !== inQuantity;
       const missingBothContainerLot = requiresLot && !normalizedBothInLot;
       const missingBothVehicleColour = isVehicle && (!inBatchNo.trim() || !batchNo.trim());
       const outQtyMismatch = primarySerialValidation.underQuantity;
@@ -2636,6 +2538,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       );
       if (
         missingBothContainerLot ||
+        missingBothInSerial ||
         bothInDupCheck.hasError ||
         primarySerialValidation.hasError ||
         outQtyMismatch ||
@@ -2646,7 +2549,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         setValidationAttempted(true);
         if (missingBothContainerLot) {
           inContainerLotInputRef.current?.focus();
-        } else if (bothInDupCheck.hasError) {
+        } else if (missingBothInSerial || bothInDupCheck.hasError) {
           inSerialInputRef.current?.focus();
         } else if (primarySerialValidation.hasError || outQtyMismatch) {
           serialInputRef.current?.focus();
@@ -2772,6 +2675,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       inSerials.forEach((s) => {
         allSerialEntries.push({
           serialNo: s,
+          ...(isVehicle ? { chassisNo: s } : {}),
           ...(normalizedBothInLot ? { containerLotNo: normalizedBothInLot } : {}),
           batchNo: inColour,
           modelId: inCol.id,
@@ -2890,6 +2794,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
       if (targetBranch && onCreateBranchTransfer) {
         transferPayload = {
+          clientTransferId: sessionTransferIdRef.current || undefined,
           toBranchId: targetBranch.id,
           date: updated.date,
           items: outItems.map((it, idx) => ({
@@ -3178,6 +3083,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
         if (targetBranch && onCreateBranchTransfer) {
           transferPayload = {
+            clientTransferId: sessionTransferIdRef.current || undefined,
             toBranchId: targetBranch.id,
             date: updated.date,
             items: outItems.map((it, idx) => ({
@@ -3341,6 +3247,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         if ((entryType === 'repair_out' || isServiceOut) && targetBranch && onCreateBranchTransfer) {
           const transferSerials = allSerialEntries.map((e) => e.serialNo);
           transferPayload = {
+            clientTransferId: sessionTransferIdRef.current || undefined,
             toBranchId: targetBranch.id,
             date: updated.date,
             items: [
@@ -3750,15 +3657,30 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 </div>
 
                 <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-bold text-emerald-900">
+                      IN Serial Numbers <span className="text-rose-600">*</span> (Required: exact {inQuantity})
+                    </span>
+                    <span
+                      className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border ${
+                        bothInSerialValidation.selectedCount === inQuantity
+                          ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                          : 'bg-rose-100 text-rose-800 border-rose-300'
+                      }`}
+                    >
+                      {bothInSerialValidation.selectedCount} / {inQuantity} serials
+                    </span>
+                  </div>
                   <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 min-w-0">
                     <input
                       ref={inSerialInputRef}
                       type="text"
-                      placeholder="IN Serial Numbers (optional — auto-generated if blank)"
+                      placeholder={`Required: enter ${inQuantity} real IN serial number(s)`}
                       value={inSerialInput}
                       onChange={(e) => setInSerialInput(e.target.value)}
                       className={`w-full sm:w-auto sm:flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono border rounded-lg bg-white ${
-                        bothInSerialValidation.hasError
+                        bothInSerialValidation.hasError ||
+                        (validationAttempted && bothInSerialValidation.qtyMismatch)
                           ? 'border-rose-500 ring-2 ring-rose-500/20 focus:outline-none focus:ring-rose-500'
                           : 'border-emerald-200'
                       }`}
@@ -3774,20 +3696,26 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                       <Camera className="w-3.5 h-3.5" />
                       <span>Scan</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => handleAutoGenerateSerials(inColId, inQuantity, 'both_in')}
-                      className="text-[11px] font-semibold text-emerald-800 underline cursor-pointer shrink-0"
-                    >
-                      Auto-fill
-                    </button>
                   </div>
-                  {bothInSerialValidation.hasError && (
+                  {(bothInSerialValidation.hasError ||
+                    (validationAttempted && bothInSerialValidation.qtyMismatch)) && (
                     <div className="p-2 rounded-lg bg-rose-50 border border-rose-300 text-[11px] text-rose-800 space-y-1">
                       <div className="font-bold flex items-center gap-1.5">
                         <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
-                        <span>Duplicate Serial Number — Inward Entry Blocked:</span>
+                        <span>Strict Serial Rule — Inward Entry Blocked:</span>
                       </div>
+                      {validationAttempted && bothInSerialValidation.qtyMismatch && (
+                        <div className="font-mono text-[10px] pl-5">
+                          Must enter exact <strong>{inQuantity}</strong> serial number(s) (currently{' '}
+                          <strong>{bothInSerialValidation.selectedCount}</strong> entered).
+                        </div>
+                      )}
+                      {bothInSerialValidation.syntheticTokens.length > 0 && (
+                        <div className="font-mono text-[10px] pl-5">
+                          Auto-generated placeholder serials are not allowed:{' '}
+                          <strong>{bothInSerialValidation.syntheticTokens.join(', ')}</strong>
+                        </div>
+                      )}
                       {bothInSerialValidation.existingConflicts.map(({ serialNo, item }) => (
                         <div key={serialNo} className="font-mono text-[10px] pl-5">
                           <strong>{serialNo}</strong> — {formatConflictStatus(item)}
@@ -5360,18 +5288,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                       <span>AI Camera</span>
                       <Sparkles className="w-3 h-3 text-amber-300 shrink-0" />
                     </button>
-                    {!isPrimaryOutwardMode && (
-                      <button
-                        type="button"
-                        onClick={() => handleAutoGenerateSerials(selectedColId, quantity, 'primary')}
-                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-700 hover:text-blue-900 underline cursor-pointer"
-                      >
-                        <Sparkles className="w-3 h-3 shrink-0" />
-                        <span>
-                          Auto-fill {isPrimaryInwardMode && extraInItems.length > 0 ? `#1 (${quantity})` : quantity}
-                        </span>
-                      </button>
-                    )}
                   </div>
                 </div>
 
@@ -6084,19 +6000,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                   </span>
                                 </div>
                                 <div className="flex items-center flex-wrap gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleAutoGenerateSerials(extra.modelId, extra.quantity, {
-                                        kind: 'in',
-                                        index: eIdx,
-                                      })
-                                    }
-                                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-700 hover:text-blue-900 underline cursor-pointer"
-                                  >
-                                    <Sparkles className="w-3 h-3 shrink-0" />
-                                    <span>Auto-fill {unitCount}</span>
-                                  </button>
                                   {extraUnits.some(
                                     (u) => u.chassisNo.trim() || u.motorNo.trim() || u.controllerNo.trim()
                                   ) && (
@@ -6514,6 +6417,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                               : primarySerialValidation.hasError ||
                                 (validationAttempted &&
                                   (buildSerialList(serialInput).length === 0 ||
+                                    (isPrimaryInwardMode && buildSerialList(serialInput).length !== quantity) ||
                                     (isPrimaryOutwardMode && primarySerialValidation.underQuantity)))
                               ? 'border-rose-500 ring-2 ring-rose-500/20 focus:ring-rose-500'
                               : 'border-blue-300 focus:ring-blue-500'
@@ -6545,7 +6449,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                             <span>
                               {isAnyOutwardMode
                                 ? 'Outward Serial Blocked:'
-                                : 'Duplicate Serial Number — Entry Blocked:'}
+                                : 'Serial Number Error — Entry Blocked:'}
                             </span>
                           </div>
                           {validationAttempted &&
@@ -6568,6 +6472,13 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                               Selected {primarySerialValidation.selectedCount} serials, but outward quantity is {quantity}.
                             </div>
                           )}
+                          {primarySerialValidation.syntheticTokens &&
+                            primarySerialValidation.syntheticTokens.length > 0 && (
+                              <div className="font-mono text-[10px] pl-5">
+                                Auto-generated placeholder serials are not allowed:{' '}
+                                <strong>{primarySerialValidation.syntheticTokens.join(', ')}</strong>
+                              </div>
+                            )}
                           {primarySerialValidation.existingConflicts.map(({ serialNo, item }) => (
                             <div key={serialNo} className="font-mono text-[10px] pl-5">
                               <strong>{serialNo}</strong> — {formatConflictStatus(item)}
@@ -6581,10 +6492,12 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                         </div>
                       )}
                       {validationAttempted &&
-                        buildSerialList(serialInput).length === 0 &&
+                        buildSerialList(serialInput).length !== quantity &&
                         !isPrimaryOutwardMode && (
                           <p className="mt-1 text-[11px] font-semibold text-rose-600">
-                            Serial Number(s) is mandatory.
+                            {buildSerialList(serialInput).length === 0
+                              ? 'Serial Number(s) is mandatory.'
+                              : `Strict rule: enter exact ${quantity} real serial number(s) (currently ${buildSerialList(serialInput).length} entered).`}
                           </p>
                         )}
                     </div>
@@ -7117,6 +7030,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                       const extraClosing = extraCurrent + extra.quantity;
                       const extraVal = extraInSerialValidations[idx] || {
                         duplicateInInput: [],
+                        syntheticTokens: [],
                         existingConflicts: [],
                         crossRowDuplicates: [],
                         tokenCount: 0,
@@ -7152,19 +7066,6 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                 <Camera className="w-3 h-3 shrink-0" />
                                 <span>AI Camera</span>
                                 <Sparkles className="w-2.5 h-2.5 text-amber-300 shrink-0" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  handleAutoGenerateSerials(extra.modelId, extra.quantity, {
-                                    kind: 'in',
-                                    index: idx,
-                                  })
-                                }
-                                className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-700 hover:text-blue-900 underline cursor-pointer"
-                              >
-                                <Sparkles className="w-3 h-3 shrink-0" />
-                                <span>Auto-fill {extra.quantity}</span>
                               </button>
                             </div>
                           </div>
@@ -7209,7 +7110,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                   }
                                   className={`w-full min-w-0 pl-2.5 pr-20 sm:pr-24 py-1.5 text-xs font-mono font-medium border rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 ${
                                     extraVal.hasError ||
-                                    (validationAttempted && extraTokens.length === 0)
+                                    (validationAttempted && extraTokens.length !== extra.quantity)
                                       ? 'border-rose-500 ring-2 ring-rose-500/20 focus:ring-rose-500'
                                       : 'border-blue-300 focus:ring-blue-500'
                                   }`}
@@ -7233,8 +7134,14 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                 >
                                   <div className="font-bold flex items-center gap-1.5">
                                     <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
-                                    <span>Duplicate Serial Number — Entry Blocked:</span>
+                                    <span>Serial Number Error — Entry Blocked:</span>
                                   </div>
+                                  {extraVal.syntheticTokens && extraVal.syntheticTokens.length > 0 && (
+                                    <div className="font-mono text-[10px] pl-5">
+                                      Auto-generated placeholder serials are not allowed:{' '}
+                                      <strong>{extraVal.syntheticTokens.join(', ')}</strong>
+                                    </div>
+                                  )}
                                   {extraVal.existingConflicts.map(({ serialNo, item }) => (
                                     <div key={serialNo} className="font-mono text-[10px] pl-5">
                                       <strong>{serialNo}</strong> — {formatConflictStatus(item)}
@@ -7254,9 +7161,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                   )}
                                 </div>
                               )}
-                              {validationAttempted && extraTokens.length === 0 && (
+                              {validationAttempted && extraTokens.length !== extra.quantity && (
                                 <p className="mt-1 text-[11px] font-semibold text-rose-600">
-                                  Serial Number(s) is mandatory for Item #{idx + 2}.
+                                  {extraTokens.length === 0
+                                    ? `Serial Number(s) is mandatory for Item #${idx + 2}.`
+                                    : `Strict rule: enter exact ${extra.quantity} real serial number(s) for Item #${idx + 2} (currently ${extraTokens.length} entered).`}
                                 </p>
                               )}
                             </div>

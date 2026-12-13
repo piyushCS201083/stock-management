@@ -113,6 +113,8 @@ import {
   createBranchLoginUser,
   updateBranchUserPermissions,
   deleteBranchLoginUser,
+  reconcileZeroStockAndExcessSerialsServer,
+  purgeSerialLessStockServer,
 } from './server/db.ts';
 import {
   ALL_FACTORY_CATEGORIES,
@@ -1092,6 +1094,31 @@ app.delete('/api/admin/transfers/:id', requireAdmin, async (req, res) => {
   } catch (err: any) {
     const status = /not found/i.test(err?.message || '') ? 404 : err?.statusCode === 503 ? 503 : 500;
     res.status(status).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/admin/reconcile-serial-stock', requireAdmin, async (_req, res) => {
+  try {
+    const reconcileRes = await reconcileZeroStockAndExcessSerialsServer({ silentAudit: false });
+    const purgeRes = await purgeSerialLessStockServer({ silentAudit: false });
+    const dbMeta = getDbResponseMeta();
+    broadcastRealtime('PERMANENT_SYNC_COMPLETE', {
+      reconciled: reconcileRes,
+      purged: purgeRes,
+    });
+    res.json({
+      success: true,
+      reconciled: reconcileRes,
+      purged: purgeRes,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage !== 'local_file',
+    });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 500).json({
+      success: false,
+      ...getDbResponseMeta(),
+      error: err?.message || 'Serial stock reconciliation failed',
+    });
   }
 });
 
@@ -3111,13 +3138,14 @@ app.post('/api/transfers', requireBranchAccess, async (req: express.Request & { 
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    const statusCode = err?.statusCode === 503 ? 503 : err?.statusCode === 409 ? 409 : 400;
+    res.status(statusCode).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
 app.post('/api/transfers/receive', requireBranchAccess, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
-    const { selections, receivedBy } = req.body || {};
+    const { selections, receivedBy, receivedItemsMeta } = req.body || {};
     if (!Array.isArray(selections) || selections.length === 0) {
       return res.status(400).json({ success: false, error: 'selections array is required' });
     }
@@ -3131,7 +3159,12 @@ app.post('/api/transfers/receive', requireBranchAccess, async (req: express.Requ
         return res.status(403).json({ success: false, error: `Access denied for receiving ${trf.category || 'battery'} stock` });
       }
     }
-    const result = await receiveBranchTransfers(selections, receivedBy, req.branchAccess?.loginId);
+    const result = await receiveBranchTransfers(
+      selections,
+      receivedBy,
+      req.branchAccess?.loginId,
+      Array.isArray(receivedItemsMeta) ? receivedItemsMeta : undefined
+    );
     const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     const filteredTransfers = result.transfers.filter(
@@ -3150,6 +3183,17 @@ app.post('/api/transfers/receive', requireBranchAccess, async (req: express.Requ
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
     }
+    if (result.alreadyReceived || result.newlyReceived.length === 0) {
+      return res.status(409).json({
+        success: false,
+        alreadyReceived: true,
+        data: filteredTransfers,
+        newlyReceived: result.newlyReceived,
+        ...dbMeta,
+        persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
+        error: 'Transfer item(s) have already been received and cannot be inwarded twice.',
+      });
+    }
     const affectedBranches = Array.from(
       new Set(
         result.newlyReceived.flatMap((n) => [n.transfer.fromBranchId, n.transfer.toBranchId])
@@ -3160,12 +3204,19 @@ app.post('/api/transfers/receive', requireBranchAccess, async (req: express.Requ
       success: true,
       data: filteredTransfers,
       newlyReceived: result.newlyReceived,
+      alreadyReceived: false,
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    const statusCode = err?.statusCode === 503 ? 503 : err?.statusCode === 409 ? 409 : 400;
+    res.status(statusCode).json({
+      success: false,
+      alreadyReceived: statusCode === 409,
+      ...getDbResponseMeta(),
+      error: err.message,
+    });
   }
 });
 

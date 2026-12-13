@@ -184,25 +184,16 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
     if (isOpen) {
       setBulkContainerLotNo('');
       if (missingCount > 0) {
-        const cleanPrefix = modelName
-          .replace(/[×x\s]/g, '')
-          .replace(/[^A-Za-z0-9]/g, '')
-          .toUpperCase()
-          .slice(0, 6);
-
-        const initialRows = Array.from({ length: Math.min(missingCount, 10) }, (_, i) => {
-          const defaultSn = `${serialPrefix}-${cleanPrefix}-${String(existingSerials.length + i + 1).padStart(3, '0')}`;
-          return {
-            serialNo: defaultSn,
-            batchNo: isVehicle ? defaultVehicleColour : modelName,
-            containerLotNo: '',
-            chassisNo: isVehicle ? defaultSn : '',
-            motorNo: '',
-            controllerNo: '',
-            inwardPartner: '',
-            inwardCause: 'Current stock inventory baseline',
-          };
-        });
+        const initialRows = Array.from({ length: Math.min(missingCount, 10) }, () => ({
+          serialNo: '',
+          batchNo: isVehicle ? defaultVehicleColour : modelName,
+          containerLotNo: '',
+          chassisNo: '',
+          motorNo: '',
+          controllerNo: '',
+          inwardPartner: '',
+          inwardCause: 'Current stock inventory baseline',
+        }));
         setNewSerials(initialRows);
         setActiveTab(initialTab || 'assign_missing');
       } else {
@@ -228,19 +219,13 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
       );
       return;
     }
-    const cleanPrefix = modelName
-      .replace(/[×x\s]/g, '')
-      .replace(/[^A-Za-z0-9]/g, '')
-      .toUpperCase()
-      .slice(0, 6);
-    const nextSn = `${serialPrefix}-${cleanPrefix}-${String(existingSerials.length + newSerials.length + 1).padStart(3, '0')}`;
     setNewSerials((prev) => [
       ...prev,
       {
-        serialNo: nextSn,
+        serialNo: '',
         batchNo: isVehicle ? defaultVehicleColour : modelName,
         containerLotNo: normalizeContainerLotNo(bulkContainerLotNo),
-        chassisNo: isVehicle ? nextSn : '',
+        chassisNo: '',
         motorNo: '',
         controllerNo: '',
         inwardPartner: '',
@@ -290,7 +275,10 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
     e.preventDefault();
     setFormError(null);
     const validRows = newSerials.filter((r) => r.serialNo.trim().length > 0);
-    if (validRows.length === 0) return;
+    if (validRows.length === 0) {
+      setFormError('Strict rule: Please enter at least one real serial number.');
+      return;
+    }
 
     if (currentStock <= 0) {
       setFormError(
@@ -309,6 +297,12 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
     const tokensToCheck: string[] = [];
     for (const r of validRows) {
       const cleanSn = r.serialNo.trim().toUpperCase();
+      if (/-(?:OUT|REP|SVC|RCV)-[A-Z0-9]+$/i.test(cleanSn)) {
+        setFormError(
+          `Strict rule: "${cleanSn}" is an auto-generated placeholder serial. Enter the real physical serial number.`
+        );
+        return;
+      }
       if (seenInBatch.has(cleanSn)) {
         setFormError(`Duplicate serial number "${cleanSn}" entered twice in this form.`);
         return;

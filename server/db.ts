@@ -993,6 +993,9 @@ export async function initDb(): Promise<{
         await reconcileZeroStockAndExcessSerialsServer({ silentAudit: false }).catch((e) =>
           console.warn('[DBMS] Startup serial reconciliation warning:', e?.message || e)
         );
+        await purgeSerialLessStockServer({ silentAudit: false }).catch((e) =>
+          console.warn('[DBMS] Startup serial-less stock purge warning:', e?.message || e)
+        );
         console.log('[DBMS] Successfully connected to PostgreSQL database!');
         scheduleStartupCloudBackupIfNeeded();
         return { type: 'postgresql', ready: true };
@@ -1119,6 +1122,9 @@ export async function initDb(): Promise<{
             await reconcileZeroStockAndExcessSerialsServer({ silentAudit: false }).catch((e) =>
               console.warn('[DBMS] Startup serial reconciliation warning:', e?.message || e)
             );
+            await purgeSerialLessStockServer({ silentAudit: false }).catch((e) =>
+              console.warn('[DBMS] Startup serial-less stock purge warning:', e?.message || e)
+            );
             console.log(
               `[DBMS] Connected to Supabase HTTPS REST API (${candidate.mode}):`,
               supabaseUrl
@@ -1236,6 +1242,9 @@ export async function initDb(): Promise<{
   await syncEnvAdminPasscodeToDb();
   await reconcileZeroStockAndExcessSerialsServer({ silentAudit: false }).catch((e) =>
     console.warn('[DBMS] Startup serial reconciliation warning:', e?.message || e)
+  );
+  await purgeSerialLessStockServer({ silentAudit: false }).catch((e) =>
+    console.warn('[DBMS] Startup serial-less stock purge warning:', e?.message || e)
   );
   console.log('[DBMS] Using Local Mode JSON file (dev only) at:', DATA_FILE);
   return { type: 'file_dbms', ready: true, error: supabaseLastError || undefined };
@@ -5656,6 +5665,9 @@ export async function restoreFullDatabaseSnapshot(
   await reconcileZeroStockAndExcessSerialsServer({ silentAudit: false }).catch((e) =>
     console.warn('[DBMS] Post-restore serial reconcile warning:', e?.message || e)
   );
+  await purgeSerialLessStockServer({ silentAudit: false }).catch((e) =>
+    console.warn('[DBMS] Post-restore serial-less stock purge warning:', e?.message || e)
+  );
 
   return {
     success: true,
@@ -6073,14 +6085,115 @@ export async function createBranchTransfer(
       }
     }
 
+    const transferCategory: StockCategoryId = ALL_FACTORY_CATEGORIES.includes(
+      input.category as StockCategoryId
+    )
+      ? (input.category as StockCategoryId)
+      : 'battery';
+
+    const categorySerialsMap =
+      transferCategory === 'battery'
+        ? await getAllSerials()
+        : transferCategory === 'charger'
+        ? await getAllChargerSerials()
+        : transferCategory === 'vehicle'
+        ? await getAllVehicleSerials()
+        : await getAllComponentSerials(transferCategory as FactoryComponentCategoryId);
+
+    const serialLookup = new Map<string, BatterySerialItem>();
+    Object.entries(categorySerialsMap || {}).forEach(([k, v]) => {
+      if (!v) return;
+      const sn = (v.serialNo || k || '').trim().toUpperCase();
+      if (sn && !serialLookup.has(sn)) serialLookup.set(sn, v);
+      if (transferCategory === 'vehicle' && v.chassisNo) {
+        const ch = v.chassisNo.trim().toUpperCase();
+        if (ch && !serialLookup.has(ch)) serialLookup.set(ch, v);
+      }
+    });
+
+    const pendingTransferSerials = new Set<string>();
+    existing.forEach((trf) => {
+      if (!trf || !Array.isArray(trf.items)) return;
+      const trfCat: StockCategoryId = ALL_FACTORY_CATEGORIES.includes(trf.category as StockCategoryId)
+        ? (trf.category as StockCategoryId)
+        : 'battery';
+      if (trfCat !== transferCategory) return;
+      trf.items.forEach((it) => {
+        if (!it || it.received || it.discarded) return;
+        (it.serialNos || []).forEach((s) => {
+          const clean = String(s || '').trim().toUpperCase();
+          if (clean) pendingTransferSerials.add(clean);
+        });
+        (it.serialDetails || []).forEach((d) => {
+          const clean = String(d?.serialNo || '').trim().toUpperCase();
+          if (clean) pendingTransferSerials.add(clean);
+        });
+      });
+    });
+
     const fromBranch = BRANCHES.find((b) => b.id === fromBranchId);
     const toBranch = BRANCHES.find((b) => b.id === toBranchId);
+    const seenTransferSerials = new Set<string>();
 
     const normalizedItems: BranchTransferItem[] = input.items.map((item, idx) => {
-      const qty = Number(item.quantity);
+      const qty = Math.floor(Number(item.quantity));
       if (!item.modelId || !Number.isFinite(qty) || qty <= 0) {
-        throw new Error('Each transfer item must have a valid modelId and positive quantity');
+        throw createSerialCapacityError(
+          'Each transfer item must have a valid modelId and positive quantity'
+        );
       }
+
+      const rawSerialList = [
+        ...(Array.isArray(item.serialNos) ? item.serialNos : []),
+        ...((Array.isArray(item.serialDetails) ? item.serialDetails : []).map((d) => d?.serialNo || '')),
+      ]
+        .map((s) => String(s || '').trim().toUpperCase())
+        .filter(Boolean);
+      const dedupSerials = Array.from(new Set(rawSerialList));
+
+      if (dedupSerials.length !== qty) {
+        throw createSerialCapacityError(
+          `Strict rule: serial numbers are required for every unit transferred (${
+            item.modelName || item.modelId
+          }: expected ${qty}, got ${dedupSerials.length}).`
+        );
+      }
+
+      for (const sn of dedupSerials) {
+        if (isSyntheticSerialToken(sn)) {
+          throw createSerialCapacityError(
+            `Strict rule: synthetic/auto-generated serial "${sn}" cannot be transferred. Please use real serial numbers.`
+          );
+        }
+        if (seenTransferSerials.has(sn)) {
+          throw createSerialCapacityError(
+            `Duplicate serial number "${sn}" cannot appear twice in the same transfer.`
+          );
+        }
+        seenTransferSerials.add(sn);
+
+        const existingRec = serialLookup.get(sn);
+        if (!existingRec) {
+          throw createSerialCapacityError(
+            `Serial "${sn}" is not registered in stock and cannot be transferred.`
+          );
+        }
+        if (existingRec.status !== 'dispatched') {
+          const curBranch = resolveSerialBranchIdServer(existingRec, transferCategory);
+          if (curBranch !== fromBranchId) {
+            const bName = BRANCHES.find((b) => b.id === curBranch)?.name || curBranch;
+            throw createSerialCapacityError(
+              `Serial "${sn}" is currently in stock at ${bName}, not ${fromBranch?.name || fromBranchId}.`
+            );
+          }
+        }
+        if (pendingTransferSerials.has(sn)) {
+          throw createSerialCapacityError(
+            `Serial "${sn}" is already part of another pending transfer and cannot be sent again.`
+          );
+        }
+      }
+
       const cleanDetails: BranchTransferSerialDetail[] | undefined = Array.isArray(item.serialDetails)
         ? item.serialDetails
             .filter((d) => d && typeof d.serialNo === 'string' && d.serialNo.trim())
@@ -6100,11 +6213,9 @@ export async function createBranchTransfer(
         id: `item_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
         modelId: String(item.modelId).trim(),
         modelName: String(item.modelName || item.modelId).trim(),
-        quantity: Math.floor(qty),
+        quantity: qty,
         batchNo: item.batchNo ? String(item.batchNo).trim() : undefined,
-        serialNos: Array.isArray(item.serialNos)
-          ? item.serialNos.map((s) => String(s).trim().toUpperCase()).filter(Boolean)
-          : undefined,
+        serialNos: dedupSerials,
         ...(cleanDetails && cleanDetails.length > 0 ? { serialDetails: cleanDetails } : {}),
         notes: item.notes ? String(item.notes).trim() : undefined,
         received: false,
@@ -6118,9 +6229,7 @@ export async function createBranchTransfer(
       toBranchId,
       toBranchName: toBranch?.name || toBranchId,
       date,
-      category: ALL_FACTORY_CATEGORIES.includes(input.category as StockCategoryId)
-        ? (input.category as StockCategoryId)
-        : 'battery',
+      category: transferCategory,
       items: normalizedItems,
       partner: input.partner ? String(input.partner).trim() : undefined,
       notes: input.notes ? String(input.notes).trim() : undefined,
@@ -6155,10 +6264,18 @@ export async function createBranchTransfer(
 export async function receiveBranchTransfers(
   selections: Array<{ transferId: string; itemIds?: string[] }>,
   receivedBy?: string,
-  actorLoginId?: string
+  actorLoginId?: string,
+  receivedItemsMeta?: Array<{
+    transferId: string;
+    itemId: string;
+    quantity?: number;
+    serialNos?: string[];
+    serialDetails?: BranchTransferSerialDetail[];
+  }>
 ): Promise<{
   transfers: BranchTransfer[];
   newlyReceived: Array<{ transfer: BranchTransfer; items: BranchTransferItem[] }>;
+  alreadyReceived?: boolean;
   persistedToRemote: boolean;
   remoteError?: string;
 }> {
@@ -6186,27 +6303,143 @@ export async function receiveBranchTransfers(
       }
     }
 
+    const metaByItemKey = new Map<
+      string,
+      { quantity?: number; serialNos?: string[]; serialDetails?: BranchTransferSerialDetail[] }
+    >();
+    (Array.isArray(receivedItemsMeta) ? receivedItemsMeta : []).forEach((m) => {
+      if (m?.transferId && m?.itemId) {
+        metaByItemKey.set(`${m.transferId}::${m.itemId}`, m);
+      }
+    });
+
+    const serialsCacheByCat = new Map<StockCategoryId, Map<string, BatterySerialItem>>();
+    const getCatLookup = async (cat: StockCategoryId) => {
+      const cached = serialsCacheByCat.get(cat);
+      if (cached) return cached;
+      const rawMap =
+        cat === 'battery'
+          ? await getAllSerials()
+          : cat === 'charger'
+          ? await getAllChargerSerials()
+          : cat === 'vehicle'
+          ? await getAllVehicleSerials()
+          : await getAllComponentSerials(cat as FactoryComponentCategoryId);
+      const map = new Map<string, BatterySerialItem>();
+      Object.entries(rawMap || {}).forEach(([k, v]) => {
+        if (!v) return;
+        const sn = (v.serialNo || k || '').trim().toUpperCase();
+        if (sn && !map.has(sn)) map.set(sn, v);
+        if (cat === 'vehicle' && v.chassisNo) {
+          const ch = v.chassisNo.trim().toUpperCase();
+          if (ch && !map.has(ch)) map.set(ch, v);
+        }
+      });
+      serialsCacheByCat.set(cat, map);
+      return map;
+    };
+
     const newlyReceived: Array<{ transfer: BranchTransfer; items: BranchTransferItem[] }> = [];
+    const seenReceiveSerialsByCat = new Map<StockCategoryId, Set<string>>();
 
-    const updatedTransfers = existing.map((trf) => {
-      if (!selectionMap.has(trf.id)) return trf;
+    const updatedTransfers: BranchTransfer[] = [];
+    for (const trf of existing) {
+      if (!selectionMap.has(trf.id)) {
+        updatedTransfers.push(trf);
+        continue;
+      }
       const itemFilter = selectionMap.get(trf.id);
-      const receivedItemsForTrf: BranchTransferItem[] = [];
+      const trfCat: StockCategoryId = ALL_FACTORY_CATEGORIES.includes(trf.category as StockCategoryId)
+        ? (trf.category as StockCategoryId)
+        : 'battery';
+      const catLookup = await getCatLookup(trfCat);
+      let seenCatSet = seenReceiveSerialsByCat.get(trfCat);
+      if (!seenCatSet) {
+        seenCatSet = new Set<string>();
+        seenReceiveSerialsByCat.set(trfCat, seenCatSet);
+      }
 
-      const nextItems = trf.items.map((item) => {
-        if (item.received) return item;
+      const receivedItemsForTrf: BranchTransferItem[] = [];
+      const nextItems: BranchTransferItem[] = [];
+
+      for (const item of trf.items) {
+        if (item.received) {
+          nextItems.push(item);
+          continue;
+        }
         const shouldReceive = !itemFilter || itemFilter.has(item.id);
-        if (!shouldReceive) return item;
+        if (!shouldReceive) {
+          nextItems.push(item);
+          continue;
+        }
+
+        const overrideMeta = metaByItemKey.get(`${trf.id}::${item.id}`);
+        const effQty = Math.max(1, Math.floor(Number(overrideMeta?.quantity ?? item.quantity) || 1));
+        const rawSerials =
+          overrideMeta?.serialNos && overrideMeta.serialNos.length > 0
+            ? overrideMeta.serialNos
+            : Array.isArray(item.serialNos)
+            ? item.serialNos
+            : [];
+        const effSerials = Array.from(
+          new Set(rawSerials.map((s) => String(s || '').trim().toUpperCase()).filter(Boolean))
+        );
+
+        if (effSerials.length !== effQty) {
+          throw createSerialCapacityError(
+            `Strict rule: cannot receive ${item.modelName} without serial numbers (expected ${effQty} serial(s), got ${effSerials.length}).`
+          );
+        }
+
+        for (const sn of effSerials) {
+          if (isSyntheticSerialToken(sn)) {
+            throw createSerialCapacityError(
+              `Strict rule: synthetic/auto-generated serial "${sn}" cannot be inwarded. Enter real serial numbers.`
+            );
+          }
+          if (seenCatSet.has(sn)) {
+            throw createSerialCapacityError(
+              `Duplicate serial "${sn}" cannot be received twice in the same receipt.`
+            );
+          }
+          seenCatSet.add(sn);
+
+          const existingSer = catLookup.get(sn);
+          if (existingSer && existingSer.status !== 'dispatched') {
+            const curBranch = resolveSerialBranchIdServer(existingSer, trfCat);
+            if (curBranch === trf.toBranchId || curBranch !== trf.fromBranchId) {
+              const conflictErr = new Error(
+                `Serial "${sn}" is already in stock at ${
+                  BRANCHES.find((b) => b.id === curBranch)?.name || curBranch
+                } and cannot be inwarded again.`
+              ) as Error & { statusCode: number };
+              conflictErr.statusCode = 409;
+              throw conflictErr;
+            }
+          }
+        }
+
+        const nextDetails =
+          Array.isArray(overrideMeta?.serialDetails) && overrideMeta.serialDetails.length > 0
+            ? overrideMeta.serialDetails
+            : item.serialDetails;
+
         const marked: BranchTransferItem = {
           ...item,
+          quantity: effQty,
+          serialNos: effSerials,
+          ...(nextDetails && nextDetails.length > 0 ? { serialDetails: nextDetails } : {}),
           received: true,
           receivedAt: now,
         };
         receivedItemsForTrf.push(marked);
-        return marked;
-      });
+        nextItems.push(marked);
+      }
 
-      if (receivedItemsForTrf.length === 0) return trf;
+      if (receivedItemsForTrf.length === 0) {
+        updatedTransfers.push(trf);
+        continue;
+      }
 
       const allReceived = nextItems.every((i) => Boolean(i.received));
       const nextTransfer: BranchTransfer = {
@@ -6219,24 +6452,28 @@ export async function receiveBranchTransfers(
       };
 
       newlyReceived.push({ transfer: nextTransfer, items: receivedItemsForTrf });
-      return nextTransfer;
-    });
+      updatedTransfers.push(nextTransfer);
+    }
 
-    let persistedToRemote = isRemoteDbConfigured();
-    let remoteError: string | undefined;
+    if (newlyReceived.length === 0) {
+      return {
+        transfers: updatedTransfers,
+        newlyReceived: [],
+        alreadyReceived: true,
+        persistedToRemote: isRemoteDbConfigured(),
+      };
+    }
 
-    if (newlyReceived.length > 0) {
-      const saveRes = await saveBranchTransfersList(updatedTransfers);
-      persistedToRemote = saveRes.persistedToRemote;
-      remoteError = saveRes.remoteError;
-      if (!isStrictRemoteRequired() || persistedToRemote) {
-        await logAudit('RECEIVE_BRANCH_TRANSFER', {
-          count: newlyReceived.length,
-          receivedBy: receivedBy || cleanActor || 'Branch User',
-          performedBy: cleanActor || receivedBy || 'system',
-          timestamp: now,
-        });
-      }
+    const saveRes = await saveBranchTransfersList(updatedTransfers);
+    const persistedToRemote = saveRes.persistedToRemote;
+    const remoteError = saveRes.remoteError;
+    if (!isStrictRemoteRequired() || persistedToRemote) {
+      await logAudit('RECEIVE_BRANCH_TRANSFER', {
+        count: newlyReceived.length,
+        receivedBy: receivedBy || cleanActor || 'Branch User',
+        performedBy: cleanActor || receivedBy || 'system',
+        timestamp: now,
+      });
     }
 
     return { transfers: updatedTransfers, newlyReceived, persistedToRemote, remoteError };
@@ -7811,6 +8048,11 @@ function assertNoActiveSerialConflictServer(
   for (const item of activeIncoming) {
     const normSn = (item.serialNo || '').trim().toUpperCase();
     if (!normSn) continue;
+    if (isAutoGeneratedSerialItem(item)) {
+      throw createSerialCapacityError(
+        `Strict rule: placeholder/auto-generated serial "${normSn}" is not allowed in stock. Enter a real serial number.`
+      );
+    }
     const incomingBranch = resolveSerialBranchIdServer(item, category);
 
     const existingActive = activeBySerial.get(normSn);
@@ -7962,13 +8204,21 @@ async function assertSerialStockCapacityServer(
   }
 }
 
-function isAutoGeneratedSerialItem(item: BatterySerialItem): boolean {
-  const sn = (item.serialNo || '').toUpperCase();
-  const cause = (item.inwardCause || '').toLowerCase();
+function isSyntheticSerialToken(serialNo: string): boolean {
+  const sn = (serialNo || '').trim().toUpperCase();
   return (
     sn.includes('-OUT-') ||
     sn.includes('-REP-') ||
     sn.includes('-SVC-') ||
+    sn.includes('-RCV-')
+  );
+}
+
+function isAutoGeneratedSerialItem(item: BatterySerialItem): boolean {
+  const sn = (item.serialNo || '').toUpperCase();
+  const cause = (item.inwardCause || '').toLowerCase();
+  return (
+    isSyntheticSerialToken(sn) ||
     cause.startsWith('direct spreadsheet') ||
     cause.startsWith('direct grid')
   );
@@ -8225,6 +8475,437 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
   }
 
   return { removedCount: allRemoved.length, removed: allRemoved };
+}
+
+/**
+ * Strict "No Serial, No Stock" database purge:
+ * 1) Removes any active placeholder/synthetic serials (-RCV-, -OUT-, -REP-, -SVC-, Direct spreadsheet/grid).
+ * 2) For every branch and every category, deletes any stock quantity in ledgers that exceeds the count of
+ *    real non-dispatched serial numbers in stock for that branch + model (and syncs vehicle colourLedger).
+ * 3) Strips synthetic placeholder serials from unreceived transfer items.
+ */
+export async function purgeSerialLessStockServer(options?: {
+  categories?: StockCategoryId[];
+  silentAudit?: boolean;
+}): Promise<{
+  removedSyntheticSerials: Array<{ category: StockCategoryId; branchId: string; serialNo: string }>;
+  purgedStockEntries: Array<{
+    category: StockCategoryId;
+    branchId: string;
+    modelId: string;
+    beforeClosing: number;
+    afterClosing: number;
+    purgedUnits: number;
+  }>;
+  cleanedTransferItems: number;
+}> {
+  const targetCategories: StockCategoryId[] =
+    options?.categories && options.categories.length > 0
+      ? options.categories
+      : ['battery', 'charger', 'vehicle', 'chassis', 'motor', 'controller'];
+
+  const removedSyntheticSerials: Array<{
+    category: StockCategoryId;
+    branchId: string;
+    serialNo: string;
+  }> = [];
+  const purgedStockEntries: Array<{
+    category: StockCategoryId;
+    branchId: string;
+    modelId: string;
+    beforeClosing: number;
+    afterClosing: number;
+    purgedUnits: number;
+  }> = [];
+
+  for (const category of targetCategories) {
+    const serialLockKey =
+      category === 'battery'
+        ? 'serials:bulk'
+        : category === 'charger'
+        ? 'meta:charger_serials'
+        : category === 'vehicle'
+        ? 'meta:vehicle_serials'
+        : `meta:${COMPONENT_META_KEYS[category as FactoryComponentCategoryId].serialsKey}`;
+
+    // 1. Remove active synthetic/auto-generated placeholder serials
+    await withDbKeyLock(serialLockKey, async () => {
+      await assertRemoteDbReadyIfConfigured();
+      const serialsMap =
+        category === 'battery'
+          ? await getAllSerials()
+          : category === 'charger'
+          ? await getAllChargerSerials()
+          : category === 'vehicle'
+          ? await getAllVehicleSerials()
+          : await getAllComponentSerials(category as FactoryComponentCategoryId);
+
+      const keysToDelete: string[] = [];
+      Object.entries(serialsMap || {}).forEach(([k, item]) => {
+        if (!item || item.status === 'dispatched') return;
+        if (isAutoGeneratedSerialItem(item)) {
+          keysToDelete.push(k);
+          removedSyntheticSerials.push({
+            category,
+            branchId: resolveSerialBranchIdServer(item, category),
+            serialNo: item.serialNo || k,
+          });
+        }
+      });
+
+      if (keysToDelete.length === 0) return;
+
+      if (category === 'battery') {
+        if (isPostgresConnected && pgPool) {
+          await pgQueryWithRetry('DELETE FROM battery_serials WHERE serial_no = ANY($1::text[])', [
+            keysToDelete,
+          ]);
+        } else if (isSupabaseReady && supabaseClient) {
+          for (let i = 0; i < keysToDelete.length; i += 100) {
+            await supabaseClient
+              .from('battery_serials')
+              .delete()
+              .in('serial_no', keysToDelete.slice(i, i + 100));
+          }
+        }
+        if (!isStrictRemoteRequired() || isPostgresConnected || isSupabaseReady) {
+          mirrorToLocalFile((local) => {
+            if (!local.serials) return;
+            keysToDelete.forEach((k) => delete local.serials[k]);
+          });
+        }
+      } else {
+        const remaining = { ...serialsMap };
+        keysToDelete.forEach((k) => delete remaining[k]);
+        const metaKey =
+          category === 'charger'
+            ? 'charger_serials'
+            : category === 'vehicle'
+            ? 'vehicle_serials'
+            : COMPONENT_META_KEYS[category as FactoryComponentCategoryId].serialsKey;
+        const writeRes = await writeMetadataValue(
+          metaKey,
+          remaining,
+          `purgeSyntheticSerials:${category}:${keysToDelete.length}`
+        );
+        if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
+          mirrorToLocalFile((local) => {
+            if (category === 'charger') local.chargerSerials = remaining;
+            else if (category === 'vehicle') local.vehicleSerials = remaining;
+            else {
+              const field =
+                COMPONENT_META_KEYS[category as FactoryComponentCategoryId].localSerialsField;
+              local[field] = remaining;
+            }
+          });
+        }
+      }
+    });
+
+    // 2. Purge unserialed ledger stock across every branch for this category
+    const purgeLedgersForCat = async () => {
+      await assertRemoteDbReadyIfConfigured();
+      const [{ ledgersMap, columns }, serialsMap] = await Promise.all([
+        getCategoryLedgersAndColumnsServer(category),
+        category === 'battery'
+          ? getAllSerials()
+          : category === 'charger'
+          ? await getAllChargerSerials()
+          : category === 'vehicle'
+          ? await getAllVehicleSerials()
+          : await getAllComponentSerials(category as FactoryComponentCategoryId),
+      ]);
+
+      const activeByBranchCol = new Map<string, BatterySerialItem[]>();
+      Object.values(serialsMap || {}).forEach((item) => {
+        if (!item || item.status === 'dispatched') return;
+        if (isAutoGeneratedSerialItem(item)) return;
+        const bId = resolveSerialBranchIdServer(item, category);
+        const colId = resolveSerialModelColumnForCapacity(item, columns, category);
+        const slotKey = `${bId}::${colId}`;
+        const list = activeByBranchCol.get(slotKey) || [];
+        list.push(item);
+        activeByBranchCol.set(slotKey, list);
+      });
+
+      const entriesByBranch = new Map<string, Array<[string, DayRecord]>>();
+      Object.entries(ledgersMap || {}).forEach(([k, rec]) => {
+        if (!rec || !rec.date) return;
+        const bId = (rec.branchId || parseBatteryRecordKey(k).branchId || DEFAULT_BRANCH_ID).trim();
+        const list = entriesByBranch.get(bId) || [];
+        list.push([k, rec]);
+        entriesByBranch.set(bId, list);
+      });
+
+      const changedRecords = new Map<string, DayRecord>();
+      const baseColIds = Array.from(new Set([...columns.map((c) => c.id), 'repair', 'service']));
+      const nowIso = new Date().toISOString();
+
+      entriesByBranch.forEach((branchList, branchId) => {
+        branchList.sort(([kA, a], [kB, b]) => {
+          const cmp = toIsoDateServer(a.date).localeCompare(toIsoDateServer(b.date));
+          if (cmp !== 0) return cmp;
+          const aAuto = Boolean(a.isAutoGenerated);
+          const bAuto = Boolean(b.isAutoGenerated);
+          if (aAuto !== bAuto) return aAuto ? -1 : 1;
+          const tsDiff = (Date.parse(a.lastModified || '') || 0) - (Date.parse(b.lastModified || '') || 0);
+          if (tsDiff !== 0) return tsDiff;
+          return kA.localeCompare(kB);
+        });
+
+        const latestIdx = branchList.length - 1;
+        if (latestIdx < 0) return;
+
+        const workingBranch: Array<[string, DayRecord]> = branchList.map(([k, r]) => [
+          k,
+          {
+            ...r,
+            stock: { ...(r.stock || {}) },
+            inStock: { ...(r.inStock || {}) },
+            inCause: { ...(r.inCause || {}) },
+            outStock: { ...(r.outStock || {}) },
+            outCause: { ...(r.outCause || {}) },
+            colourLedger: r.colourLedger
+              ? JSON.parse(JSON.stringify(r.colourLedger))
+              : undefined,
+          },
+        ]);
+
+        const latestRec = workingBranch[latestIdx][1];
+        const allColsForBranch = Array.from(
+          new Set([
+            ...baseColIds,
+            ...Object.keys(latestRec.stock || {}),
+            ...Object.keys(latestRec.inStock || {}),
+            ...Object.keys(latestRec.outStock || {}),
+          ])
+        );
+
+        for (const colId of allColsForBranch) {
+          const beforeClosing =
+            Number(latestRec.stock?.[colId] || 0) +
+            Number(latestRec.inStock?.[colId] || 0) +
+            Number(latestRec.outStock?.[colId] || 0);
+          const realActiveList = activeByBranchCol.get(`${branchId}::${colId}`) || [];
+          const realActiveCount = realActiveList.length;
+
+          if (beforeClosing <= realActiveCount) continue;
+
+          const excess = beforeClosing - realActiveCount;
+          let rem = excess;
+
+          for (let i = latestIdx; i >= 0 && rem > 0; i--) {
+            const [, rec] = workingBranch[i];
+            const curIn = Math.max(0, Number(rec.inStock?.[colId] || 0));
+            const takeFromIn = Math.min(curIn, rem);
+            if (takeFromIn > 0) {
+              rec.inStock[colId] = curIn - takeFromIn;
+              if (rec.inStock[colId] === 0) {
+                if (colId === 'repair') rec.repairInCause = '';
+                else delete rec.inCause[colId];
+              }
+              rem -= takeFromIn;
+              changedRecords.set(workingBranch[i][0], rec);
+            }
+            if (rem > 0) {
+              const curOpen = Math.max(0, Number(rec.stock?.[colId] || 0));
+              const takeFromOpen = Math.min(curOpen, rem);
+              rec.stock[colId] = curOpen - takeFromOpen;
+              changedRecords.set(workingBranch[i][0], rec);
+              if (rec.hasManualOpeningOverride) {
+                rem = 0;
+              } else {
+                rem = takeFromOpen;
+              }
+            }
+          }
+
+          // Guarantee latestRec closing strictly equals realActiveCount
+          const afterCheck =
+            Number(latestRec.stock?.[colId] || 0) +
+            Number(latestRec.inStock?.[colId] || 0) +
+            Number(latestRec.outStock?.[colId] || 0);
+          if (afterCheck !== realActiveCount) {
+            latestRec.stock[colId] = realActiveCount;
+            latestRec.inStock[colId] = 0;
+            latestRec.outStock[colId] = 0;
+            changedRecords.set(workingBranch[latestIdx][0], latestRec);
+          }
+
+          // Reconcile vehicle colourLedger on latestRec so colour closing matches active serial colours
+          if (category === 'vehicle') {
+            if (!latestRec.colourLedger) latestRec.colourLedger = {};
+            const colMeta = columns.find((c) => c.id === colId);
+            const fallbackClr = colMeta?.name || colId;
+            const colourCounts = new Map<string, { label: string; count: number }>();
+            realActiveList.forEach((s) => {
+              const clrLabel = (s.batchNo || fallbackClr).trim() || fallbackClr;
+              const norm = normalizeVehicleColourName(clrLabel);
+              const cur = colourCounts.get(norm);
+              if (cur) cur.count += 1;
+              else colourCounts.set(norm, { label: clrLabel, count: 1 });
+            });
+
+            if (realActiveCount === 0) {
+              const existingClrMap = latestRec.colourLedger[colId] || {};
+              const zeroed: Record<string, { opening: number; in: number; out: number }> = {};
+              Object.keys(existingClrMap).forEach((ck) => {
+                zeroed[ck] = { opening: 0, in: 0, out: 0 };
+              });
+              latestRec.colourLedger[colId] = zeroed;
+            } else {
+              const nextClrMap: Record<string, { opening: number; in: number; out: number }> = {};
+              const existingClrMap = latestRec.colourLedger[colId] || {};
+              Object.keys(existingClrMap).forEach((ck) => {
+                nextClrMap[ck] = { opening: 0, in: 0, out: 0 };
+              });
+              colourCounts.forEach(({ label, count }, norm) => {
+                const matchKey =
+                  Object.keys(existingClrMap).find((k) => normalizeVehicleColourName(k) === norm) ||
+                  label;
+                nextClrMap[matchKey] = { opening: count, in: 0, out: 0 };
+              });
+              latestRec.colourLedger[colId] = nextClrMap;
+            }
+            changedRecords.set(workingBranch[latestIdx][0], latestRec);
+          }
+
+          // Also sync any duplicate same-date records matching latestRec.date for this branch
+          const latestIso = toIsoDateServer(latestRec.date);
+          for (let i = 0; i < latestIdx; i++) {
+            const [dupKey, dupRec] = workingBranch[i];
+            if (toIsoDateServer(dupRec.date) === latestIso) {
+              dupRec.stock[colId] = latestRec.stock[colId];
+              dupRec.inStock[colId] = latestRec.inStock[colId];
+              dupRec.outStock[colId] = latestRec.outStock[colId];
+              if (category === 'vehicle' && latestRec.colourLedger?.[colId]) {
+                if (!dupRec.colourLedger) dupRec.colourLedger = {};
+                dupRec.colourLedger[colId] = JSON.parse(
+                  JSON.stringify(latestRec.colourLedger[colId])
+                );
+              }
+              changedRecords.set(dupKey, dupRec);
+            }
+          }
+
+          purgedStockEntries.push({
+            category,
+            branchId,
+            modelId: colId,
+            beforeClosing,
+            afterClosing: realActiveCount,
+            purgedUnits: beforeClosing - realActiveCount,
+          });
+        }
+      });
+
+      if (changedRecords.size === 0) return;
+
+      changedRecords.forEach((rec) => {
+        rec.lastModified = nowIso;
+      });
+
+      if (category === 'battery') {
+        const list = Array.from(changedRecords.entries()).map(([key, record]) => ({ key, record }));
+        await overwriteBatteryRecordsExact(list, `purgeSerialLessStock:battery:${list.length}`);
+      } else {
+        const mergedLedgers = { ...ledgersMap };
+        changedRecords.forEach((rec, key) => {
+          mergedLedgers[key] = rec;
+        });
+        const metaKey =
+          category === 'charger'
+            ? 'charger_ledgers'
+            : category === 'vehicle'
+            ? 'vehicle_ledgers'
+            : COMPONENT_META_KEYS[category as FactoryComponentCategoryId].ledgersKey;
+        const writeRes = await writeMetadataValue(
+          metaKey,
+          mergedLedgers,
+          `purgeSerialLessStock:${category}:${changedRecords.size}`
+        );
+        if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
+          mirrorToLocalFile((local) => {
+            if (category === 'charger') local.chargerLedgers = mergedLedgers;
+            else if (category === 'vehicle') local.vehicleLedgers = mergedLedgers;
+            else {
+              const field =
+                COMPONENT_META_KEYS[category as FactoryComponentCategoryId].localLedgersField;
+              local[field] = mergedLedgers;
+            }
+          });
+        }
+      }
+    };
+
+    if (category === 'battery') {
+      await purgeLedgersForCat();
+    } else {
+      const ledgerLockKey =
+        category === 'charger'
+          ? 'meta:charger_ledgers'
+          : category === 'vehicle'
+          ? 'meta:vehicle_ledgers'
+          : `meta:${COMPONENT_META_KEYS[category as FactoryComponentCategoryId].ledgersKey}`;
+      await withDbKeyLock(ledgerLockKey, purgeLedgersForCat);
+    }
+  }
+
+  // 3. Strip synthetic placeholder serials from any pending branch transfer items
+  let cleanedTransferItems = 0;
+  await withDbKeyLock('meta:branch_transfers', async () => {
+    await assertRemoteDbReadyIfConfigured();
+    const rawTransfers = await readRawBranchTransfers();
+    let changed = false;
+    const cleaned = rawTransfers.map((trf) => {
+      if (!trf || !Array.isArray(trf.items)) return trf;
+      const nextItems = trf.items.map((it) => {
+        if (!it || it.received) return it;
+        const origSerials = Array.isArray(it.serialNos) ? it.serialNos : [];
+        const realSerials = origSerials.filter((s) => !isSyntheticSerialToken(s));
+        const origDetails = Array.isArray(it.serialDetails) ? it.serialDetails : [];
+        const realDetails = origDetails.filter((d) => !isSyntheticSerialToken(d?.serialNo || ''));
+        if (realSerials.length !== origSerials.length || realDetails.length !== origDetails.length) {
+          changed = true;
+          cleanedTransferItems += 1;
+          return {
+            ...it,
+            serialNos: realSerials,
+            serialDetails: realDetails,
+          };
+        }
+        return it;
+      });
+      return changed ? { ...trf, items: nextItems } : trf;
+    });
+    if (changed) {
+      await saveBranchTransfersList(cleaned);
+    }
+  });
+
+  if (
+    removedSyntheticSerials.length > 0 ||
+    purgedStockEntries.length > 0 ||
+    cleanedTransferItems > 0
+  ) {
+    scheduleCloudSpaceBackup(`purgeSerialLessStock:${purgedStockEntries.length}`);
+    if (!options?.silentAudit) {
+      await logAudit('PURGE_SERIAL_LESS_STOCK', {
+        removedSyntheticCount: removedSyntheticSerials.length,
+        purgedStockCount: purgedStockEntries.length,
+        cleanedTransferItems,
+        purgedStockEntries: purgedStockEntries.slice(0, 100),
+      }).catch(() => {});
+    }
+    console.log(
+      `[DBMS] Strict serial-stock purge complete — removedSynthetic=${removedSyntheticSerials.length}, purgedLedgers=${purgedStockEntries.length}, cleanedTransferItems=${cleanedTransferItems}`,
+      purgedStockEntries
+        .map((p) => `${p.category}:${p.branchId}:${p.modelId} (${p.beforeClosing}->${p.afterClosing})`)
+        .join(', ')
+    );
+  }
+
+  return { removedSyntheticSerials, purgedStockEntries, cleanedTransferItems };
 }
 
 function findMovementIndex(
