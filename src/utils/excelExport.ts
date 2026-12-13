@@ -13,6 +13,7 @@ import {
   VEHICLE_COLOUR_TABLE_SECTIONS,
   getSpecialModelLabel,
   getCategoryMeta,
+  hasLeadAcidPool,
   normalizeVehicleColourName,
   parseBatteryRecordKey,
 } from '../types/stock';
@@ -40,6 +41,9 @@ function buildFallbackDailyTransactions(
     ...columns.map((c) => ({ id: c.id, name: c.name })),
     { id: 'repair', name: getSpecialModelLabel('repair', category) },
     { id: 'service', name: getSpecialModelLabel('service', category, 'short') },
+    ...(hasLeadAcidPool(category)
+      ? [{ id: 'lead_acid', name: getSpecialModelLabel('lead_acid', category, 'short') }]
+      : []),
   ];
   const entries: StockTransactionEntry[] = [];
   tracked.forEach((col) => {
@@ -51,7 +55,14 @@ function buildFallbackDailyTransactions(
         date: record.date,
         branchId,
         category,
-        action: col.id === 'repair' ? 'repair_in' : col.id === 'service' ? 'service' : 'in',
+        action:
+          col.id === 'repair'
+            ? 'repair_in'
+            : col.id === 'service'
+            ? 'service'
+            : col.id === 'lead_acid'
+            ? 'lead_acid'
+            : 'in',
         modelId: col.id,
         modelName: col.name,
         quantity: inQty,
@@ -71,7 +82,14 @@ function buildFallbackDailyTransactions(
         date: record.date,
         branchId,
         category,
-        action: col.id === 'repair' ? 'repair_out' : col.id === 'service' ? 'service' : 'out',
+        action:
+          col.id === 'repair'
+            ? 'repair_out'
+            : col.id === 'service'
+            ? 'service'
+            : col.id === 'lead_acid'
+            ? 'lead_acid'
+            : 'out',
         modelId: col.id,
         modelName: col.name,
         quantity: outQty > 0 ? -outQty : outQty,
@@ -99,6 +117,8 @@ function formatTransactionAction(tx: StockTransactionEntry): string {
       return 'REPAIR OUT (-)';
     case 'service':
       return tx.quantity >= 0 ? 'SERVICE IN (+)' : 'SERVICE OUT (-)';
+    case 'lead_acid':
+      return tx.quantity >= 0 ? 'LEAD ACID IN (+)' : 'LEAD ACID OUT (-)';
     case 'transfer_in':
       return 'TRANSFER IN (+)';
     case 'transfer_out':
@@ -118,8 +138,10 @@ export function exportRecordToExcel(
 ) {
   const totals = calculateRecordTotals(record, columns);
   const noun = getCategoryNoun(category);
+  const showLeadAcid = hasLeadAcidPool(category);
   const repairHeader = getSpecialModelLabel('repair', category);
   const serviceHeader = getSpecialModelLabel('service', category);
+  const leadAcidHeader = getSpecialModelLabel('lead_acid', category);
 
   const headerRow = [
     'Date',
@@ -128,6 +150,7 @@ export function exportRecordToExcel(
     'Total',
     repairHeader,
     serviceHeader,
+    ...(showLeadAcid ? [leadAcidHeader] : []),
   ];
 
   const stockRow = [
@@ -137,6 +160,7 @@ export function exportRecordToExcel(
     totals.openingStockTotal,
     record.stock['repair'] || 0,
     record.stock['service'] || 0,
+    ...(showLeadAcid ? [record.stock['lead_acid'] || 0] : []),
   ];
 
   const inStockRow = [
@@ -146,6 +170,7 @@ export function exportRecordToExcel(
     totals.inStockTotal,
     record.inStock['repair'] || 0,
     record.inStock['service'] || 0,
+    ...(showLeadAcid ? [record.inStock['lead_acid'] || 0] : []),
   ];
 
   const inCauseRow = [
@@ -155,6 +180,7 @@ export function exportRecordToExcel(
     record.totalInCause || '',
     record.repairInCause || '',
     record.inCause['service'] || '',
+    ...(showLeadAcid ? [record.inCause['lead_acid'] || ''] : []),
   ];
 
   const outStockRow = [
@@ -164,6 +190,7 @@ export function exportRecordToExcel(
     totals.outStockTotal,
     record.outStock['repair'] || 0,
     record.outStock['service'] || 0,
+    ...(showLeadAcid ? [record.outStock['lead_acid'] || 0] : []),
   ];
 
   const outCauseRow = [
@@ -173,6 +200,7 @@ export function exportRecordToExcel(
     record.totalOutCause || '',
     record.repairOutCause || '',
     record.outCause['service'] || '',
+    ...(showLeadAcid ? [record.outCause['lead_acid'] || ''] : []),
   ];
 
   const todayStockRow = [
@@ -182,6 +210,7 @@ export function exportRecordToExcel(
     totals.closingStockTotal,
     totals.repair.closing,
     totals.service.closing,
+    ...(showLeadAcid ? [totals.leadAcid?.closing ?? 0] : []),
   ];
 
   const metaRow = [
@@ -213,6 +242,7 @@ export function exportRecordToExcel(
     { wch: 18 },
     { wch: 22 },
     { wch: 22 },
+    ...(showLeadAcid ? [{ wch: 24 }] : []),
   ];
 
   const wb = XLSX.utils.book_new();
@@ -319,8 +349,10 @@ export function exportAllRecordsToExcel(
 ) {
   const wb = XLSX.utils.book_new();
   const noun = getCategoryNoun(category);
+  const showLeadAcid = hasLeadAcidPool(category);
   const repairHeader = getSpecialModelLabel('repair', category);
   const serviceHeader = getSpecialModelLabel('service', category);
+  const leadAcidHeader = getSpecialModelLabel('lead_acid', category);
   const sortedDates = Object.keys(records).sort((a, b) =>
     toISODateString(parseBatteryRecordKey(a).date).localeCompare(
       toISODateString(parseBatteryRecordKey(b).date)
@@ -348,13 +380,69 @@ export function exportAllRecordsToExcel(
     const totals = calculateRecordTotals(record, columns);
 
     const sheetData = [
-      ['Date', 'Particulars', ...columns.map((c) => c.name), 'Total', repairHeader, serviceHeader],
-      [record.date, 'Stock', ...columns.map((c) => record.stock[c.id] || 0), totals.openingStockTotal, record.stock['repair'] || 0, record.stock['service'] || 0],
-      ['', 'In Stock', ...columns.map((c) => record.inStock[c.id] || 0), totals.inStockTotal, record.inStock['repair'] || 0, record.inStock['service'] || 0],
-      ['', 'CAUSE', ...columns.map((c) => record.inCause[c.id] || ''), record.totalInCause || '', record.repairInCause || '', record.inCause['service'] || ''],
-      ['', 'Out Stock', ...columns.map((c) => record.outStock[c.id] || 0), totals.outStockTotal, record.outStock['repair'] || 0, record.outStock['service'] || 0],
-      ['', 'CAUSE', ...columns.map((c) => record.outCause[c.id] || ''), record.totalOutCause || '', record.repairOutCause || '', record.outCause['service'] || ''],
-      ['', "Today's Stock", ...columns.map((c) => totals.closingStock[c.id] || 0), totals.closingStockTotal, totals.repair.closing, totals.service.closing],
+      [
+        'Date',
+        'Particulars',
+        ...columns.map((c) => c.name),
+        'Total',
+        repairHeader,
+        serviceHeader,
+        ...(showLeadAcid ? [leadAcidHeader] : []),
+      ],
+      [
+        record.date,
+        'Stock',
+        ...columns.map((c) => record.stock[c.id] || 0),
+        totals.openingStockTotal,
+        record.stock['repair'] || 0,
+        record.stock['service'] || 0,
+        ...(showLeadAcid ? [record.stock['lead_acid'] || 0] : []),
+      ],
+      [
+        '',
+        'In Stock',
+        ...columns.map((c) => record.inStock[c.id] || 0),
+        totals.inStockTotal,
+        record.inStock['repair'] || 0,
+        record.inStock['service'] || 0,
+        ...(showLeadAcid ? [record.inStock['lead_acid'] || 0] : []),
+      ],
+      [
+        '',
+        'CAUSE',
+        ...columns.map((c) => record.inCause[c.id] || ''),
+        record.totalInCause || '',
+        record.repairInCause || '',
+        record.inCause['service'] || '',
+        ...(showLeadAcid ? [record.inCause['lead_acid'] || ''] : []),
+      ],
+      [
+        '',
+        'Out Stock',
+        ...columns.map((c) => record.outStock[c.id] || 0),
+        totals.outStockTotal,
+        record.outStock['repair'] || 0,
+        record.outStock['service'] || 0,
+        ...(showLeadAcid ? [record.outStock['lead_acid'] || 0] : []),
+      ],
+      [
+        '',
+        'CAUSE',
+        ...columns.map((c) => record.outCause[c.id] || ''),
+        record.totalOutCause || '',
+        record.repairOutCause || '',
+        record.outCause['service'] || '',
+        ...(showLeadAcid ? [record.outCause['lead_acid'] || ''] : []),
+      ],
+      [
+        '',
+        "Today's Stock",
+        ...columns.map((c) => totals.closingStock[c.id] || 0),
+        totals.closingStockTotal,
+        totals.repair.closing,
+        totals.service.closing,
+        ...(showLeadAcid ? [totals.leadAcid?.closing ?? 0] : []),
+      ],
       [],
       ['Last Updated By (Login ID)', record.lastModifiedBy || '', 'Branch', getBranchLabel(record.branchId), 'Last Modified', record.lastModified || ''],
     ];
@@ -476,6 +564,9 @@ function getModelLabel(
   if (item.modelId === 'service') {
     return getSpecialModelLabel('service', category, 'short');
   }
+  if (item.modelId === 'lead_acid') {
+    return getSpecialModelLabel('lead_acid', category, 'short');
+  }
   return columns.find((c) => c.id === item.modelId)?.name || item.modelId;
 }
 
@@ -503,8 +594,10 @@ export function exportSerialHistoryToExcel(
   const batchOrColourHeader = isVehicle ? 'Colour' : 'Batch';
   const serialCatLabel = `${upperCat} SERIAL`;
   const ledgerCatLabel = `${upperCat} LEDGER`;
+  const showLeadAcid = hasLeadAcidPool(category);
   const repairHeader = getSpecialModelLabel('repair', category);
   const serviceHeader = getSpecialModelLabel('service', category);
+  const leadAcidHeader = getSpecialModelLabel('lead_acid', category);
   const allList = Object.values(serials || {}).sort((a, b) => {
     const aBranch = a.branchId || DEFAULT_BRANCH_ID;
     const bBranch = b.branchId || DEFAULT_BRANCH_ID;
@@ -521,7 +614,11 @@ export function exportSerialHistoryToExcel(
   });
 
   const inStockList = allList.filter(
-    (s) => s.status === 'in_stock' || s.status === 'service_standby' || s.status === 'in_repair'
+    (s) =>
+      s.status === 'in_stock' ||
+      s.status === 'service_standby' ||
+      s.status === 'lead_acid' ||
+      s.status === 'in_repair'
   );
   const dispatchedList = allList.filter(
     (s) =>
@@ -777,6 +874,9 @@ export function exportSerialHistoryToExcel(
     ...columns.map((c) => ({ id: c.id, name: c.name })),
     { id: 'repair', name: repairHeader },
     { id: 'service', name: getSpecialModelLabel('service', category, 'short') },
+    ...(showLeadAcid
+      ? [{ id: 'lead_acid', name: getSpecialModelLabel('lead_acid', category, 'short') }]
+      : []),
   ];
 
   // Include every daily battery ledger transaction (preferring per-transaction entries with loginId)
@@ -834,7 +934,13 @@ export function exportSerialHistoryToExcel(
             recDate,
             ledgerCatLabel,
             branchName,
-            col.id === 'repair' ? 'REPAIR IN (+)' : col.id === 'service' ? 'SERVICE IN (+)' : 'IN STOCK (+)',
+            col.id === 'repair'
+              ? 'REPAIR IN (+)'
+              : col.id === 'service'
+              ? 'SERVICE IN (+)'
+              : col.id === 'lead_acid'
+              ? 'LEAD ACID IN (+)'
+              : 'IN STOCK (+)',
             col.name,
             inQty,
             '',
@@ -861,7 +967,13 @@ export function exportSerialHistoryToExcel(
             recDate,
             ledgerCatLabel,
             branchName,
-            col.id === 'repair' ? 'REPAIR OUT (-)' : col.id === 'service' ? 'SERVICE OUT (-)' : 'OUT STOCK (-)',
+            col.id === 'repair'
+              ? 'REPAIR OUT (-)'
+              : col.id === 'service'
+              ? 'SERVICE OUT (-)'
+              : col.id === 'lead_acid'
+              ? 'LEAD ACID OUT (-)'
+              : 'OUT STOCK (-)',
             col.name,
             outQty > 0 ? -outQty : outQty,
             '',
@@ -1061,6 +1173,7 @@ export function exportSerialHistoryToExcel(
       'Total',
       repairHeader,
       serviceHeader,
+      ...(showLeadAcid ? [leadAcidHeader] : []),
       'Updated By (Login ID)',
       'Last Modified',
       'Notes',
@@ -1077,6 +1190,7 @@ export function exportSerialHistoryToExcel(
       t.openingStockTotal,
       rec.stock?.['repair'] || 0,
       rec.stock?.['service'] || 0,
+      ...(showLeadAcid ? [rec.stock?.['lead_acid'] || 0] : []),
       rec.lastModifiedBy || '',
       rec.lastModified || '',
       rec.notes || '',
@@ -1089,6 +1203,7 @@ export function exportSerialHistoryToExcel(
       t.inStockTotal,
       rec.inStock?.['repair'] || 0,
       rec.inStock?.['service'] || 0,
+      ...(showLeadAcid ? [rec.inStock?.['lead_acid'] || 0] : []),
       '',
       '',
       '',
@@ -1101,6 +1216,7 @@ export function exportSerialHistoryToExcel(
       rec.totalInCause || '',
       rec.repairInCause || '',
       rec.inCause?.['service'] || '',
+      ...(showLeadAcid ? [rec.inCause?.['lead_acid'] || ''] : []),
       '',
       '',
       '',
@@ -1113,6 +1229,7 @@ export function exportSerialHistoryToExcel(
       t.outStockTotal,
       rec.outStock?.['repair'] || 0,
       rec.outStock?.['service'] || 0,
+      ...(showLeadAcid ? [rec.outStock?.['lead_acid'] || 0] : []),
       '',
       '',
       '',
@@ -1125,6 +1242,7 @@ export function exportSerialHistoryToExcel(
       rec.totalOutCause || '',
       rec.repairOutCause || '',
       rec.outCause?.['service'] || '',
+      ...(showLeadAcid ? [rec.outCause?.['lead_acid'] || ''] : []),
       '',
       '',
       '',
@@ -1137,6 +1255,7 @@ export function exportSerialHistoryToExcel(
       t.closingStockTotal,
       t.repair.closing,
       t.service.closing,
+      ...(showLeadAcid ? [t.leadAcid?.closing ?? 0] : []),
       '',
       '',
       '',
@@ -1153,6 +1272,7 @@ export function exportSerialHistoryToExcel(
     { wch: 14 },
     { wch: 22 },
     { wch: 22 },
+    ...(showLeadAcid ? [{ wch: 24 }] : []),
     { wch: 20 },
     { wch: 24 },
     { wch: 36 },

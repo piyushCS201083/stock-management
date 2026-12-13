@@ -9,6 +9,7 @@ import {
   Palette,
   Wrench,
   ShieldAlert,
+  BatteryCharging,
 } from 'lucide-react';
 import {
   BatteryColumn,
@@ -18,11 +19,12 @@ import {
   normalizeVehicleColourName,
   getCategoryMeta,
   getSpecialModelLabel,
+  hasLeadAcidPool,
 } from '../types/stock';
 import { calculateRecordTotals } from '../utils/storage';
 import { getColourClosingForRecord } from './VehicleColourClosingTable';
 
-export type MetricType = 'opening' | 'in' | 'out' | 'closing' | 'repair' | 'service';
+export type MetricType = 'opening' | 'in' | 'out' | 'closing' | 'repair' | 'service' | 'lead_acid';
 
 interface DetailedStockModalProps {
   isOpen: boolean;
@@ -72,6 +74,7 @@ export const DetailedStockModal: React.FC<DetailedStockModalProps> = ({
               {metricType === 'closing' && <CheckCircle2 className="w-5 h-5 text-blue-400" />}
               {metricType === 'repair' && <Wrench className="w-5 h-5 text-amber-400" />}
               {metricType === 'service' && <Layers className="w-5 h-5 text-indigo-400" />}
+              {metricType === 'lead_acid' && <BatteryCharging className="w-5 h-5 text-teal-400" />}
             </div>
             <div>
               <h2 className="text-lg font-bold">Detailed Stock Breakdown: {metricTitle}</h2>
@@ -101,6 +104,7 @@ export const DetailedStockModal: React.FC<DetailedStockModalProps> = ({
                 {metricType === 'closing' && totals.closingStockTotal}
                 {metricType === 'repair' && totals.repair.closing}
                 {metricType === 'service' && totals.service.closing}
+                {metricType === 'lead_acid' && (totals.leadAcid?.closing ?? 0)}
                 <span className="text-xs font-normal text-slate-500 ml-1">units</span>
               </p>
             </div>
@@ -258,6 +262,41 @@ export const DetailedStockModal: React.FC<DetailedStockModalProps> = ({
                     </td>
                     {isVehicle && <td className="py-3 px-4 text-slate-400 italic text-[11px]">N/A</td>}
                   </tr>
+
+                  {/* Lead Acid Battery row (Battery category only) */}
+                  {hasLeadAcidPool(category) && (
+                    <tr className="hover:bg-teal-50/40 transition-colors bg-teal-50/20">
+                      <td className="py-3 px-4 font-bold text-teal-900">
+                        <div className="flex items-center gap-2">
+                          <BatteryCharging className="w-3.5 h-3.5 text-teal-600" />
+                          <span>{getSpecialModelLabel('lead_acid', category, 'full')}</span>
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 text-right tabular-nums text-slate-700 font-medium">
+                        {currentRecord.stock['lead_acid'] || 0}
+                      </td>
+                      <td className="py-3 px-3 text-right tabular-nums text-emerald-700 font-semibold">
+                        {currentRecord.inStock['lead_acid'] ? `+${currentRecord.inStock['lead_acid']}` : '0'}
+                        {currentRecord.inCause?.['lead_acid'] && (
+                          <span className="block text-[10px] text-slate-400 font-normal">
+                            {currentRecord.inCause['lead_acid']}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 text-right tabular-nums text-rose-700 font-semibold">
+                        {currentRecord.outStock['lead_acid'] || '0'}
+                        {currentRecord.outCause?.['lead_acid'] && (
+                          <span className="block text-[10px] text-slate-400 font-normal">
+                            {currentRecord.outCause['lead_acid']}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 text-right tabular-nums font-extrabold text-teal-900 text-sm">
+                        {totals.leadAcid?.closing ?? 0}
+                      </td>
+                      {isVehicle && <td className="py-3 px-4 text-slate-400 italic text-[11px]">N/A</td>}
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>

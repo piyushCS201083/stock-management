@@ -6,6 +6,7 @@ import {
   DEFAULT_BRANCH_ID,
   StockCategoryId,
   getCategoryMeta,
+  hasLeadAcidPool,
 } from '../types/stock';
 import { calculateRecordTotals } from '../utils/storage';
 import { Edit3, Check, RotateCcw, Plus, Trash2, ArrowUpDown } from 'lucide-react';
@@ -43,6 +44,7 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
   const catMeta = getCategoryMeta(category);
   const isCharger = category === 'charger';
   const isVehicle = category === 'vehicle';
+  const showLeadAcid = hasLeadAcidPool(category);
   const entityCap = catMeta.label;
   const entityUpper = catMeta.upper;
   const entityPluralLower = catMeta.plural.toLowerCase();
@@ -123,10 +125,10 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
         <div
           ref={tableRef}
           id={catMeta.tableId}
-          className="w-max min-w-[1430px] select-text bg-white"
+          className={`w-max ${showLeadAcid ? 'min-w-[1540px]' : 'min-w-[1430px]'} select-text bg-white`}
           style={{ fontFamily: "'Plus Jakarta Sans', system-ui, sans-serif" }}
         >
-          <table className="min-w-[1430px] border-collapse border border-slate-400 text-sm table-fixed">
+          <table className={`${showLeadAcid ? 'min-w-[1540px]' : 'min-w-[1430px]'} border-collapse border border-slate-400 text-sm table-fixed`}>
             <thead>
               {/* Header Row - Royal Blue (#3066be) with Excel Centered Filters */}
               <tr className="bg-[#3066be] text-white text-[13px] font-bold tracking-tight">
@@ -225,6 +227,19 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                     )}
                   </div>
                 </th>
+
+                {/* LEAD ACID BATTERY TOTAL (Battery Category Only) */}
+                {showLeadAcid && (
+                  <th className="w-[110px] min-w-[105px] p-0 border border-[#20498b] text-center font-bold">
+                    <div className="flex flex-col items-center justify-center min-h-[56px] py-1.5 px-1 leading-tight">
+                      <span className="text-[11px] font-bold text-white text-center">LEAD ACID</span>
+                      <span className="text-[11px] font-bold text-white text-center">
+                        {entityUpper}
+                      </span>
+                      <span className="text-[11px] font-bold text-white text-center">TOTAL</span>
+                    </div>
+                  </th>
+                )}
               </tr>
             </thead>
 
@@ -280,6 +295,13 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                 <td className="border border-slate-400 text-center font-bold text-slate-900 py-2 px-1 tabular-nums">
                   {record.stock['service'] || 0}
                 </td>
+
+                {/* Lead Acid Battery Total Stock */}
+                {showLeadAcid && (
+                  <td className="border border-slate-400 text-center font-bold text-slate-900 py-2 px-1 tabular-nums">
+                    {record.stock['lead_acid'] || 0}
+                  </td>
+                )}
               </tr>
 
               {/* Row 2: In Stock - Light Cream/Yellow (#fff9db) */}
@@ -316,6 +338,13 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                 <td className="border border-slate-400 text-center font-bold text-emerald-700 py-2 px-1 tabular-nums">
                   {record.inStock['service'] || 0}
                 </td>
+
+                {/* In Stock Lead Acid */}
+                {showLeadAcid && (
+                  <td className="border border-slate-400 text-center font-bold text-emerald-700 py-2 px-1 tabular-nums">
+                    {record.inStock['lead_acid'] || 0}
+                  </td>
+                )}
               </tr>
 
               {/* Row 3: CAUSE (In Stock) - Light Cream/Yellow */}
@@ -354,6 +383,15 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                 <td className="border border-slate-400 p-1.5 align-middle text-center text-slate-400">
                   —
                 </td>
+
+                {/* Lead Acid Inward Cause */}
+                {showLeadAcid && (
+                  <td className="border border-slate-400 p-1.5 align-middle text-center">
+                    <span className="whitespace-pre-line block">
+                      {record.inCause['lead_acid'] || '—'}
+                    </span>
+                  </td>
+                )}
               </tr>
 
               {/* Row 4: Out Stock - Light Pink/Peach (#ffebe6) */}
@@ -390,6 +428,13 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                 <td className="border border-slate-400 text-center font-bold text-rose-700 py-2 px-1 tabular-nums">
                   {record.outStock['service'] || 0}
                 </td>
+
+                {/* Out Stock Lead Acid */}
+                {showLeadAcid && (
+                  <td className="border border-slate-400 text-center font-bold text-rose-700 py-2 px-1 tabular-nums">
+                    {record.outStock['lead_acid'] || 0}
+                  </td>
+                )}
               </tr>
 
               {/* Row 5: CAUSE (Out Stock) - Light Pink/Peach */}
@@ -428,6 +473,15 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                 <td className="border border-slate-400 p-1.5 align-middle text-center text-slate-400">
                   —
                 </td>
+
+                {/* Lead Acid Outward Cause */}
+                {showLeadAcid && (
+                  <td className="border border-slate-400 p-1.5 align-middle text-center">
+                    <span className="whitespace-pre-line block">
+                      {record.outCause['lead_acid'] || '—'}
+                    </span>
+                  </td>
+                )}
               </tr>
 
               {/* Row 6: Today's Stock - Light Mint Sage (#e2f0d9) */}
@@ -570,6 +624,54 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                     </td>
                   );
                 })()}
+
+                {/* Today's Lead Acid Battery Stock (Battery Category Only) */}
+                {showLeadAcid &&
+                  (() => {
+                    const leadAcidClosing = totals.leadAcid?.closing ?? 0;
+                    const leadAcidSerialCount =
+                      serials && leadAcidClosing > 0
+                        ? Math.min(
+                            leadAcidClosing,
+                            Object.values(serials).filter(
+                              (s) =>
+                                (s.branchId || DEFAULT_BRANCH_ID).trim() === activeBranchId &&
+                                (s.status === 'lead_acid' ||
+                                  (s.status === 'in_stock' && s.modelId === 'lead_acid'))
+                            ).length
+                          )
+                        : 0;
+                    const isInteractive = !isCapturing && Boolean(onInspectModelSerials);
+                    return (
+                      <td
+                        onClick={() =>
+                          isInteractive &&
+                          onInspectModelSerials?.(
+                            'lead_acid',
+                            'LEAD ACID BATTERY TOTAL',
+                            leadAcidClosing
+                          )
+                        }
+                        title={
+                          isInteractive
+                            ? 'Click to view serial numbers for lead acid batteries'
+                            : undefined
+                        }
+                        className={`border border-slate-400 text-center font-extrabold text-slate-900 py-2 px-1 tabular-nums text-[13px] ${
+                          isInteractive ? 'cursor-pointer hover:bg-[#cde4c2] transition-colors' : ''
+                        }`}
+                      >
+                        <div>{leadAcidClosing}</div>
+                        {isInteractive && (leadAcidClosing > 0 || leadAcidSerialCount > 0) && (
+                          <div className="text-[9px] font-bold text-emerald-800 underline decoration-dotted leading-tight mt-0.5">
+                            {leadAcidSerialCount > 0
+                              ? `${leadAcidSerialCount} serials`
+                              : 'View serials'}
+                          </div>
+                        )}
+                      </td>
+                    );
+                  })()}
               </tr>
             </tbody>
           </table>

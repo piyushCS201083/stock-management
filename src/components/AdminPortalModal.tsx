@@ -92,6 +92,7 @@ import {
   StockCategoryId,
   getCategoryMeta,
   getSpecialModelLabel,
+  hasLeadAcidPool,
   getVehicleColoursForModel,
 } from '../types/stock';
 import { exportRecordToExcel, exportSerialHistoryToExcel } from '../utils/excelExport';
@@ -205,7 +206,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     controllerNo: string;
     currentHolderOrLocation: string;
     date: string;
-    type: 'in' | 'out' | 'repair_in' | 'repair_out' | 'service';
+    type: 'in' | 'out' | 'repair_in' | 'repair_out' | 'service' | 'lead_acid';
     branchId: string;
     partner: string;
     vehicleOrLocation: string;
@@ -1244,6 +1245,9 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     const specialOptions = [
       { id: 'repair', name: getSpecialModelLabel('repair', cat) },
       { id: 'service', name: getSpecialModelLabel('service', cat, 'short') },
+      ...(hasLeadAcidPool(cat)
+        ? [{ id: 'lead_acid', name: getSpecialModelLabel('lead_acid', cat, 'short') }]
+        : []),
     ];
     const combined = [...baseOptions];
     specialOptions.forEach((sp) => {
@@ -1264,9 +1268,9 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     );
     const resolvedModelId = matchedModel?.id || m.modelId || modelOptions[0]?.id || '';
     const resolvedModelName = matchedModel?.name || m.modelName || modelOptions[0]?.name || '';
-    const validType = (['in', 'out', 'repair_in', 'repair_out', 'service'].includes(m.type)
+    const validType = (['in', 'out', 'repair_in', 'repair_out', 'service', 'lead_acid'].includes(m.type)
       ? m.type
-      : 'in') as 'in' | 'out' | 'repair_in' | 'repair_out' | 'service';
+      : 'in') as 'in' | 'out' | 'repair_in' | 'repair_out' | 'service' | 'lead_acid';
     const initialBatch = m.batchNo || '';
     const modelColours =
       cat === 'vehicle' ? getVehicleColoursForModel(resolvedModelId, resolvedModelName) : [];
@@ -2067,7 +2071,8 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                             <span className="text-[11px] text-slate-600 mt-1 block tabular-nums">
                               Std {analytics.overview.totalStandardClosing} · Repair{' '}
                               {analytics.overview.totalRepairClosing} · Service{' '}
-                              {analytics.overview.totalServiceClosing}
+                              {analytics.overview.totalServiceClosing} · Lead Acid{' '}
+                              {analytics.overview.totalLeadAcidClosing || 0}
                             </span>
                           </div>
 
@@ -2248,6 +2253,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                 <th className="py-2.5 px-3 text-right">Std Bat.</th>
                                 <th className="py-2.5 px-3 text-right">Repair</th>
                                 <th className="py-2.5 px-3 text-right">Service</th>
+                                <th className="py-2.5 px-3 text-right">Lead Acid</th>
                                 <th className="py-2.5 px-3 text-right text-blue-900 bg-blue-50/60">
                                   Total Batteries
                                 </th>
@@ -2270,7 +2276,8 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                 const branchTotalBatteries =
                                   (b.latestClosing || 0) +
                                   (b.latestRepairClosing || 0) +
-                                  (b.latestServiceClosing || 0);
+                                  (b.latestServiceClosing || 0) +
+                                  (b.latestLeadAcidClosing || 0);
                                 return (
                                   <tr key={b.branchId} className="hover:bg-slate-50">
                                     <td className="py-2.5 px-3 font-semibold text-slate-900 whitespace-nowrap">
@@ -2293,6 +2300,9 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                     </td>
                                     <td className="py-2.5 px-3 text-right font-mono text-indigo-800">
                                       {b.latestServiceClosing}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-mono text-teal-800">
+                                      {b.latestLeadAcidClosing || 0}
                                     </td>
                                     <td className="py-2.5 px-3 text-right font-mono font-bold text-blue-900 bg-blue-50/30">
                                       {branchTotalBatteries}
@@ -2364,6 +2374,9 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                 </td>
                                 <td className="py-2.5 px-3 text-right font-mono text-indigo-300">
                                   {analytics.overview.totalServiceClosing}
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono text-teal-300">
+                                  {analytics.overview.totalLeadAcidClosing || 0}
                                 </td>
                                 <td className="py-2.5 px-3 text-right font-mono text-blue-300">
                                   {analytics.overview.totalGrandBatteryClosing}
@@ -2466,7 +2479,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                     -{m.cumulativeOutQty}
                                   </td>
                                   <td className="py-2.5 px-3 text-right font-mono text-slate-800">
-                                    {m.inStockSerials + m.inRepairSerials + m.serviceStandbySerials}
+                                    {m.inStockSerials + m.inRepairSerials + m.serviceStandbySerials + (m.leadAcidSerials || 0)}
                                   </td>
                                   <td className="py-2.5 px-3 text-right font-mono text-slate-600">
                                     {m.dispatchedSerials}
@@ -3772,6 +3785,9 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                               <option value="repair_in">REPAIR IN</option>
                               <option value="repair_out">REPAIR OUT</option>
                               <option value="service">SERVICE</option>
+                              {hasLeadAcidPool(editCategory) && (
+                                <option value="lead_acid">LEAD ACID BATTERY</option>
+                              )}
                             </select>
                           </div>
                         </div>

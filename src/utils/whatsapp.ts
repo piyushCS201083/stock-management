@@ -6,6 +6,7 @@ import {
   VEHICLE_COLOUR_TABLE_SECTIONS,
   normalizeVehicleColourName,
   getCategoryMeta,
+  hasLeadAcidPool,
 } from '../types/stock';
 import { calculateRecordTotals } from './storage';
 import { getIndianCurrentTime } from './date';
@@ -131,6 +132,9 @@ export function formatWhatsAppMessage(
     isVehicle
       ? `🛠 *OWN VEHICLE:* *${totals.service.closing}* units`
       : `🛠 *SERVICE ${upperItem} TOTAL:* *${totals.service.closing}* units`,
+    hasLeadAcidPool(category)
+      ? `🔋 *LEAD ACID BATTERY TOTAL:* *${totals.leadAcid?.closing ?? 0}* units`
+      : '',
     `━━━━━━━━━━━━━━━━━━━━━━━━━`,
     `📷 *Excel sheet snapshot photo updated & verified.*`,
     `⏱ _Updated at: ${getIndianCurrentTime()}_`,

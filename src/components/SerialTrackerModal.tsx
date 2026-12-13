@@ -8,6 +8,7 @@ import {
   StockCategoryId,
   getCategoryMeta,
   getSpecialModelLabel,
+  hasLeadAcidPool,
   getVehicleColoursForModel,
   isFactoryOnlyCategory,
   requiresContainerLot,
@@ -45,7 +46,7 @@ interface SerialTrackerModalProps {
   columns: BatteryColumn[];
   activeBranchId?: string;
   onSaveSerial: (item: BatterySerialItem) => Promise<boolean> | boolean | void;
-  initialStatusFilter?: 'all' | 'in_stock' | 'dispatched' | 'in_repair' | 'service_standby';
+  initialStatusFilter?: 'all' | 'in_stock' | 'dispatched' | 'in_repair' | 'service_standby' | 'lead_acid';
   onDownloadSerialExcel?: () => void;
   isAdminAuthenticated?: boolean;
   category?: StockCategoryId;
@@ -86,7 +87,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
       : '60x24_flat');
 
   const [searchTerm, setSearchTerm] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'in_stock' | 'dispatched' | 'in_repair' | 'service_standby'>(initialStatusFilter);
+  const [statusFilter, setStatusFilter] = useState<'all' | 'in_stock' | 'dispatched' | 'in_repair' | 'service_standby' | 'lead_acid'>(initialStatusFilter);
   const [modelFilter, setModelFilter] = useState<string>('all');
   const [batchFilter, setBatchFilter] = useState<string>('all');
   const [selectedSerial, setSelectedSerial] = useState<BatterySerialItem | null>(null);
@@ -99,7 +100,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
   const [newModelId, setNewModelId] = useState(defaultFallbackModelId);
   const [newBatchNo, setNewBatchNo] = useState('');
   const [newContainerLotNo, setNewContainerLotNo] = useState('');
-  const [newStatus, setNewStatus] = useState<'in_stock' | 'dispatched' | 'in_repair' | 'service_standby'>('in_stock');
+  const [newStatus, setNewStatus] = useState<'in_stock' | 'dispatched' | 'in_repair' | 'service_standby' | 'lead_acid'>('in_stock');
 
   useEffect(() => {
     if (isOpen) {
@@ -114,6 +115,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
     if (
       newModelId !== 'repair' &&
       newModelId !== 'service' &&
+      !(hasLeadAcidPool(category) && newModelId === 'lead_acid') &&
       !columns.some((c) => c.id === newModelId)
     ) {
       const nextId = defaultFallbackModelId;
@@ -251,6 +253,8 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
         ? getSpecialModelLabel('repair', category)
         : newModelId === 'service'
         ? getSpecialModelLabel('service', category, 'short')
+        : newModelId === 'lead_acid' && hasLeadAcidPool(category)
+        ? getSpecialModelLabel('lead_acid', category, 'short')
         : columns.find((c) => c.id === newModelId)?.name || newModelId;
     return serialList.filter((s) => {
       if (!s || s.status === 'dispatched') return false;
@@ -304,6 +308,8 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
         ? { id: 'repair', name: getSpecialModelLabel('repair', category) }
         : newModelId === 'service'
         ? { id: 'service', name: getSpecialModelLabel('service', category, 'short') }
+        : newModelId === 'lead_acid' && hasLeadAcidPool(category)
+        ? { id: 'lead_acid', name: getSpecialModelLabel('lead_acid', category, 'short') }
         : columns.find((c) => c.id === newModelId) || { id: newModelId, name: newModelId };
 
     const cleanLot = normalizeContainerLotNo(newContainerLotNo);
@@ -341,6 +347,8 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
         ? 'repair_in'
         : newStatus === 'service_standby'
         ? 'service'
+        : newStatus === 'lead_acid'
+        ? 'lead_acid'
         : 'in';
 
     const event: BatteryMovementEvent = {
@@ -580,6 +588,14 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                 id: 'service_standby',
                 label: `${isVehicle ? 'Own Vehicle' : 'Service Standby'} (${serialList.filter((s) => s.status === 'service_standby').length})`,
               },
+              ...(hasLeadAcidPool(category)
+                ? [
+                    {
+                      id: 'lead_acid',
+                      label: `Lead Acid (${serialList.filter((s) => s.status === 'lead_acid').length})`,
+                    },
+                  ]
+                : []),
             ].map((tab) => (
               <button
                 key={tab.id}
@@ -709,6 +725,12 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-blue-50 text-blue-800 border border-blue-200">
                             <BatteryCharging className="w-3 h-3 text-blue-600" />
                             Service Standby
+                          </span>
+                        )}
+                        {item.status === 'lead_acid' && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-teal-50 text-teal-800 border border-teal-200">
+                            <BatteryCharging className="w-3 h-3 text-teal-600" />
+                            Lead Acid
                           </span>
                         )}
                       </td>
@@ -1116,6 +1138,9 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                     ))}
                     <option value="repair">{getSpecialModelLabel('repair', category)}</option>
                     <option value="service">{getSpecialModelLabel('service', category, 'short')}</option>
+                    {hasLeadAcidPool(category) && (
+                      <option value="lead_acid">{getSpecialModelLabel('lead_acid', category, 'short')}</option>
+                    )}
                   </select>
                 </div>
 
@@ -1238,6 +1263,9 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                   <option value="service_standby">
                     {isVehicle ? 'Own Vehicle' : 'Service Standby Pool'}
                   </option>
+                  {hasLeadAcidPool(category) && (
+                    <option value="lead_acid">Lead Acid Battery Pool</option>
+                  )}
                 </select>
               </div>
 

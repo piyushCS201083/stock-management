@@ -121,6 +121,15 @@ export function normalizeContainerLotNo(raw?: string | null): string {
     .replace(/\s+/g, ' ');
 }
 
+export const LEAD_ACID_GROUP_SIZE = 5;
+
+export function normalizeLeadAcidGroupNo(raw?: string | null): string {
+  return String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, ' ');
+}
+
 export interface StockCategoryInfo {
   id: StockCategoryId;
   name: string;
@@ -273,11 +282,18 @@ export function normalizeVehicleColourName(colour?: string): string {
   return String(colour || '').trim().toLowerCase();
 }
 
+export function hasLeadAcidPool(category?: string | null): boolean {
+  return category === 'battery';
+}
+
 export function getSpecialModelLabel(
-  modelId: 'repair' | 'service',
+  modelId: 'repair' | 'service' | 'lead_acid',
   category: StockCategoryId = 'battery',
   variant: 'short' | 'full' = 'full'
 ): string {
+  if (modelId === 'lead_acid') {
+    return variant === 'short' ? 'LEAD ACID BATTERY' : 'LEAD ACID BATTERY TOTAL';
+  }
   if (category === 'vehicle') {
     if (modelId === 'repair') return 'OLD VEHICLE';
     return 'OWN VEHICLE';
@@ -421,6 +437,7 @@ export interface StockTransactionEntry {
     | 'repair_in'
     | 'repair_out'
     | 'service'
+    | 'lead_acid'
     | 'transfer_out'
     | 'transfer_in'
     | 'adjustment';
@@ -503,7 +520,7 @@ export interface BatteryMovementEvent {
   id: string;
   timestamp: string; // ISO string
   date: string; // DD-MM-YYYY
-  type: 'in' | 'out' | 'repair_in' | 'repair_out' | 'service';
+  type: 'in' | 'out' | 'repair_in' | 'repair_out' | 'service' | 'lead_acid';
   cause: string;
   partner?: string; // e.g. "Luvkush", "Aman Wadhwani"
   vehicleOrLocation?: string; // e.g. "Service center", "Morar"
@@ -518,7 +535,7 @@ export interface BatterySerialItem {
   modelId: string;
   modelName: string;
   branchId?: string;
-  status: 'in_stock' | 'dispatched' | 'in_repair' | 'service_standby';
+  status: 'in_stock' | 'dispatched' | 'in_repair' | 'service_standby' | 'lead_acid';
   inwardDate: string;
   inwardCause?: string;
   inwardPartner?: string;
@@ -536,6 +553,7 @@ export interface BatterySerialItem {
   chassisLotNo?: string;
   motorLotNo?: string;
   controllerLotNo?: string;
+  leadAcidGroupNo?: string;
   history: BatteryMovementEvent[];
 }
 
@@ -549,6 +567,7 @@ export interface BranchTransferSerialDetail {
   chassisLotNo?: string;
   motorLotNo?: string;
   controllerLotNo?: string;
+  leadAcidGroupNo?: string;
 }
 
 export interface BranchTransferItem {

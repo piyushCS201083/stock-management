@@ -1198,6 +1198,80 @@ export async function apiBulkSaveSerials(items: BatterySerialItem[]): Promise<Ba
   return res.items;
 }
 
+export async function apiManageLeadAcidGroup(params: {
+  branchId: string;
+  action: 'group' | 'ungroup';
+  groupNo?: string;
+  serialNos?: string[];
+}): Promise<{
+  success: boolean;
+  items: BatterySerialItem[];
+  groupNo?: string;
+  persistedToServer: boolean;
+  persistedToRemote: boolean;
+  isLocalMode: boolean;
+  storage?: string;
+  connectionState?: string;
+  error?: string;
+}> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/serials/lead-acid-group`, {
+      method: 'POST',
+      headers: buildBranchHeaders(true),
+      body: JSON.stringify(params),
+    });
+    handleMaybeUnauthorized(res);
+    const json = await safeParseJsonResponse(res);
+    const {
+      persistedToServer,
+      persistedToRemote,
+      isLocalMode,
+      connectionState,
+    } = evaluateServerPersistence(res.ok, json);
+    if (res.ok && json?.success && Array.isArray(json.data) && persistedToServer) {
+      const refreshed = loadLocalSerials();
+      json.data.forEach((savedItem: BatterySerialItem) => {
+        if (savedItem?.serialNo) {
+          refreshed[savedItem.serialNo.trim().toUpperCase()] = savedItem;
+        }
+      });
+      saveLocalSerials(refreshed);
+      return {
+        success: true,
+        items: json.data,
+        groupNo: json.groupNo,
+        persistedToServer: true,
+        persistedToRemote,
+        isLocalMode,
+        storage: json.storage,
+        connectionState,
+        error: json.remoteError,
+      };
+    }
+    return {
+      success: false,
+      items: [],
+      persistedToServer: false,
+      persistedToRemote: false,
+      isLocalMode: false,
+      storage: json?.storage,
+      connectionState: json?.connectionState || 'disconnected',
+      error: json?.error || json?.remoteError || `Lead Acid group update failed (HTTP ${res.status})`,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      items: [],
+      persistedToServer: false,
+      persistedToRemote: false,
+      isLocalMode: false,
+      connectionState: 'disconnected',
+      error: err?.message || 'Network unavailable — Lead Acid grouping requires backend sync',
+    };
+  }
+}
+
 export async function flushPendingSerialsToServer(
   serialsMap: Record<string, BatterySerialItem>,
   explicitKeys?: string[]
@@ -1608,12 +1682,14 @@ export interface BackendBranchAnalytic {
   latestClosing: number;
   latestRepairClosing: number;
   latestServiceClosing: number;
+  latestLeadAcidClosing?: number;
   cumulativeIn: number;
   cumulativeOut: number;
   serialsInStock: number;
   serialsDispatched: number;
   serialsInRepair: number;
   serialsServiceStandby: number;
+  serialsLeadAcid?: number;
   serialsTotal: number;
   unserializedGap: number;
   incomingPendingTransfers: number;
@@ -1635,6 +1711,7 @@ export interface BackendModelAnalytic {
   dispatchedSerials: number;
   inRepairSerials: number;
   serviceStandbySerials: number;
+  leadAcidSerials?: number;
   totalSerials: number;
   unserializedGap: number;
   stockStatus: 'healthy' | 'low' | 'empty';
@@ -1650,6 +1727,7 @@ export interface BackendAnalyticsSnapshot {
     totalStandardClosing: number;
     totalRepairClosing: number;
     totalServiceClosing: number;
+    totalLeadAcidClosing?: number;
     totalGrandBatteryClosing: number;
     cumulativeInward: number;
     cumulativeOutward: number;
@@ -1659,6 +1737,7 @@ export interface BackendAnalyticsSnapshot {
       dispatched: number;
       in_repair: number;
       service_standby: number;
+      lead_acid?: number;
     };
     totalUnserializedGap: number;
     totalChargerModelsLatest: number;
@@ -1899,7 +1978,7 @@ export async function apiAdminUpdateMovement(
       controllerNo?: string;
       currentHolderOrLocation?: string;
       date: string;
-      type: 'in' | 'out' | 'repair_in' | 'repair_out' | 'service';
+      type: 'in' | 'out' | 'repair_in' | 'repair_out' | 'service' | 'lead_acid';
       branchId: string;
       partner?: string;
       vehicleOrLocation?: string;
