@@ -1899,11 +1899,19 @@ export async function deleteRecord(date: string): Promise<{
 export async function getColumns(): Promise<BatteryColumn[]> {
   await assertRemoteDbReadyIfConfigured();
 
+  const ensureLeadAcid = (cols: BatteryColumn[]) => {
+    if (!Array.isArray(cols) || cols.length === 0) return DEFAULT_BATTERY_COLUMNS;
+    if (!cols.some((c) => c.id === 'lead_acid_battery' || c.name.toLowerCase().includes('lead acid'))) {
+      return [{ id: 'lead_acid_battery', name: 'Lead Acid Battery' }, ...cols];
+    }
+    return cols;
+  };
+
   if (isPostgresConnected && pgPool) {
     const res = await pgQueryWithRetry("SELECT data FROM battery_metadata WHERE key = 'columns'");
     if (res.rows.length > 0 && res.rows[0].data) {
       const cols = typeof res.rows[0].data === 'string' ? JSON.parse(res.rows[0].data) : res.rows[0].data;
-      if (Array.isArray(cols) && cols.length > 0) return cols;
+      if (Array.isArray(cols) && cols.length > 0) return ensureLeadAcid(cols);
     }
     return DEFAULT_BATTERY_COLUMNS;
   }
@@ -1920,13 +1928,13 @@ export async function getColumns(): Promise<BatteryColumn[]> {
     }
     if (data?.data) {
       const cols = typeof data.data === 'string' ? JSON.parse(data.data) : data.data;
-      if (Array.isArray(cols) && cols.length > 0) return cols;
+      if (Array.isArray(cols) && cols.length > 0) return ensureLeadAcid(cols);
     }
     return DEFAULT_BATTERY_COLUMNS;
   }
 
   const local = readLocalFile();
-  return local.columns || DEFAULT_BATTERY_COLUMNS;
+  return ensureLeadAcid(local.columns || DEFAULT_BATTERY_COLUMNS);
 }
 
 export async function saveColumnsWithStatus(

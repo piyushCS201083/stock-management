@@ -370,7 +370,13 @@ export function loadColumns(): BatteryColumn[] {
   try {
     const data = localStorage.getItem(STORAGE_KEYS.COLUMNS);
     if (data) {
-      return JSON.parse(data);
+      const parsed = JSON.parse(data);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        if (!parsed.some((c: BatteryColumn) => c.id === 'lead_acid_battery' || c.name.toLowerCase().includes('lead acid'))) {
+          return [{ id: 'lead_acid_battery', name: 'Lead Acid Battery' }, ...parsed];
+        }
+        return parsed;
+      }
     }
   } catch (e) {
     console.error('Failed to load columns', e);
