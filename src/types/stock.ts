@@ -592,6 +592,7 @@ export interface BranchTransfer {
 }
 
 export const DEFAULT_BATTERY_COLUMNS: BatteryColumn[] = [
+  { id: 'lead_acid_battery', name: 'Lead Acid Battery' },
   { id: '60x24_old', name: '60×24 OLD' },
   { id: '60x24_flat', name: '60×24 FLAT' },
   { id: '60x30_old', name: '60×30 OLD' },
@@ -607,6 +608,7 @@ export const DEFAULT_BATTERY_COLUMNS: BatteryColumn[] = [
 export const INITIAL_RECORD_31_10_2026: DayRecord = {
   date: '31-10-2026',
   stock: {
+    'lead_acid_battery': 5,
     '60x24_old': 2,
     '60x24_flat': 0,
     '60x30_old': 0,
@@ -620,6 +622,7 @@ export const INITIAL_RECORD_31_10_2026: DayRecord = {
     'service': 2,
   },
   inStock: {
+    'lead_acid_battery': 0,
     '60x24_old': 0,
     '60x24_flat': 1,
     '60x30_old': 0,
@@ -637,6 +640,7 @@ export const INITIAL_RECORD_31_10_2026: DayRecord = {
     '60x30_flat': 'Service center\nse, luvkush le\nkar aaya',
   },
   outStock: {
+    'lead_acid_battery': 0,
     '60x24_old': 0,
     '60x24_flat': 0,
     '60x30_old': 0,
@@ -741,6 +745,66 @@ export const INITIAL_BASELINE_SERIALS: Record<string, BatterySerialItem> = {
         vehicleOrLocation: 'Morar Hub Vehicle',
       },
     ],
+  },
+  'LAB-SET1-01': {
+    serialNo: 'LAB-SET1-01',
+    batchNo: 'Lead Acid Battery',
+    modelId: 'lead_acid_battery',
+    modelName: 'Lead Acid Battery',
+    status: 'in_stock',
+    inwardDate: '31-10-2026',
+    inwardPartner: 'Factory Direct',
+    inwardCause: 'Lead acid battery set of 5 inward',
+    groupNo: 'GRP-LEAD-01',
+    history: [{ id: 'evt_lab_1', timestamp: '2026-10-31T10:00:00.000Z', date: '31-10-2026', type: 'in', cause: 'Lead acid set 5' }],
+  },
+  'LAB-SET1-02': {
+    serialNo: 'LAB-SET1-02',
+    batchNo: 'Lead Acid Battery',
+    modelId: 'lead_acid_battery',
+    modelName: 'Lead Acid Battery',
+    status: 'in_stock',
+    inwardDate: '31-10-2026',
+    inwardPartner: 'Factory Direct',
+    inwardCause: 'Lead acid battery set of 5 inward',
+    groupNo: 'GRP-LEAD-01',
+    history: [{ id: 'evt_lab_2', timestamp: '2026-10-31T10:00:00.000Z', date: '31-10-2026', type: 'in', cause: 'Lead acid set 5' }],
+  },
+  'LAB-SET1-03': {
+    serialNo: 'LAB-SET1-03',
+    batchNo: 'Lead Acid Battery',
+    modelId: 'lead_acid_battery',
+    modelName: 'Lead Acid Battery',
+    status: 'in_stock',
+    inwardDate: '31-10-2026',
+    inwardPartner: 'Factory Direct',
+    inwardCause: 'Lead acid battery set of 5 inward',
+    groupNo: 'GRP-LEAD-01',
+    history: [{ id: 'evt_lab_3', timestamp: '2026-10-31T10:00:00.000Z', date: '31-10-2026', type: 'in', cause: 'Lead acid set 5' }],
+  },
+  'LAB-SET1-04': {
+    serialNo: 'LAB-SET1-04',
+    batchNo: 'Lead Acid Battery',
+    modelId: 'lead_acid_battery',
+    modelName: 'Lead Acid Battery',
+    status: 'in_stock',
+    inwardDate: '31-10-2026',
+    inwardPartner: 'Factory Direct',
+    inwardCause: 'Lead acid battery set of 5 inward',
+    groupNo: 'GRP-LEAD-01',
+    history: [{ id: 'evt_lab_4', timestamp: '2026-10-31T10:00:00.000Z', date: '31-10-2026', type: 'in', cause: 'Lead acid set 5' }],
+  },
+  'LAB-SET1-05': {
+    serialNo: 'LAB-SET1-05',
+    batchNo: 'Lead Acid Battery',
+    modelId: 'lead_acid_battery',
+    modelName: 'Lead Acid Battery',
+    status: 'in_stock',
+    inwardDate: '31-10-2026',
+    inwardPartner: 'Factory Direct',
+    inwardCause: 'Lead acid battery set of 5 inward',
+    groupNo: 'GRP-LEAD-01',
+    history: [{ id: 'evt_lab_5', timestamp: '2026-10-31T10:00:00.000Z', date: '31-10-2026', type: 'in', cause: 'Lead acid set 5' }],
   },
 };
 
