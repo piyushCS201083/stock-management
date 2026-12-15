@@ -209,6 +209,7 @@ export interface BranchTransferDispatchPayload {
   clientTransferId?: string;
   toBranchId: string;
   date: string;
+  category?: StockCategoryId;
   items: Array<{
     modelId: string;
     modelName: string;

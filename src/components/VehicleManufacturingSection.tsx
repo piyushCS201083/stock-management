@@ -1,7 +1,10 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import {
+  BRANCHES,
   BatteryColumn,
   BatterySerialItem,
+  BranchTransfer,
+  DEFAULT_BRANCH_ID,
   FACTORY_BRANCH_ID,
   ManufacturingRecord,
   StockCategoryId,
@@ -49,6 +52,8 @@ import {
   Link2,
   Trash2,
   Package,
+  Send,
+  Building2,
 } from 'lucide-react';
 
 interface VehicleManufacturingUnit {
@@ -87,6 +92,28 @@ const ensureMfgUnitsCount = (
   return next.slice(0, safeCount);
 };
 
+export interface SendManufacturedVehicleUnit {
+  serialNo: string;
+  chassisNo: string;
+  motorNo?: string;
+  controllerNo?: string;
+  modelId: string;
+  modelName: string;
+  colour: string;
+  containerLotNo?: string;
+  chassisLotNo?: string;
+  motorLotNo?: string;
+  controllerLotNo?: string;
+}
+
+export interface SendManufacturedVehiclesPayload {
+  vehicles: SendManufacturedVehicleUnit[];
+  toBranchId: string;
+  date: string;
+  partner?: string;
+  notes?: string;
+}
+
 interface VehicleManufacturingSectionProps {
   activeBranchId: string;
   currentDate: string;
@@ -96,11 +123,15 @@ interface VehicleManufacturingSectionProps {
   motorSerials: Record<string, BatterySerialItem>;
   controllerSerials: Record<string, BatterySerialItem>;
   manufacturingLogs: ManufacturingRecord[];
+  transfers?: BranchTransfer[];
   vehicleClosingTotal: number;
   chassisClosingTotal: number;
   motorClosingTotal: number;
   controllerClosingTotal: number;
   onManufactureSuccess: (result: ExecuteManufacturingResult) => void;
+  onSendVehiclesToBranch?: (
+    payload: SendManufacturedVehiclesPayload
+  ) => Promise<{ ok: boolean; error?: string }>;
   onSelectVehicleSerial?: (serialNo: string) => void;
   onSelectCategory?: (cat: StockCategoryId) => void;
   showToast?: (msg: string) => void;
@@ -115,11 +146,13 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
   motorSerials,
   controllerSerials,
   manufacturingLogs,
+  transfers = [],
   vehicleClosingTotal,
   chassisClosingTotal,
   motorClosingTotal,
   controllerClosingTotal,
   onManufactureSuccess,
+  onSendVehiclesToBranch,
   onSelectVehicleSerial,
   onSelectCategory,
   showToast,
@@ -153,6 +186,27 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
   const [aiCameraTarget, setAiCameraTarget] = useState<CameraOrScanTarget | null>(null);
   const [barcodeScanTarget, setBarcodeScanTarget] = useState<CameraOrScanTarget | null>(null);
   const [logSearchQuery, setLogSearchQuery] = useState('');
+
+  // Send manufactured vehicle(s) to another branch stock
+  const targetBranches = useMemo(
+    () => BRANCHES.filter((b) => b.id !== FACTORY_BRANCH_ID),
+    []
+  );
+  const [selectedLogSerials, setSelectedLogSerials] = useState<string[]>([]);
+  const [isSendModalOpen, setIsSendModalOpen] = useState(false);
+  const [sendTargetBranchId, setSendTargetBranchId] = useState<string>(
+    () => BRANCHES.find((b) => b.id !== FACTORY_BRANCH_ID)?.id || 'main'
+  );
+  const [sendDate, setSendDate] = useState<string>(
+    currentDate && !isAfterTodayIST(currentDate) ? currentDate : todayIST
+  );
+  const [sendSelectedSerials, setSendSelectedSerials] = useState<string[]>([]);
+  const [sendPartner, setSendPartner] = useState('');
+  const [sendNotes, setSendNotes] = useState('');
+  const [sendSearchQuery, setSendSearchQuery] = useState('');
+  const [sendSourceFilter, setSendSourceFilter] = useState<'all' | 'manufactured' | 'stock'>('all');
+  const [sendSubmitting, setSendSubmitting] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
 
   useEffect(() => {
     if (isFormOpen) {
@@ -454,6 +508,320 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
       ].some((val) => val && String(val).toLowerCase().includes(q))
     );
   }, [manufacturingLogs, logSearchQuery]);
+
+  const pendingTransferBySerial = useMemo(() => {
+    const map = new Map<string, { toBranchId: string; toBranchName: string }>();
+    transfers.forEach((trf) => {
+      if (!trf || (trf.category || 'battery') !== 'vehicle') return;
+      if (trf.fromBranchId !== FACTORY_BRANCH_ID) return;
+      (trf.items || []).forEach((it) => {
+        if (it.received) return;
+        (it.serialNos || []).forEach((sn) => {
+          const clean = sn.trim().toUpperCase();
+          if (clean && !map.has(clean)) {
+            map.set(clean, {
+              toBranchId: trf.toBranchId,
+              toBranchName: trf.toBranchName,
+            });
+          }
+        });
+      });
+    });
+    return map;
+  }, [transfers]);
+
+  const vehicleSerialLookup = useMemo(() => {
+    const map = new Map<string, BatterySerialItem>();
+    Object.values(vehicleSerials || {}).forEach((vs) => {
+      if (!vs) return;
+      const sn = (vs.serialNo || '').trim().toUpperCase();
+      const ch = (vs.chassisNo || '').trim().toUpperCase();
+      if (sn && !map.has(sn)) map.set(sn, vs);
+      if (ch && !map.has(ch)) map.set(ch, vs);
+    });
+    return map;
+  }, [vehicleSerials]);
+
+  const manufacturingLogStatusById = useMemo(() => {
+    const statusMap = new Map<
+      string,
+      {
+        cleanSerial: string;
+        canSend: boolean;
+        kind: 'in_factory' | 'in_transit' | 'at_branch' | 'dispatched';
+        label: string;
+        unitPayload: SendManufacturedVehicleUnit;
+      }
+    >();
+    const claimedLatestSerial = new Set<string>();
+
+    manufacturingLogs.forEach((log) => {
+      const cleanSerial = (log.vehicleSerialNo || log.chassisNo || '').trim().toUpperCase();
+      const vehItem = cleanSerial ? vehicleSerialLookup.get(cleanSerial) : undefined;
+      const pendingTrf = cleanSerial ? pendingTransferBySerial.get(cleanSerial) : undefined;
+      const isLatestForSerial = Boolean(cleanSerial && !claimedLatestSerial.has(cleanSerial));
+      if (cleanSerial) claimedLatestSerial.add(cleanSerial);
+
+      const unitPayload: SendManufacturedVehicleUnit = {
+        serialNo: vehItem?.serialNo || cleanSerial,
+        chassisNo: (vehItem?.chassisNo || log.chassisNo || cleanSerial).trim().toUpperCase(),
+        motorNo: (vehItem?.motorNo || log.motorNo || '').trim().toUpperCase() || undefined,
+        controllerNo:
+          (vehItem?.controllerNo || log.controllerNo || '').trim().toUpperCase() || undefined,
+        modelId: vehItem?.modelId || log.modelId,
+        modelName: vehItem?.modelName || log.modelName,
+        colour: (vehItem?.batchNo || log.colour || '').trim(),
+        containerLotNo: vehItem?.containerLotNo || log.containerLotNo,
+        chassisLotNo: vehItem?.chassisLotNo || log.chassisLotNo,
+        motorLotNo: vehItem?.motorLotNo || log.motorLotNo,
+        controllerLotNo: vehItem?.controllerLotNo || log.controllerLotNo,
+      };
+
+      if (!isLatestForSerial) {
+        statusMap.set(log.id, {
+          cleanSerial,
+          canSend: false,
+          kind: 'dispatched',
+          label: 'Superseded',
+          unitPayload,
+        });
+        return;
+      }
+
+      if (pendingTrf) {
+        const shortDest =
+          BRANCHES.find((b) => b.id === pendingTrf.toBranchId)?.shortName ||
+          pendingTrf.toBranchName;
+        statusMap.set(log.id, {
+          cleanSerial,
+          canSend: false,
+          kind: 'in_transit',
+          label: `Pending → ${shortDest}`,
+          unitPayload,
+        });
+        return;
+      }
+
+      const itemBranchId = vehItem?.branchId || FACTORY_BRANCH_ID;
+      if (vehItem && vehItem.status === 'in_stock' && itemBranchId === FACTORY_BRANCH_ID) {
+        statusMap.set(log.id, {
+          cleanSerial,
+          canSend: true,
+          kind: 'in_factory',
+          label: 'In Factory Stock',
+          unitPayload,
+        });
+        return;
+      }
+
+      if (vehItem && vehItem.status === 'in_stock' && itemBranchId !== FACTORY_BRANCH_ID) {
+        const destName =
+          BRANCHES.find((b) => b.id === itemBranchId)?.shortName || itemBranchId;
+        statusMap.set(log.id, {
+          cleanSerial,
+          canSend: false,
+          kind: 'at_branch',
+          label: `In ${destName}`,
+          unitPayload,
+        });
+        return;
+      }
+
+      statusMap.set(log.id, {
+        cleanSerial,
+        canSend: false,
+        kind: 'dispatched',
+        label: vehItem?.outwardPartner ? `Sent · ${vehItem.outwardPartner}` : 'Dispatched',
+        unitPayload,
+      });
+    });
+
+    return statusMap;
+  }, [manufacturingLogs, vehicleSerialLookup, pendingTransferBySerial]);
+
+  const sendableReadyVehicles = useMemo(() => {
+    const list: Array<{
+      id: string;
+      source: 'manufactured' | 'stock';
+      dateLabel: string;
+      unit: SendManufacturedVehicleUnit;
+      cleanSerial: string;
+    }> = [];
+    const seen = new Set<string>();
+
+    manufacturingLogs.forEach((log) => {
+      const info = manufacturingLogStatusById.get(log.id);
+      if (info?.canSend && info.cleanSerial && !seen.has(info.cleanSerial)) {
+        seen.add(info.cleanSerial);
+        if (info.unitPayload.chassisNo) seen.add(info.unitPayload.chassisNo);
+        list.push({
+          id: log.id,
+          source: 'manufactured',
+          dateLabel: log.date || '',
+          unit: info.unitPayload,
+          cleanSerial: info.cleanSerial,
+        });
+      }
+    });
+
+    const otherFactoryVehicles = Object.values(vehicleSerials || {})
+      .filter((vs) => {
+        if (!vs || vs.status !== 'in_stock') return false;
+        const bId = (vs.branchId || DEFAULT_BRANCH_ID).trim();
+        if (bId !== FACTORY_BRANCH_ID) return false;
+        if (vs.modelId === 'repair' || vs.modelId === 'service') return false;
+        const cleanSerial = (vs.serialNo || vs.chassisNo || '').trim().toUpperCase();
+        const cleanChassis = (vs.chassisNo || vs.serialNo || '').trim().toUpperCase();
+        if (!cleanSerial || seen.has(cleanSerial) || (cleanChassis && seen.has(cleanChassis))) {
+          return false;
+        }
+        if (pendingTransferBySerial.has(cleanSerial) || (cleanChassis && pendingTransferBySerial.has(cleanChassis))) {
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const dCmp = (b.inwardDate || '').localeCompare(a.inwardDate || '');
+        if (dCmp !== 0) return dCmp;
+        return (a.serialNo || '').localeCompare(b.serialNo || '');
+      });
+
+    otherFactoryVehicles.forEach((vs) => {
+      const cleanSerial = (vs.serialNo || vs.chassisNo || '').trim().toUpperCase();
+      const cleanChassis = (vs.chassisNo || vs.serialNo || cleanSerial).trim().toUpperCase();
+      if (!cleanSerial || seen.has(cleanSerial)) return;
+      seen.add(cleanSerial);
+      seen.add(cleanChassis);
+      list.push({
+        id: `stock_${cleanSerial}`,
+        source: 'stock',
+        dateLabel: vs.inwardDate || '',
+        cleanSerial,
+        unit: {
+          serialNo: vs.serialNo || cleanSerial,
+          chassisNo: cleanChassis,
+          motorNo: vs.motorNo?.trim().toUpperCase() || undefined,
+          controllerNo: vs.controllerNo?.trim().toUpperCase() || undefined,
+          modelId: vs.modelId,
+          modelName: vs.modelName,
+          colour: (vs.batchNo || '').trim(),
+          containerLotNo: vs.containerLotNo,
+          chassisLotNo: vs.chassisLotNo,
+          motorLotNo: vs.motorLotNo,
+          controllerLotNo: vs.controllerLotNo,
+        },
+      });
+    });
+
+    return list;
+  }, [manufacturingLogs, manufacturingLogStatusById, vehicleSerials, pendingTransferBySerial]);
+
+  const manufacturedReadyCount = useMemo(
+    () => sendableReadyVehicles.filter((v) => v.source === 'manufactured').length,
+    [sendableReadyVehicles]
+  );
+
+  const directStockReadyCount = useMemo(
+    () => sendableReadyVehicles.filter((v) => v.source === 'stock').length,
+    [sendableReadyVehicles]
+  );
+
+  const filteredSendableVehicles = useMemo(() => {
+    const q = sendSearchQuery.trim().toLowerCase();
+    return sendableReadyVehicles.filter((item) => {
+      if (sendSourceFilter !== 'all' && item.source !== sendSourceFilter) return false;
+      if (!q) return true;
+      return [
+        item.unit.chassisNo,
+        item.unit.serialNo,
+        item.unit.motorNo,
+        item.unit.controllerNo,
+        item.unit.modelName,
+        item.unit.colour,
+        item.unit.containerLotNo,
+      ].some((val) => val && String(val).toLowerCase().includes(q));
+    });
+  }, [sendableReadyVehicles, sendSearchQuery, sendSourceFilter]);
+
+  const sendableSerialSet = useMemo(
+    () => new Set(sendableReadyVehicles.map((x) => x.cleanSerial)),
+    [sendableReadyVehicles]
+  );
+
+  useEffect(() => {
+    setSelectedLogSerials((prev) => {
+      const filtered = prev.filter((sn) => sendableSerialSet.has(sn));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+  }, [sendableSerialSet]);
+
+  const openSendToBranchModal = (initialSerials?: string[]) => {
+    if (sendableReadyVehicles.length === 0) {
+      showToast?.('No ready vehicles with serial numbers are currently in Factory Stock to send.');
+      return;
+    }
+    const validInitial = (initialSerials || []).filter((sn) => sendableSerialSet.has(sn));
+    const defaults =
+      validInitial.length > 0
+        ? validInitial
+        : selectedLogSerials.length > 0
+        ? selectedLogSerials.filter((sn) => sendableSerialSet.has(sn))
+        : sendableReadyVehicles.length === 1
+        ? [sendableReadyVehicles[0].cleanSerial]
+        : [];
+    setSendSelectedSerials(defaults);
+    setSendTargetBranchId((prev) =>
+      targetBranches.some((b) => b.id === prev) ? prev : targetBranches[0]?.id || 'main'
+    );
+    setSendDate(currentDate && !isAfterTodayIST(currentDate) ? currentDate : todayIST);
+    setSendPartner('');
+    setSendNotes('');
+    setSendSearchQuery('');
+    setSendSourceFilter('all');
+    setSendError(null);
+    setIsSendModalOpen(true);
+  };
+
+  const handleConfirmSendToBranch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onSendVehiclesToBranch) return;
+    setSendError(null);
+
+    const chosenSet = new Set(sendSelectedSerials);
+    const chosenUnits = sendableReadyVehicles
+      .filter((item) => chosenSet.has(item.cleanSerial))
+      .map((item) => item.unit);
+
+    if (chosenUnits.length === 0) {
+      setSendError('Please select at least 1 ready vehicle to send.');
+      return;
+    }
+    if (!sendTargetBranchId || sendTargetBranchId === FACTORY_BRANCH_ID) {
+      setSendError('Please select a destination branch.');
+      return;
+    }
+
+    setSendSubmitting(true);
+    try {
+      const res = await onSendVehiclesToBranch({
+        vehicles: chosenUnits,
+        toBranchId: sendTargetBranchId,
+        date: sendDate,
+        partner: sendPartner.trim() || undefined,
+        notes: sendNotes.trim() || undefined,
+      });
+      if (!res.ok) {
+        setSendError(res.error || 'Could not send manufactured vehicle(s) to branch.');
+        return;
+      }
+      setSelectedLogSerials((prev) => prev.filter((sn) => !chosenSet.has(sn)));
+      setIsSendModalOpen(false);
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : 'Failed to send manufactured vehicle(s).');
+    } finally {
+      setSendSubmitting(false);
+    }
+  };
 
   const updateUnitField = (
     scope: 'primary' | number,
@@ -938,7 +1306,7 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
       )}
 
       {/* Manufactured Vehicles Assembly Log Bar */}
-      <div className="bg-slate-50 px-4 py-2.5 flex items-center justify-between border-t border-slate-200 text-xs">
+      <div className="bg-slate-50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 text-xs">
         <button
           type="button"
           onClick={() => setIsLogExpanded((v) => !v)}
@@ -953,13 +1321,28 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
           )}
         </button>
 
-        {manufacturingLogs[0] && (
-          <span className="text-[11px] text-slate-500 hidden sm:inline font-mono">
-            Latest: <strong className="text-slate-800">{manufacturingLogs[0].vehicleSerialNo}</strong> (
-            {manufacturingLogs[0].modelName} · {manufacturingLogs[0].colour}
-            {manufacturingLogs[0].containerLotNo ? ` · Lot: ${manufacturingLogs[0].containerLotNo}` : ''})
-          </span>
-        )}
+        <div className="flex flex-wrap items-center gap-2.5 ml-auto">
+          {manufacturingLogs[0] && (
+            <span className="text-[11px] text-slate-500 hidden md:inline font-mono">
+              Latest: <strong className="text-slate-800">{manufacturingLogs[0].vehicleSerialNo}</strong> (
+              {manufacturingLogs[0].modelName} · {manufacturingLogs[0].colour}
+              {manufacturingLogs[0].containerLotNo ? ` · Lot: ${manufacturingLogs[0].containerLotNo}` : ''})
+            </span>
+          )}
+          {onSendVehiclesToBranch && sendableReadyVehicles.length > 0 && (
+            <button
+              type="button"
+              onClick={() => openSendToBranchModal()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold text-white bg-indigo-600 hover:bg-indigo-700 active:scale-[0.99] rounded-lg shadow-xs transition-all cursor-pointer"
+              title={`Send ready vehicles from factory stock to any branch (${manufacturedReadyCount} manufactured + ${directStockReadyCount} direct factory stock)`}
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>
+                Send to Branch ({sendableReadyVehicles.length})
+              </span>
+            </button>
+          )}
+        </div>
       </div>
 
       {isLogExpanded && (
@@ -991,9 +1374,21 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                     </button>
                   )}
                 </div>
-                <span className="text-[11px] font-semibold text-slate-500 shrink-0">
-                  Showing {filteredManufacturingLogs.length} of {manufacturingLogs.length}
-                </span>
+                <div className="flex items-center flex-wrap gap-2 shrink-0">
+                  <span className="text-[11px] font-semibold text-slate-500">
+                    Showing {filteredManufacturingLogs.length} of {manufacturingLogs.length}
+                  </span>
+                  {onSendVehiclesToBranch && selectedLogSerials.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => openSendToBranchModal(selectedLogSerials)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg shadow-xs cursor-pointer"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>Send Selected ({selectedLogSerials.length})</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               {filteredManufacturingLogs.length === 0 ? (
@@ -1001,84 +1396,178 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                   No manufactured vehicle matching <strong className="font-mono text-slate-800">&quot;{logSearchQuery.trim()}&quot;</strong>.
                 </div>
               ) : (
-                <div className="overflow-x-auto border border-slate-200 rounded-xl">
-                  <table className="w-full text-left text-xs border-collapse">
-                    <thead>
-                      <tr className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
-                        <th className="py-2 px-3">Date</th>
-                        <th className="py-2 px-3">Model &amp; Colour</th>
-                        <th className="py-2 px-3">Container / Lot No.</th>
-                        <th className="py-2 px-3">Unified Vehicle / Chassis No.</th>
-                        <th className="py-2 px-3">Motor No.</th>
-                        <th className="py-2 px-3">Controller No.</th>
-                        <th className="py-2 px-3">By</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200">
-                      {filteredManufacturingLogs.slice(0, 50).map((log) => (
-                        <tr key={log.id} className="hover:bg-slate-50">
-                          <td className="py-2 px-3 font-mono text-slate-700 whitespace-nowrap">{log.date}</td>
-                          <td className="py-2 px-3 whitespace-nowrap">
-                            <span className="font-bold text-slate-900">{log.modelName}</span>
-                            {log.colour && (
-                              <span className="ml-1.5 px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-bold">
-                                {log.colour}
-                              </span>
+                (() => {
+                  const visibleLogs = filteredManufacturingLogs.slice(0, 50);
+                  const visibleSendableSerials = visibleLogs
+                    .map((l) => manufacturingLogStatusById.get(l.id))
+                    .filter((info): info is NonNullable<typeof info> => Boolean(info?.canSend && info.cleanSerial))
+                    .map((info) => info.cleanSerial);
+                  const allVisibleSelected =
+                    visibleSendableSerials.length > 0 &&
+                    visibleSendableSerials.every((sn) => selectedLogSerials.includes(sn));
+
+                  return (
+                    <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                      <table className="w-full text-left text-xs border-collapse">
+                        <thead>
+                          <tr className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
+                            {onSendVehiclesToBranch && (
+                              <th className="py-2 px-2.5 w-8 text-center">
+                                <input
+                                  type="checkbox"
+                                  aria-label="Select all in-stock manufactured vehicles"
+                                  checked={allVisibleSelected}
+                                  disabled={visibleSendableSerials.length === 0}
+                                  onChange={() => {
+                                    if (allVisibleSelected) {
+                                      const visibleSet = new Set(visibleSendableSerials);
+                                      setSelectedLogSerials((prev) =>
+                                        prev.filter((sn) => !visibleSet.has(sn))
+                                      );
+                                    } else {
+                                      setSelectedLogSerials((prev) =>
+                                        Array.from(new Set([...prev, ...visibleSendableSerials]))
+                                      );
+                                    }
+                                  }}
+                                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer disabled:opacity-40"
+                                />
+                              </th>
                             )}
-                          </td>
-                          <td className="py-2 px-3 whitespace-nowrap">
-                            {log.containerLotNo ? (
-                              <div className="space-y-0.5">
-                                <span className="inline-block px-2 py-0.5 rounded bg-indigo-50 text-indigo-900 border border-indigo-200 font-mono font-bold text-[10px]">
-                                  {log.containerLotNo}
-                                </span>
-                                {(log.chassisLotNo || log.motorLotNo || log.controllerLotNo) &&
-                                  (log.chassisLotNo !== log.containerLotNo ||
-                                    log.motorLotNo !== log.containerLotNo ||
-                                    log.controllerLotNo !== log.containerLotNo) && (
-                                    <div className="text-[9px] font-mono text-slate-500">
-                                      {[
-                                        log.chassisLotNo ? `C:${log.chassisLotNo}` : '',
-                                        log.motorLotNo ? `M:${log.motorLotNo}` : '',
-                                        log.controllerLotNo ? `Ctl:${log.controllerLotNo}` : '',
-                                      ]
-                                        .filter(Boolean)
-                                        .join(' · ')}
-                                    </div>
+                            <th className="py-2 px-3">Date</th>
+                            <th className="py-2 px-3">Model &amp; Colour</th>
+                            <th className="py-2 px-3">Container / Lot No.</th>
+                            <th className="py-2 px-3">Unified Vehicle / Chassis No.</th>
+                            <th className="py-2 px-3">Motor No.</th>
+                            <th className="py-2 px-3">Controller No.</th>
+                            <th className="py-2 px-3">Stock / Branch</th>
+                            {onSendVehiclesToBranch && <th className="py-2 px-3 text-right">Action</th>}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {visibleLogs.map((log) => {
+                            const statusInfo = manufacturingLogStatusById.get(log.id);
+                            const cleanSn = statusInfo?.cleanSerial || '';
+                            const canSend = Boolean(statusInfo?.canSend && cleanSn);
+                            const isChecked = canSend && selectedLogSerials.includes(cleanSn);
+
+                            return (
+                              <tr key={log.id} className={`hover:bg-slate-50 ${isChecked ? 'bg-indigo-50/40' : ''}`}>
+                                {onSendVehiclesToBranch && (
+                                  <td className="py-2 px-2.5 text-center">
+                                    <input
+                                      type="checkbox"
+                                      disabled={!canSend}
+                                      checked={isChecked}
+                                      aria-label={`Select ${cleanSn || 'vehicle'} to send to branch`}
+                                      onChange={() => {
+                                        if (!canSend) return;
+                                        setSelectedLogSerials((prev) =>
+                                          prev.includes(cleanSn)
+                                            ? prev.filter((sn) => sn !== cleanSn)
+                                            : [...prev, cleanSn]
+                                        );
+                                      }}
+                                      className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer disabled:opacity-30"
+                                    />
+                                  </td>
+                                )}
+                                <td className="py-2 px-3 font-mono text-slate-700 whitespace-nowrap">{log.date}</td>
+                                <td className="py-2 px-3 whitespace-nowrap">
+                                  <span className="font-bold text-slate-900">{log.modelName}</span>
+                                  {log.colour && (
+                                    <span className="ml-1.5 px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-bold">
+                                      {log.colour}
+                                    </span>
                                   )}
-                              </div>
-                            ) : (
-                              <span className="text-slate-400">—</span>
-                            )}
-                          </td>
-                          <td className="py-2 px-3 font-mono font-extrabold whitespace-nowrap">
-                            {onSelectVehicleSerial ? (
-                              <button
-                                type="button"
-                                onClick={() => onSelectVehicleSerial(log.vehicleSerialNo)}
-                                className="text-blue-700 hover:underline cursor-pointer"
-                                title="Inspect grouped Chassis, Motor & Controller serial lifecycle"
-                              >
-                                {log.vehicleSerialNo}
-                              </button>
-                            ) : (
-                              <span className="text-blue-800">{log.vehicleSerialNo}</span>
-                            )}
-                          </td>
-                          <td className="py-2 px-3 font-mono font-semibold text-purple-800 whitespace-nowrap">
-                            {log.motorNo}
-                          </td>
-                          <td className="py-2 px-3 font-mono font-semibold text-orange-800 whitespace-nowrap">
-                            {log.controllerNo}
-                          </td>
-                          <td className="py-2 px-3 font-mono text-[11px] text-slate-600 whitespace-nowrap">
-                            {log.performedBy || '—'}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                                </td>
+                                <td className="py-2 px-3 whitespace-nowrap">
+                                  {log.containerLotNo ? (
+                                    <div className="space-y-0.5">
+                                      <span className="inline-block px-2 py-0.5 rounded bg-indigo-50 text-indigo-900 border border-indigo-200 font-mono font-bold text-[10px]">
+                                        {log.containerLotNo}
+                                      </span>
+                                      {(log.chassisLotNo || log.motorLotNo || log.controllerLotNo) &&
+                                        (log.chassisLotNo !== log.containerLotNo ||
+                                          log.motorLotNo !== log.containerLotNo ||
+                                          log.controllerLotNo !== log.containerLotNo) && (
+                                          <div className="text-[9px] font-mono text-slate-500">
+                                            {[
+                                              log.chassisLotNo ? `C:${log.chassisLotNo}` : '',
+                                              log.motorLotNo ? `M:${log.motorLotNo}` : '',
+                                              log.controllerLotNo ? `Ctl:${log.controllerLotNo}` : '',
+                                            ]
+                                              .filter(Boolean)
+                                              .join(' · ')}
+                                          </div>
+                                        )}
+                                    </div>
+                                  ) : (
+                                    <span className="text-slate-400">—</span>
+                                  )}
+                                </td>
+                                <td className="py-2 px-3 font-mono font-extrabold whitespace-nowrap">
+                                  {onSelectVehicleSerial ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => onSelectVehicleSerial(log.vehicleSerialNo)}
+                                      className="text-blue-700 hover:underline cursor-pointer"
+                                      title="Inspect grouped Chassis, Motor & Controller serial lifecycle"
+                                    >
+                                      {log.vehicleSerialNo}
+                                    </button>
+                                  ) : (
+                                    <span className="text-blue-800">{log.vehicleSerialNo}</span>
+                                  )}
+                                </td>
+                                <td className="py-2 px-3 font-mono font-semibold text-purple-800 whitespace-nowrap">
+                                  {log.motorNo}
+                                </td>
+                                <td className="py-2 px-3 font-mono font-semibold text-orange-800 whitespace-nowrap">
+                                  {log.controllerNo}
+                                </td>
+                                <td className="py-2 px-3 whitespace-nowrap">
+                                  <span
+                                    className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold border ${
+                                      statusInfo?.kind === 'in_factory'
+                                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                        : statusInfo?.kind === 'in_transit'
+                                        ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                        : statusInfo?.kind === 'at_branch'
+                                        ? 'bg-blue-50 text-blue-800 border-blue-200'
+                                        : 'bg-slate-100 text-slate-600 border-slate-200'
+                                    }`}
+                                  >
+                                    {statusInfo?.label || 'In Factory Stock'}
+                                  </span>
+                                </td>
+                                {onSendVehiclesToBranch && (
+                                  <td className="py-2 px-3 text-right whitespace-nowrap">
+                                    {canSend ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => openSendToBranchModal([cleanSn])}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-md cursor-pointer"
+                                        title={`Send ${cleanSn} to any branch stock`}
+                                      >
+                                        <Send className="w-3 h-3" />
+                                        <span>Send to Branch</span>
+                                      </button>
+                                    ) : (
+                                      <span className="text-[10px] text-slate-400 font-medium">
+                                        {log.performedBy || '—'}
+                                      </span>
+                                    )}
+                                  </td>
+                                )}
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  );
+                })()
               )}
             </>
           )}
@@ -1945,6 +2434,319 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
                         {totalVehiclesToManufacture > 1
                           ? `Manufacture (${totalVehiclesToManufacture} Vehicles)`
                           : 'Manufacture'}
+                      </span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Send Manufactured Vehicles to Branch Modal */}
+      {isSendModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-5 bg-slate-950/75 backdrop-blur-xs overflow-y-auto overscroll-contain">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-300 w-full max-w-2xl flex flex-col overflow-hidden my-auto max-h-[92vh]">
+            <div className="flex items-center justify-between px-5 py-4 bg-indigo-950 text-white shrink-0">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-indigo-500 text-white flex items-center justify-center">
+                  <Send className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm sm:text-base font-black">
+                    Send Ready Vehicles to Branch Stock
+                  </h3>
+                  <p className="text-[11px] text-indigo-200">
+                    All {sendableReadyVehicles.length} ready vehicles in Factory Stock
+                    {manufacturedReadyCount > 0 && directStockReadyCount > 0
+                      ? ` (${manufacturedReadyCount} manufactured · ${directStockReadyCount} direct stock)`
+                      : ''}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => !sendSubmitting && setIsSendModalOpen(false)}
+                className="p-1 rounded-lg text-indigo-200 hover:text-white cursor-pointer"
+                aria-label="Close send to branch modal"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmSendToBranch} className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 text-xs">
+              {sendError && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 font-semibold flex items-start gap-2"
+                >
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{sendError}</span>
+                </div>
+              )}
+
+              {vehicleClosingTotal > sendableReadyVehicles.length && (
+                <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-[11px] flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <span>
+                    Showing <strong>{sendableReadyVehicles.length}</strong> serialed ready vehicles out of{' '}
+                    <strong>{vehicleClosingTotal}</strong> closing stock ({vehicleClosingTotal - sendableReadyVehicles.length}{' '}
+                    without assigned serial numbers or already pending transfer).
+                  </span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1 flex items-center gap-1.5">
+                    <Building2 className="w-3.5 h-3.5 text-indigo-600" />
+                    <span>Destination Branch *</span>
+                  </label>
+                  <select
+                    value={sendTargetBranchId}
+                    onChange={(e) => setSendTargetBranchId(e.target.value)}
+                    className="w-full px-3 py-2 border border-indigo-300 rounded-lg bg-white text-slate-900 font-bold focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  >
+                    {targetBranches.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1 flex items-center gap-1.5">
+                    <Calendar className="w-3.5 h-3.5 text-slate-500" />
+                    <span>Dispatch Date *</span>
+                  </label>
+                  <input
+                    type="date"
+                    max={todayISO}
+                    value={toISODateString(sendDate)}
+                    onChange={(e) => {
+                      const d = fromISODateString(e.target.value);
+                      if (d && !isAfterTodayIST(d)) setSendDate(d);
+                    }}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900 font-mono font-semibold"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <label className="font-bold text-slate-800">
+                    Ready Vehicles in Factory Stock ({sendSelectedSerials.length} of{' '}
+                    {sendableReadyVehicles.length} selected)
+                  </label>
+                  <div className="flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const visibleSerials = filteredSendableVehicles.map((v) => v.cleanSerial);
+                        setSendSelectedSerials((prev) =>
+                          Array.from(new Set([...prev, ...visibleSerials]))
+                        );
+                      }}
+                      className="text-[11px] font-bold text-indigo-700 hover:underline cursor-pointer"
+                    >
+                      Select All ({filteredSendableVehicles.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSendSelectedSerials([])}
+                      className="text-[11px] font-bold text-slate-500 hover:underline cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                  <div className="relative flex-1">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={sendSearchQuery}
+                      onChange={(e) => setSendSearchQuery(e.target.value)}
+                      placeholder="Filter by Chassis No., Model, Colour, Motor, Controller, or Lot..."
+                      className="w-full pl-8 pr-7 py-1.5 text-xs font-mono text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-indigo-500"
+                    />
+                    {sendSearchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setSendSearchQuery('')}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  {manufacturedReadyCount > 0 && directStockReadyCount > 0 && (
+                    <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setSendSourceFilter('all')}
+                        className={`px-2 py-1 text-[10px] font-bold rounded-md cursor-pointer ${
+                          sendSourceFilter === 'all'
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-slate-600 hover:bg-white'
+                        }`}
+                      >
+                        All ({sendableReadyVehicles.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSendSourceFilter('manufactured')}
+                        className={`px-2 py-1 text-[10px] font-bold rounded-md cursor-pointer ${
+                          sendSourceFilter === 'manufactured'
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-slate-600 hover:bg-white'
+                        }`}
+                      >
+                        Manufactured ({manufacturedReadyCount})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSendSourceFilter('stock')}
+                        className={`px-2 py-1 text-[10px] font-bold rounded-md cursor-pointer ${
+                          sendSourceFilter === 'stock'
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-slate-600 hover:bg-white'
+                        }`}
+                      >
+                        Direct Stock ({directStockReadyCount})
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="border border-slate-200 rounded-xl divide-y divide-slate-200 max-h-64 overflow-y-auto">
+                  {filteredSendableVehicles.length === 0 ? (
+                    <div className="p-4 text-center text-slate-500">
+                      No ready vehicles match the current filter.
+                    </div>
+                  ) : (
+                    filteredSendableVehicles.map(({ id, source, unit, cleanSerial }) => {
+                      const checked = sendSelectedSerials.includes(cleanSerial);
+                      return (
+                        <label
+                          key={id}
+                          className={`flex items-start gap-2.5 p-2.5 cursor-pointer transition-colors ${
+                            checked ? 'bg-indigo-50/70' : 'bg-white hover:bg-slate-50'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setSendSelectedSerials((prev) =>
+                                prev.includes(cleanSerial)
+                                  ? prev.filter((sn) => sn !== cleanSerial)
+                                  : [...prev, cleanSerial]
+                              )
+                            }
+                            className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                          />
+                          <div className="flex-1 min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-mono font-extrabold text-slate-900">
+                                  {unit.chassisNo}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
+                                    source === 'manufactured'
+                                      ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                      : 'bg-slate-100 text-slate-700 border-slate-200'
+                                  }`}
+                                >
+                                  {source === 'manufactured' ? 'Manufactured' : 'Factory Stock'}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-bold text-slate-800">{unit.modelName}</span>
+                                {unit.colour && (
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-bold">
+                                    {unit.colour}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap gap-2 text-[10px] font-mono text-slate-600">
+                              {unit.motorNo && <span>Motor: <strong>{unit.motorNo}</strong></span>}
+                              {unit.controllerNo && (
+                                <span>Controller: <strong>{unit.controllerNo}</strong></span>
+                              )}
+                              {unit.containerLotNo && (
+                                <span className="text-indigo-700">
+                                  Lot: <strong>{unit.containerLotNo}</strong>
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">
+                    Driver / Transporter (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="e.g. Luvkush / Tempo"
+                    value={sendPartner}
+                    onChange={(e) => setSendPartner(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">
+                    Dispatch Note / Cause (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="e.g. Newly manufactured lot dispatch"
+                    value={sendNotes}
+                    onChange={(e) => setSendNotes(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-900"
+                  />
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-slate-200 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  disabled={sendSubmitting}
+                  onClick={() => setIsSendModalOpen(false)}
+                  className="px-4 py-2.5 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={sendSubmitting || sendSelectedSerials.length === 0}
+                  className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-xs font-black text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-md transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {sendSubmitting ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Sending...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Send className="w-4 h-4" />
+                      <span>
+                        Send {sendSelectedSerials.length}{' '}
+                        {sendSelectedSerials.length === 1 ? 'Vehicle' : 'Vehicles'} to{' '}
+                        {targetBranches.find((b) => b.id === sendTargetBranchId)?.shortName ||
+                          'Branch'}
                       </span>
                     </>
                   )}

@@ -192,7 +192,10 @@ import { SerialTrackerModal } from './components/SerialTrackerModal';
 import { BatchStockOverview } from './components/BatchStockOverview';
 import { AssignSerialModal } from './components/AssignSerialModal';
 import { BarcodeScannerModal } from './components/BarcodeScannerModal';
-import { VehicleManufacturingSection } from './components/VehicleManufacturingSection';
+import {
+  SendManufacturedVehiclesPayload,
+  VehicleManufacturingSection,
+} from './components/VehicleManufacturingSection';
 import { DetailedStockModal, MetricType } from './components/DetailedStockModal';
 import { formatPhoneNumber, getWhatsAppUrl } from './utils/whatsapp';
 import {
@@ -4353,14 +4356,15 @@ export default function App() {
     );
   };
 
-  // Create Inter-Branch Stock Transfer from QuickEntryModal
+  // Create Inter-Branch Stock Transfer from QuickEntryModal or Factory Manufacturing
   const handleCreateBranchTransfer = async (payload: BranchTransferDispatchPayload) => {
+    const transferCategory = payload.category || activeLedgerCategory;
     const res = await apiCreateTransfer({
       clientTransferId: payload.clientTransferId,
       fromBranchId: activeBranchId,
       toBranchId: payload.toBranchId,
       date: payload.date,
-      category: activeLedgerCategory,
+      category: transferCategory,
       items: payload.items,
       partner: payload.partner,
       notes: payload.notes,
@@ -4378,10 +4382,16 @@ export default function App() {
     const targetName = BRANCHES.find((b) => b.id === payload.toBranchId)?.name || payload.toBranchId;
     const totalUnits = payload.items.reduce((s, it) => s + (it.quantity || 0), 0);
     const isLocalMode = Boolean(res.isLocalMode || !res.persistedToRemote);
+    const unitNoun =
+      transferCategory === 'charger'
+        ? 'charger'
+        : transferCategory === 'vehicle'
+        ? 'vehicle'
+        : 'unit';
     showToast(
       !isLocalMode
-        ? `📦 Sent ${totalUnits} ${isChargerMode ? 'charger' : isVehicleMode ? 'vehicle' : 'unit'}(s) to ${targetName} (Saved in Supabase)`
-        : `⚠ Sent ${totalUnits} unit(s) to ${targetName} in Local Mode (Dev — NOT Supabase)`
+        ? `📦 Sent ${totalUnits} ${unitNoun}(s) to ${targetName} (Saved in Supabase)`
+        : `⚠ Sent ${totalUnits} ${unitNoun}(s) to ${targetName} in Local Mode (Dev — NOT Supabase)`
     );
     return { ok: true, persistedToRemote: !isLocalMode, isLocalMode };
   };
@@ -5357,6 +5367,204 @@ export default function App() {
     });
   };
 
+  const handleSendManufacturedVehiclesToBranch = async (
+    payload: SendManufacturedVehiclesPayload
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const targetBranch = BRANCHES.find((b) => b.id === payload.toBranchId);
+    if (!targetBranch || targetBranch.id === FACTORY_BRANCH_ID) {
+      return { ok: false, error: 'Please select a valid destination branch.' };
+    }
+    if (!payload.vehicles || payload.vehicles.length === 0) {
+      return { ok: false, error: 'Please select at least 1 manufactured vehicle.' };
+    }
+
+    const factoryVehicleRecords = extractBranchRecords(
+      vehicleLedgersRef.current,
+      FACTORY_BRANCH_ID
+    );
+    const cols = vehicleColumnsRef.current;
+    const targetDate = payload.date || currentDate;
+
+    let baseRecord = factoryVehicleRecords[targetDate];
+    if (!baseRecord) {
+      const sortedDates = Object.keys(factoryVehicleRecords).sort((a, b) =>
+        toISODateString(a).localeCompare(toISODateString(b))
+      );
+      const priorDates = sortedDates.filter(
+        (d) => toISODateString(d) <= toISODateString(targetDate)
+      );
+      const prevDate = priorDates.length > 0 ? priorDates[priorDates.length - 1] : sortedDates[0];
+      if (prevDate && factoryVehicleRecords[prevDate]) {
+        baseRecord = createNextDayRecord(
+          { ...factoryVehicleRecords[prevDate], branchId: FACTORY_BRANCH_ID },
+          cols
+        );
+        baseRecord.date = targetDate;
+      } else {
+        baseRecord = createEmptyDayRecord(targetDate, cols, FACTORY_BRANCH_ID);
+      }
+    }
+
+    const updatedRecord: DayRecord = {
+      ...baseRecord,
+      date: targetDate,
+      branchId: FACTORY_BRANCH_ID,
+      stock: { ...baseRecord.stock },
+      inStock: { ...baseRecord.inStock },
+      inCause: { ...baseRecord.inCause },
+      outStock: { ...baseRecord.outStock },
+      outCause: { ...baseRecord.outCause },
+      colourLedger: baseRecord.colourLedger
+        ? Object.fromEntries(
+            Object.entries(baseRecord.colourLedger).map(([mId, mCols]) => [mId, { ...mCols }])
+          )
+        : undefined,
+      lastModified: new Date().toISOString(),
+    };
+
+    const causeParts = [
+      `Sent to ${targetBranch.name}`,
+      payload.partner?.trim() || '',
+      payload.notes?.trim() || '',
+    ].filter(Boolean);
+    const fullCause = causeParts.join(' , ');
+
+    const serialEntriesToSave: SerialEntryPayload[] = [];
+    const groupedMap = new Map<
+      string,
+      {
+        modelId: string;
+        modelName: string;
+        batchNo: string;
+        vehicles: SendManufacturedVehiclesPayload['vehicles'];
+      }
+    >();
+
+    payload.vehicles.forEach((v) => {
+      const colMatch =
+        cols.find((c) => c.id === v.modelId) ||
+        cols.find((c) => c.name.toLowerCase() === (v.modelName || '').toLowerCase());
+      const resolvedModelId = colMatch?.id || v.modelId;
+      const resolvedModelName = colMatch?.name || v.modelName || resolvedModelId;
+      const resolvedColour =
+        v.colour?.trim() ||
+        getVehicleColoursForModel(resolvedModelId, resolvedModelName)[0] ||
+        resolvedModelName;
+
+      updatedRecord.outStock[resolvedModelId] =
+        (updatedRecord.outStock[resolvedModelId] || 0) - 1;
+
+      if (!updatedRecord.colourLedger) updatedRecord.colourLedger = {};
+      const mMap = { ...(updatedRecord.colourLedger[resolvedModelId] || {}) };
+      const normClr = normalizeVehicleColourName(resolvedColour);
+      const existingClrKey =
+        Object.keys(mMap).find((k) => normalizeVehicleColourName(k) === normClr) || resolvedColour;
+      const curClr = mMap[existingClrKey] || { opening: 0, in: 0, out: 0 };
+      mMap[existingClrKey] = {
+        opening: Number(curClr.opening || 0),
+        in: Number(curClr.in || 0),
+        out: Number(curClr.out || 0) - 1,
+      };
+      updatedRecord.colourLedger[resolvedModelId] = mMap;
+
+      serialEntriesToSave.push({
+        serialNo: v.serialNo,
+        chassisNo: v.chassisNo,
+        ...(v.motorNo ? { motorNo: v.motorNo } : {}),
+        ...(v.controllerNo ? { controllerNo: v.controllerNo } : {}),
+        ...(v.containerLotNo ? { containerLotNo: v.containerLotNo } : {}),
+        ...(v.chassisLotNo ? { chassisLotNo: v.chassisLotNo } : {}),
+        ...(v.motorLotNo ? { motorLotNo: v.motorLotNo } : {}),
+        ...(v.controllerLotNo ? { controllerLotNo: v.controllerLotNo } : {}),
+        batchNo: existingClrKey,
+        modelId: resolvedModelId,
+        modelName: resolvedModelName,
+        type: 'out',
+        cause: fullCause,
+        partner: payload.partner?.trim() || targetBranch.name,
+        vehicle: `Sent to ${targetBranch.name}`,
+      });
+
+      const groupKey = `${resolvedModelId}::${normalizeVehicleColourName(existingClrKey)}`;
+      const existingGroup = groupedMap.get(groupKey);
+      if (existingGroup) {
+        existingGroup.vehicles.push(v);
+      } else {
+        groupedMap.set(groupKey, {
+          modelId: resolvedModelId,
+          modelName: resolvedModelName,
+          batchNo: existingClrKey,
+          vehicles: [v],
+        });
+      }
+    });
+
+    const touchedModels = new Map<string, string>();
+    groupedMap.forEach((grp) => {
+      touchedModels.set(grp.modelId, grp.modelName);
+    });
+    touchedModels.forEach((mName, mId) => {
+      updatedRecord.outCause[mId] = updatedRecord.outCause[mId]
+        ? `${updatedRecord.outCause[mId]}\n${fullCause}`
+        : fullCause;
+      const summaryLine = `${mName}: ${fullCause}`;
+      updatedRecord.totalOutCause = updatedRecord.totalOutCause
+        ? `${updatedRecord.totalOutCause}\n${summaryLine}`
+        : summaryLine;
+    });
+
+    const saveOutcome = await handleUpdateRecord(
+      updatedRecord,
+      false,
+      serialEntriesToSave,
+      'vehicle'
+    );
+    if (!saveOutcome || saveOutcome.ok === false) {
+      return {
+        ok: false,
+        error: saveOutcome?.error || 'Could not update Factory Vehicle stock.',
+      };
+    }
+
+    const transferItems = Array.from(groupedMap.values()).map((grp) => ({
+      modelId: grp.modelId,
+      modelName: grp.modelName,
+      quantity: grp.vehicles.length,
+      batchNo: grp.batchNo,
+      serialNos: grp.vehicles.map((v) => v.serialNo.trim().toUpperCase()),
+      serialDetails: grp.vehicles.map((v) => ({
+        serialNo: v.serialNo.trim().toUpperCase(),
+        chassisNo: v.chassisNo.trim().toUpperCase(),
+        ...(v.motorNo ? { motorNo: v.motorNo.trim().toUpperCase() } : {}),
+        ...(v.controllerNo ? { controllerNo: v.controllerNo.trim().toUpperCase() } : {}),
+        ...(v.containerLotNo ? { containerLotNo: v.containerLotNo } : {}),
+        ...(v.chassisLotNo ? { chassisLotNo: v.chassisLotNo } : {}),
+        ...(v.motorLotNo ? { motorLotNo: v.motorLotNo } : {}),
+        ...(v.controllerLotNo ? { controllerLotNo: v.controllerLotNo } : {}),
+        batchNo: grp.batchNo,
+      })),
+      notes: fullCause,
+    }));
+
+    const transferOutcome = await handleCreateBranchTransfer({
+      toBranchId: targetBranch.id,
+      date: targetDate,
+      category: 'vehicle',
+      items: transferItems,
+      partner: payload.partner?.trim() || undefined,
+      notes: payload.notes?.trim() || fullCause,
+    });
+    if (transferOutcome && transferOutcome.ok === false) {
+      return {
+        ok: false,
+        error:
+          transferOutcome.error ||
+          'Factory stock deducted, but branch transfer notification failed to save.',
+      };
+    }
+    return { ok: true };
+  };
+
   const factoryAssemblyTotals = useMemo(() => {
     const getBranchClosing = (
       map: Record<string, DayRecord>,
@@ -6108,11 +6316,13 @@ export default function App() {
                 motorSerials={motorSerials}
                 controllerSerials={controllerSerials}
                 manufacturingLogs={sortedManufacturingLogs}
+                transfers={transfers}
                 vehicleClosingTotal={factoryAssemblyTotals.vehicle}
                 chassisClosingTotal={factoryAssemblyTotals.chassis}
                 motorClosingTotal={factoryAssemblyTotals.motor}
                 controllerClosingTotal={factoryAssemblyTotals.controller}
                 onManufactureSuccess={handleManufactureSuccess}
+                onSendVehiclesToBranch={handleSendManufacturedVehiclesToBranch}
                 onSelectVehicleSerial={(sn) => {
                   const key = sn.trim().toUpperCase();
                   const found =
