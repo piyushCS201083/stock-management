@@ -158,6 +158,7 @@ import {
   saveLocalManufacturingLogs,
   apiFetchManufacturingLogs,
   ExecuteManufacturingResult,
+  apiSyncManufacturedVehiclesToFactoryStock,
   apiFetchTransfers,
   apiCreateTransfer,
   apiReceiveTransfersWithMeta,
@@ -5434,6 +5435,54 @@ export default function App() {
     });
   };
 
+  const handleSyncManufacturedVehiclesToFactoryStock = async (): Promise<{
+    ok: boolean;
+    transferredCount?: number;
+    error?: string;
+  }> => {
+    const res = await apiSyncManufacturedVehiclesToFactoryStock({ includeDispatched: true });
+    if (!res.success || !res.data) {
+      const errMsg = res.error || 'Failed to transfer manufactured vehicles into factory stock.';
+      showToast(errMsg);
+      return { ok: false, error: errMsg };
+    }
+
+    const { updatedVehicleRecords, updatedVehicleSerials, transferredCount } = res.data;
+    if (updatedVehicleRecords.length > 0) {
+      setVehicleLedgers((prev) => {
+        const next = { ...prev };
+        updatedVehicleRecords.forEach((r) => {
+          next[getBatteryRecordKey(r.branchId || FACTORY_BRANCH_ID, r.date)] = r;
+        });
+        vehicleLedgersRef.current = next;
+        saveVehicleRecords(next);
+        return next;
+      });
+    }
+    if (updatedVehicleSerials.length > 0) {
+      setVehicleSerials((prev) => {
+        const next = { ...prev };
+        updatedVehicleSerials.forEach((vs) => {
+          next[vs.serialNo] = vs;
+        });
+        vehicleSerialsRef.current = next;
+        saveLocalVehicleSerials(next);
+        return next;
+      });
+    }
+
+    if (transferredCount > 0) {
+      showToast(
+        `✓ Transferred ${transferredCount} manufactured vehicle${
+          transferredCount === 1 ? '' : 's'
+        } into 5 - Vehicle Manufacturing Factory stock.`
+      );
+    } else {
+      showToast('✓ All manufactured vehicles are already in Factory Stock.');
+    }
+    return { ok: true, transferredCount };
+  };
+
   const handleSendManufacturedVehiclesToBranch = async (
     payload: SendManufacturedVehiclesPayload
   ): Promise<{ ok: boolean; error?: string }> => {
@@ -6394,6 +6443,7 @@ export default function App() {
                 controllerClosingTotal={factoryAssemblyTotals.controller}
                 onManufactureSuccess={handleManufactureSuccess}
                 onSendVehiclesToBranch={handleSendManufacturedVehiclesToBranch}
+                onSyncManufacturedToFactoryStock={handleSyncManufacturedVehiclesToFactoryStock}
                 onSelectVehicleSerial={(sn) => {
                   const key = sn.trim().toUpperCase();
                   const found =

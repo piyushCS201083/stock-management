@@ -132,6 +132,11 @@ interface VehicleManufacturingSectionProps {
   onSendVehiclesToBranch?: (
     payload: SendManufacturedVehiclesPayload
   ) => Promise<{ ok: boolean; error?: string }>;
+  onSyncManufacturedToFactoryStock?: () => Promise<{
+    ok: boolean;
+    transferredCount?: number;
+    error?: string;
+  }>;
   onSelectVehicleSerial?: (serialNo: string) => void;
   onSelectCategory?: (cat: StockCategoryId) => void;
   showToast?: (msg: string) => void;
@@ -153,6 +158,7 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
   controllerClosingTotal,
   onManufactureSuccess,
   onSendVehiclesToBranch,
+  onSyncManufacturedToFactoryStock,
   onSelectVehicleSerial,
   onSelectCategory,
   showToast,
@@ -207,6 +213,7 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
   const [sendSourceFilter, setSendSourceFilter] = useState<'all' | 'manufactured' | 'stock'>('all');
   const [sendSubmitting, setSendSubmitting] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [syncingToFactory, setSyncingToFactory] = useState(false);
 
   useEffect(() => {
     if (isFormOpen) {
@@ -725,6 +732,25 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
     () => sendableReadyVehicles.filter((v) => v.source === 'stock').length,
     [sendableReadyVehicles]
   );
+
+  const uniqueManufacturedSerialCount = useMemo(() => {
+    const s = new Set<string>();
+    manufacturingLogs.forEach((log) => {
+      const clean = (log.vehicleSerialNo || log.chassisNo || '').trim().toUpperCase();
+      if (clean) s.add(clean);
+    });
+    return s.size;
+  }, [manufacturingLogs]);
+
+  const manufacturedNotInFactoryCount = useMemo(() => {
+    let count = 0;
+    manufacturingLogStatusById.forEach((info) => {
+      if (info && info.label !== 'Superseded' && info.kind !== 'in_factory') {
+        count += 1;
+      }
+    });
+    return count;
+  }, [manufacturingLogStatusById]);
 
   const filteredSendableVehicles = useMemo(() => {
     const q = sendSearchQuery.trim().toLowerCase();
@@ -1307,19 +1333,27 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
 
       {/* Manufactured Vehicles Assembly Log Bar */}
       <div className="bg-slate-50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 text-xs">
-        <button
-          type="button"
-          onClick={() => setIsLogExpanded((v) => !v)}
-          className="inline-flex items-center gap-2 font-bold text-slate-800 hover:text-indigo-700 cursor-pointer"
-        >
-          <History className="w-3.5 h-3.5 text-indigo-600" />
-          <span>Manufactured Vehicles Log ({manufacturingLogs.length})</span>
-          {isLogExpanded ? (
-            <ChevronUp className="w-3.5 h-3.5 text-slate-500" />
-          ) : (
-            <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setIsLogExpanded((v) => !v)}
+            className="inline-flex items-center gap-2 font-bold text-slate-800 hover:text-indigo-700 cursor-pointer"
+          >
+            <History className="w-3.5 h-3.5 text-indigo-600" />
+            <span>Manufactured Vehicles Log ({manufacturingLogs.length})</span>
+            {isLogExpanded ? (
+              <ChevronUp className="w-3.5 h-3.5 text-slate-500" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+            )}
+          </button>
+
+          {uniqueManufacturedSerialCount > 0 && (
+            <span className="inline-flex items-center px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-bold font-mono">
+              {manufacturedReadyCount} / {uniqueManufacturedSerialCount} in Factory Stock
+            </span>
           )}
-        </button>
+        </div>
 
         <div className="flex flex-wrap items-center gap-2.5 ml-auto">
           {manufacturingLogs[0] && (
@@ -1328,6 +1362,33 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
               {manufacturingLogs[0].modelName} · {manufacturingLogs[0].colour}
               {manufacturingLogs[0].containerLotNo ? ` · Lot: ${manufacturingLogs[0].containerLotNo}` : ''})
             </span>
+          )}
+          {onSyncManufacturedToFactoryStock && manufacturedNotInFactoryCount > 0 && (
+            <button
+              type="button"
+              disabled={syncingToFactory}
+              onClick={async () => {
+                setSyncingToFactory(true);
+                try {
+                  await onSyncManufacturedToFactoryStock();
+                } finally {
+                  setSyncingToFactory(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold text-emerald-900 bg-emerald-100 hover:bg-emerald-200 border border-emerald-300 rounded-lg shadow-xs transition-all cursor-pointer disabled:opacity-50"
+              title="Move all manufactured vehicles into Vehicle Manufacturing Factory stock"
+            >
+              {syncingToFactory ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Factory className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {syncingToFactory
+                  ? 'Transferring...'
+                  : `Transfer ${manufacturedNotInFactoryCount} Mfg → Factory Stock`}
+              </span>
+            </button>
           )}
           {onSendVehiclesToBranch && sendableReadyVehicles.length > 0 && (
             <button

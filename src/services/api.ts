@@ -5509,6 +5509,85 @@ export async function apiExecuteVehicleManufacturing(
   }
 }
 
+export interface SyncManufacturedFactoryStockResult {
+  transferredCount: number;
+  totalManufacturedUnique: number;
+  inFactoryCountAfter: number;
+  factoryClosingTotal: number;
+  transferredSerials: string[];
+  updatedVehicleRecords: DayRecord[];
+  updatedVehicleSerials: BatterySerialItem[];
+  persistedToRemote: boolean;
+  remoteError?: string;
+}
+
+export async function apiSyncManufacturedVehiclesToFactoryStock(payload?: {
+  includeDispatched?: boolean;
+  date?: string;
+}): Promise<{
+  success: boolean;
+  data?: SyncManufacturedFactoryStockResult;
+  isLocalMode?: boolean;
+  storage?: string;
+  connectionState?: 'supabase_connected' | 'disconnected' | 'local_mode';
+  error?: string;
+}> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/factory/manufacture/sync-stock`, {
+      method: 'POST',
+      headers: buildBranchHeaders(true),
+      body: JSON.stringify(payload || { includeDispatched: true }),
+    });
+    handleMaybeUnauthorized(res);
+    const json = await safeParseJsonResponse(res);
+    if (!res.ok || !json?.success || !json?.data) {
+      return {
+        success: false,
+        storage: json?.storage,
+        connectionState: 'disconnected',
+        error: json?.error || `Factory stock sync failed (HTTP ${res.status})`,
+      };
+    }
+
+    const result = json.data as SyncManufacturedFactoryStockResult;
+    const isLocalMode = Boolean(
+      (json?.storage === 'local_file' || json?.connectionState === 'local_mode') &&
+        json?.remoteRequired !== true
+    );
+
+    if (result.updatedVehicleRecords.length > 0) {
+      const localVehLedgers = loadLocalVehicleLedgers();
+      result.updatedVehicleRecords.forEach((r) => {
+        localVehLedgers[getBatteryRecordKey(r.branchId || FACTORY_BRANCH_ID, r.date)] = r;
+      });
+      saveLocalVehicleLedgers(localVehLedgers);
+    }
+
+    if (result.updatedVehicleSerials.length > 0) {
+      const localVehSerials = loadLocalVehicleSerials();
+      result.updatedVehicleSerials.forEach((vs) => {
+        localVehSerials[vs.serialNo] = vs;
+      });
+      saveLocalVehicleSerials(localVehSerials);
+    }
+
+    return {
+      success: true,
+      data: result,
+      isLocalMode,
+      storage: json.storage,
+      connectionState: json.connectionState,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      connectionState: 'disconnected',
+      error: err?.message || 'Network error while syncing manufactured vehicles into factory stock',
+    };
+  }
+}
+
 // Real-Time Cloud Synchronization Callback Interface
 export interface RealtimeSyncCallbacks {
   branchToken?: string | null;

@@ -75,6 +75,7 @@ import {
   deleteComponentSerial,
   getAllManufacturingLogs,
   executeVehicleManufacturing,
+  syncManufacturedVehiclesToFactoryStockServer,
   getChargerRecords,
   saveChargerRecord,
   getVehicleRecords,
@@ -3073,6 +3074,71 @@ app.post(
     } catch (err: any) {
       const statusCode = err?.statusCode === 503 ? 503 : 400;
       res.status(statusCode).json({ success: false, ...getDbResponseMeta(), error: err?.message || 'Manufacturing failed' });
+    }
+  }
+);
+
+app.post(
+  '/api/factory/manufacture/sync-stock',
+  requireBranchAccess,
+  requireBranchCategory('vehicle'),
+  async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+    try {
+      if (!isBranchAllowed(req.branchAccess, FACTORY_BRANCH_ID)) {
+        return res.status(403).json({
+          success: false,
+          error: 'Manufactured stock sync can only be performed inside Vehicle Manufacturing Factory.',
+        });
+      }
+      const includeDispatched = req.body?.includeDispatched !== false;
+      const result = await syncManufacturedVehiclesToFactoryStockServer({
+        includeDispatched,
+        actorLoginId: req.branchAccess?.loginId,
+        date: typeof req.body?.date === 'string' ? req.body.date : undefined,
+      });
+      const dbMeta = getDbResponseMeta();
+      const remoteRequired = isStrictRemoteRequired();
+      if (remoteRequired && !result.persistedToRemote) {
+        return res.status(503).json({
+          success: false,
+          data: result,
+          ...dbMeta,
+          persistedToRemote: false,
+          error: result.remoteError || 'Remote database write failed during factory stock sync',
+        });
+      }
+
+      const affectedBranches = Array.from(
+        new Set([
+          FACTORY_BRANCH_ID,
+          ...result.updatedVehicleRecords.map((r) => r.branchId || FACTORY_BRANCH_ID),
+        ])
+      );
+      result.updatedVehicleRecords.forEach((rec) =>
+        broadcastRealtime('VEHICLE_RECORD_UPDATED', rec, affectedBranches)
+      );
+      if (result.updatedVehicleSerials.length > 0) {
+        broadcastRealtime(
+          'VEHICLE_SERIALS_BULK_UPDATED',
+          result.updatedVehicleSerials,
+          affectedBranches
+        );
+      }
+
+      res.json({
+        success: true,
+        data: result,
+        ...dbMeta,
+        persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
+        remoteError: result.remoteError,
+      });
+    } catch (err: any) {
+      const statusCode = err?.statusCode === 503 ? 503 : 400;
+      res.status(statusCode).json({
+        success: false,
+        ...getDbResponseMeta(),
+        error: err?.message || 'Factory stock sync failed',
+      });
     }
   }
 );

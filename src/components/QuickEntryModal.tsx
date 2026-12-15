@@ -81,6 +81,7 @@ export interface SerialEntryPayload {
 interface LeadAcidGroupDraft {
   startSerial: string;
   groupNo: string;
+  customSerials?: string[];
 }
 
 const isLeadAcidBatteryModel = (
@@ -172,18 +173,36 @@ const buildSerialsFromLeadAcidGroups = (
 ): {
   allSerials: string[];
   serialToGroupNo: Record<string, string>;
-  perGroup: Array<{ startSerial: string; groupNo: string; count: number; serials: string[] }>;
+  perGroup: Array<{
+    startSerial: string;
+    groupNo: string;
+    count: number;
+    serials: string[];
+    isCustomSerials: boolean;
+  }>;
 } => {
   const safeQty = Math.max(1, totalQty);
   const groupCount = Math.max(1, Math.ceil(safeQty / 5));
   const allSerials: string[] = [];
   const serialToGroupNo: Record<string, string> = {};
-  const perGroup: Array<{ startSerial: string; groupNo: string; count: number; serials: string[] }> = [];
+  const perGroup: Array<{
+    startSerial: string;
+    groupNo: string;
+    count: number;
+    serials: string[];
+    isCustomSerials: boolean;
+  }> = [];
 
   for (let i = 0; i < groupCount; i += 1) {
     const g = groups[i] || { startSerial: '', groupNo: '' };
     const count = Math.min(5, Math.max(0, safeQty - i * 5));
-    const serialsList = generateLeadAcidGroupSerials(g.startSerial, count);
+    const hasCustom = Array.isArray(g.customSerials) && g.customSerials.length > 0;
+    const serialsList = hasCustom
+      ? g.customSerials!
+          .slice(0, count)
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean)
+      : generateLeadAcidGroupSerials(g.startSerial, count);
     const cleanGroupNo = g.groupNo.trim().toUpperCase();
     serialsList.forEach((sn) => {
       allSerials.push(sn);
@@ -192,10 +211,11 @@ const buildSerialsFromLeadAcidGroups = (
       }
     });
     perGroup.push({
-      startSerial: g.startSerial,
+      startSerial: g.startSerial || serialsList[0] || '',
       groupNo: g.groupNo,
       count,
       serials: serialsList,
+      isCustomSerials: hasCustom,
     });
   }
 
@@ -413,6 +433,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   const firstMissingVehicleInputRef = React.useRef<HTMLInputElement>(null);
   const batchInputRef = React.useRef<HTMLInputElement>(null);
   const excelFileInputRef = React.useRef<HTMLInputElement>(null);
+  const bothInExcelFileInputRef = React.useRef<HTMLInputElement>(null);
   const isBatchCustomRef = React.useRef<boolean>(false);
   const aiTypingTimerRef = React.useRef<number | null>(null);
   const aiTypingTargetRef = React.useRef<string | null>(null);
@@ -1363,30 +1384,92 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     setValidationAttempted(false);
   };
 
+  const buildGroupDraftsFromEnteredTokens = (
+    enteredTokens: string[],
+    targetQty: number
+  ): LeadAcidGroupDraft[] => {
+    const neededSets = Math.max(1, Math.ceil(Math.max(1, targetQty) / 5));
+    const baseGroups: LeadAcidGroupDraft[] = [];
+    let prevEndSerial = '';
+
+    for (let idx = 0; idx < neededSets; idx += 1) {
+      const existingGroup = leadAcidGroups[idx];
+      let nextStart = existingGroup?.startSerial?.trim().toUpperCase() || '';
+
+      if (enteredTokens.length === 1) {
+        if (idx === 0) {
+          nextStart = enteredTokens[0];
+        } else if (!nextStart && prevEndSerial) {
+          nextStart = incrementSerialByOffset(prevEndSerial, 1);
+        }
+      } else if (enteredTokens.length > 1 && enteredTokens.length <= neededSets) {
+        if (idx < enteredTokens.length) {
+          nextStart = enteredTokens[idx];
+        } else if (!nextStart && prevEndSerial) {
+          nextStart = incrementSerialByOffset(prevEndSerial, 1);
+        }
+      } else if (enteredTokens.length > neededSets) {
+        const chunkStart = enteredTokens[idx * 5];
+        if (chunkStart) {
+          nextStart = chunkStart;
+        } else if (idx === 0) {
+          nextStart = enteredTokens[0];
+        }
+      }
+
+      baseGroups.push({
+        startSerial: nextStart,
+        groupNo: existingGroup?.groupNo || '',
+      });
+
+      if (nextStart) {
+        const count = Math.min(5, Math.max(0, targetQty - idx * 5));
+        const generated = generateLeadAcidGroupSerials(nextStart, count);
+        prevEndSerial = generated[generated.length - 1] || '';
+      } else {
+        prevEndSerial = '';
+      }
+    }
+
+    return baseGroups;
+  };
+
   const switchPrimaryLeadAcidMode = (mode: 'individual' | 'group5') => {
-    if (mode === leadAcidEntryMode) return;
     if (mode === 'group5') {
       const snappedQty = quantity < 5 ? 5 : Math.ceil(quantity / 5) * 5;
       if (snappedQty !== quantity) {
         setQuantity(snappedQty);
       }
-      const existingFirstSerial = serialInput
+      const enteredTokens = serialInput
         .split(/[\n,;]+/)
         .map((s) => s.trim().toUpperCase())
-        .filter(Boolean)[0] || '';
-      const baseGroups =
-        leadAcidGroups.length > 0
-          ? leadAcidGroups.map((g, idx) =>
-              idx === 0 && !g.startSerial.trim() && existingFirstSerial
-                ? { ...g, startSerial: existingFirstSerial }
-                : g
-            )
-          : [{ startSerial: existingFirstSerial, groupNo: '' }];
+        .filter(Boolean);
+
+      if (
+        leadAcidEntryMode === 'group5' &&
+        (enteredTokens.length === 0 || enteredTokens.length >= snappedQty)
+      ) {
+        return;
+      }
+
+      const baseGroups = buildGroupDraftsFromEnteredTokens(enteredTokens, snappedQty);
       setLeadAcidEntryMode('group5');
       applyPrimaryLeadAcidGroupsUpdate(baseGroups, snappedQty);
     } else {
+      if (mode === leadAcidEntryMode) return;
       setLeadAcidEntryMode('individual');
     }
+  };
+
+  const expandPrimaryGroup5FromSerialInput = (rawSerialText: string) => {
+    if (!isPrimaryLeadAcidInward || leadAcidEntryMode !== 'group5') return;
+    const enteredTokens = rawSerialText
+      .split(/[\n,;]+/)
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean);
+    if (enteredTokens.length === 0 || enteredTokens.length >= quantity) return;
+    const baseGroups = buildGroupDraftsFromEnteredTokens(enteredTokens, quantity);
+    applyPrimaryLeadAcidGroupsUpdate(baseGroups, quantity);
   };
 
   const handlePrimaryQuantityChange = (nextQtyRaw: number) => {
@@ -2181,7 +2264,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           targetExtra.quantity,
           serials,
           collectReservedGroupNos(targetIndex)
-        ).map((g, i) => (i === gIdx ? { ...g, startSerial: upper } : g));
+        ).map((g, i) =>
+          i === gIdx ? { startSerial: upper, groupNo: g.groupNo } : g
+        );
         const { allSerials } = buildSerialsFromLeadAcidGroups(syncedGroups, targetExtra.quantity);
         setExtraInItems((prev) =>
           prev.map((item, idx) =>
@@ -2231,7 +2316,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         quantity,
         serials,
         collectReservedGroupNos('primary')
-      ).map((g, i) => (i === gIdx ? { ...g, startSerial: upper } : g));
+      ).map((g, i) => (i === gIdx ? { startSerial: upper, groupNo: g.groupNo } : g));
       applyPrimaryLeadAcidGroupsUpdate(nextGroups, quantity);
       const generated = generateLeadAcidGroupSerials(
         upper,
@@ -2255,7 +2340,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         inQuantity,
         serials,
         collectReservedGroupNos('both')
-      ).map((g, i) => (i === gIdx ? { ...g, startSerial: upper } : g));
+      ).map((g, i) => (i === gIdx ? { startSerial: upper, groupNo: g.groupNo } : g));
       applyBothInLeadAcidGroupsUpdate(nextGroups, inQuantity);
       const generated = generateLeadAcidGroupSerials(
         upper,
@@ -2443,7 +2528,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           targetExtra.quantity,
           serials,
           collectReservedGroupNos(targetIndex)
-        ).map((g, i) => (i === gIdx ? { ...g, startSerial: incoming[0] } : g));
+        ).map((g, i) => (i === gIdx ? { startSerial: incoming[0], groupNo: g.groupNo } : g));
         const { allSerials } = buildSerialsFromLeadAcidGroups(syncedGroups, targetExtra.quantity);
         setExtraInItems((prev) =>
           prev.map((item, idx) =>
@@ -2495,7 +2580,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         quantity,
         serials,
         collectReservedGroupNos('primary')
-      ).map((g, i) => (i === gIdx ? { ...g, startSerial: incoming[0] } : g));
+      ).map((g, i) => (i === gIdx ? { startSerial: incoming[0], groupNo: g.groupNo } : g));
       applyPrimaryLeadAcidGroupsUpdate(nextGroups, quantity);
       const generated = generateLeadAcidGroupSerials(
         incoming[0],
@@ -2516,7 +2601,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         inQuantity,
         serials,
         collectReservedGroupNos('both')
-      ).map((g, i) => (i === gIdx ? { ...g, startSerial: incoming[0] } : g));
+      ).map((g, i) => (i === gIdx ? { startSerial: incoming[0], groupNo: g.groupNo } : g));
       applyBothInLeadAcidGroupsUpdate(nextGroups, inQuantity);
       const generated = generateLeadAcidGroupSerials(
         incoming[0],
@@ -2732,6 +2817,157 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     return '';
   };
 
+  const extractLeadAcidSerialsFromExcelRows = (rows: unknown[][]): string[] => {
+    if (!rows || rows.length === 0) return [];
+
+    const ignoredTokens = new Set([
+      'SERIAL',
+      'SERIAL NO',
+      'SERIAL NO.',
+      'SERIAL NUMBER',
+      'SERIAL NUMBERS',
+      'BATTERY SERIAL',
+      'BATTERY NO',
+      'BATTERY NO.',
+      'SR NO',
+      'SR NO.',
+      'SR. NO.',
+      'S NO',
+      'S.NO',
+      'S.NO.',
+      'SL NO',
+      'SL. NO.',
+      'BARCODE',
+      'TOTAL',
+      'GRAND TOTAL',
+      'QTY',
+      'QUANTITY',
+      'N/A',
+      'NA',
+      '-',
+    ]);
+
+    const isMetaColumnHeader = (rawHeader: string): boolean => {
+      const h = rawHeader.trim();
+      if (!h) return false;
+      if (/^(sr|s\.?\s*no|sl\.?\s*no|sno|index|#)$/i.test(h)) return true;
+      if (/^(container|lot|container\s*\/?\s*lot)(\s*(no\.?|number|#))?$/i.test(h)) return true;
+      if (/^(group\s*(no\.?|number|#)|grp\s*no\.?)$/i.test(h)) return true;
+      if (
+        /^(qty|quantity|count|total|date|price|amount|model|colour|color|remark|remarks|note|notes|status|branch|batch(\s*(no\.?|number))?)$/i.test(
+          h
+        )
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const isLikelyHeaderCell = (rawCell: string): boolean => {
+      const h = rawCell.trim();
+      if (!h) return false;
+      if (isMetaColumnHeader(h)) return true;
+      if (
+        /^(serial(\s*(no\.?|number|numbers|#))?|battery(\s*(no\.?|serial|id|#))?|barcode|qr\s*code|unit\s*(id|no|code)|col\s*\d+|column\s*\d+|group\s*\d+|set\s*\d+)$/i.test(
+          h
+        )
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    let headerRow = -1;
+    const scanLimit = Math.min(rows.length, 6);
+    for (let r = 0; r < scanLimit; r += 1) {
+      const row = Array.isArray(rows[r]) ? rows[r] : [];
+      const nonEmpty = row.map((c) => String(c ?? '').trim()).filter(Boolean);
+      if (nonEmpty.length === 0) continue;
+      const headerMatches = nonEmpty.filter(isLikelyHeaderCell).length;
+      if (headerMatches > 0 && headerMatches >= Math.ceil(nonEmpty.length / 2)) {
+        headerRow = r;
+        break;
+      }
+    }
+
+    const startRow = headerRow >= 0 ? headerRow + 1 : 0;
+    const ignoredCols = new Set<number>();
+
+    if (headerRow >= 0) {
+      const hdr = Array.isArray(rows[headerRow]) ? rows[headerRow] : [];
+      for (let c = 0; c < hdr.length; c += 1) {
+        if (isMetaColumnHeader(String(hdr[c] ?? ''))) {
+          ignoredCols.add(c);
+        }
+      }
+    }
+
+    const maxCols = rows.reduce((m, r) => Math.max(m, Array.isArray(r) ? r.length : 0), 0);
+    if (maxCols > 1) {
+      for (let c = 0; c < maxCols; c += 1) {
+        if (ignoredCols.has(c)) continue;
+        const colVals = rows
+          .slice(startRow)
+          .map((r) => (Array.isArray(r) ? String(r[c] ?? '').trim() : ''))
+          .filter(Boolean);
+        if (colVals.length > 1) {
+          const isSequentialIndexCol = colVals.every(
+            (v, idx) =>
+              /^\d{1,4}$/.test(v) && (Number(v) === idx + 1 || Number(v) === idx)
+          );
+          if (isSequentialIndexCol) {
+            ignoredCols.add(c);
+          }
+        }
+      }
+    }
+
+    // Read row-first (first row across columns, then next row)
+    const collected: string[] = [];
+    const seen = new Set<string>();
+
+    for (let r = startRow; r < rows.length; r += 1) {
+      const row = Array.isArray(rows[r]) ? rows[r] : [];
+      for (let c = 0; c < row.length; c += 1) {
+        if (ignoredCols.has(c)) continue;
+        const rawCell = String(row[c] ?? '').trim();
+        if (!rawCell) continue;
+
+        const parts = rawCell
+          .split(/[\n,;]+/)
+          .map((p) => p.trim().toUpperCase())
+          .filter(Boolean);
+
+        for (const token of parts) {
+          if (ignoredTokens.has(token)) continue;
+          if (/^TOTAL\b/i.test(token)) continue;
+          if (!seen.has(token)) {
+            seen.add(token);
+            collected.push(token);
+          }
+        }
+      }
+    }
+
+    return collected;
+  };
+
+  const buildLeadAcidGroupsFromSerialList = (
+    serialList: string[],
+    reservedNos: string[] = []
+  ): LeadAcidGroupDraft[] => {
+    const rawGroups: LeadAcidGroupDraft[] = [];
+    for (let i = 0; i < serialList.length; i += 5) {
+      const chunk = serialList.slice(i, i + 5);
+      rawGroups.push({
+        startSerial: chunk[0] || '',
+        customSerials: chunk,
+        groupNo: '',
+      });
+    }
+    return syncLeadAcidGroupDrafts(rawGroups, serialList.length, serials, reservedNos);
+  };
+
   const handleExcelSerialUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -2747,7 +2983,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         const sheet = workbook.Sheets[sheetName];
         if (!sheet) continue;
         const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
-        const found = extractSerialsFromExcelRows(rows, category);
+        const found = isPrimaryLeadAcidInward
+          ? extractLeadAcidSerialsFromExcelRows(rows)
+          : extractSerialsFromExcelRows(rows, category);
         if (found.length > 0) {
           extracted = found;
           detectedLot = extractLotFromExcelRows(rows);
@@ -2758,12 +2996,41 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       if (extracted.length === 0) {
         setExcelImportStatus({
           type: 'error',
-          message: `No ${entityLower} serial numbers found in "${file.name}". Please ensure the sheet has a column of serial numbers.`,
+          message: `No ${entityLower} serial numbers found in "${file.name}". Please ensure the sheet has serial numbers.`,
         });
         return;
       }
 
       cancelAiTyping(false);
+
+      if (isPrimaryLeadAcidInward) {
+        const groupedDrafts = buildLeadAcidGroupsFromSerialList(
+          extracted,
+          collectReservedGroupNos('primary')
+        );
+        setLeadAcidEntryMode('group5');
+        setLeadAcidGroups(groupedDrafts);
+        setSerialInput(extracted.join(', '));
+        setQuantity(extracted.length);
+        if (detectedLot && !containerLotNo.trim()) {
+          setContainerLotNo(detectedLot);
+        }
+        setValidationAttempted(false);
+        const groupCount = groupedDrafts.length;
+        const groupSummary = groupedDrafts.map((g) => g.groupNo).filter(Boolean).join(', ');
+        setExcelImportStatus({
+          type: 'success',
+          message: `Fetched ${extracted.length} Lead Acid serial${
+            extracted.length === 1 ? '' : 's'
+          } from "${file.name}" into ${groupCount} group${
+            groupCount === 1 ? '' : 's'
+          } of 5${groupSummary ? ` (${groupSummary})` : ''}${
+            detectedLot ? ` · Lot: ${detectedLot}` : ''
+          }.`,
+        });
+        return;
+      }
+
       setSerialInput(extracted.join(', '));
       setQuantity(extracted.length);
       if (detectedLot && !containerLotNo.trim()) {
@@ -2773,6 +3040,70 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       setExcelImportStatus({
         type: 'success',
         message: `Fetched ${extracted.length} ${entityLower} serial number${extracted.length === 1 ? '' : 's'} from "${file.name}"${detectedLot ? ` (Lot: ${detectedLot})` : ''} — Quantity set to ${extracted.length}.`,
+      });
+    } catch (err) {
+      setExcelImportStatus({
+        type: 'error',
+        message: `Could not read "${file.name}": ${err instanceof Error ? err.message : 'Invalid Excel file'}`,
+      });
+    }
+  };
+
+  const handleBothInExcelSerialUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    try {
+      const buffer = await file.arrayBuffer();
+      const workbook = XLSX.read(buffer, { type: 'array' });
+
+      let extracted: string[] = [];
+      let detectedLot = '';
+      for (const sheetName of workbook.SheetNames) {
+        const sheet = workbook.Sheets[sheetName];
+        if (!sheet) continue;
+        const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
+        const found = extractLeadAcidSerialsFromExcelRows(rows);
+        if (found.length > 0) {
+          extracted = found;
+          detectedLot = extractLotFromExcelRows(rows);
+          break;
+        }
+      }
+
+      if (extracted.length === 0) {
+        setExcelImportStatus({
+          type: 'error',
+          message: `No Lead Acid battery serial numbers found in "${file.name}".`,
+        });
+        return;
+      }
+
+      cancelAiTyping(false);
+      const groupedDrafts = buildLeadAcidGroupsFromSerialList(
+        extracted,
+        collectReservedGroupNos('both')
+      );
+      setBothInLeadAcidMode('group5');
+      setBothInLeadAcidGroups(groupedDrafts);
+      setInSerialInput(extracted.join(', '));
+      setInQuantity(extracted.length);
+      if (detectedLot && !inContainerLotNo.trim()) {
+        setInContainerLotNo(detectedLot);
+      }
+      setValidationAttempted(false);
+      const groupCount = groupedDrafts.length;
+      const groupSummary = groupedDrafts.map((g) => g.groupNo).filter(Boolean).join(', ');
+      setExcelImportStatus({
+        type: 'success',
+        message: `Fetched ${extracted.length} Lead Acid serial${
+          extracted.length === 1 ? '' : 's'
+        } from "${file.name}" into ${groupCount} group${
+          groupCount === 1 ? '' : 's'
+        } of 5${groupSummary ? ` (${groupSummary})` : ''}${
+          detectedLot ? ` · Lot: ${detectedLot}` : ''
+        }.`,
       });
     } catch (err) {
       setExcelImportStatus({
@@ -3139,14 +3470,30 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         : inBatchNo.trim() || inCol.name;
       applyColourLedgerDelta(updated, inColId, inColour, inQuantity, 0);
 
+      const bothInSyncedGroups =
+        isBothInLeadAcid && bothInLeadAcidMode === 'group5'
+          ? syncLeadAcidGroupDrafts(
+              bothInLeadAcidGroups,
+              inQuantity,
+              serials,
+              collectReservedGroupNos('both')
+            )
+          : [];
       const bothInGroupMap =
         isBothInLeadAcid && bothInLeadAcidMode === 'group5'
-          ? buildSerialsFromLeadAcidGroups(bothInLeadAcidGroups, inQuantity).serialToGroupNo
+          ? buildSerialsFromLeadAcidGroups(bothInSyncedGroups, inQuantity).serialToGroupNo
           : {};
+      const bothInGroupByIndex =
+        isBothInLeadAcid && bothInLeadAcidMode === 'group5'
+          ? bothInSyncedGroups.map((g) => g.groupNo.trim().toUpperCase())
+          : [];
 
-      inSerials.forEach((s) => {
+      inSerials.forEach((s, sIdx) => {
         const cleanS = s.trim().toUpperCase();
-        const assignedGroupNo = bothInGroupMap[cleanS];
+        const assignedGroupNo =
+          bothInGroupMap[cleanS] ||
+          bothInGroupByIndex[Math.floor(sIdx / 5)] ||
+          undefined;
         allSerialEntries.push({
           serialNo: s,
           ...(isVehicle ? { chassisNo: s } : {}),
@@ -3326,10 +3673,23 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
       if (entryType === 'in') {
         const primaryInName = resolveModel(selectedColId)?.name || selectedColId;
+        const primarySyncedGroups =
+          isPrimaryLeadAcidInward && leadAcidEntryMode === 'group5'
+            ? syncLeadAcidGroupDrafts(
+                leadAcidGroups,
+                quantity,
+                serials,
+                collectReservedGroupNos('primary')
+              )
+            : [];
         const primaryGroupMap =
           isPrimaryLeadAcidInward && leadAcidEntryMode === 'group5'
-            ? buildSerialsFromLeadAcidGroups(leadAcidGroups, quantity).serialToGroupNo
+            ? buildSerialsFromLeadAcidGroups(primarySyncedGroups, quantity).serialToGroupNo
             : {};
+        const primaryGroupByIndex =
+          isPrimaryLeadAcidInward && leadAcidEntryMode === 'group5'
+            ? primarySyncedGroups.map((g) => g.groupNo.trim().toUpperCase())
+            : [];
         const inItems: Array<{
           modelId: string;
           modelName: string;
@@ -3339,6 +3699,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           providedSerials: string[];
           vehicleUnits: VehicleUnitSerials[];
           serialToGroupNo: Record<string, string>;
+          groupNoBySetIndex?: string[];
         }> = [
           {
             modelId: selectedColId,
@@ -3349,6 +3710,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             providedSerials: buildSerialList(effectiveSerialInput),
             vehicleUnits: vehicleUnits.slice(0, targetVehicleUnitCount),
             serialToGroupNo: primaryGroupMap,
+            groupNoBySetIndex: primaryGroupByIndex,
           },
           ...extraInItems
             .filter((item) => item.quantity > 0)
@@ -3454,13 +3816,16 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
               mode: itemSerialType,
               alreadyAllocated,
             });
-            finalSerials.forEach((s) => {
+            finalSerials.forEach((s, sIdx) => {
               const clean = s.trim().toUpperCase();
               const existingItem =
                 normalizedSerialMap.get(clean) || vehicleComponentMaps.chassisMap.get(clean);
               const effectiveLot =
                 item.containerLotNo || normalizeContainerLotNo(existingItem?.containerLotNo);
-              const assignedGroupNo = item.serialToGroupNo[clean];
+              const assignedGroupNo =
+                item.serialToGroupNo[clean] ||
+                item.groupNoBySetIndex?.[Math.floor(sIdx / 5)] ||
+                undefined;
               allSerialEntries.push({
                 serialNo: clean,
                 ...(existingItem?.chassisNo ? { chassisNo: existingItem.chassisNo } : {}),
@@ -4166,35 +4531,83 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
                 <div className="space-y-1.5">
                   {isBothInLeadAcid && (
-                    <div className="p-2 rounded-lg bg-white border border-emerald-200 flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-[11px] font-bold text-emerald-950 flex items-center gap-1.5">
-                        <Layers className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                        <span>Lead Acid Inward Mode:</span>
-                      </span>
-                      <div className="inline-flex rounded-md border border-emerald-200 bg-emerald-50/60 p-0.5">
-                        <button
-                          type="button"
-                          onClick={() => switchBothInLeadAcidMode('individual')}
-                          className={`px-2 py-1 text-[10px] font-bold rounded transition-colors cursor-pointer ${
-                            bothInLeadAcidMode === 'individual'
-                              ? 'bg-emerald-600 text-white shadow-2xs'
-                              : 'text-emerald-900 hover:bg-emerald-100'
-                          }`}
-                        >
-                          Individual Battery
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => switchBothInLeadAcidMode('group5')}
-                          className={`px-2 py-1 text-[10px] font-bold rounded transition-colors cursor-pointer ${
-                            bothInLeadAcidMode === 'group5'
-                              ? 'bg-emerald-600 text-white shadow-2xs'
-                              : 'text-emerald-900 hover:bg-emerald-100'
-                          }`}
-                        >
-                          Group of 5 (Set · Auto +1)
-                        </button>
+                    <div className="space-y-1.5">
+                      <div className="p-2 rounded-lg bg-white border border-emerald-200 flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold text-emerald-950 flex items-center gap-1.5">
+                          <Layers className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                          <span>Lead Acid Inward Mode:</span>
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <input
+                            ref={bothInExcelFileInputRef}
+                            type="file"
+                            accept=".xlsx,.xls,.csv"
+                            onChange={handleBothInExcelSerialUpload}
+                            className="hidden"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => bothInExcelFileInputRef.current?.click()}
+                            className="inline-flex items-center gap-1 px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold rounded-md shadow-2xs transition-colors cursor-pointer"
+                            title="Upload Excel (.xlsx, .xls, .csv) — reads row 1 then next column and groups every 5 batteries into Group 1, Group 2, ..."
+                          >
+                            <FileSpreadsheet className="w-3 h-3 shrink-0" />
+                            <Upload className="w-2.5 h-2.5 shrink-0" />
+                            <span>Upload Excel</span>
+                          </button>
+                          <div className="inline-flex rounded-md border border-emerald-200 bg-emerald-50/60 p-0.5">
+                            <button
+                              type="button"
+                              onClick={() => switchBothInLeadAcidMode('individual')}
+                              className={`px-2 py-1 text-[10px] font-bold rounded transition-colors cursor-pointer ${
+                                bothInLeadAcidMode === 'individual'
+                                  ? 'bg-emerald-600 text-white shadow-2xs'
+                                  : 'text-emerald-900 hover:bg-emerald-100'
+                              }`}
+                            >
+                              Individual Battery
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => switchBothInLeadAcidMode('group5')}
+                              className={`px-2 py-1 text-[10px] font-bold rounded transition-colors cursor-pointer ${
+                                bothInLeadAcidMode === 'group5'
+                                  ? 'bg-emerald-600 text-white shadow-2xs'
+                                  : 'text-emerald-900 hover:bg-emerald-100'
+                              }`}
+                            >
+                              Group of 5 (Set · Auto +1)
+                            </button>
+                          </div>
+                        </div>
                       </div>
+                      {excelImportStatus && (
+                        <div
+                          role={excelImportStatus.type === 'error' ? 'alert' : 'status'}
+                          className={`p-2 rounded-md border text-[11px] font-semibold flex items-center justify-between gap-2 ${
+                            excelImportStatus.type === 'success'
+                              ? 'bg-emerald-100/90 border-emerald-300 text-emerald-950'
+                              : 'bg-rose-50 border-rose-300 text-rose-900'
+                          }`}
+                        >
+                          <span className="flex items-center gap-1.5 min-w-0">
+                            {excelImportStatus.type === 'success' ? (
+                              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                            ) : (
+                              <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                            )}
+                            <span>{excelImportStatus.message}</span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setExcelImportStatus(null)}
+                            className="p-0.5 rounded hover:bg-black/5 cursor-pointer shrink-0"
+                            aria-label="Dismiss Excel import message"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -4264,8 +4677,15 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                   className="p-2 rounded-lg bg-emerald-50/40 border border-emerald-200 space-y-1.5"
                                 >
                                   <div className="flex flex-wrap items-center justify-between gap-1.5">
-                                    <span className="text-[10px] font-bold text-emerald-950">
-                                      Set #{gIdx + 1} · {grp.count} {grp.count === 1 ? 'battery' : 'batteries'}
+                                    <span className="text-[10px] font-bold text-emerald-950 flex items-center gap-1.5">
+                                      <span>
+                                        Set #{gIdx + 1} · {grp.count} {grp.count === 1 ? 'battery' : 'batteries'}
+                                      </span>
+                                      {grp.isCustomSerials && (
+                                        <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 text-[9px] font-semibold">
+                                          From Excel
+                                        </span>
+                                      )}
                                     </span>
                                     <div className="flex items-center gap-1.5">
                                       {prevLast && (
@@ -4274,7 +4694,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                           onClick={() => {
                                             const nextStart = incrementSerialByOffset(prevLast, 1);
                                             const nextGroups = synced.map((it, i) =>
-                                              i === gIdx ? { ...it, startSerial: nextStart } : it
+                                              i === gIdx
+                                                ? { startSerial: nextStart, groupNo: it.groupNo }
+                                                : it
                                             );
                                             applyBothInLeadAcidGroupsUpdate(nextGroups, inQuantity);
                                           }}
@@ -4307,7 +4729,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                       onFocus={() => setBothInGroupScanIdx(gIdx)}
                                       onChange={(e) => {
                                         const nextGroups = synced.map((it, i) =>
-                                          i === gIdx ? { ...it, startSerial: e.target.value.toUpperCase() } : it
+                                          i === gIdx
+                                            ? { startSerial: e.target.value.toUpperCase(), groupNo: it.groupNo }
+                                            : it
                                         );
                                         applyBothInLeadAcidGroupsUpdate(nextGroups, inQuantity);
                                       }}
@@ -5998,7 +6422,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                     </span>
                   </div>
                   <div className="flex items-center flex-wrap gap-2">
-                    {isFactoryOnlyCategory(category) && isPrimaryInwardMode && (
+                    {(isFactoryOnlyCategory(category) || isPrimaryLeadAcidInward) && isPrimaryInwardMode && (
                       <>
                         <input
                           ref={excelFileInputRef}
@@ -6011,7 +6435,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                           type="button"
                           onClick={() => excelFileInputRef.current?.click()}
                           className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white text-xs font-bold rounded-md shadow-xs transition-colors cursor-pointer"
-                          title={`Upload Excel (.xlsx, .xls, .csv) to bulk-fetch ${entityLower} quantity and serial numbers`}
+                          title={
+                            isPrimaryLeadAcidInward
+                              ? 'Upload Excel (.xlsx, .xls, .csv) — reads row 1 then next column and groups every 5 batteries into Group 1, Group 2, ...'
+                              : `Upload Excel (.xlsx, .xls, .csv) to bulk-fetch ${entityLower} quantity and serial numbers`
+                          }
                         >
                           <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" />
                           <Upload className="w-3 h-3 shrink-0" />
@@ -7162,7 +7590,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                   setExcelImportStatus(null);
                                   if (isPrimaryLeadAcidInward && leadAcidEntryMode === 'group5') {
                                     setLeadAcidGroups((prev) =>
-                                      prev.map((g) => ({ ...g, startSerial: '' }))
+                                      prev.map((g) => ({ startSerial: '', groupNo: g.groupNo }))
                                     );
                                   }
                                 }}
@@ -7175,7 +7603,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                         </div>
                       </div>
 
-                      {isPrimaryLeadAcidInward && leadAcidEntryMode === 'group5' ? (
+                      {isPrimaryLeadAcidInward && leadAcidEntryMode === 'group5' && (
                         (() => {
                           const synced = syncLeadAcidGroupDrafts(
                             leadAcidGroups,
@@ -7186,10 +7614,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                           const { perGroup } = buildSerialsFromLeadAcidGroups(synced, quantity);
                           const setCount = perGroup.length;
                           return (
-                            <div className="p-2.5 rounded-lg bg-white border border-blue-200 space-y-2.5">
+                            <div className="mb-2 p-2.5 rounded-lg bg-white border border-blue-200 space-y-2.5">
                               <div className="flex flex-wrap items-center justify-between gap-2">
                                 <span className="text-[11px] text-slate-600">
-                                  Enter the <strong>1st battery serial</strong> — remaining 4 auto-generate by <strong>+1</strong>.
+                                  Enter the <strong>1st battery serial</strong> — 4 successors auto-fill by <strong>+1</strong> in Serial Number(s) below.
                                 </span>
                                 <div className="flex items-center gap-1.5">
                                   <span className="text-[10px] font-bold text-slate-600">Sets of 5:</span>
@@ -7226,8 +7654,15 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                       className="p-2.5 rounded-lg bg-blue-50/50 border border-blue-200 space-y-2"
                                     >
                                       <div className="flex flex-wrap items-center justify-between gap-2">
-                                        <span className="text-[11px] font-bold text-blue-950">
-                                          Set #{gIdx + 1} · {grp.count} {grp.count === 1 ? 'battery' : 'batteries'}
+                                        <span className="text-[11px] font-bold text-blue-950 flex items-center gap-1.5">
+                                          <span>
+                                            Set #{gIdx + 1} · {grp.count} {grp.count === 1 ? 'battery' : 'batteries'}
+                                          </span>
+                                          {grp.isCustomSerials && (
+                                            <span className="px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 text-[9px] font-semibold">
+                                              From Excel
+                                            </span>
+                                          )}
                                         </span>
                                         <div className="flex items-center flex-wrap gap-2">
                                           {prevLast && (
@@ -7236,7 +7671,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                               onClick={() => {
                                                 const nextStart = incrementSerialByOffset(prevLast, 1);
                                                 const nextGroups = synced.map((it, i) =>
-                                                  i === gIdx ? { ...it, startSerial: nextStart } : it
+                                                  i === gIdx
+                                                    ? { startSerial: nextStart, groupNo: it.groupNo }
+                                                    : it
                                                 );
                                                 applyPrimaryLeadAcidGroupsUpdate(nextGroups, quantity);
                                               }}
@@ -7274,7 +7711,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                           onChange={(e) => {
                                             const nextGroups = synced.map((it, i) =>
                                               i === gIdx
-                                                ? { ...it, startSerial: e.target.value.toUpperCase() }
+                                                ? { startSerial: e.target.value.toUpperCase(), groupNo: it.groupNo }
                                                 : it
                                             );
                                             applyPrimaryLeadAcidGroupsUpdate(nextGroups, quantity);
@@ -7357,65 +7794,86 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                             </div>
                           );
                         })()
-                      ) : (
-                        <div className="relative flex items-center min-w-0">
-                          <input
-                            ref={serialInputRef}
-                            type="text"
-                            required
-                            aria-required="true"
-                            placeholder={
-                              isPrimaryOutwardMode && isVehicle
-                                ? `Type chassis / serial to search above (select ${quantity})`
-                                : isPrimaryOutwardMode
-                                ? `Type serial to search above (select ${quantity})`
-                                : isCharger
-                                ? 'Required: e.g. CHG-48V3AH-001 (or click AI Camera above)'
-                                : isVehicle
-                                ? 'Required: e.g. VEH-VISTA-001 (or click AI Camera above)'
-                                : isFactoryOnlyCategory(category)
-                                ? `Required: e.g. ${serialPrefix}-001 (or click AI Camera above)`
-                                : 'Required: e.g. 6024-FLAT-001 (or click AI Camera above)'
-                            }
-                            value={serialInput}
-                            onChange={(e) => {
-                              const nextVal = e.target.value;
-                              cancelAiTyping(false);
-                              setIsFilteringOutSearch(isPrimaryOutwardMode);
-                              setSerialInput(nextVal);
-                              if (isVehicle && !isAnyOutwardMode) {
-                                const detected = resolveLatestVehicleColourFromRaw(nextVal);
-                                if (detected) {
-                                  applyAutoColourToPrimary(detected, selectedColId);
-                                }
-                              }
-                            }}
-                            className={`w-full min-w-0 pl-2.5 pr-20 sm:pr-24 py-2 text-xs font-mono font-medium border rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 shadow-2xs transition-all ${
-                              isAiTypingSerial
-                                ? 'border-indigo-500 ring-2 ring-indigo-500/30 focus:ring-indigo-500'
-                                : primarySerialValidation.hasError ||
-                                  (validationAttempted &&
-                                    (buildSerialList(serialInput).length === 0 ||
-                                      (isPrimaryInwardMode && buildSerialList(serialInput).length !== quantity) ||
-                                      (isPrimaryOutwardMode && primarySerialValidation.underQuantity)))
-                                ? 'border-rose-500 ring-2 ring-rose-500/20 focus:ring-rose-500'
-                                : 'border-blue-300 focus:ring-blue-500'
-                            }`}
-                          />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setScannerTarget('primary');
-                              setIsScannerOpen(true);
-                            }}
-                            className="absolute right-1 px-2 sm:px-2.5 py-1 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white rounded-md text-[11px] font-bold flex items-center gap-1 shadow-xs transition-colors cursor-pointer"
-                            title={`Open Camera to scan ${entityLower} barcode or label`}
-                          >
-                            <Camera className="w-3.5 h-3.5" />
-                            <span>Scan</span>
-                          </button>
-                        </div>
                       )}
+
+                      <div className="relative flex items-center min-w-0">
+                        <input
+                          ref={
+                            !(isPrimaryLeadAcidInward && leadAcidEntryMode === 'group5')
+                              ? serialInputRef
+                              : undefined
+                          }
+                          type="text"
+                          required
+                          aria-required="true"
+                          placeholder={
+                            isPrimaryOutwardMode && isVehicle
+                              ? `Type chassis / serial to search above (select ${quantity})`
+                              : isPrimaryOutwardMode
+                              ? `Type serial to search above (select ${quantity})`
+                              : isPrimaryLeadAcidInward && leadAcidEntryMode === 'group5'
+                              ? 'Auto-filled serials (e.g. LAB-101, LAB-102, LAB-103, LAB-104, LAB-105)'
+                              : isCharger
+                              ? 'Required: e.g. CHG-48V3AH-001 (or click AI Camera above)'
+                              : isVehicle
+                              ? 'Required: e.g. VEH-VISTA-001 (or click AI Camera above)'
+                              : isFactoryOnlyCategory(category)
+                              ? `Required: e.g. ${serialPrefix}-001 (or click AI Camera above)`
+                              : 'Required: e.g. 6024-FLAT-001 (or click AI Camera above)'
+                          }
+                          value={serialInput}
+                          onChange={(e) => {
+                            const nextVal = e.target.value;
+                            cancelAiTyping(false);
+                            setIsFilteringOutSearch(isPrimaryOutwardMode);
+                            setSerialInput(nextVal);
+                            if (isVehicle && !isAnyOutwardMode) {
+                              const detected = resolveLatestVehicleColourFromRaw(nextVal);
+                              if (detected) {
+                                applyAutoColourToPrimary(detected, selectedColId);
+                              }
+                            }
+                          }}
+                          onBlur={(e) => {
+                            if (isPrimaryLeadAcidInward && leadAcidEntryMode === 'group5') {
+                              expandPrimaryGroup5FromSerialInput(e.target.value);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (
+                              e.key === 'Enter' &&
+                              isPrimaryLeadAcidInward &&
+                              leadAcidEntryMode === 'group5'
+                            ) {
+                              e.preventDefault();
+                              expandPrimaryGroup5FromSerialInput(e.currentTarget.value);
+                            }
+                          }}
+                          className={`w-full min-w-0 pl-2.5 pr-20 sm:pr-24 py-2 text-xs font-mono font-medium border rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 shadow-2xs transition-all ${
+                            isAiTypingSerial
+                              ? 'border-indigo-500 ring-2 ring-indigo-500/30 focus:ring-indigo-500'
+                              : primarySerialValidation.hasError ||
+                                (validationAttempted &&
+                                  (buildSerialList(serialInput).length === 0 ||
+                                    (isPrimaryInwardMode && buildSerialList(serialInput).length !== quantity) ||
+                                    (isPrimaryOutwardMode && primarySerialValidation.underQuantity)))
+                              ? 'border-rose-500 ring-2 ring-rose-500/20 focus:ring-rose-500'
+                              : 'border-blue-300 focus:ring-blue-500'
+                          }`}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setScannerTarget('primary');
+                            setIsScannerOpen(true);
+                          }}
+                          className="absolute right-1 px-2 sm:px-2.5 py-1 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white rounded-md text-[11px] font-bold flex items-center gap-1 shadow-xs transition-colors cursor-pointer"
+                          title={`Open Camera to scan ${entityLower} barcode or label`}
+                        >
+                          <Camera className="w-3.5 h-3.5" />
+                          <span>Scan</span>
+                        </button>
+                      </div>
                       {(primarySerialValidation.hasError ||
                         (validationAttempted &&
                           isPrimaryOutwardMode &&
@@ -8267,7 +8725,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                                         );
                                                         const nextGroups = synced.map((it, i) =>
                                                           i === gIdx
-                                                            ? { ...it, startSerial: nextStart }
+                                                            ? { startSerial: nextStart, groupNo: it.groupNo }
                                                             : it
                                                         );
                                                         updateExtraGroups(nextGroups, extra.quantity);
@@ -8306,8 +8764,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                                     const nextGroups = synced.map((it, i) =>
                                                       i === gIdx
                                                         ? {
-                                                            ...it,
                                                             startSerial: e.target.value.toUpperCase(),
+                                                            groupNo: it.groupNo,
                                                           }
                                                         : it
                                                     );
