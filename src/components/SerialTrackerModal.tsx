@@ -8,6 +8,9 @@ import {
   StockCategoryId,
   getCategoryMeta,
   getSpecialModelLabel,
+  LEAD_ACID_BATTERY_COL_ID,
+  isLeadAcidBatteryColumn,
+  isStandaloneBatteryColumn,
   getVehicleColoursForModel,
   isFactoryOnlyCategory,
   requiresContainerLot,
@@ -66,8 +69,13 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
   latestClosingStockByModel,
 }) => {
   const catMeta = getCategoryMeta(category);
+  const isBattery = category === 'battery';
   const isCharger = category === 'charger';
   const isVehicle = category === 'vehicle';
+  const mainColumns = useMemo(
+    () => (isBattery ? columns.filter((c) => !isStandaloneBatteryColumn(c)) : columns),
+    [columns, isBattery]
+  );
   const requiresLot = requiresContainerLot(category);
   const entityCap = catMeta.label;
   const entityUpper = catMeta.upper;
@@ -76,7 +84,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
   const batchOrColourLabel = isVehicle ? 'Colour' : 'Batch';
   const batchOrColourPlural = isVehicle ? 'Colours' : 'Batches';
   const defaultFallbackModelId =
-    columns[0]?.id ||
+    mainColumns[0]?.id ||
     (isCharger
       ? '48v3ah'
       : isVehicle
@@ -162,7 +170,8 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
     if (
       newModelId !== 'repair' &&
       newModelId !== 'service' &&
-      !columns.some((c) => c.id === newModelId)
+      !(isBattery && isLeadAcidBatteryColumn(newModelId)) &&
+      !mainColumns.some((c) => c.id === newModelId)
     ) {
       const nextId = defaultFallbackModelId;
       setNewModelId(nextId);
@@ -177,7 +186,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
         )[0] || ''
       );
     }
-  }, [isOpen, columns, isVehicle, newModelId, newBatchNo, defaultFallbackModelId]);
+  }, [isOpen, mainColumns, columns, isBattery, isVehicle, newModelId, newBatchNo, defaultFallbackModelId]);
   const [newPartner, setNewPartner] = useState('');
   const [newCause, setNewCause] = useState('');
 
@@ -299,7 +308,11 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
         ? getSpecialModelLabel('repair', category)
         : newModelId === 'service'
         ? getSpecialModelLabel('service', category, 'short')
-        : columns.find((c) => c.id === newModelId)?.name || newModelId;
+        : isBattery && isLeadAcidBatteryColumn(newModelId)
+        ? getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, category, 'short')
+        : mainColumns.find((c) => c.id === newModelId)?.name ||
+          columns.find((c) => c.id === newModelId)?.name ||
+          newModelId;
     return serialList.filter((s) => {
       if (!s || s.status === 'dispatched') return false;
       const sBranch = s.branchId || DEFAULT_BRANCH_ID;
@@ -352,7 +365,13 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
         ? { id: 'repair', name: getSpecialModelLabel('repair', category) }
         : newModelId === 'service'
         ? { id: 'service', name: getSpecialModelLabel('service', category, 'short') }
-        : columns.find((c) => c.id === newModelId) || { id: newModelId, name: newModelId };
+        : isBattery && isLeadAcidBatteryColumn(newModelId)
+        ? {
+            id: LEAD_ACID_BATTERY_COL_ID,
+            name: getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, category, 'short'),
+          }
+        : mainColumns.find((c) => c.id === newModelId) ||
+          columns.find((c) => c.id === newModelId) || { id: newModelId, name: newModelId };
 
     const cleanLot = normalizeContainerLotNo(newContainerLotNo);
     if (requiresLot && newStatus !== 'dispatched' && !cleanLot) {
@@ -602,11 +621,18 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                 className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white text-slate-700 font-medium"
               >
                 <option value="all">All {entityCap} Models</option>
-                {columns.map((col) => (
+                {mainColumns.map((col) => (
                   <option key={col.id} value={col.id}>
                     {col.name}
                   </option>
                 ))}
+                <option value="repair">{getSpecialModelLabel('repair', category, 'short')}</option>
+                <option value="service">{getSpecialModelLabel('service', category, 'short')}</option>
+                {isBattery && (
+                  <option value={LEAD_ACID_BATTERY_COL_ID}>
+                    {getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, category, 'short')}
+                  </option>
+                )}
               </select>
 
               {availableBatches.length > 0 && (
@@ -1234,13 +1260,18 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                     }}
                     className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
                   >
-                    {columns.map((c) => (
+                    {mainColumns.map((c) => (
                       <option key={c.id} value={c.id}>
                         {c.name}
                       </option>
                     ))}
                     <option value="repair">{getSpecialModelLabel('repair', category)}</option>
                     <option value="service">{getSpecialModelLabel('service', category, 'short')}</option>
+                    {isBattery && (
+                      <option value={LEAD_ACID_BATTERY_COL_ID}>
+                        {getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, category, 'short')}
+                      </option>
+                    )}
                   </select>
                 </div>
 

@@ -8,11 +8,14 @@ import {
   DEFAULT_CHARGER_COLUMNS,
   DEFAULT_VEHICLE_COLUMNS,
   DayRecord,
+  LEAD_ACID_BATTERY_COL_ID,
   StockCategoryId,
   StockTransactionEntry,
   VEHICLE_COLOUR_TABLE_SECTIONS,
   getSpecialModelLabel,
   getCategoryMeta,
+  isLeadAcidBatteryColumn,
+  isStandaloneBatteryColumn,
   normalizeVehicleColourName,
   parseBatteryRecordKey,
 } from '../types/stock';
@@ -36,10 +39,15 @@ function buildFallbackDailyTransactions(
   const branchId = record.branchId || DEFAULT_BRANCH_ID;
   const ts = record.lastModified || '';
   const actor = record.lastModifiedBy || '';
+  const isBattery = category === 'battery';
+  const mainCols = isBattery ? columns.filter((c) => !isStandaloneBatteryColumn(c)) : columns;
   const tracked = [
-    ...columns.map((c) => ({ id: c.id, name: c.name })),
+    ...mainCols.map((c) => ({ id: c.id, name: c.name })),
     { id: 'repair', name: getSpecialModelLabel('repair', category) },
     { id: 'service', name: getSpecialModelLabel('service', category, 'short') },
+    ...(isBattery
+      ? [{ id: LEAD_ACID_BATTERY_COL_ID, name: getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, category, 'short') }]
+      : []),
   ];
   const entries: StockTransactionEntry[] = [];
   tracked.forEach((col) => {
@@ -118,70 +126,80 @@ export function exportRecordToExcel(
 ) {
   const totals = calculateRecordTotals(record, columns);
   const noun = getCategoryNoun(category);
+  const isBattery = category === 'battery';
+  const mainCols = isBattery ? columns.filter((c) => !isStandaloneBatteryColumn(c)) : columns;
   const repairHeader = getSpecialModelLabel('repair', category);
   const serviceHeader = getSpecialModelLabel('service', category);
+  const leadAcidHeader = getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, 'battery');
 
   const headerRow = [
     'Date',
     'Particulars',
-    ...columns.map((c) => c.name),
+    ...mainCols.map((c) => c.name),
     'Total',
     repairHeader,
     serviceHeader,
+    ...(isBattery ? [leadAcidHeader] : []),
   ];
 
   const stockRow = [
     record.date,
     'Stock',
-    ...columns.map((c) => record.stock[c.id] || 0),
+    ...mainCols.map((c) => record.stock[c.id] || 0),
     totals.openingStockTotal,
     record.stock['repair'] || 0,
     record.stock['service'] || 0,
+    ...(isBattery ? [record.stock[LEAD_ACID_BATTERY_COL_ID] || 0] : []),
   ];
 
   const inStockRow = [
     '',
     'In Stock',
-    ...columns.map((c) => record.inStock[c.id] || 0),
+    ...mainCols.map((c) => record.inStock[c.id] || 0),
     totals.inStockTotal,
     record.inStock['repair'] || 0,
     record.inStock['service'] || 0,
+    ...(isBattery ? [record.inStock[LEAD_ACID_BATTERY_COL_ID] || 0] : []),
   ];
 
   const inCauseRow = [
     '',
     'CAUSE',
-    ...columns.map((c) => record.inCause[c.id] || ''),
+    ...mainCols.map((c) => record.inCause[c.id] || ''),
     record.totalInCause || '',
     record.repairInCause || '',
     record.inCause['service'] || '',
+    ...(isBattery ? [record.inCause[LEAD_ACID_BATTERY_COL_ID] || ''] : []),
   ];
 
   const outStockRow = [
     '',
     'Out Stock',
-    ...columns.map((c) => record.outStock[c.id] || 0),
+    ...mainCols.map((c) => record.outStock[c.id] || 0),
     totals.outStockTotal,
     record.outStock['repair'] || 0,
     record.outStock['service'] || 0,
+    ...(isBattery ? [record.outStock[LEAD_ACID_BATTERY_COL_ID] || 0] : []),
   ];
 
   const outCauseRow = [
     '',
     'CAUSE',
-    ...columns.map((c) => record.outCause[c.id] || ''),
+    ...mainCols.map((c) => record.outCause[c.id] || ''),
     record.totalOutCause || '',
     record.repairOutCause || '',
     record.outCause['service'] || '',
+    ...(isBattery ? [record.outCause[LEAD_ACID_BATTERY_COL_ID] || ''] : []),
   ];
 
   const todayStockRow = [
     '',
     "Today's Stock",
-    ...columns.map((c) => totals.closingStock[c.id] || 0),
+    ...mainCols.map((c) => totals.closingStock[c.id] || 0),
     totals.closingStockTotal,
     totals.repair.closing,
     totals.service.closing,
+    ...(isBattery ? [totals.leadAcid.closing] : []),
   ];
 
   const metaRow = [
@@ -209,10 +227,11 @@ export function exportRecordToExcel(
   ws['!cols'] = [
     { wch: 24 },
     { wch: 16 },
-    ...columns.map(() => ({ wch: 15 })),
+    ...mainCols.map(() => ({ wch: 15 })),
     { wch: 18 },
     { wch: 22 },
     { wch: 22 },
+    ...(isBattery ? [{ wch: 22 }] : []),
   ];
 
   const wb = XLSX.utils.book_new();
@@ -319,8 +338,11 @@ export function exportAllRecordsToExcel(
 ) {
   const wb = XLSX.utils.book_new();
   const noun = getCategoryNoun(category);
+  const isBattery = category === 'battery';
+  const mainCols = isBattery ? columns.filter((c) => !isStandaloneBatteryColumn(c)) : columns;
   const repairHeader = getSpecialModelLabel('repair', category);
   const serviceHeader = getSpecialModelLabel('service', category);
+  const leadAcidHeader = getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, 'battery');
   const sortedDates = Object.keys(records).sort((a, b) =>
     toISODateString(parseBatteryRecordKey(a).date).localeCompare(
       toISODateString(parseBatteryRecordKey(b).date)
@@ -348,13 +370,13 @@ export function exportAllRecordsToExcel(
     const totals = calculateRecordTotals(record, columns);
 
     const sheetData = [
-      ['Date', 'Particulars', ...columns.map((c) => c.name), 'Total', repairHeader, serviceHeader],
-      [record.date, 'Stock', ...columns.map((c) => record.stock[c.id] || 0), totals.openingStockTotal, record.stock['repair'] || 0, record.stock['service'] || 0],
-      ['', 'In Stock', ...columns.map((c) => record.inStock[c.id] || 0), totals.inStockTotal, record.inStock['repair'] || 0, record.inStock['service'] || 0],
-      ['', 'CAUSE', ...columns.map((c) => record.inCause[c.id] || ''), record.totalInCause || '', record.repairInCause || '', record.inCause['service'] || ''],
-      ['', 'Out Stock', ...columns.map((c) => record.outStock[c.id] || 0), totals.outStockTotal, record.outStock['repair'] || 0, record.outStock['service'] || 0],
-      ['', 'CAUSE', ...columns.map((c) => record.outCause[c.id] || ''), record.totalOutCause || '', record.repairOutCause || '', record.outCause['service'] || ''],
-      ['', "Today's Stock", ...columns.map((c) => totals.closingStock[c.id] || 0), totals.closingStockTotal, totals.repair.closing, totals.service.closing],
+      ['Date', 'Particulars', ...mainCols.map((c) => c.name), 'Total', repairHeader, serviceHeader, ...(isBattery ? [leadAcidHeader] : [])],
+      [record.date, 'Stock', ...mainCols.map((c) => record.stock[c.id] || 0), totals.openingStockTotal, record.stock['repair'] || 0, record.stock['service'] || 0, ...(isBattery ? [record.stock[LEAD_ACID_BATTERY_COL_ID] || 0] : [])],
+      ['', 'In Stock', ...mainCols.map((c) => record.inStock[c.id] || 0), totals.inStockTotal, record.inStock['repair'] || 0, record.inStock['service'] || 0, ...(isBattery ? [record.inStock[LEAD_ACID_BATTERY_COL_ID] || 0] : [])],
+      ['', 'CAUSE', ...mainCols.map((c) => record.inCause[c.id] || ''), record.totalInCause || '', record.repairInCause || '', record.inCause['service'] || '', ...(isBattery ? [record.inCause[LEAD_ACID_BATTERY_COL_ID] || ''] : [])],
+      ['', 'Out Stock', ...mainCols.map((c) => record.outStock[c.id] || 0), totals.outStockTotal, record.outStock['repair'] || 0, record.outStock['service'] || 0, ...(isBattery ? [record.outStock[LEAD_ACID_BATTERY_COL_ID] || 0] : [])],
+      ['', 'CAUSE', ...mainCols.map((c) => record.outCause[c.id] || ''), record.totalOutCause || '', record.repairOutCause || '', record.outCause['service'] || '', ...(isBattery ? [record.outCause[LEAD_ACID_BATTERY_COL_ID] || ''] : [])],
+      ['', "Today's Stock", ...mainCols.map((c) => totals.closingStock[c.id] || 0), totals.closingStockTotal, totals.repair.closing, totals.service.closing, ...(isBattery ? [totals.leadAcid.closing] : [])],
       [],
       ['Last Updated By (Login ID)', record.lastModifiedBy || '', 'Branch', getBranchLabel(record.branchId), 'Last Modified', record.lastModified || ''],
     ];
@@ -476,6 +498,9 @@ function getModelLabel(
   if (item.modelId === 'service') {
     return getSpecialModelLabel('service', category, 'short');
   }
+  if (category === 'battery' && isLeadAcidBatteryColumn({ id: item.modelId, name: item.modelName || '' })) {
+    return getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, category, 'short');
+  }
   return columns.find((c) => c.id === item.modelId)?.name || item.modelId;
 }
 
@@ -499,12 +524,15 @@ export function exportSerialHistoryToExcel(
   const noun = getCategoryNoun(category);
   const upperCat = noun.toUpperCase();
   const isVehicle = category === 'vehicle';
+  const isBattery = category === 'battery';
+  const mainCols = isBattery ? columns.filter((c) => !isStandaloneBatteryColumn(c)) : columns;
   const modelColHeader = `${noun} Model`;
   const batchOrColourHeader = isVehicle ? 'Colour' : 'Batch';
   const serialCatLabel = `${upperCat} SERIAL`;
   const ledgerCatLabel = `${upperCat} LEDGER`;
   const repairHeader = getSpecialModelLabel('repair', category);
   const serviceHeader = getSpecialModelLabel('service', category);
+  const leadAcidHeader = getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, 'battery');
   const allList = Object.values(serials || {}).sort((a, b) => {
     const aBranch = a.branchId || DEFAULT_BRANCH_ID;
     const bBranch = b.branchId || DEFAULT_BRANCH_ID;
@@ -774,9 +802,12 @@ export function exportSerialHistoryToExcel(
   });
 
   const trackedModels: Array<{ id: string; name: string }> = [
-    ...columns.map((c) => ({ id: c.id, name: c.name })),
+    ...mainCols.map((c) => ({ id: c.id, name: c.name })),
     { id: 'repair', name: repairHeader },
     { id: 'service', name: getSpecialModelLabel('service', category, 'short') },
+    ...(isBattery
+      ? [{ id: LEAD_ACID_BATTERY_COL_ID, name: getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, category, 'short') }]
+      : []),
   ];
 
   // Include every daily battery ledger transaction (preferring per-transaction entries with loginId)
@@ -1057,10 +1088,11 @@ export function exportSerialHistoryToExcel(
       'Branch',
       'Date',
       'Particulars',
-      ...columns.map((c) => c.name),
+      ...mainCols.map((c) => c.name),
       'Total',
       repairHeader,
       serviceHeader,
+      ...(isBattery ? [leadAcidHeader] : []),
       'Updated By (Login ID)',
       'Last Modified',
       'Notes',
@@ -1073,10 +1105,11 @@ export function exportSerialHistoryToExcel(
       branchName,
       date,
       'Stock',
-      ...columns.map((c) => rec.stock?.[c.id] || 0),
+      ...mainCols.map((c) => rec.stock?.[c.id] || 0),
       t.openingStockTotal,
       rec.stock?.['repair'] || 0,
       rec.stock?.['service'] || 0,
+      ...(isBattery ? [rec.stock?.[LEAD_ACID_BATTERY_COL_ID] || 0] : []),
       rec.lastModifiedBy || '',
       rec.lastModified || '',
       rec.notes || '',
@@ -1085,10 +1118,11 @@ export function exportSerialHistoryToExcel(
       branchName,
       date,
       'In Stock',
-      ...columns.map((c) => rec.inStock?.[c.id] || 0),
+      ...mainCols.map((c) => rec.inStock?.[c.id] || 0),
       t.inStockTotal,
       rec.inStock?.['repair'] || 0,
       rec.inStock?.['service'] || 0,
+      ...(isBattery ? [rec.inStock?.[LEAD_ACID_BATTERY_COL_ID] || 0] : []),
       '',
       '',
       '',
@@ -1097,10 +1131,11 @@ export function exportSerialHistoryToExcel(
       branchName,
       date,
       'CAUSE (In)',
-      ...columns.map((c) => rec.inCause?.[c.id] || ''),
+      ...mainCols.map((c) => rec.inCause?.[c.id] || ''),
       rec.totalInCause || '',
       rec.repairInCause || '',
       rec.inCause?.['service'] || '',
+      ...(isBattery ? [rec.inCause?.[LEAD_ACID_BATTERY_COL_ID] || ''] : []),
       '',
       '',
       '',
@@ -1109,10 +1144,11 @@ export function exportSerialHistoryToExcel(
       branchName,
       date,
       'Out Stock',
-      ...columns.map((c) => rec.outStock?.[c.id] || 0),
+      ...mainCols.map((c) => rec.outStock?.[c.id] || 0),
       t.outStockTotal,
       rec.outStock?.['repair'] || 0,
       rec.outStock?.['service'] || 0,
+      ...(isBattery ? [rec.outStock?.[LEAD_ACID_BATTERY_COL_ID] || 0] : []),
       '',
       '',
       '',
@@ -1121,10 +1157,11 @@ export function exportSerialHistoryToExcel(
       branchName,
       date,
       'CAUSE (Out)',
-      ...columns.map((c) => rec.outCause?.[c.id] || ''),
+      ...mainCols.map((c) => rec.outCause?.[c.id] || ''),
       rec.totalOutCause || '',
       rec.repairOutCause || '',
       rec.outCause?.['service'] || '',
+      ...(isBattery ? [rec.outCause?.[LEAD_ACID_BATTERY_COL_ID] || ''] : []),
       '',
       '',
       '',
@@ -1133,10 +1170,11 @@ export function exportSerialHistoryToExcel(
       branchName,
       date,
       "Today's Stock",
-      ...columns.map((c) => t.closingStock[c.id] || 0),
+      ...mainCols.map((c) => t.closingStock[c.id] || 0),
       t.closingStockTotal,
       t.repair.closing,
       t.service.closing,
+      ...(isBattery ? [t.leadAcid.closing] : []),
       '',
       '',
       '',
@@ -1149,10 +1187,11 @@ export function exportSerialHistoryToExcel(
     { wch: 24 },
     { wch: 13 },
     { wch: 15 },
-    ...columns.map(() => ({ wch: 15 })),
+    ...mainCols.map(() => ({ wch: 15 })),
     { wch: 14 },
     { wch: 22 },
     { wch: 22 },
+    ...(isBattery ? [{ wch: 22 }] : []),
     { wch: 20 },
     { wch: 24 },
     { wch: 36 },

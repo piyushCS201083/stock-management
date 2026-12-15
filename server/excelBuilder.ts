@@ -8,7 +8,10 @@ import {
   DEFAULT_BRANCH_ID,
   DEFAULT_CHARGER_COLUMNS,
   DEFAULT_VEHICLE_COLUMNS,
+  LEAD_ACID_BATTERY_COL_ID,
   VEHICLE_COLOUR_TABLE_SECTIONS,
+  isLeadAcidBatteryColumn,
+  isStandaloneBatteryColumn,
   normalizeVehicleColourName,
   type DayRecord,
   type StockTransactionEntry,
@@ -22,17 +25,19 @@ function computeTotals(record: DayRecord, columns: BatteryColumn[]) {
   let closingStockTotal = 0;
   const closingStock: Record<string, number> = {};
 
-  columns.forEach((col) => {
-    const open = Number(record.stock?.[col.id] || 0);
-    const inward = Number(record.inStock?.[col.id] || 0);
-    const outward = Number(record.outStock?.[col.id] || 0);
-    const closing = open + inward + outward;
-    closingStock[col.id] = closing;
-    openingStockTotal += open;
-    inStockTotal += inward;
-    outStockTotal += outward;
-    closingStockTotal += closing;
-  });
+  columns
+    .filter((col) => !isStandaloneBatteryColumn(col))
+    .forEach((col) => {
+      const open = Number(record.stock?.[col.id] || 0);
+      const inward = Number(record.inStock?.[col.id] || 0);
+      const outward = Number(record.outStock?.[col.id] || 0);
+      const closing = open + inward + outward;
+      closingStock[col.id] = closing;
+      openingStockTotal += open;
+      inStockTotal += inward;
+      outStockTotal += outward;
+      closingStockTotal += closing;
+    });
 
   const repairOpen = Number(record.stock?.['repair'] || 0);
   const repairIn = Number(record.inStock?.['repair'] || 0);
@@ -46,6 +51,12 @@ function computeTotals(record: DayRecord, columns: BatteryColumn[]) {
   const serviceClosing = serviceOpen + serviceIn + serviceOut;
   closingStock['service'] = serviceClosing;
 
+  const leadAcidOpen = Number(record.stock?.[LEAD_ACID_BATTERY_COL_ID] || 0);
+  const leadAcidIn = Number(record.inStock?.[LEAD_ACID_BATTERY_COL_ID] || 0);
+  const leadAcidOut = Number(record.outStock?.[LEAD_ACID_BATTERY_COL_ID] || 0);
+  const leadAcidClosing = leadAcidOpen + leadAcidIn + leadAcidOut;
+  closingStock[LEAD_ACID_BATTERY_COL_ID] = leadAcidClosing;
+
   return {
     openingStockTotal,
     inStockTotal,
@@ -54,6 +65,7 @@ function computeTotals(record: DayRecord, columns: BatteryColumn[]) {
     closingStock,
     repairClosing,
     serviceClosing,
+    leadAcidClosing,
   };
 }
 
@@ -113,13 +125,16 @@ function collectUnifiedMovementRows(state: FullExcelInputState, columns: Battery
     return String(a.serialNo || '').localeCompare(String(b.serialNo || ''));
   });
 
+  const mainColumns = columns.filter((c) => !isStandaloneBatteryColumn(c));
   const modelLabel = (item: BatterySerialItem) =>
     item.modelName ||
     (item.modelId === 'repair'
       ? 'OLD BATTERY FOR REPAIR'
       : item.modelId === 'service'
       ? 'SERVICE BATTERY'
-      : columns.find((c) => c.id === item.modelId)?.name || item.modelId);
+      : isLeadAcidBatteryColumn({ id: item.modelId, name: item.modelName || '' })
+      ? 'LEAD ACID BATTERY'
+      : mainColumns.find((c) => c.id === item.modelId)?.name || item.modelId);
 
   const formatStatus = (status: BatterySerialItem['status']) =>
     String(status || 'in_stock').replace(/_/g, ' ').toUpperCase();
@@ -196,9 +211,10 @@ function collectUnifiedMovementRows(state: FullExcelInputState, columns: Battery
   });
 
   const trackedModels: Array<{ id: string; name: string }> = [
-    ...columns.map((c) => ({ id: c.id, name: c.name })),
+    ...mainColumns.map((c) => ({ id: c.id, name: c.name })),
     { id: 'repair', name: 'OLD BATTERY FOR REPAIR' },
     { id: 'service', name: 'SERVICE BATTERY' },
+    { id: LEAD_ACID_BATTERY_COL_ID, name: 'LEAD ACID BATTERY' },
   ];
 
   Object.entries(state.records || {}).forEach(([key, rec]) => {
@@ -244,7 +260,7 @@ function collectUnifiedMovementRows(state: FullExcelInputState, columns: Battery
         hadMovement = true;
         const causeStr =
           (col.id === 'repair' ? rec.repairInCause : rec.inCause?.[col.id]) ||
-          rec.totalInCause ||
+          (isLeadAcidBatteryColumn(col.id) ? '' : rec.totalInCause) ||
           rec.notes ||
           '';
         movementEntries.push({
@@ -270,7 +286,7 @@ function collectUnifiedMovementRows(state: FullExcelInputState, columns: Battery
         hadMovement = true;
         const causeStr =
           (col.id === 'repair' ? rec.repairOutCause : rec.outCause?.[col.id]) ||
-          rec.totalOutCause ||
+          (isLeadAcidBatteryColumn(col.id) ? '' : rec.totalOutCause) ||
           rec.notes ||
           '';
         movementEntries.push({
@@ -782,10 +798,11 @@ function collectUnifiedMovementRows(state: FullExcelInputState, columns: Battery
  * Stock Register database across all branches, dates, serials, chargers, vehicles, transfers, and Login IDs.
  */
 export function buildStockDatabaseExcelBuffer(state: FullExcelInputState): Buffer {
-  const columns =
+  const rawColumns =
     Array.isArray(state.columns) && state.columns.length > 0
       ? state.columns
       : DEFAULT_BATTERY_COLUMNS;
+  const columns = rawColumns.filter((c) => !isStandaloneBatteryColumn(c));
   const recordsMap = state.records || {};
 
   const wb = XLSX.utils.book_new();
@@ -830,6 +847,7 @@ export function buildStockDatabaseExcelBuffer(state: FullExcelInputState): Buffe
       'Total',
       'OLD BATTERY FOR REPAIR',
       'SERVICE BATTERY TOTAL',
+      'LEAD ACID BATTERY',
       'Updated By (Login ID)',
       'Last Modified',
       'Notes',
@@ -846,6 +864,7 @@ export function buildStockDatabaseExcelBuffer(state: FullExcelInputState): Buffe
       t.openingStockTotal,
       record.stock?.['repair'] || 0,
       record.stock?.['service'] || 0,
+      record.stock?.[LEAD_ACID_BATTERY_COL_ID] || 0,
       record.lastModifiedBy || '',
       record.lastModified || '',
       record.notes || '',
@@ -858,6 +877,7 @@ export function buildStockDatabaseExcelBuffer(state: FullExcelInputState): Buffe
       t.inStockTotal,
       record.inStock?.['repair'] || 0,
       record.inStock?.['service'] || 0,
+      record.inStock?.[LEAD_ACID_BATTERY_COL_ID] || 0,
       '',
       '',
       '',
@@ -870,6 +890,7 @@ export function buildStockDatabaseExcelBuffer(state: FullExcelInputState): Buffe
       record.totalInCause || '',
       record.repairInCause || '',
       record.inCause?.['service'] || '',
+      record.inCause?.[LEAD_ACID_BATTERY_COL_ID] || '',
       '',
       '',
       '',
@@ -882,6 +903,7 @@ export function buildStockDatabaseExcelBuffer(state: FullExcelInputState): Buffe
       t.outStockTotal,
       record.outStock?.['repair'] || 0,
       record.outStock?.['service'] || 0,
+      record.outStock?.[LEAD_ACID_BATTERY_COL_ID] || 0,
       '',
       '',
       '',
@@ -894,6 +916,7 @@ export function buildStockDatabaseExcelBuffer(state: FullExcelInputState): Buffe
       record.totalOutCause || '',
       record.repairOutCause || '',
       record.outCause?.['service'] || '',
+      record.outCause?.[LEAD_ACID_BATTERY_COL_ID] || '',
       '',
       '',
       '',
@@ -906,6 +929,7 @@ export function buildStockDatabaseExcelBuffer(state: FullExcelInputState): Buffe
       t.closingStockTotal,
       t.repairClosing,
       t.serviceClosing,
+      t.leadAcidClosing,
       '',
       '',
       '',
@@ -920,6 +944,7 @@ export function buildStockDatabaseExcelBuffer(state: FullExcelInputState): Buffe
     { wch: 15 },
     ...columns.map(() => ({ wch: 15 })),
     { wch: 14 },
+    { wch: 22 },
     { wch: 22 },
     { wch: 22 },
     { wch: 20 },
@@ -978,6 +1003,7 @@ export function buildStockDatabaseExcelBuffer(state: FullExcelInputState): Buffe
         'Total',
         'OLD BATTERY FOR REPAIR',
         'SERVICE BATTERY TOTAL',
+        'LEAD ACID BATTERY',
       ],
       [
         latest.date,
@@ -986,6 +1012,7 @@ export function buildStockDatabaseExcelBuffer(state: FullExcelInputState): Buffe
         t.openingStockTotal,
         latest.record.stock?.['repair'] || 0,
         latest.record.stock?.['service'] || 0,
+        latest.record.stock?.[LEAD_ACID_BATTERY_COL_ID] || 0,
       ],
       [
         '',
@@ -994,6 +1021,7 @@ export function buildStockDatabaseExcelBuffer(state: FullExcelInputState): Buffe
         t.inStockTotal,
         latest.record.inStock?.['repair'] || 0,
         latest.record.inStock?.['service'] || 0,
+        latest.record.inStock?.[LEAD_ACID_BATTERY_COL_ID] || 0,
       ],
       [
         '',
@@ -1001,7 +1029,8 @@ export function buildStockDatabaseExcelBuffer(state: FullExcelInputState): Buffe
         ...columns.map((c) => latest.record.inCause?.[c.id] || ''),
         latest.record.totalInCause || '',
         latest.record.repairInCause || '',
-        '',
+        latest.record.inCause?.['service'] || '',
+        latest.record.inCause?.[LEAD_ACID_BATTERY_COL_ID] || '',
       ],
       [
         '',
@@ -1010,6 +1039,7 @@ export function buildStockDatabaseExcelBuffer(state: FullExcelInputState): Buffe
         t.outStockTotal,
         latest.record.outStock?.['repair'] || 0,
         latest.record.outStock?.['service'] || 0,
+        latest.record.outStock?.[LEAD_ACID_BATTERY_COL_ID] || 0,
       ],
       [
         '',
@@ -1017,7 +1047,8 @@ export function buildStockDatabaseExcelBuffer(state: FullExcelInputState): Buffe
         ...columns.map((c) => latest.record.outCause?.[c.id] || ''),
         latest.record.totalOutCause || '',
         latest.record.repairOutCause || '',
-        '',
+        latest.record.outCause?.['service'] || '',
+        latest.record.outCause?.[LEAD_ACID_BATTERY_COL_ID] || '',
       ],
       [
         '',
@@ -1026,6 +1057,7 @@ export function buildStockDatabaseExcelBuffer(state: FullExcelInputState): Buffe
         t.closingStockTotal,
         t.repairClosing,
         t.serviceClosing,
+        t.leadAcidClosing,
       ],
       [],
       [
@@ -1041,6 +1073,7 @@ export function buildStockDatabaseExcelBuffer(state: FullExcelInputState): Buffe
       { wch: 16 },
       ...columns.map(() => ({ wch: 15 })),
       { wch: 16 },
+      { wch: 22 },
       { wch: 22 },
       { wch: 22 },
     ];
@@ -1609,10 +1642,11 @@ export function buildStockDatabaseExcelBuffer(state: FullExcelInputState): Buffe
  * plus the complete chronological movement log (Battery, Charger, Vehicle, Transfers) with Login IDs.
  */
 export function buildSerialHistoryExcelBuffer(state: FullExcelInputState): Buffer {
-  const columns =
+  const rawColumns =
     Array.isArray(state.columns) && state.columns.length > 0
       ? state.columns
       : DEFAULT_BATTERY_COLUMNS;
+  const columns = rawColumns.filter((c) => !isStandaloneBatteryColumn(c));
   const serialItems = Object.values(state.serials || {}).sort((a, b) => {
     const isoCmp = toIsoDate(b.inwardDate || '').localeCompare(toIsoDate(a.inwardDate || ''));
     if (isoCmp !== 0) return isoCmp;
@@ -1626,6 +1660,8 @@ export function buildSerialHistoryExcelBuffer(state: FullExcelInputState): Buffe
       ? 'OLD BATTERY FOR REPAIR'
       : item.modelId === 'service'
       ? 'SERVICE BATTERY'
+      : isLeadAcidBatteryColumn({ id: item.modelId, name: item.modelName || '' })
+      ? 'LEAD ACID BATTERY'
       : columns.find((c) => c.id === item.modelId)?.name || item.modelId);
 
   const formatStatus = (status: BatterySerialItem['status']) =>
@@ -1797,6 +1833,7 @@ export function buildSerialHistoryExcelBuffer(state: FullExcelInputState): Buffe
       'Total',
       'OLD BATTERY FOR REPAIR',
       'SERVICE BATTERY TOTAL',
+      'LEAD ACID BATTERY',
       'Updated By (Login ID)',
       'Last Modified',
       'Notes',
@@ -1804,12 +1841,12 @@ export function buildSerialHistoryExcelBuffer(state: FullExcelInputState): Buffe
   ];
   ledgerEntries.forEach(({ branchName, date, record }) => {
     const t = computeTotals(record, columns);
-    ledgerRows.push([branchName, date, 'Stock', ...columns.map((c) => record.stock?.[c.id] || 0), t.openingStockTotal, record.stock?.['repair'] || 0, record.stock?.['service'] || 0, record.lastModifiedBy || '', record.lastModified || '', record.notes || '']);
-    ledgerRows.push([branchName, date, 'In Stock', ...columns.map((c) => record.inStock?.[c.id] || 0), t.inStockTotal, record.inStock?.['repair'] || 0, record.inStock?.['service'] || 0, '', '', '']);
-    ledgerRows.push([branchName, date, 'CAUSE (In)', ...columns.map((c) => record.inCause?.[c.id] || ''), record.totalInCause || '', record.repairInCause || '', record.inCause?.['service'] || '', '', '', '']);
-    ledgerRows.push([branchName, date, 'Out Stock', ...columns.map((c) => record.outStock?.[c.id] || 0), t.outStockTotal, record.outStock?.['repair'] || 0, record.outStock?.['service'] || 0, '', '', '']);
-    ledgerRows.push([branchName, date, 'CAUSE (Out)', ...columns.map((c) => record.outCause?.[c.id] || ''), record.totalOutCause || '', record.repairOutCause || '', record.outCause?.['service'] || '', '', '', '']);
-    ledgerRows.push([branchName, date, "Today's Stock", ...columns.map((c) => t.closingStock[c.id] || 0), t.closingStockTotal, t.repairClosing, t.serviceClosing, '', '', '']);
+    ledgerRows.push([branchName, date, 'Stock', ...columns.map((c) => record.stock?.[c.id] || 0), t.openingStockTotal, record.stock?.['repair'] || 0, record.stock?.['service'] || 0, record.stock?.[LEAD_ACID_BATTERY_COL_ID] || 0, record.lastModifiedBy || '', record.lastModified || '', record.notes || '']);
+    ledgerRows.push([branchName, date, 'In Stock', ...columns.map((c) => record.inStock?.[c.id] || 0), t.inStockTotal, record.inStock?.['repair'] || 0, record.inStock?.['service'] || 0, record.inStock?.[LEAD_ACID_BATTERY_COL_ID] || 0, '', '', '']);
+    ledgerRows.push([branchName, date, 'CAUSE (In)', ...columns.map((c) => record.inCause?.[c.id] || ''), record.totalInCause || '', record.repairInCause || '', record.inCause?.['service'] || '', record.inCause?.[LEAD_ACID_BATTERY_COL_ID] || '', '', '', '']);
+    ledgerRows.push([branchName, date, 'Out Stock', ...columns.map((c) => record.outStock?.[c.id] || 0), t.outStockTotal, record.outStock?.['repair'] || 0, record.outStock?.['service'] || 0, record.outStock?.[LEAD_ACID_BATTERY_COL_ID] || 0, '', '', '']);
+    ledgerRows.push([branchName, date, 'CAUSE (Out)', ...columns.map((c) => record.outCause?.[c.id] || ''), record.totalOutCause || '', record.repairOutCause || '', record.outCause?.['service'] || '', record.outCause?.[LEAD_ACID_BATTERY_COL_ID] || '', '', '', '']);
+    ledgerRows.push([branchName, date, "Today's Stock", ...columns.map((c) => t.closingStock[c.id] || 0), t.closingStockTotal, t.repairClosing, t.serviceClosing, t.leadAcidClosing, '', '', '']);
     ledgerRows.push([]);
   });
   const wsLedger = XLSX.utils.aoa_to_sheet(ledgerRows);

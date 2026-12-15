@@ -89,10 +89,12 @@ import {
   DEFAULT_MOTOR_COLUMNS,
   DEFAULT_VEHICLE_COLUMNS,
   FACTORY_BRANCH_ID,
+  LEAD_ACID_BATTERY_COL_ID,
   StockCategoryId,
   getCategoryMeta,
   getSpecialModelLabel,
   getVehicleColoursForModel,
+  isStandaloneBatteryColumn,
 } from '../types/stock';
 import { exportRecordToExcel, exportSerialHistoryToExcel } from '../utils/excelExport';
 
@@ -1240,10 +1242,14 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     };
     const rawCols =
       analytics?.rawBackendSummary?.categoryColumns?.[cat] || fallbackByCategory[cat] || [];
-    const baseOptions = rawCols.map((c) => ({ id: c.id, name: c.name }));
+    const filteredCols = cat === 'battery' ? rawCols.filter((c) => !isStandaloneBatteryColumn(c)) : rawCols;
+    const baseOptions = filteredCols.map((c) => ({ id: c.id, name: c.name }));
     const specialOptions = [
       { id: 'repair', name: getSpecialModelLabel('repair', cat) },
       { id: 'service', name: getSpecialModelLabel('service', cat, 'short') },
+      ...(cat === 'battery'
+        ? [{ id: LEAD_ACID_BATTERY_COL_ID, name: getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, cat, 'short') }]
+        : []),
     ];
     const combined = [...baseOptions];
     specialOptions.forEach((sp) => {
@@ -2065,7 +2071,8 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                               {analytics.overview.totalGrandBatteryClosing}
                             </span>
                             <span className="text-[11px] text-slate-600 mt-1 block tabular-nums">
-                              Std {analytics.overview.totalStandardClosing} · Repair{' '}
+                              Std {analytics.overview.totalStandardClosing} · Lead Acid{' '}
+                              {analytics.overview.totalLeadAcidClosing ?? 0} · Repair{' '}
                               {analytics.overview.totalRepairClosing} · Service{' '}
                               {analytics.overview.totalServiceClosing}
                             </span>
@@ -2248,6 +2255,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                 <th className="py-2.5 px-3 text-right">Std Bat.</th>
                                 <th className="py-2.5 px-3 text-right">Repair</th>
                                 <th className="py-2.5 px-3 text-right">Service</th>
+                                <th className="py-2.5 px-3 text-right">Lead Acid</th>
                                 <th className="py-2.5 px-3 text-right text-blue-900 bg-blue-50/60">
                                   Total Batteries
                                 </th>
@@ -2269,6 +2277,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                               {analytics.branchAnalytics.map((b) => {
                                 const branchTotalBatteries =
                                   (b.latestClosing || 0) +
+                                  (b.latestLeadAcidClosing || 0) +
                                   (b.latestRepairClosing || 0) +
                                   (b.latestServiceClosing || 0);
                                 return (
@@ -2293,6 +2302,9 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                     </td>
                                     <td className="py-2.5 px-3 text-right font-mono text-indigo-800">
                                       {b.latestServiceClosing}
+                                    </td>
+                                    <td className="py-2.5 px-3 text-right font-mono text-sky-800">
+                                      {b.latestLeadAcidClosing ?? 0}
                                     </td>
                                     <td className="py-2.5 px-3 text-right font-mono font-bold text-blue-900 bg-blue-50/30">
                                       {branchTotalBatteries}
@@ -2364,6 +2376,9 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                 </td>
                                 <td className="py-2.5 px-3 text-right font-mono text-indigo-300">
                                   {analytics.overview.totalServiceClosing}
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono text-sky-300">
+                                  {analytics.overview.totalLeadAcidClosing ?? 0}
                                 </td>
                                 <td className="py-2.5 px-3 text-right font-mono text-blue-300">
                                   {analytics.overview.totalGrandBatteryClosing}

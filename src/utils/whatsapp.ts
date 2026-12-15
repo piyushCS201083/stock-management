@@ -6,6 +6,8 @@ import {
   VEHICLE_COLOUR_TABLE_SECTIONS,
   normalizeVehicleColourName,
   getCategoryMeta,
+  LEAD_ACID_BATTERY_COL_ID,
+  isStandaloneBatteryColumn,
 } from '../types/stock';
 import { calculateRecordTotals } from './storage';
 import { getIndianCurrentTime } from './date';
@@ -16,12 +18,16 @@ export function formatWhatsAppMessage(
   category: StockCategoryId = 'battery'
 ): string {
   const totals = calculateRecordTotals(record, columns);
+  const isBattery = category === 'battery';
   const isVehicle = category === 'vehicle';
   const upperItem = getCategoryMeta(category).upper;
+  const mainColumns = isBattery
+    ? columns.filter((col) => !isStandaloneBatteryColumn(col))
+    : columns;
 
   // Collect inward items
   const inItems: string[] = [];
-  columns.forEach((col) => {
+  mainColumns.forEach((col) => {
     const val = record.inStock[col.id];
     if (val && val > 0) {
       const cause = record.inCause[col.id] ? ` _(${record.inCause[col.id]})_` : '';
@@ -31,7 +37,7 @@ export function formatWhatsAppMessage(
 
   // Collect outward items
   const outItems: string[] = [];
-  columns.forEach((col) => {
+  mainColumns.forEach((col) => {
     const val = record.outStock[col.id];
     if (val && val !== 0) {
       const cause = record.outCause[col.id] ? ` _(${record.outCause[col.id]})_` : '';
@@ -50,9 +56,28 @@ export function formatWhatsAppMessage(
     repairInfo.push(`  • Outward: ${record.outStock['repair']}${cause}`);
   }
 
+  // Standalone Lead Acid Battery info
+  const leadAcidInfo: string[] = [];
+  if (isBattery) {
+    const laIn = record.inStock[LEAD_ACID_BATTERY_COL_ID] || 0;
+    const laOut = record.outStock[LEAD_ACID_BATTERY_COL_ID] || 0;
+    if (laIn > 0) {
+      const cause = record.inCause?.[LEAD_ACID_BATTERY_COL_ID]
+        ? ` (${record.inCause[LEAD_ACID_BATTERY_COL_ID].replace(/\n/g, ', ')})`
+        : '';
+      leadAcidInfo.push(`  • Inward: +${laIn}${cause}`);
+    }
+    if (laOut !== 0) {
+      const cause = record.outCause?.[LEAD_ACID_BATTERY_COL_ID]
+        ? ` (${record.outCause[LEAD_ACID_BATTERY_COL_ID].replace(/\n/g, ', ')})`
+        : '';
+      leadAcidInfo.push(`  • Outward: ${laOut}${cause}`);
+    }
+  }
+
   // Stock summary breakdown by column
   const stockBreakdown: string[] = [];
-  columns.forEach((col) => {
+  mainColumns.forEach((col) => {
     const count = totals.closingStock[col.id] || 0;
     if (count > 0) {
       stockBreakdown.push(`${col.name}: *${count}*`);
@@ -131,6 +156,13 @@ export function formatWhatsAppMessage(
     isVehicle
       ? `🛠 *OWN VEHICLE:* *${totals.service.closing}* units`
       : `🛠 *SERVICE ${upperItem} TOTAL:* *${totals.service.closing}* units`,
+    ...(isBattery
+      ? [
+          ``,
+          `🔋 *LEAD ACID BATTERY:* Closing: *${totals.leadAcid.closing}* units`,
+          leadAcidInfo.length > 0 ? leadAcidInfo.join('\n') : '',
+        ]
+      : []),
     `━━━━━━━━━━━━━━━━━━━━━━━━━`,
     `📷 *Excel sheet snapshot photo updated & verified.*`,
     `⏱ _Updated at: ${getIndianCurrentTime()}_`,

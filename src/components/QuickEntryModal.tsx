@@ -13,6 +13,9 @@ import {
   getVehicleColoursForModel,
   normalizeVehicleColourName,
   getSpecialModelLabel,
+  LEAD_ACID_BATTERY_COL_ID,
+  isLeadAcidBatteryColumn,
+  isStandaloneBatteryColumn,
   isFactoryOnlyCategory,
   requiresContainerLot,
   normalizeContainerLotNo,
@@ -286,14 +289,19 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   category = 'battery',
 }) => {
   const catMeta = getCategoryMeta(category);
+  const isBattery = category === 'battery';
   const isCharger = category === 'charger';
   const isVehicle = category === 'vehicle';
+  const mainColumns = useMemo(
+    () => (isBattery ? columns.filter((c) => !isStandaloneBatteryColumn(c)) : columns),
+    [columns, isBattery]
+  );
   const serialPrefix = catMeta.prefix;
   const entityCap = catMeta.label;
   const entityUpper = catMeta.upper;
   const entityLower = catMeta.label.toLowerCase();
   const defaultFallbackColId =
-    columns[0]?.id ||
+    mainColumns[0]?.id ||
     (isCharger
       ? '48v3ah'
       : isVehicle
@@ -436,7 +444,13 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           name: getSpecialModelLabel('service', category, 'short'),
           isSpecial: true,
         }
-      : columns.find((c) => c.id === id);
+      : isBattery && isLeadAcidBatteryColumn(id)
+      ? {
+          id: LEAD_ACID_BATTERY_COL_ID,
+          name: getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, category, 'short'),
+          isSpecial: true,
+        }
+      : mainColumns.find((c) => c.id === id) || columns.find((c) => c.id === id);
 
   const normalizedSerialMap = useMemo(() => {
     const map = new Map<string, BatterySerialItem>();
@@ -1488,9 +1502,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       const effectiveColId =
         selectedColId === 'repair' ||
         selectedColId === 'service' ||
-        columns.some((c) => c.id === selectedColId)
+        (isBattery && isLeadAcidBatteryColumn(selectedColId)) ||
+        mainColumns.some((c) => c.id === selectedColId)
           ? selectedColId
-          : columns[0]?.id || selectedColId;
+          : mainColumns[0]?.id || selectedColId;
       if (effectiveColId !== selectedColId) {
         setSelectedColId(effectiveColId);
       }
@@ -1498,9 +1513,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       const effectiveInColId =
         inColId === 'repair' ||
         inColId === 'service' ||
-        columns.some((c) => c.id === inColId)
+        (isBattery && isLeadAcidBatteryColumn(inColId)) ||
+        mainColumns.some((c) => c.id === inColId)
           ? inColId
-          : columns[0]?.id || inColId;
+          : mainColumns[0]?.id || inColId;
       setInBatchNo(getDefaultBatchName('in', effectiveInColId));
     }
   }, [isOpen, initialEntryType]);
@@ -1510,19 +1526,21 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     if (
       selectedColId !== 'repair' &&
       selectedColId !== 'service' &&
-      !columns.some((c) => c.id === selectedColId) &&
-      columns[0]?.id
+      !(isBattery && isLeadAcidBatteryColumn(selectedColId)) &&
+      !mainColumns.some((c) => c.id === selectedColId) &&
+      mainColumns[0]?.id
     ) {
-      setSelectedColId(columns[0].id);
+      setSelectedColId(mainColumns[0].id);
       return;
     }
     if (
       inColId !== 'repair' &&
       inColId !== 'service' &&
-      !columns.some((c) => c.id === inColId) &&
-      columns[0]?.id
+      !(isBattery && isLeadAcidBatteryColumn(inColId)) &&
+      !mainColumns.some((c) => c.id === inColId) &&
+      mainColumns[0]?.id
     ) {
-      setInColId(columns[0].id);
+      setInColId(mainColumns[0].id);
     }
     if (isVehicle) {
       const effId =
@@ -1662,11 +1680,16 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     }
 
     const usedModels = new Set<string>([selectedColId, ...extraOutItems.map((it) => it.modelId)]);
-    const candidateModels = [...columns.map((c) => c.id), 'repair', 'service'];
+    const candidateModels = [
+      ...mainColumns.map((c) => c.id),
+      'repair',
+      'service',
+      ...(isBattery ? [LEAD_ACID_BATTERY_COL_ID] : []),
+    ];
     const nextColId =
       candidateModels.find((id) => !usedModels.has(id)) ||
-      columns[1]?.id ||
-      columns[0]?.id ||
+      mainColumns[1]?.id ||
+      mainColumns[0]?.id ||
       defaultFallbackColId;
     let nextBatch = resolveModel(nextColId)?.name || '';
     if (isVehicle) {
@@ -1715,11 +1738,16 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     }
 
     const usedModels = new Set<string>([selectedColId, ...extraInItems.map((it) => it.modelId)]);
-    const candidateModels = [...columns.map((c) => c.id), 'repair', 'service'];
+    const candidateModels = [
+      ...mainColumns.map((c) => c.id),
+      'repair',
+      'service',
+      ...(isBattery ? [LEAD_ACID_BATTERY_COL_ID] : []),
+    ];
     const nextColId =
       candidateModels.find((id) => !usedModels.has(id)) ||
-      columns[1]?.id ||
-      columns[0]?.id ||
+      mainColumns[1]?.id ||
+      mainColumns[0]?.id ||
       defaultFallbackColId;
     const nextBatch = isVehicle
       ? getVehicleColoursForModel(nextColId, resolveModel(nextColId)?.name)[0] || ''
@@ -3087,10 +3115,12 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         updated.inCause[inColId] = updated.inCause[inColId]
           ? `${updated.inCause[inColId]}\n${inFullCause}`
           : inFullCause;
-        const inSummary = `${inCol.name}: ${inFullCause}`;
-        updated.totalInCause = updated.totalInCause
-          ? `${updated.totalInCause}\n${inSummary}`
-          : inSummary;
+        if (!isLeadAcidBatteryColumn(inColId)) {
+          const inSummary = `${inCol.name}: ${inFullCause}`;
+          updated.totalInCause = updated.totalInCause
+            ? `${updated.totalInCause}\n${inSummary}`
+            : inSummary;
+        }
       }
 
       const inMode: SerialEntryPayload['type'] =
@@ -3187,10 +3217,12 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           updated.outCause[item.modelId] = updated.outCause[item.modelId]
             ? `${updated.outCause[item.modelId]}\n${outFullCause}`
             : outFullCause;
-          const outSummary = `${item.modelName}: ${outFullCause}`;
-          updated.totalOutCause = updated.totalOutCause
-            ? `${updated.totalOutCause}\n${outSummary}`
-            : outSummary;
+          if (!isLeadAcidBatteryColumn(item.modelId)) {
+            const outSummary = `${item.modelName}: ${outFullCause}`;
+            updated.totalOutCause = updated.totalOutCause
+              ? `${updated.totalOutCause}\n${outSummary}`
+              : outSummary;
+          }
         }
 
         const outSerialType: SerialEntryPayload['type'] =
@@ -3370,10 +3402,12 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             updated.inCause[item.modelId] = updated.inCause[item.modelId]
               ? `${updated.inCause[item.modelId]}\n${itemCause}`
               : itemCause;
-            const summaryLine = `${item.modelName}: ${itemCause}`;
-            updated.totalInCause = updated.totalInCause
-              ? `${updated.totalInCause}\n${summaryLine}`
-              : summaryLine;
+            if (!isLeadAcidBatteryColumn(item.modelId)) {
+              const summaryLine = `${item.modelName}: ${itemCause}`;
+              updated.totalInCause = updated.totalInCause
+                ? `${updated.totalInCause}\n${summaryLine}`
+                : summaryLine;
+            }
           }
 
           const itemSerialType: SerialEntryPayload['type'] =
@@ -3490,10 +3524,12 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             updated.outCause[item.modelId] = updated.outCause[item.modelId]
               ? `${updated.outCause[item.modelId]}\n${fullCause}`
               : fullCause;
-            const summaryLine = `${item.modelName}: ${fullCause}`;
-            updated.totalOutCause = updated.totalOutCause
-              ? `${updated.totalOutCause}\n${summaryLine}`
-              : summaryLine;
+            if (!isLeadAcidBatteryColumn(item.modelId)) {
+              const summaryLine = `${item.modelName}: ${fullCause}`;
+              updated.totalOutCause = updated.totalOutCause
+                ? `${updated.totalOutCause}\n${summaryLine}`
+                : summaryLine;
+            }
           }
 
           const outSerialType: SerialEntryPayload['type'] =
@@ -4007,7 +4043,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                       onChange={(e) => handleInModelChange(e.target.value)}
                       className="w-full px-2.5 py-2 text-xs border border-emerald-300 rounded-lg bg-white text-slate-800 font-medium"
                     >
-                      {columns.map((col) => (
+                      {mainColumns.map((col) => (
                         <option key={col.id} value={col.id}>
                           {col.name} (Closing: {getModelCurrentClosing(col.id)} units)
                         </option>
@@ -4018,6 +4054,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                       <option value="service">
                         {getSpecialModelLabel('service', category, 'short')} (Closing: {getModelCurrentClosing('service')} units)
                       </option>
+                      {isBattery && (
+                        <option value={LEAD_ACID_BATTERY_COL_ID}>
+                          {getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, category, 'short')} (Closing: {getModelCurrentClosing(LEAD_ACID_BATTERY_COL_ID)} units)
+                        </option>
+                      )}
                     </select>
                   </div>
                   <div>
@@ -4396,7 +4437,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                       onChange={(e) => handlePrimaryModelChange(e.target.value)}
                       className="w-full px-2.5 py-2 text-xs border border-rose-300 rounded-lg bg-white text-slate-800 font-medium"
                     >
-                      {columns.map((col) => (
+                      {mainColumns.map((col) => (
                         <option key={col.id} value={col.id}>
                           {col.name} (Closing: {getModelCurrentClosing(col.id)} units)
                         </option>
@@ -4407,6 +4448,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                       <option value="service">
                         {getSpecialModelLabel('service', category, 'short')} (Closing: {getModelCurrentClosing('service')} units)
                       </option>
+                      {isBattery && (
+                        <option value={LEAD_ACID_BATTERY_COL_ID}>
+                          {getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, category, 'short')} (Closing: {getModelCurrentClosing(LEAD_ACID_BATTERY_COL_ID)} units)
+                        </option>
+                      )}
                     </select>
                   </div>
                   <div>
@@ -4543,7 +4589,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                               }}
                               className="flex-1 min-w-0 px-2 py-1.5 text-xs border border-rose-200 rounded-lg bg-white font-medium text-slate-800"
                             >
-                              {columns.map((col) => (
+                              {mainColumns.map((col) => (
                                 <option key={col.id} value={col.id}>
                                   {col.name} (Closing: {getModelCurrentClosing(col.id)})
                                 </option>
@@ -4554,6 +4600,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                               <option value="service">
                                 {getSpecialModelLabel('service', category, 'short')} (Closing: {getModelCurrentClosing('service')})
                               </option>
+                              {isBattery && (
+                                <option value={LEAD_ACID_BATTERY_COL_ID}>
+                                  {getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, category, 'short')} (Closing: {getModelCurrentClosing(LEAD_ACID_BATTERY_COL_ID)})
+                                </option>
+                              )}
                             </select>
                             {isVehicle && (
                               <select
@@ -5067,7 +5118,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                             onChange={(e) => handlePrimaryModelChange(e.target.value)}
                             className="w-full px-2.5 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-800 focus:ring-2 focus:ring-blue-500 font-medium"
                           >
-                            {columns.map((col) => (
+                            {mainColumns.map((col) => (
                               <option key={col.id} value={col.id}>
                                 {col.name} (Closing: {getModelCurrentClosing(col.id)} units)
                               </option>
@@ -5078,6 +5129,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                             <option value="service">
                               {getSpecialModelLabel('service', category, 'short')} (Closing: {getModelCurrentClosing('service')} units)
                             </option>
+                            {isBattery && (
+                              <option value={LEAD_ACID_BATTERY_COL_ID}>
+                                {getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, category, 'short')} (Closing: {getModelCurrentClosing(LEAD_ACID_BATTERY_COL_ID)} units)
+                              </option>
+                            )}
                           </select>
                         </div>
 
@@ -5182,7 +5238,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                           onChange={(e) => handlePrimaryModelChange(e.target.value)}
                           className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-800 focus:ring-2 focus:ring-blue-500 font-medium"
                         >
-                          {columns.map((col) => (
+                          {mainColumns.map((col) => (
                             <option key={col.id} value={col.id}>
                               {col.name} (Closing: {getModelCurrentClosing(col.id)} units)
                             </option>
@@ -5193,6 +5249,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                           <option value="service">
                             {getSpecialModelLabel('service', category, 'short')} (Closing: {getModelCurrentClosing('service')} units)
                           </option>
+                          {isBattery && (
+                            <option value={LEAD_ACID_BATTERY_COL_ID}>
+                              {getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, category, 'short')} (Closing: {getModelCurrentClosing(LEAD_ACID_BATTERY_COL_ID)} units)
+                            </option>
+                          )}
                         </select>
                       </div>
 
@@ -5253,7 +5314,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                 }}
                                 className="flex-1 min-w-0 px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white font-medium text-slate-800"
                               >
-                                {columns.map((col) => (
+                                {mainColumns.map((col) => (
                                   <option key={col.id} value={col.id}>
                                     {col.name} (Closing: {getModelCurrentClosing(col.id)} units)
                                   </option>
@@ -5264,6 +5325,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                 <option value="service">
                                   {getSpecialModelLabel('service', category, 'short')} (Closing: {getModelCurrentClosing('service')} units)
                                 </option>
+                                {isBattery && (
+                                  <option value={LEAD_ACID_BATTERY_COL_ID}>
+                                    {getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, category, 'short')} (Closing: {getModelCurrentClosing(LEAD_ACID_BATTERY_COL_ID)} units)
+                                  </option>
+                                )}
                               </select>
                               {isVehicle && (
                                 <select
@@ -5416,7 +5482,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                 }}
                                 className="flex-1 min-w-0 px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white font-medium text-slate-800"
                               >
-                                {columns.map((col) => (
+                                {mainColumns.map((col) => (
                                   <option key={col.id} value={col.id}>
                                     {col.name} (Closing: {getModelCurrentClosing(col.id)} units)
                                   </option>
@@ -5427,6 +5493,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                 <option value="service">
                                   {getSpecialModelLabel('service', category, 'short')} (Closing: {getModelCurrentClosing('service')} units)
                                 </option>
+                                {isBattery && (
+                                  <option value={LEAD_ACID_BATTERY_COL_ID}>
+                                    {getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, category, 'short')} (Closing: {getModelCurrentClosing(LEAD_ACID_BATTERY_COL_ID)} units)
+                                  </option>
+                                )}
                               </select>
                               {isVehicle && (
                                 <select

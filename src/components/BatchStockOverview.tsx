@@ -12,6 +12,8 @@ import {
   getCategoryMeta,
   getVehicleColoursForModel,
   getSpecialModelLabel,
+  LEAD_ACID_BATTERY_COL_ID,
+  isStandaloneBatteryColumn,
   isFactoryOnlyCategory,
   normalizeContainerLotNo,
   requiresContainerLot,
@@ -240,10 +242,14 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
     };
   }, [isLotTrackedCategory, branchSerialList, isVehicle]);
 
-  // Combine standard columns and special columns (Repair & Service) into the complete Batches / Models list
+  // Combine standard columns and special columns (Repair, Service & standalone Lead Acid Battery) into the complete Batches / Models list
   const allBatches = useMemo(() => {
+    const mainCols =
+      category === 'battery'
+        ? columns.filter((c) => !isStandaloneBatteryColumn(c))
+        : columns;
     const list: Array<{ id: string; name: string; isSpecial?: boolean }> = [
-      ...columns.map((c) => ({ id: c.id, name: c.name, isSpecial: false })),
+      ...mainCols.map((c) => ({ id: c.id, name: c.name, isSpecial: false })),
       {
         id: 'repair',
         name: getSpecialModelLabel('repair', category, 'full'),
@@ -254,6 +260,15 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
         name: getSpecialModelLabel('service', category, 'full'),
         isSpecial: true,
       },
+      ...(category === 'battery'
+        ? [
+            {
+              id: LEAD_ACID_BATTERY_COL_ID,
+              name: getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, category, 'full'),
+              isSpecial: true,
+            },
+          ]
+        : []),
     ];
     return list;
   }, [columns, category]);

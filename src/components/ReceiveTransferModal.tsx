@@ -12,6 +12,8 @@ import {
   getCategoryMeta,
   getVehicleColoursForModel,
   getSpecialModelLabel,
+  LEAD_ACID_BATTERY_COL_ID,
+  isStandaloneBatteryColumn,
   requiresContainerLot,
   normalizeContainerLotNo,
 } from '../types/stock';
@@ -109,7 +111,9 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
   serials = {},
 }) => {
   const catMeta = getCategoryMeta(category);
+  const isBattery = category === 'battery';
   const isVehicle = category === 'vehicle';
+  const mainColumns = isBattery ? columns.filter((c) => !isStandaloneBatteryColumn(c)) : columns;
   const requiresLot = requiresContainerLot(category);
   const entityCap = catMeta.label;
   const entityLower = catMeta.label.toLowerCase();
@@ -229,6 +233,8 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
       resolvedName = getSpecialModelLabel('repair', category, 'short');
     } else if (newModelId === 'service') {
       resolvedName = getSpecialModelLabel('service', category, 'short');
+    } else if (newModelId === LEAD_ACID_BATTERY_COL_ID) {
+      resolvedName = getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, category, 'short');
     } else {
       const found = columns.find((c) => c.id === newModelId);
       if (found) resolvedName = found.name;
@@ -595,13 +601,18 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
                       onChange={(e) => handleModelChange(idx, e.target.value)}
                       className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white font-semibold text-slate-900"
                     >
-                      {columns.map((col) => (
+                      {mainColumns.map((col) => (
                         <option key={col.id} value={col.id}>
                           {col.name}
                         </option>
                       ))}
                       <option value="repair">{getSpecialModelLabel('repair', category, 'short')}</option>
                       <option value="service">{getSpecialModelLabel('service', category, 'short')}</option>
+                      {isBattery && (
+                        <option value={LEAD_ACID_BATTERY_COL_ID}>
+                          {getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, category, 'short')}
+                        </option>
+                      )}
                     </select>
                   </div>
 

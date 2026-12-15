@@ -20,6 +20,9 @@ import {
   getBatteryRecordKey,
   getCategoryMeta,
   getSpecialModelLabel,
+  LEAD_ACID_BATTERY_COL_ID,
+  isLeadAcidBatteryColumn,
+  isStandaloneBatteryColumn,
   getVehicleColoursForModel,
   isFactoryOnlyCategory,
   normalizeContainerLotNo,
@@ -3162,6 +3165,7 @@ export default function App() {
 
     // Check main columns
     activeColumns.forEach((col) => {
+      if (activeLedgerCategory === 'battery' && isStandaloneBatteryColumn(col)) return;
       const stock = totals.closingStock[col.id] || 0;
       if (stock > 0) {
         const matchingInStock = serialList.filter(
@@ -3199,12 +3203,26 @@ export default function App() {
       unassigned += Math.max(0, totals.service.closing - serviceInStock);
     }
 
+    // Check standalone Lead Acid Battery pool
+    if (activeLedgerCategory === 'battery' && totals.leadAcid.closing > 0) {
+      const leadAcidInStock = serialList.filter(
+        (s) =>
+          (isLeadAcidBatteryColumn(s.modelId) ||
+            isLeadAcidBatteryColumn(s.modelName || '') ||
+            (!isVehicleMode && isLeadAcidBatteryColumn(s.batchNo || ''))) &&
+          s.status === 'in_stock'
+      ).length;
+      unassigned += Math.max(0, totals.leadAcid.closing - leadAcidInStock);
+    }
+
     return unassigned;
   }, [
     activeColumns,
+    activeLedgerCategory,
     totals.closingStock,
     totals.repair.closing,
     totals.service.closing,
+    totals.leadAcid.closing,
     activeSerialsMap,
     activeBranchId,
     isVehicleMode,
@@ -3218,11 +3236,19 @@ export default function App() {
     const mId = String(item.modelId || '').trim();
     if (mId === 'repair') return 'repair';
     if (mId === 'service') return 'service';
-    const exact = cols.find((c) => c.id === mId);
+    if (
+      cat === 'battery' &&
+      (isLeadAcidBatteryColumn(mId) || isLeadAcidBatteryColumn(item.modelName || ''))
+    ) {
+      return LEAD_ACID_BATTERY_COL_ID;
+    }
+    const searchableCols =
+      cat === 'battery' ? cols.filter((c) => !isStandaloneBatteryColumn(c)) : cols;
+    const exact = searchableCols.find((c) => c.id === mId);
     if (exact) return exact.id;
     const lowerId = mId.toLowerCase();
     const mName = String(item.modelName || '').trim().toLowerCase();
-    const caseMatch = cols.find(
+    const caseMatch = searchableCols.find(
       (c) =>
         c.id.toLowerCase() === lowerId ||
         (mName && c.name.trim().toLowerCase() === mName) ||
@@ -3231,10 +3257,10 @@ export default function App() {
     if (caseMatch) return caseMatch.id;
     if (cat !== 'vehicle' && item.batchNo) {
       const bNo = String(item.batchNo).trim().toLowerCase();
-      const byBatch = cols.find((c) => c.name.trim().toLowerCase() === bNo);
+      const byBatch = searchableCols.find((c) => c.name.trim().toLowerCase() === bNo);
       if (byBatch) return byBatch.id;
     }
-    return mId || cols[0]?.id || 'repair';
+    return mId || searchableCols[0]?.id || 'repair';
   };
 
   // Bulk save serials from AssignSerialModal
@@ -3515,8 +3541,12 @@ export default function App() {
     // Build granular StockTransactionEntry entries for every IN / OUT delta on this save
     const newTxEntries: StockTransactionEntry[] = [];
     if (actorLoginId) {
+      const mainTxCols =
+        targetCategory === 'battery'
+          ? targetCols.filter((c) => !isStandaloneBatteryColumn(c))
+          : targetCols;
       const trackedModelsForTx: Array<{ id: string; name: string }> = [
-        ...targetCols.map((c) => ({ id: c.id, name: c.name })),
+        ...mainTxCols.map((c) => ({ id: c.id, name: c.name })),
         {
           id: 'repair',
           name: getSpecialModelLabel('repair', targetCategory),
@@ -3525,6 +3555,14 @@ export default function App() {
           id: 'service',
           name: getSpecialModelLabel('service', targetCategory, 'short'),
         },
+        ...(targetCategory === 'battery'
+          ? [
+              {
+                id: LEAD_ACID_BATTERY_COL_ID,
+                name: getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, targetCategory, 'short'),
+              },
+            ]
+          : []),
       ];
       trackedModelsForTx.forEach((col) => {
         const prevIn = Number(prevRecordSnapshot?.inStock?.[col.id] || 0);
@@ -3693,8 +3731,12 @@ export default function App() {
     // When user edits cells directly in the ExcelGrid without serialEntries, allow outward from existing FIFO in-stock serials only; block unserialed inward/outward
     let unserialedViolation: string | null = null;
     if (effectiveSerialEntries.length === 0) {
+      const mainTrackedCols =
+        targetCategory === 'battery'
+          ? targetCols.filter((c) => !isStandaloneBatteryColumn(c))
+          : targetCols;
       const trackedModels: Array<{ id: string; name: string }> = [
-        ...targetCols.map((c) => ({ id: c.id, name: c.name })),
+        ...mainTrackedCols.map((c) => ({ id: c.id, name: c.name })),
         {
           id: 'repair',
           name: getSpecialModelLabel('repair', targetCategory),
@@ -3703,6 +3745,14 @@ export default function App() {
           id: 'service',
           name: getSpecialModelLabel('service', targetCategory, 'short'),
         },
+        ...(targetCategory === 'battery'
+          ? [
+              {
+                id: LEAD_ACID_BATTERY_COL_ID,
+                name: getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, targetCategory, 'short'),
+              },
+            ]
+          : []),
       ];
       const allocatedNow = new Set<string>();
 
@@ -4641,6 +4691,14 @@ export default function App() {
             : causeStr;
         } else if (item.modelId === 'service') {
           updatedRecord.inStock['service'] = (updatedRecord.inStock['service'] || 0) + item.quantity;
+        } else if (trfCategory === 'battery' && isLeadAcidBatteryColumn(item.modelId)) {
+          updatedRecord.inStock[LEAD_ACID_BATTERY_COL_ID] =
+            (updatedRecord.inStock[LEAD_ACID_BATTERY_COL_ID] || 0) + item.quantity;
+          updatedRecord.inCause[LEAD_ACID_BATTERY_COL_ID] = updatedRecord.inCause[
+            LEAD_ACID_BATTERY_COL_ID
+          ]
+            ? `${updatedRecord.inCause[LEAD_ACID_BATTERY_COL_ID]}\n${causeStr}`
+            : causeStr;
         } else {
           updatedRecord.inStock[item.modelId] =
             (updatedRecord.inStock[item.modelId] || 0) + item.quantity;
@@ -4882,6 +4940,10 @@ export default function App() {
       showToast(`Added vehicle model: ${name}`);
       return;
     }
+    if (isLeadAcidBatteryColumn({ id, name })) {
+      showToast('Lead Acid Battery is already managed individually alongside Repair and Service!');
+      return;
+    }
     if (columns.some((c) => c.id === id)) {
       showToast('Column already exists!');
       return;
@@ -4919,7 +4981,12 @@ export default function App() {
     if (existingNext) {
       const prevTotals = calculateRecordTotals(currentRecord, activeColumns);
       const updatedStock: Record<string, number> = { ...existingNext.stock };
-      [...activeColumns.map((c) => c.id), 'repair', 'service'].forEach((id) => {
+      [
+        ...activeColumns.map((c) => c.id),
+        'repair',
+        'service',
+        ...(activeLedgerCategory === 'battery' ? [LEAD_ACID_BATTERY_COL_ID] : []),
+      ].forEach((id) => {
         updatedStock[id] = prevTotals.closingStock[id] || 0;
       });
       let updatedColourLedger = existingNext.colourLedger;
@@ -5676,6 +5743,7 @@ export default function App() {
     const byBranch: Record<string, BranchStockOverviewItem> = {};
     const combined = {
       batteriesStd: 0,
+      batteriesLeadAcid: 0,
       batteriesRepair: 0,
       batteriesService: 0,
       batteries: 0,
@@ -5693,9 +5761,10 @@ export default function App() {
         ? calculateRecordTotals(latestBatteryRec, columns)
         : null;
       const batteriesStd = Math.max(0, batteryTotals?.closingStockTotal || 0);
+      const batteriesLeadAcid = Math.max(0, batteryTotals?.leadAcid.closing || 0);
       const batteriesRepair = Math.max(0, batteryTotals?.repair.closing || 0);
       const batteriesService = Math.max(0, batteryTotals?.service.closing || 0);
-      const batteries = batteriesStd + batteriesRepair + batteriesService;
+      const batteries = batteriesStd + batteriesLeadAcid + batteriesRepair + batteriesService;
 
       const latestChargerRec = getLatestBranchRecord(chargerLedgers, branch.id);
       const chargerTotals = latestChargerRec
@@ -5733,6 +5802,7 @@ export default function App() {
           latestVehicleRec?.date ||
           null,
         batteriesStd,
+        batteriesLeadAcid,
         batteriesRepair,
         batteriesService,
         batteries,
@@ -5742,6 +5812,7 @@ export default function App() {
       };
 
       combined.batteriesStd += batteriesStd;
+      combined.batteriesLeadAcid += batteriesLeadAcid;
       combined.batteriesRepair += batteriesRepair;
       combined.batteriesService += batteriesService;
       combined.batteries += batteries;
@@ -6623,7 +6694,11 @@ export default function App() {
             </div>
 
             {/* KPI Summary Strip */}
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 sm:gap-3 pt-3 border-t border-slate-100">
+            <div
+              className={`grid grid-cols-2 sm:grid-cols-3 ${
+                activeLedgerCategory === 'battery' ? 'lg:grid-cols-7' : 'lg:grid-cols-6'
+              } gap-2 sm:gap-3 pt-3 border-t border-slate-100`}
+            >
               <div
                 onClick={() => setDetailedModalState({ isOpen: true, metricType: 'opening', metricTitle: 'Opening Stock' })}
                 className="p-2.5 sm:p-3 bg-slate-50 rounded-lg border border-slate-200 cursor-pointer hover:shadow-md hover:border-blue-400 transition-all group"
@@ -6713,6 +6788,24 @@ export default function App() {
                 </span>
                 <span className="text-[10px] sm:text-[11px] text-indigo-600/80 block mt-0.5">Total pool units</span>
               </div>
+
+              {activeLedgerCategory === 'battery' && (
+                <div
+                  onClick={() => setDetailedModalState({ isOpen: true, metricType: 'lead_acid', metricTitle: 'Lead Acid Battery' })}
+                  className="p-2.5 sm:p-3 bg-sky-50/60 rounded-lg border border-sky-200 cursor-pointer hover:shadow-md hover:border-sky-400 transition-all group"
+                  title="Click to view detailed breakdown for Lead Acid Battery stock"
+                >
+                  <span className="text-[10px] sm:text-[11px] font-semibold text-sky-800 uppercase tracking-wide block group-hover:text-sky-950">
+                    Lead Acid Battery 🔍
+                  </span>
+                  <span className="text-lg sm:text-xl font-extrabold text-sky-900 tabular-nums">
+                    {totals.leadAcid.closing}
+                  </span>
+                  <span className="text-[10px] sm:text-[11px] text-sky-700/80 block mt-0.5">
+                    In: +{totals.leadAcid.in} | Out: {totals.leadAcid.out}
+                  </span>
+                </div>
+              )}
             </div>
           </div>
 

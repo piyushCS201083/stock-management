@@ -4,8 +4,11 @@ import {
   BatterySerialItem,
   DayRecord,
   DEFAULT_BRANCH_ID,
+  LEAD_ACID_BATTERY_COL_ID,
   StockCategoryId,
   getCategoryMeta,
+  isLeadAcidBatteryColumn,
+  isStandaloneBatteryColumn,
 } from '../types/stock';
 import { calculateRecordTotals } from '../utils/storage';
 import { Edit3, Check, RotateCcw, Plus, Trash2, ArrowUpDown } from 'lucide-react';
@@ -41,12 +44,16 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
   recordsMap,
 }) => {
   const catMeta = getCategoryMeta(category);
+  const isBattery = category === 'battery';
   const isCharger = category === 'charger';
   const isVehicle = category === 'vehicle';
+  const mainColumns = isBattery
+    ? columns.filter((col) => !isStandaloneBatteryColumn(col))
+    : columns;
   const entityCap = catMeta.label;
   const entityUpper = catMeta.upper;
   const entityPluralLower = catMeta.plural.toLowerCase();
-  const totals = calculateRecordTotals(record, columns);
+  const totals = calculateRecordTotals(record, mainColumns);
   const [newColName, setNewColName] = useState('');
   const [showAddCol, setShowAddCol] = useState(false);
 
@@ -155,7 +162,7 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                 </th>
 
                 {/* Battery Columns - Centered name with centered Excel filter button below */}
-                {columns.map((col) => (
+                {mainColumns.map((col) => (
                   <th
                     key={col.id}
                     className="w-[98px] min-w-[94px] p-0 border border-[#20498b] text-center font-bold"
@@ -225,6 +232,15 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                     )}
                   </div>
                 </th>
+
+                {isBattery && (
+                  <th className="w-[110px] min-w-[105px] p-0 border border-[#20498b] text-center font-bold">
+                    <div className="flex flex-col items-center justify-center min-h-[56px] py-1.5 px-1 leading-tight">
+                      <span className="text-[11px] font-bold text-white text-center">LEAD ACID</span>
+                      <span className="text-[11px] font-bold text-white text-center">BATTERY</span>
+                    </div>
+                  </th>
+                )}
               </tr>
             </thead>
 
@@ -254,7 +270,7 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                 </td>
 
                 {/* Stock values for battery columns */}
-                {columns.map((col) => {
+                {mainColumns.map((col) => {
                   const val = record.stock[col.id] || 0;
                   return (
                     <td
@@ -280,6 +296,12 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                 <td className="border border-slate-400 text-center font-bold text-slate-900 py-2 px-1 tabular-nums">
                   {record.stock['service'] || 0}
                 </td>
+
+                {isBattery && (
+                  <td className="border border-slate-400 text-center font-bold text-slate-900 py-2 px-1 tabular-nums">
+                    {record.stock[LEAD_ACID_BATTERY_COL_ID] || 0}
+                  </td>
+                )}
               </tr>
 
               {/* Row 2: In Stock - Light Cream/Yellow (#fff9db) */}
@@ -288,7 +310,7 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                   In Stock
                 </td>
 
-                {columns.map((col) => {
+                {mainColumns.map((col) => {
                   const val = record.inStock[col.id] || 0;
                   return (
                     <td
@@ -316,6 +338,18 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                 <td className="border border-slate-400 text-center font-bold text-emerald-700 py-2 px-1 tabular-nums">
                   {record.inStock['service'] || 0}
                 </td>
+
+                {isBattery && (
+                  <td
+                    className={`border border-slate-400 text-center font-bold py-2 px-1 tabular-nums ${
+                      (record.inStock[LEAD_ACID_BATTERY_COL_ID] || 0) > 0
+                        ? 'text-emerald-700'
+                        : 'text-slate-600'
+                    }`}
+                  >
+                    {record.inStock[LEAD_ACID_BATTERY_COL_ID] || 0}
+                  </td>
+                )}
               </tr>
 
               {/* Row 3: CAUSE (In Stock) - Light Cream/Yellow */}
@@ -324,7 +358,7 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                   CAUSE
                 </td>
 
-                {columns.map((col) => {
+                {mainColumns.map((col) => {
                   const cause = record.inCause[col.id] || '';
                   return (
                     <td
@@ -354,6 +388,14 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                 <td className="border border-slate-400 p-1.5 align-middle text-center text-slate-400">
                   —
                 </td>
+
+                {isBattery && (
+                  <td className="border border-slate-400 p-1.5 align-middle text-center">
+                    <span className="whitespace-pre-line block font-medium">
+                      {record.inCause[LEAD_ACID_BATTERY_COL_ID] || '—'}
+                    </span>
+                  </td>
+                )}
               </tr>
 
               {/* Row 4: Out Stock - Light Pink/Peach (#ffebe6) */}
@@ -362,7 +404,7 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                   Out Stock
                 </td>
 
-                {columns.map((col) => {
+                {mainColumns.map((col) => {
                   const val = record.outStock[col.id] || 0;
                   return (
                     <td
@@ -390,6 +432,18 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                 <td className="border border-slate-400 text-center font-bold text-rose-700 py-2 px-1 tabular-nums">
                   {record.outStock['service'] || 0}
                 </td>
+
+                {isBattery && (
+                  <td
+                    className={`border border-slate-400 text-center font-bold py-2 px-1 tabular-nums ${
+                      (record.outStock[LEAD_ACID_BATTERY_COL_ID] || 0) < 0
+                        ? 'text-rose-700'
+                        : 'text-slate-600'
+                    }`}
+                  >
+                    {record.outStock[LEAD_ACID_BATTERY_COL_ID] || 0}
+                  </td>
+                )}
               </tr>
 
               {/* Row 5: CAUSE (Out Stock) - Light Pink/Peach */}
@@ -398,7 +452,7 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                   CAUSE
                 </td>
 
-                {columns.map((col) => {
+                {mainColumns.map((col) => {
                   const cause = record.outCause[col.id] || '';
                   return (
                     <td
@@ -428,6 +482,14 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                 <td className="border border-slate-400 p-1.5 align-middle text-center text-slate-400">
                   —
                 </td>
+
+                {isBattery && (
+                  <td className="border border-slate-400 p-1.5 align-middle text-center">
+                    <span className="whitespace-pre-line block font-medium">
+                      {record.outCause[LEAD_ACID_BATTERY_COL_ID] || '—'}
+                    </span>
+                  </td>
+                )}
               </tr>
 
               {/* Row 6: Today's Stock - Light Mint Sage (#e2f0d9) */}
@@ -440,7 +502,7 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                   Today's Stock
                 </td>
 
-                {columns.map((col) => {
+                {mainColumns.map((col) => {
                   const closing = totals.closingStock[col.id] || 0;
                   const inStockSerialCount = serials
                     ? Object.values(serials).filter(
@@ -570,6 +632,53 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                     </td>
                   );
                 })()}
+
+                {/* Today's Lead Acid Battery Stock (Standalone) */}
+                {isBattery &&
+                  (() => {
+                    const leadAcidSerialCount =
+                      serials && totals.leadAcid.closing > 0
+                        ? Math.min(
+                            totals.leadAcid.closing,
+                            Object.values(serials).filter(
+                              (s) =>
+                                (s.branchId || DEFAULT_BRANCH_ID).trim() === activeBranchId &&
+                                s.status === 'in_stock' &&
+                                (isLeadAcidBatteryColumn(s.modelId) ||
+                                  isLeadAcidBatteryColumn(s.modelName) ||
+                                  (s.batchNo ? s.batchNo.toLowerCase().includes('lead acid') : false))
+                            ).length
+                          )
+                        : 0;
+                    const isInteractive = !isCapturing && Boolean(onInspectModelSerials);
+                    return (
+                      <td
+                        onClick={() =>
+                          isInteractive &&
+                          onInspectModelSerials?.(
+                            LEAD_ACID_BATTERY_COL_ID,
+                            'Lead Acid Battery',
+                            totals.leadAcid.closing
+                          )
+                        }
+                        title={
+                          isInteractive
+                            ? 'Click to view serial numbers in stock for Lead Acid Battery'
+                            : undefined
+                        }
+                        className={`border border-slate-400 text-center font-extrabold text-slate-900 py-2 px-1 tabular-nums text-[13px] ${
+                          isInteractive ? 'cursor-pointer hover:bg-[#cde4c2] transition-colors' : ''
+                        }`}
+                      >
+                        <div>{totals.leadAcid.closing}</div>
+                        {isInteractive && (totals.leadAcid.closing > 0 || leadAcidSerialCount > 0) && (
+                          <div className="text-[9px] font-bold text-emerald-800 underline decoration-dotted leading-tight mt-0.5">
+                            {leadAcidSerialCount > 0 ? `${leadAcidSerialCount} serials` : 'View serials'}
+                          </div>
+                        )}
+                      </td>
+                    );
+                  })()}
               </tr>
             </tbody>
           </table>

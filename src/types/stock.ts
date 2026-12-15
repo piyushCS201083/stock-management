@@ -273,11 +273,33 @@ export function normalizeVehicleColourName(colour?: string): string {
   return String(colour || '').trim().toLowerCase();
 }
 
+export const LEAD_ACID_BATTERY_COL_ID = 'lead_acid_battery';
+
+export function isLeadAcidBatteryColumn(
+  colOrId: string | { id?: string; name?: string } | null | undefined
+): boolean {
+  if (!colOrId) return false;
+  const id = (typeof colOrId === 'string' ? colOrId : colOrId.id || '').trim().toLowerCase();
+  const name = (typeof colOrId === 'string' ? '' : colOrId.name || '').trim().toLowerCase();
+  return id === LEAD_ACID_BATTERY_COL_ID || name.includes('lead acid');
+}
+
+export function isStandaloneBatteryColumn(
+  colOrId: string | { id?: string; name?: string } | null | undefined
+): boolean {
+  if (!colOrId) return false;
+  const id = (typeof colOrId === 'string' ? colOrId : colOrId.id || '').trim().toLowerCase();
+  return id === 'repair' || id === 'service' || isLeadAcidBatteryColumn(colOrId);
+}
+
 export function getSpecialModelLabel(
-  modelId: 'repair' | 'service',
+  modelId: 'repair' | 'service' | 'lead_acid_battery',
   category: StockCategoryId = 'battery',
   variant: 'short' | 'full' = 'full'
 ): string {
+  if (modelId === 'lead_acid_battery') {
+    return variant === 'short' ? 'Lead Acid Battery' : 'LEAD ACID BATTERY';
+  }
   if (category === 'vehicle') {
     if (modelId === 'repair') return 'OLD VEHICLE';
     return 'OWN VEHICLE';
@@ -592,7 +614,6 @@ export interface BranchTransfer {
 }
 
 export const DEFAULT_BATTERY_COLUMNS: BatteryColumn[] = [
-  { id: 'lead_acid_battery', name: 'Lead Acid Battery' },
   { id: '60x24_old', name: '60×24 OLD' },
   { id: '60x24_flat', name: '60×24 FLAT' },
   { id: '60x30_old', name: '60×30 OLD' },

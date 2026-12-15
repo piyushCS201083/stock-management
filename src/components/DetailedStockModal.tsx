@@ -18,11 +18,13 @@ import {
   normalizeVehicleColourName,
   getCategoryMeta,
   getSpecialModelLabel,
+  LEAD_ACID_BATTERY_COL_ID,
+  isStandaloneBatteryColumn,
 } from '../types/stock';
 import { calculateRecordTotals } from '../utils/storage';
 import { getColourClosingForRecord } from './VehicleColourClosingTable';
 
-export type MetricType = 'opening' | 'in' | 'out' | 'closing' | 'repair' | 'service';
+export type MetricType = 'opening' | 'in' | 'out' | 'closing' | 'repair' | 'service' | 'lead_acid';
 
 interface DetailedStockModalProps {
   isOpen: boolean;
@@ -46,7 +48,9 @@ export const DetailedStockModal: React.FC<DetailedStockModalProps> = ({
   if (!isOpen) return null;
 
   const catMeta = getCategoryMeta(category);
+  const isBattery = category === 'battery';
   const isVehicle = category === 'vehicle';
+  const mainColumns = isBattery ? columns.filter((col) => !isStandaloneBatteryColumn(col)) : columns;
   const totals = calculateRecordTotals(currentRecord, columns);
 
   const getModelDetails = (modelId: string) => {
@@ -72,6 +76,7 @@ export const DetailedStockModal: React.FC<DetailedStockModalProps> = ({
               {metricType === 'closing' && <CheckCircle2 className="w-5 h-5 text-blue-400" />}
               {metricType === 'repair' && <Wrench className="w-5 h-5 text-amber-400" />}
               {metricType === 'service' && <Layers className="w-5 h-5 text-indigo-400" />}
+              {metricType === 'lead_acid' && <ShieldAlert className="w-5 h-5 text-sky-400" />}
             </div>
             <div>
               <h2 className="text-lg font-bold">Detailed Stock Breakdown: {metricTitle}</h2>
@@ -101,13 +106,14 @@ export const DetailedStockModal: React.FC<DetailedStockModalProps> = ({
                 {metricType === 'closing' && totals.closingStockTotal}
                 {metricType === 'repair' && totals.repair.closing}
                 {metricType === 'service' && totals.service.closing}
+                {metricType === 'lead_acid' && totals.leadAcid.closing}
                 <span className="text-xs font-normal text-slate-500 ml-1">units</span>
               </p>
             </div>
             <div>
               <span className="text-xs font-medium text-slate-500 uppercase">Total Active Models</span>
               <p className="text-xl font-extrabold text-slate-900">
-                {columns.length} <span className="text-xs font-normal text-slate-500">models</span>
+                {mainColumns.length} <span className="text-xs font-normal text-slate-500">models</span>
               </p>
             </div>
             <div>
@@ -139,7 +145,7 @@ export const DetailedStockModal: React.FC<DetailedStockModalProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {columns.map((col) => {
+                  {mainColumns.map((col) => {
                     const details = getModelDetails(col.id);
                     const modelLedger = isVehicle ? currentRecord.colourLedger?.[col.id] : null;
 
@@ -258,6 +264,42 @@ export const DetailedStockModal: React.FC<DetailedStockModalProps> = ({
                     </td>
                     {isVehicle && <td className="py-3 px-4 text-slate-400 italic text-[11px]">N/A</td>}
                   </tr>
+
+                  {/* Lead Acid Battery standalone row */}
+                  {isBattery && (
+                    <tr className="hover:bg-sky-50/40 transition-colors bg-sky-50/20">
+                      <td className="py-3 px-4 font-bold text-sky-900">
+                        <div className="flex items-center gap-2">
+                          <ShieldAlert className="w-3.5 h-3.5 text-sky-600" />
+                          <span>{getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, category, 'full')}</span>
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 text-right tabular-nums text-slate-700 font-medium">
+                        {currentRecord.stock[LEAD_ACID_BATTERY_COL_ID] || 0}
+                      </td>
+                      <td className="py-3 px-3 text-right tabular-nums text-emerald-700 font-semibold">
+                        {currentRecord.inStock[LEAD_ACID_BATTERY_COL_ID]
+                          ? `+${currentRecord.inStock[LEAD_ACID_BATTERY_COL_ID]}`
+                          : '0'}
+                        {currentRecord.inCause?.[LEAD_ACID_BATTERY_COL_ID] && (
+                          <span className="block text-[10px] text-slate-400 font-normal">
+                            {currentRecord.inCause[LEAD_ACID_BATTERY_COL_ID]}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 text-right tabular-nums text-rose-700 font-semibold">
+                        {currentRecord.outStock[LEAD_ACID_BATTERY_COL_ID] || '0'}
+                        {currentRecord.outCause?.[LEAD_ACID_BATTERY_COL_ID] && (
+                          <span className="block text-[10px] text-slate-400 font-normal">
+                            {currentRecord.outCause[LEAD_ACID_BATTERY_COL_ID]}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 text-right tabular-nums font-extrabold text-sky-900 text-sm">
+                        {totals.leadAcid.closing}
+                      </td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>

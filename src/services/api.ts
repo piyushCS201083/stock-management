@@ -1608,6 +1608,7 @@ export interface BackendBranchAnalytic {
   latestClosing: number;
   latestRepairClosing: number;
   latestServiceClosing: number;
+  latestLeadAcidClosing?: number;
   cumulativeIn: number;
   cumulativeOut: number;
   serialsInStock: number;
@@ -1650,6 +1651,7 @@ export interface BackendAnalyticsSnapshot {
     totalStandardClosing: number;
     totalRepairClosing: number;
     totalServiceClosing: number;
+    totalLeadAcidClosing?: number;
     totalGrandBatteryClosing: number;
     cumulativeInward: number;
     cumulativeOutward: number;
