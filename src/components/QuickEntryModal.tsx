@@ -40,6 +40,8 @@ import {
   AlertCircle,
   FileSpreadsheet,
   Upload,
+  Layers,
+  Minus,
 } from 'lucide-react';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
 import { AiSerialCameraModal } from './AiSerialCameraModal';
@@ -64,6 +66,7 @@ export interface SerialEntryPayload {
   motorLotNo?: string;
   controllerLotNo?: string;
   batchNo?: string;
+  groupNo?: string;
   modelId: string;
   modelName: string;
   type: 'in' | 'out' | 'repair_in' | 'repair_out' | 'service';
@@ -71,6 +74,130 @@ export interface SerialEntryPayload {
   partner?: string;
   vehicle?: string;
 }
+
+interface LeadAcidGroupDraft {
+  startSerial: string;
+  groupNo: string;
+}
+
+const isLeadAcidBatteryModel = (
+  category: StockCategoryId,
+  modelId: string,
+  modelName?: string
+): boolean => {
+  if (category !== 'battery') return false;
+  const normId = (modelId || '').trim().toLowerCase();
+  const normName = (modelName || '').trim().toLowerCase();
+  return normId === 'lead_acid_battery' || normName.includes('lead acid');
+};
+
+const incrementSerialByOffset = (baseSerial: string, offset: number): string => {
+  const clean = baseSerial.trim().toUpperCase();
+  if (!clean) return '';
+  if (offset === 0) return clean;
+  const trailingMatch = clean.match(/^(.*?)(\d+)$/);
+  if (trailingMatch) {
+    const [, prefix, digits] = trailingMatch;
+    const nextDigits = (BigInt(digits) + BigInt(offset)).toString().padStart(digits.length, '0');
+    return `${prefix}${nextDigits}`;
+  }
+  const innerMatch = clean.match(/^(.*?)(\d+)([^\d]+)$/);
+  if (innerMatch) {
+    const [, prefix, digits, suffix] = innerMatch;
+    const nextDigits = (BigInt(digits) + BigInt(offset)).toString().padStart(digits.length, '0');
+    return `${prefix}${nextDigits}${suffix}`;
+  }
+  return `${clean}-${offset + 1}`;
+};
+
+const generateLeadAcidGroupSerials = (startSerial: string, count = 5): string[] => {
+  const clean = startSerial.trim().toUpperCase();
+  if (!clean || count <= 0) return [];
+  return Array.from({ length: count }, (_, idx) => incrementSerialByOffset(clean, idx));
+};
+
+const getNextLeadAcidGroupNo = (
+  serialsMap: Record<string, BatterySerialItem>,
+  reservedGroupNos: string[] = []
+): string => {
+  let maxNum = 0;
+  const inspect = (g?: string) => {
+    const m = String(g || '').trim().toUpperCase().match(/^GRP-LEAD-(\d+)$/);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (Number.isFinite(n) && n > maxNum) maxNum = n;
+    }
+  };
+  Object.values(serialsMap || {}).forEach((s) => inspect(s?.groupNo));
+  reservedGroupNos.forEach((g) => inspect(g));
+  return `GRP-LEAD-${String(maxNum + 1).padStart(2, '0')}`;
+};
+
+const syncLeadAcidGroupDrafts = (
+  prevGroups: LeadAcidGroupDraft[],
+  totalQty: number,
+  serialsMap: Record<string, BatterySerialItem>,
+  reservedGroupNos: string[] = []
+): LeadAcidGroupDraft[] => {
+  const needed = Math.max(1, Math.ceil(Math.max(1, totalQty) / 5));
+  const next: LeadAcidGroupDraft[] = [];
+  const usedNos = [...reservedGroupNos];
+  for (let i = 0; i < needed; i += 1) {
+    const existing = prevGroups[i];
+    if (existing) {
+      const cleanNo = existing.groupNo.trim().toUpperCase();
+      if (cleanNo) {
+        usedNos.push(cleanNo);
+        next.push(existing);
+      } else {
+        const autoNo = getNextLeadAcidGroupNo(serialsMap, usedNos);
+        usedNos.push(autoNo);
+        next.push({ ...existing, groupNo: autoNo });
+      }
+    } else {
+      const autoNo = getNextLeadAcidGroupNo(serialsMap, usedNos);
+      usedNos.push(autoNo);
+      next.push({ startSerial: '', groupNo: autoNo });
+    }
+  }
+  return next;
+};
+
+const buildSerialsFromLeadAcidGroups = (
+  groups: LeadAcidGroupDraft[],
+  totalQty: number
+): {
+  allSerials: string[];
+  serialToGroupNo: Record<string, string>;
+  perGroup: Array<{ startSerial: string; groupNo: string; count: number; serials: string[] }>;
+} => {
+  const safeQty = Math.max(1, totalQty);
+  const groupCount = Math.max(1, Math.ceil(safeQty / 5));
+  const allSerials: string[] = [];
+  const serialToGroupNo: Record<string, string> = {};
+  const perGroup: Array<{ startSerial: string; groupNo: string; count: number; serials: string[] }> = [];
+
+  for (let i = 0; i < groupCount; i += 1) {
+    const g = groups[i] || { startSerial: '', groupNo: '' };
+    const count = Math.min(5, Math.max(0, safeQty - i * 5));
+    const serialsList = generateLeadAcidGroupSerials(g.startSerial, count);
+    const cleanGroupNo = g.groupNo.trim().toUpperCase();
+    serialsList.forEach((sn) => {
+      allSerials.push(sn);
+      if (cleanGroupNo) {
+        serialToGroupNo[sn] = cleanGroupNo;
+      }
+    });
+    perGroup.push({
+      startSerial: g.startSerial,
+      groupNo: g.groupNo,
+      count,
+      serials: serialsList,
+    });
+  }
+
+  return { allSerials, serialToGroupNo, perGroup };
+};
 
 interface VehicleUnitSerials {
   chassisNo: string;
@@ -220,9 +347,25 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       isCustomColour?: boolean;
       serialInput?: string;
       vehicleUnits?: VehicleUnitSerials[];
+      leadAcidMode?: 'individual' | 'group5';
+      leadAcidGroups?: LeadAcidGroupDraft[];
     }>
   >([]);
   const [serviceAction, setServiceAction] = useState<'in' | 'out'>('in');
+
+  // Lead Acid Battery Group of 5 vs Individual entry state
+  const [leadAcidEntryMode, setLeadAcidEntryMode] = useState<'individual' | 'group5'>('individual');
+  const [leadAcidGroups, setLeadAcidGroups] = useState<LeadAcidGroupDraft[]>([
+    { startSerial: '', groupNo: '' },
+  ]);
+  const [leadAcidGroupScanIdx, setLeadAcidGroupScanIdx] = useState<number>(0);
+
+  const [bothInLeadAcidMode, setBothInLeadAcidMode] = useState<'individual' | 'group5'>('individual');
+  const [bothInLeadAcidGroups, setBothInLeadAcidGroups] = useState<LeadAcidGroupDraft[]>([
+    { startSerial: '', groupNo: '' },
+  ]);
+  const [bothInGroupScanIdx, setBothInGroupScanIdx] = useState<number>(0);
+  const [extraInGroupScanIdx, setExtraInGroupScanIdx] = useState<number>(0);
 
   // Additional INWARD fields used exclusively when entryType === 'both'
   const [inColId, setInColId] = useState<string>(defaultFallbackColId);
@@ -1160,18 +1303,153 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     return resolveModel(colId)?.name || '';
   };
 
+  const isPrimaryLeadAcidInward =
+    entryType === 'in' &&
+    isLeadAcidBatteryModel(category, selectedColId, resolveModel(selectedColId)?.name);
+  const isBothInLeadAcid =
+    entryType === 'both' &&
+    isLeadAcidBatteryModel(category, inColId, resolveModel(inColId)?.name);
+
+  const collectReservedGroupNos = (exclude?: 'primary' | 'both' | number): string[] => {
+    const reserved: string[] = [];
+    if (exclude !== 'primary' && isPrimaryLeadAcidInward && leadAcidEntryMode === 'group5') {
+      leadAcidGroups.forEach((g) => {
+        if (g.groupNo.trim()) reserved.push(g.groupNo.trim().toUpperCase());
+      });
+    }
+    if (exclude !== 'both' && isBothInLeadAcid && bothInLeadAcidMode === 'group5') {
+      bothInLeadAcidGroups.forEach((g) => {
+        if (g.groupNo.trim()) reserved.push(g.groupNo.trim().toUpperCase());
+      });
+    }
+    extraInItems.forEach((it, idx) => {
+      if (exclude !== idx && it.leadAcidMode === 'group5') {
+        (it.leadAcidGroups || []).forEach((g) => {
+          if (g.groupNo.trim()) reserved.push(g.groupNo.trim().toUpperCase());
+        });
+      }
+    });
+    return reserved;
+  };
+
+  const applyPrimaryLeadAcidGroupsUpdate = (
+    nextGroups: LeadAcidGroupDraft[],
+    nextQty: number
+  ) => {
+    const synced = syncLeadAcidGroupDrafts(
+      nextGroups,
+      nextQty,
+      serials,
+      collectReservedGroupNos('primary')
+    );
+    const { allSerials } = buildSerialsFromLeadAcidGroups(synced, nextQty);
+    setLeadAcidGroups(synced);
+    setSerialInput(allSerials.join(', '));
+    setValidationAttempted(false);
+  };
+
+  const switchPrimaryLeadAcidMode = (mode: 'individual' | 'group5') => {
+    if (mode === leadAcidEntryMode) return;
+    if (mode === 'group5') {
+      const snappedQty = quantity < 5 ? 5 : Math.ceil(quantity / 5) * 5;
+      if (snappedQty !== quantity) {
+        setQuantity(snappedQty);
+      }
+      const existingFirstSerial = serialInput
+        .split(/[\n,;]+/)
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean)[0] || '';
+      const baseGroups =
+        leadAcidGroups.length > 0
+          ? leadAcidGroups.map((g, idx) =>
+              idx === 0 && !g.startSerial.trim() && existingFirstSerial
+                ? { ...g, startSerial: existingFirstSerial }
+                : g
+            )
+          : [{ startSerial: existingFirstSerial, groupNo: '' }];
+      setLeadAcidEntryMode('group5');
+      applyPrimaryLeadAcidGroupsUpdate(baseGroups, snappedQty);
+    } else {
+      setLeadAcidEntryMode('individual');
+    }
+  };
+
+  const handlePrimaryQuantityChange = (nextQtyRaw: number) => {
+    const nextQty = Math.max(1, nextQtyRaw || 1);
+    setQuantity(nextQty);
+    if (isPrimaryLeadAcidInward && leadAcidEntryMode === 'group5') {
+      applyPrimaryLeadAcidGroupsUpdate(leadAcidGroups, nextQty);
+    }
+  };
+
+  const applyBothInLeadAcidGroupsUpdate = (
+    nextGroups: LeadAcidGroupDraft[],
+    nextQty: number
+  ) => {
+    const synced = syncLeadAcidGroupDrafts(
+      nextGroups,
+      nextQty,
+      serials,
+      collectReservedGroupNos('both')
+    );
+    const { allSerials } = buildSerialsFromLeadAcidGroups(synced, nextQty);
+    setBothInLeadAcidGroups(synced);
+    setInSerialInput(allSerials.join(', '));
+    setValidationAttempted(false);
+  };
+
+  const switchBothInLeadAcidMode = (mode: 'individual' | 'group5') => {
+    if (mode === bothInLeadAcidMode) return;
+    if (mode === 'group5') {
+      const snappedQty = inQuantity < 5 ? 5 : Math.ceil(inQuantity / 5) * 5;
+      if (snappedQty !== inQuantity) {
+        setInQuantity(snappedQty);
+      }
+      const existingFirstSerial = inSerialInput
+        .split(/[\n,;]+/)
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean)[0] || '';
+      const baseGroups =
+        bothInLeadAcidGroups.length > 0
+          ? bothInLeadAcidGroups.map((g, idx) =>
+              idx === 0 && !g.startSerial.trim() && existingFirstSerial
+                ? { ...g, startSerial: existingFirstSerial }
+                : g
+            )
+          : [{ startSerial: existingFirstSerial, groupNo: '' }];
+      setBothInLeadAcidMode('group5');
+      applyBothInLeadAcidGroupsUpdate(baseGroups, snappedQty);
+    } else {
+      setBothInLeadAcidMode('individual');
+    }
+  };
+
+  const handleBothInQuantityChange = (nextQtyRaw: number) => {
+    const nextQty = Math.max(1, nextQtyRaw || 1);
+    setInQuantity(nextQty);
+    if (isBothInLeadAcid && bothInLeadAcidMode === 'group5') {
+      applyBothInLeadAcidGroupsUpdate(bothInLeadAcidGroups, nextQty);
+    }
+  };
+
   const handlePrimaryModelChange = (newId: string) => {
     setSelectedColId(newId);
     setIsCustomColour(false);
     isBatchCustomRef.current = false;
     setIsFilteringOutSearch(false);
     setBatchNo(getDefaultBatchName(entryType, newId));
+    if (!isLeadAcidBatteryModel(category, newId, resolveModel(newId)?.name)) {
+      setLeadAcidEntryMode('individual');
+    }
   };
 
   const handleInModelChange = (newId: string) => {
     setInColId(newId);
     setIsCustomInColour(false);
     setInBatchNo(getDefaultBatchName('in', newId));
+    if (!isLeadAcidBatteryModel(category, newId, resolveModel(newId)?.name)) {
+      setBothInLeadAcidMode('individual');
+    }
   };
 
   useEffect(() => {
@@ -1190,6 +1468,13 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       setExtraInItems([]);
       setContainerLotNo('');
       setInContainerLotNo('');
+      setLeadAcidEntryMode('individual');
+      setLeadAcidGroups([{ startSerial: '', groupNo: '' }]);
+      setLeadAcidGroupScanIdx(0);
+      setBothInLeadAcidMode('individual');
+      setBothInLeadAcidGroups([{ startSerial: '', groupNo: '' }]);
+      setBothInGroupScanIdx(0);
+      setExtraInGroupScanIdx(0);
       const nextMode: 'in' | 'out' | 'both' | 'repair_in' | 'repair_out' | 'service' =
         initialEntryType === 'transfer' ? 'out' : initialEntryType || 'in';
       if (initialEntryType === 'transfer') {
@@ -1852,6 +2137,37 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     if (typeof scannerTarget === 'object' && scannerTarget.kind === 'in') {
       const targetIndex = scannerTarget.index;
       const upper = trimmed.toUpperCase();
+      const targetExtra = extraInItems[targetIndex];
+      if (
+        targetExtra &&
+        isLeadAcidBatteryModel(category, targetExtra.modelId, resolveModel(targetExtra.modelId)?.name) &&
+        targetExtra.leadAcidMode === 'group5'
+      ) {
+        const gIdx = Math.min(
+          extraInGroupScanIdx,
+          Math.max(0, Math.ceil(targetExtra.quantity / 5) - 1)
+        );
+        const syncedGroups = syncLeadAcidGroupDrafts(
+          targetExtra.leadAcidGroups || [],
+          targetExtra.quantity,
+          serials,
+          collectReservedGroupNos(targetIndex)
+        ).map((g, i) => (i === gIdx ? { ...g, startSerial: upper } : g));
+        const { allSerials } = buildSerialsFromLeadAcidGroups(syncedGroups, targetExtra.quantity);
+        setExtraInItems((prev) =>
+          prev.map((item, idx) =>
+            idx === targetIndex
+              ? { ...item, leadAcidGroups: syncedGroups, serialInput: allSerials.join(', ') }
+              : item
+          )
+        );
+        setLastScannedSerial(allSerials.join(', ') || upper);
+        setTimeout(() => {
+          setLastScannedSerial(null);
+        }, 5000);
+        return;
+      }
+
       setExtraInItems((prev) =>
         prev.map((item, idx) => {
           if (idx !== targetIndex) return item;
@@ -1869,6 +2185,54 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         })
       );
       setLastScannedSerial(upper);
+      setTimeout(() => {
+        setLastScannedSerial(null);
+      }, 5000);
+      return;
+    }
+
+    if (scannerTarget === 'primary' && isPrimaryLeadAcidInward && leadAcidEntryMode === 'group5') {
+      const upper = trimmed.toUpperCase();
+      const gIdx = Math.min(
+        leadAcidGroupScanIdx,
+        Math.max(0, Math.ceil(quantity / 5) - 1)
+      );
+      const nextGroups = syncLeadAcidGroupDrafts(
+        leadAcidGroups,
+        quantity,
+        serials,
+        collectReservedGroupNos('primary')
+      ).map((g, i) => (i === gIdx ? { ...g, startSerial: upper } : g));
+      applyPrimaryLeadAcidGroupsUpdate(nextGroups, quantity);
+      const generated = generateLeadAcidGroupSerials(
+        upper,
+        Math.min(5, Math.max(1, quantity - gIdx * 5))
+      );
+      setLastScannedSerial(generated.join(', ') || upper);
+      setTimeout(() => {
+        setLastScannedSerial(null);
+      }, 5000);
+      return;
+    }
+
+    if (scannerTarget === 'both_in' && isBothInLeadAcid && bothInLeadAcidMode === 'group5') {
+      const upper = trimmed.toUpperCase();
+      const gIdx = Math.min(
+        bothInGroupScanIdx,
+        Math.max(0, Math.ceil(inQuantity / 5) - 1)
+      );
+      const nextGroups = syncLeadAcidGroupDrafts(
+        bothInLeadAcidGroups,
+        inQuantity,
+        serials,
+        collectReservedGroupNos('both')
+      ).map((g, i) => (i === gIdx ? { ...g, startSerial: upper } : g));
+      applyBothInLeadAcidGroupsUpdate(nextGroups, inQuantity);
+      const generated = generateLeadAcidGroupSerials(
+        upper,
+        Math.min(5, Math.max(1, inQuantity - gIdx * 5))
+      );
+      setLastScannedSerial(generated.join(', ') || upper);
       setTimeout(() => {
         setLastScannedSerial(null);
       }, 5000);
@@ -2035,6 +2399,36 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
     if (typeof scannerTarget === 'object' && scannerTarget.kind === 'in') {
       const targetIndex = scannerTarget.index;
+      const targetExtra = extraInItems[targetIndex];
+      if (
+        targetExtra &&
+        isLeadAcidBatteryModel(category, targetExtra.modelId, resolveModel(targetExtra.modelId)?.name) &&
+        targetExtra.leadAcidMode === 'group5'
+      ) {
+        const gIdx = Math.min(
+          extraInGroupScanIdx,
+          Math.max(0, Math.ceil(targetExtra.quantity / 5) - 1)
+        );
+        const syncedGroups = syncLeadAcidGroupDrafts(
+          targetExtra.leadAcidGroups || [],
+          targetExtra.quantity,
+          serials,
+          collectReservedGroupNos(targetIndex)
+        ).map((g, i) => (i === gIdx ? { ...g, startSerial: incoming[0] } : g));
+        const { allSerials } = buildSerialsFromLeadAcidGroups(syncedGroups, targetExtra.quantity);
+        setExtraInItems((prev) =>
+          prev.map((item, idx) =>
+            idx === targetIndex
+              ? { ...item, leadAcidGroups: syncedGroups, serialInput: allSerials.join(', ') }
+              : item
+          )
+        );
+        setValidationAttempted(false);
+        setLastScannedSerial(allSerials.join(', ') || incoming[0]);
+        setTimeout(() => setLastScannedSerial(null), 5000);
+        return;
+      }
+
       setExtraInItems((prev) =>
         prev.map((item, idx) => {
           if (idx !== targetIndex) return item;
@@ -2058,6 +2452,48 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       );
       setValidationAttempted(false);
       setLastScannedSerial(incoming.join(', '));
+      setTimeout(() => setLastScannedSerial(null), 5000);
+      return;
+    }
+
+    if (scannerTarget === 'primary' && isPrimaryLeadAcidInward && leadAcidEntryMode === 'group5') {
+      const gIdx = Math.min(
+        leadAcidGroupScanIdx,
+        Math.max(0, Math.ceil(quantity / 5) - 1)
+      );
+      const nextGroups = syncLeadAcidGroupDrafts(
+        leadAcidGroups,
+        quantity,
+        serials,
+        collectReservedGroupNos('primary')
+      ).map((g, i) => (i === gIdx ? { ...g, startSerial: incoming[0] } : g));
+      applyPrimaryLeadAcidGroupsUpdate(nextGroups, quantity);
+      const generated = generateLeadAcidGroupSerials(
+        incoming[0],
+        Math.min(5, Math.max(1, quantity - gIdx * 5))
+      );
+      setLastScannedSerial(generated.join(', ') || incoming[0]);
+      setTimeout(() => setLastScannedSerial(null), 5000);
+      return;
+    }
+
+    if (scannerTarget === 'both_in' && isBothInLeadAcid && bothInLeadAcidMode === 'group5') {
+      const gIdx = Math.min(
+        bothInGroupScanIdx,
+        Math.max(0, Math.ceil(inQuantity / 5) - 1)
+      );
+      const nextGroups = syncLeadAcidGroupDrafts(
+        bothInLeadAcidGroups,
+        inQuantity,
+        serials,
+        collectReservedGroupNos('both')
+      ).map((g, i) => (i === gIdx ? { ...g, startSerial: incoming[0] } : g));
+      applyBothInLeadAcidGroupsUpdate(nextGroups, inQuantity);
+      const generated = generateLeadAcidGroupSerials(
+        incoming[0],
+        Math.min(5, Math.max(1, inQuantity - gIdx * 5))
+      );
+      setLastScannedSerial(generated.join(', ') || incoming[0]);
       setTimeout(() => setLastScannedSerial(null), 5000);
       return;
     }
@@ -2672,12 +3108,20 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         : inBatchNo.trim() || inCol.name;
       applyColourLedgerDelta(updated, inColId, inColour, inQuantity, 0);
 
+      const bothInGroupMap =
+        isBothInLeadAcid && bothInLeadAcidMode === 'group5'
+          ? buildSerialsFromLeadAcidGroups(bothInLeadAcidGroups, inQuantity).serialToGroupNo
+          : {};
+
       inSerials.forEach((s) => {
+        const cleanS = s.trim().toUpperCase();
+        const assignedGroupNo = bothInGroupMap[cleanS];
         allSerialEntries.push({
           serialNo: s,
           ...(isVehicle ? { chassisNo: s } : {}),
           ...(normalizedBothInLot ? { containerLotNo: normalizedBothInLot } : {}),
           batchNo: inColour,
+          ...(assignedGroupNo ? { groupNo: assignedGroupNo } : {}),
           modelId: inCol.id,
           modelName: inCol.name,
           type: inMode,
@@ -2849,6 +3293,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
       if (entryType === 'in') {
         const primaryInName = resolveModel(selectedColId)?.name || selectedColId;
+        const primaryGroupMap =
+          isPrimaryLeadAcidInward && leadAcidEntryMode === 'group5'
+            ? buildSerialsFromLeadAcidGroups(leadAcidGroups, quantity).serialToGroupNo
+            : {};
         const inItems: Array<{
           modelId: string;
           modelName: string;
@@ -2857,6 +3305,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           containerLotNo: string;
           providedSerials: string[];
           vehicleUnits: VehicleUnitSerials[];
+          serialToGroupNo: Record<string, string>;
         }> = [
           {
             modelId: selectedColId,
@@ -2866,6 +3315,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             containerLotNo: normalizedPrimaryLot,
             providedSerials: buildSerialList(effectiveSerialInput),
             vehicleUnits: vehicleUnits.slice(0, targetVehicleUnitCount),
+            serialToGroupNo: primaryGroupMap,
           },
           ...extraInItems
             .filter((item) => item.quantity > 0)
@@ -2873,6 +3323,12 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
               const col = resolveModel(item.modelId);
               const mName = col?.name || item.modelId;
               const unitCount = Math.min(Math.max(1, item.quantity), maxVehicleUnitsPerEntry);
+              const itemGroupMap =
+                isLeadAcidBatteryModel(category, item.modelId, mName) &&
+                item.leadAcidMode === 'group5'
+                  ? buildSerialsFromLeadAcidGroups(item.leadAcidGroups || [], item.quantity)
+                      .serialToGroupNo
+                  : {};
               return {
                 modelId: item.modelId,
                 modelName: mName,
@@ -2884,6 +3340,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                   normalizeContainerLotNo(item.containerLotNo) || normalizedPrimaryLot,
                 providedSerials: buildSerialList(item.serialInput || ''),
                 vehicleUnits: ensureVehicleUnitsCount(item.vehicleUnits, unitCount),
+                serialToGroupNo: itemGroupMap,
               };
             }),
         ];
@@ -2968,6 +3425,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 normalizedSerialMap.get(clean) || vehicleComponentMaps.chassisMap.get(clean);
               const effectiveLot =
                 item.containerLotNo || normalizeContainerLotNo(existingItem?.containerLotNo);
+              const assignedGroupNo = item.serialToGroupNo[clean];
               allSerialEntries.push({
                 serialNo: clean,
                 ...(existingItem?.chassisNo ? { chassisNo: existingItem.chassisNo } : {}),
@@ -2975,6 +3433,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 ...(existingItem?.controllerNo ? { controllerNo: existingItem.controllerNo } : {}),
                 ...(effectiveLot ? { containerLotNo: effectiveLot } : {}),
                 batchNo: item.batchNo,
+                ...(assignedGroupNo ? { groupNo: assignedGroupNo } : {}),
                 modelId: item.modelId,
                 modelName: item.modelName,
                 type: itemSerialType,
@@ -3315,6 +3774,13 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       setExtraInItems([]);
       setContainerLotNo('');
       setInContainerLotNo('');
+      setLeadAcidEntryMode('individual');
+      setLeadAcidGroups([{ startSerial: '', groupNo: '' }]);
+      setLeadAcidGroupScanIdx(0);
+      setBothInLeadAcidMode('individual');
+      setBothInLeadAcidGroups([{ startSerial: '', groupNo: '' }]);
+      setBothInGroupScanIdx(0);
+      setExtraInGroupScanIdx(0);
       setExcelImportStatus(null);
       setValidationAttempted(false);
     } catch (err: any) {
@@ -3562,7 +4028,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                       min="1"
                       max="100"
                       value={inQuantity}
-                      onChange={(e) => setInQuantity(Math.max(1, parseInt(e.target.value) || 1))}
+                      onChange={(e) => handleBothInQuantityChange(parseInt(e.target.value, 10) || 1)}
                       className="w-full px-2.5 py-2 text-xs border border-emerald-300 rounded-lg bg-white font-bold tabular-nums"
                     />
                   </div>
@@ -3657,6 +4123,39 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 </div>
 
                 <div className="space-y-1.5">
+                  {isBothInLeadAcid && (
+                    <div className="p-2 rounded-lg bg-white border border-emerald-200 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-emerald-950 flex items-center gap-1.5">
+                        <Layers className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <span>Lead Acid Inward Mode:</span>
+                      </span>
+                      <div className="inline-flex rounded-md border border-emerald-200 bg-emerald-50/60 p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => switchBothInLeadAcidMode('individual')}
+                          className={`px-2 py-1 text-[10px] font-bold rounded transition-colors cursor-pointer ${
+                            bothInLeadAcidMode === 'individual'
+                              ? 'bg-emerald-600 text-white shadow-2xs'
+                              : 'text-emerald-900 hover:bg-emerald-100'
+                          }`}
+                        >
+                          Individual Battery
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => switchBothInLeadAcidMode('group5')}
+                          className={`px-2 py-1 text-[10px] font-bold rounded transition-colors cursor-pointer ${
+                            bothInLeadAcidMode === 'group5'
+                              ? 'bg-emerald-600 text-white shadow-2xs'
+                              : 'text-emerald-900 hover:bg-emerald-100'
+                          }`}
+                        >
+                          Group of 5 (Set · Auto +1)
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[10px] font-bold text-emerald-900">
                       IN Serial Numbers <span className="text-rose-600">*</span> (Required: exact {inQuantity})
@@ -3671,32 +4170,173 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                       {bothInSerialValidation.selectedCount} / {inQuantity} serials
                     </span>
                   </div>
-                  <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 min-w-0">
-                    <input
-                      ref={inSerialInputRef}
-                      type="text"
-                      placeholder={`Required: enter ${inQuantity} real IN serial number(s)`}
-                      value={inSerialInput}
-                      onChange={(e) => setInSerialInput(e.target.value)}
-                      className={`w-full sm:w-auto sm:flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono border rounded-lg bg-white ${
-                        bothInSerialValidation.hasError ||
-                        (validationAttempted && bothInSerialValidation.qtyMismatch)
-                          ? 'border-rose-500 ring-2 ring-rose-500/20 focus:outline-none focus:ring-rose-500'
-                          : 'border-emerald-200'
-                      }`}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setScannerTarget('both_in');
-                        setIsScannerOpen(true);
-                      }}
-                      className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer shrink-0"
-                    >
-                      <Camera className="w-3.5 h-3.5" />
-                      <span>Scan</span>
-                    </button>
-                  </div>
+
+                  {isBothInLeadAcid && bothInLeadAcidMode === 'group5' ? (
+                    (() => {
+                      const synced = syncLeadAcidGroupDrafts(
+                        bothInLeadAcidGroups,
+                        inQuantity,
+                        serials,
+                        collectReservedGroupNos('both')
+                      );
+                      const { perGroup } = buildSerialsFromLeadAcidGroups(synced, inQuantity);
+                      const setCount = perGroup.length;
+                      return (
+                        <div className="space-y-2 p-2.5 rounded-lg bg-white border border-emerald-200">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[10px] text-emerald-900 font-medium">
+                              Enter <strong>1st battery serial</strong> per set — next 4 auto-generate by <strong>+1</strong>.
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[10px] font-bold text-slate-600">Sets of 5:</span>
+                              <button
+                                type="button"
+                                onClick={() => handleBothInQuantityChange(Math.max(5, (setCount - 1) * 5))}
+                                disabled={setCount <= 1 && inQuantity <= 5}
+                                className="p-1 rounded border border-slate-300 bg-slate-50 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                                title="Remove 1 set of 5"
+                              >
+                                <Minus className="w-3 h-3 text-slate-700" />
+                              </button>
+                              <span className="text-[11px] font-mono font-bold px-1.5 text-emerald-900">
+                                {setCount} ({inQuantity})
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleBothInQuantityChange(Math.min(100, (setCount + 1) * 5))}
+                                className="p-1 rounded border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 cursor-pointer"
+                                title="Add 1 set of 5"
+                              >
+                                <Plus className="w-3 h-3 text-emerald-800" />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="space-y-2 max-h-60 overflow-y-auto pr-0.5">
+                            {perGroup.map((grp, gIdx) => {
+                              const prevGrp = gIdx > 0 ? perGroup[gIdx - 1] : null;
+                              const prevLast = prevGrp?.serials[prevGrp.serials.length - 1] || '';
+                              return (
+                                <div
+                                  key={gIdx}
+                                  className="p-2 rounded-lg bg-emerald-50/40 border border-emerald-200 space-y-1.5"
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                    <span className="text-[10px] font-bold text-emerald-950">
+                                      Set #{gIdx + 1} · {grp.count} {grp.count === 1 ? 'battery' : 'batteries'}
+                                    </span>
+                                    <div className="flex items-center gap-1.5">
+                                      {prevLast && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            const nextStart = incrementSerialByOffset(prevLast, 1);
+                                            const nextGroups = synced.map((it, i) =>
+                                              i === gIdx ? { ...it, startSerial: nextStart } : it
+                                            );
+                                            applyBothInLeadAcidGroupsUpdate(nextGroups, inQuantity);
+                                          }}
+                                          className="text-[10px] font-bold text-emerald-700 hover:text-emerald-900 underline cursor-pointer"
+                                        >
+                                          Continue +1 ({incrementSerialByOffset(prevLast, 1)})
+                                        </button>
+                                      )}
+                                      <input
+                                        type="text"
+                                        placeholder="Group No."
+                                        value={grp.groupNo}
+                                        onChange={(e) => {
+                                          const nextGroups = synced.map((it, i) =>
+                                            i === gIdx ? { ...it, groupNo: e.target.value.toUpperCase() } : it
+                                          );
+                                          applyBothInLeadAcidGroupsUpdate(nextGroups, inQuantity);
+                                        }}
+                                        className="w-24 px-1.5 py-0.5 text-[10px] font-mono font-bold border border-emerald-300 rounded bg-white text-emerald-950"
+                                        title="Group No. stored on all 5 batteries in this set"
+                                      />
+                                    </div>
+                                  </div>
+
+                                  <div className="flex items-center gap-1.5">
+                                    <input
+                                      type="text"
+                                      placeholder={`1st battery serial of Set #${gIdx + 1} (e.g. LAB-101)`}
+                                      value={grp.startSerial}
+                                      onFocus={() => setBothInGroupScanIdx(gIdx)}
+                                      onChange={(e) => {
+                                        const nextGroups = synced.map((it, i) =>
+                                          i === gIdx ? { ...it, startSerial: e.target.value.toUpperCase() } : it
+                                        );
+                                        applyBothInLeadAcidGroupsUpdate(nextGroups, inQuantity);
+                                      }}
+                                      className="flex-1 min-w-0 px-2 py-1 text-xs font-mono font-bold border border-emerald-300 rounded bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setBothInGroupScanIdx(gIdx);
+                                        setScannerTarget('both_in');
+                                        setIsScannerOpen(true);
+                                      }}
+                                      className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[10px] font-bold flex items-center gap-1 cursor-pointer shrink-0"
+                                    >
+                                      <Camera className="w-3 h-3" />
+                                      <span>Scan</span>
+                                    </button>
+                                  </div>
+
+                                  {grp.serials.length > 0 && (
+                                    <div className="flex flex-wrap gap-1 pt-0.5">
+                                      {grp.serials.map((sn, sIdx) => (
+                                        <span
+                                          key={`${gIdx}-${sIdx}-${sn}`}
+                                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono font-bold border ${
+                                            sIdx === 0
+                                              ? 'bg-emerald-600 text-white border-emerald-700'
+                                              : 'bg-white text-emerald-900 border-emerald-300'
+                                          }`}
+                                        >
+                                          <span className="opacity-75">#{sIdx + 1}</span>
+                                          <span>{sn}</span>
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()
+                  ) : (
+                    <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 min-w-0">
+                      <input
+                        ref={inSerialInputRef}
+                        type="text"
+                        placeholder={`Required: enter ${inQuantity} real IN serial number(s)`}
+                        value={inSerialInput}
+                        onChange={(e) => setInSerialInput(e.target.value)}
+                        className={`w-full sm:w-auto sm:flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono border rounded-lg bg-white ${
+                          bothInSerialValidation.hasError ||
+                          (validationAttempted && bothInSerialValidation.qtyMismatch)
+                            ? 'border-rose-500 ring-2 ring-rose-500/20 focus:outline-none focus:ring-rose-500'
+                            : 'border-emerald-200'
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setScannerTarget('both_in');
+                          setIsScannerOpen(true);
+                        }}
+                        className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer shrink-0"
+                      >
+                        <Camera className="w-3.5 h-3.5" />
+                        <span>Scan</span>
+                      </button>
+                    </div>
+                  )}
                   {(bothInSerialValidation.hasError ||
                     (validationAttempted && bothInSerialValidation.qtyMismatch)) && (
                     <div className="p-2 rounded-lg bg-rose-50 border border-rose-300 text-[11px] text-rose-800 space-y-1">
@@ -4564,7 +5204,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                           min="1"
                           max="10000"
                           value={quantity}
-                          onChange={(e) => setQuantity(Math.max(1, parseInt(e.target.value) || 1))}
+                          onChange={(e) => handlePrimaryQuantityChange(parseInt(e.target.value, 10) || 1)}
                           className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-800 font-bold tabular-nums focus:ring-2 focus:ring-blue-500"
                         />
                       </div>
@@ -4754,6 +5394,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                         resolveModel(nextModelId)?.name
                                       )[0] || ''
                                     : resolveModel(nextModelId)?.name || '';
+                                  const nextIsLeadAcid = isLeadAcidBatteryModel(
+                                    category,
+                                    nextModelId,
+                                    resolveModel(nextModelId)?.name
+                                  );
                                   setExtraInItems((prev) =>
                                     prev.map((it, i) =>
                                       i === idx
@@ -4762,6 +5407,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                             modelId: nextModelId,
                                             batchNo: nextDefaultColour,
                                             isCustomColour: false,
+                                            ...(nextIsLeadAcid ? {} : { leadAcidMode: 'individual' as const }),
                                           }
                                         : it
                                     )
@@ -4820,20 +5466,46 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                 max={isVehicle ? maxVehicleUnitsPerEntry : 10000}
                                 value={extra.quantity}
                                 onChange={(e) => {
-                                  const nextQty = Math.max(1, parseInt(e.target.value) || 1);
+                                  const nextQty = Math.max(1, parseInt(e.target.value, 10) || 1);
                                   setExtraInItems((prev) =>
-                                    prev.map((it, i) =>
-                                      i === idx
-                                        ? {
-                                            ...it,
-                                            quantity: nextQty,
-                                            vehicleUnits: ensureVehicleUnitsCount(
-                                              it.vehicleUnits,
-                                              Math.min(nextQty, maxVehicleUnitsPerEntry)
-                                            ),
-                                          }
-                                        : it
-                                    )
+                                    prev.map((it, i) => {
+                                      if (i !== idx) return it;
+                                      const nextUnits = ensureVehicleUnitsCount(
+                                        it.vehicleUnits,
+                                        Math.min(nextQty, maxVehicleUnitsPerEntry)
+                                      );
+                                      if (
+                                        it.leadAcidMode === 'group5' &&
+                                        isLeadAcidBatteryModel(
+                                          category,
+                                          it.modelId,
+                                          resolveModel(it.modelId)?.name
+                                        )
+                                      ) {
+                                        const syncedGroups = syncLeadAcidGroupDrafts(
+                                          it.leadAcidGroups || [],
+                                          nextQty,
+                                          serials,
+                                          collectReservedGroupNos(idx)
+                                        );
+                                        const { allSerials } = buildSerialsFromLeadAcidGroups(
+                                          syncedGroups,
+                                          nextQty
+                                        );
+                                        return {
+                                          ...it,
+                                          quantity: nextQty,
+                                          vehicleUnits: nextUnits,
+                                          leadAcidGroups: syncedGroups,
+                                          serialInput: allSerials.join(', '),
+                                        };
+                                      }
+                                      return {
+                                        ...it,
+                                        quantity: nextQty,
+                                        vehicleUnits: nextUnits,
+                                      };
+                                    })
                                   );
                                 }}
                                 className="w-16 sm:w-20 px-2 py-1.5 text-xs border border-slate-300 rounded-lg bg-white font-bold tabular-nums text-slate-800 shrink-0"
@@ -6329,6 +7001,39 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 min-w-0">
                     <div className="sm:col-span-2 min-w-0">
+                      {isPrimaryLeadAcidInward && (
+                        <div className="mb-2 p-2 rounded-lg bg-white border border-blue-200 flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold text-slate-800 flex items-center gap-1.5">
+                            <Layers className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                            <span>Lead Acid Entry Mode:</span>
+                          </span>
+                          <div className="inline-flex rounded-md border border-blue-200 bg-blue-50/70 p-0.5">
+                            <button
+                              type="button"
+                              onClick={() => switchPrimaryLeadAcidMode('individual')}
+                              className={`px-2.5 py-1 text-[11px] font-bold rounded transition-colors cursor-pointer ${
+                                leadAcidEntryMode === 'individual'
+                                  ? 'bg-blue-600 text-white shadow-2xs'
+                                  : 'text-blue-900 hover:bg-blue-100'
+                              }`}
+                            >
+                              Individual Battery
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => switchPrimaryLeadAcidMode('group5')}
+                              className={`px-2.5 py-1 text-[11px] font-bold rounded transition-colors cursor-pointer ${
+                                leadAcidEntryMode === 'group5'
+                                  ? 'bg-blue-600 text-white shadow-2xs'
+                                  : 'text-blue-900 hover:bg-blue-100'
+                              }`}
+                            >
+                              Group of 5 (Set · Auto +1)
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
                       <div className="flex items-center justify-between flex-wrap gap-1 mb-1">
                         <label className="block text-[11px] font-semibold text-slate-700">
                           {isVehicle && entryType === 'out'
@@ -6338,6 +7043,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                           <span className="text-slate-400 font-normal">
                             {isPrimaryOutwardMode
                               ? `(required · select ${quantity} serial${quantity === 1 ? '' : 's'})`
+                              : isPrimaryLeadAcidInward && leadAcidEntryMode === 'group5'
+                              ? '(set of 5 · auto +1 from 1st serial)'
                               : '(required · comma or enter separated)'}
                           </span>
                           :
@@ -6357,6 +7064,17 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                               Selected: {primarySerialValidation.selectedCount} / {quantity}
                             </span>
                           )}
+                          {isPrimaryLeadAcidInward && leadAcidEntryMode === 'group5' && (
+                            <span
+                              className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border ${
+                                buildSerialList(serialInput).length === quantity
+                                  ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                  : 'bg-amber-100 text-amber-800 border-amber-300'
+                              }`}
+                            >
+                              Generated: {buildSerialList(serialInput).length} / {quantity}
+                            </span>
+                          )}
                           {isAiTypingSerial ? (
                             <span className="text-[10px] font-semibold text-indigo-700 animate-pulse">
                               AI typing into box...
@@ -6370,6 +7088,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                   setIsFilteringOutSearch(false);
                                   setSerialInput('');
                                   setExcelImportStatus(null);
+                                  if (isPrimaryLeadAcidInward && leadAcidEntryMode === 'group5') {
+                                    setLeadAcidGroups((prev) =>
+                                      prev.map((g) => ({ ...g, startSerial: '' }))
+                                    );
+                                  }
                                 }}
                                 className="text-[10px] text-rose-600 hover:text-rose-800 underline cursor-pointer"
                               >
@@ -6379,63 +7102,248 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                           )}
                         </div>
                       </div>
-                      <div className="relative flex items-center min-w-0">
-                        <input
-                          ref={serialInputRef}
-                          type="text"
-                          required
-                          aria-required="true"
-                          placeholder={
-                            isPrimaryOutwardMode && isVehicle
-                              ? `Type chassis / serial to search above (select ${quantity})`
-                              : isPrimaryOutwardMode
-                              ? `Type serial to search above (select ${quantity})`
-                              : isCharger
-                              ? 'Required: e.g. CHG-48V3AH-001 (or click AI Camera above)'
-                              : isVehicle
-                              ? 'Required: e.g. VEH-VISTA-001 (or click AI Camera above)'
-                              : isFactoryOnlyCategory(category)
-                              ? `Required: e.g. ${serialPrefix}-001 (or click AI Camera above)`
-                              : 'Required: e.g. 6024-FLAT-001 (or click AI Camera above)'
-                          }
-                          value={serialInput}
-                          onChange={(e) => {
-                            const nextVal = e.target.value;
-                            cancelAiTyping(false);
-                            setIsFilteringOutSearch(isPrimaryOutwardMode);
-                            setSerialInput(nextVal);
-                            if (isVehicle && !isAnyOutwardMode) {
-                              const detected = resolveLatestVehicleColourFromRaw(nextVal);
-                              if (detected) {
-                                applyAutoColourToPrimary(detected, selectedColId);
-                              }
+
+                      {isPrimaryLeadAcidInward && leadAcidEntryMode === 'group5' ? (
+                        (() => {
+                          const synced = syncLeadAcidGroupDrafts(
+                            leadAcidGroups,
+                            quantity,
+                            serials,
+                            collectReservedGroupNos('primary')
+                          );
+                          const { perGroup } = buildSerialsFromLeadAcidGroups(synced, quantity);
+                          const setCount = perGroup.length;
+                          return (
+                            <div className="p-2.5 rounded-lg bg-white border border-blue-200 space-y-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-[11px] text-slate-600">
+                                  Enter the <strong>1st battery serial</strong> — remaining 4 auto-generate by <strong>+1</strong>.
+                                </span>
+                                <div className="flex items-center gap-1.5">
+                                  <span className="text-[10px] font-bold text-slate-600">Sets of 5:</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => handlePrimaryQuantityChange(Math.max(5, (setCount - 1) * 5))}
+                                    disabled={setCount <= 1 && quantity <= 5}
+                                    className="p-1 rounded border border-slate-300 bg-slate-50 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                                    title="Remove 1 set of 5 batteries"
+                                  >
+                                    <Minus className="w-3 h-3 text-slate-700" />
+                                  </button>
+                                  <span className="text-[11px] font-mono font-bold px-1.5 text-blue-900">
+                                    {setCount} {setCount === 1 ? 'Set' : 'Sets'} ({quantity} units)
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => handlePrimaryQuantityChange(Math.min(10000, (setCount + 1) * 5))}
+                                    className="p-1 rounded border border-blue-300 bg-blue-50 hover:bg-blue-100 cursor-pointer"
+                                    title="Add 1 set of 5 batteries"
+                                  >
+                                    <Plus className="w-3 h-3 text-blue-800" />
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="space-y-2 max-h-72 overflow-y-auto pr-0.5">
+                                {perGroup.map((grp, gIdx) => {
+                                  const prevGrp = gIdx > 0 ? perGroup[gIdx - 1] : null;
+                                  const prevLast = prevGrp?.serials[prevGrp.serials.length - 1] || '';
+                                  return (
+                                    <div
+                                      key={gIdx}
+                                      className="p-2.5 rounded-lg bg-blue-50/50 border border-blue-200 space-y-2"
+                                    >
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <span className="text-[11px] font-bold text-blue-950">
+                                          Set #{gIdx + 1} · {grp.count} {grp.count === 1 ? 'battery' : 'batteries'}
+                                        </span>
+                                        <div className="flex items-center flex-wrap gap-2">
+                                          {prevLast && (
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                const nextStart = incrementSerialByOffset(prevLast, 1);
+                                                const nextGroups = synced.map((it, i) =>
+                                                  i === gIdx ? { ...it, startSerial: nextStart } : it
+                                                );
+                                                applyPrimaryLeadAcidGroupsUpdate(nextGroups, quantity);
+                                              }}
+                                              className="text-[10px] font-bold text-blue-700 hover:text-blue-900 underline cursor-pointer"
+                                            >
+                                              Continue +1 ({incrementSerialByOffset(prevLast, 1)})
+                                            </button>
+                                          )}
+                                          <div className="flex items-center gap-1">
+                                            <span className="text-[10px] font-semibold text-slate-600">Group:</span>
+                                            <input
+                                              type="text"
+                                              placeholder="GRP-LEAD-01"
+                                              value={grp.groupNo}
+                                              onChange={(e) => {
+                                                const nextGroups = synced.map((it, i) =>
+                                                  i === gIdx ? { ...it, groupNo: e.target.value.toUpperCase() } : it
+                                                );
+                                                applyPrimaryLeadAcidGroupsUpdate(nextGroups, quantity);
+                                              }}
+                                              className="w-28 px-2 py-0.5 text-[10px] font-mono font-bold border border-blue-300 rounded bg-white text-blue-950"
+                                              title="Group No. saved on all batteries in this set"
+                                            />
+                                          </div>
+                                        </div>
+                                      </div>
+
+                                      <div className="flex items-center gap-1.5 min-w-0">
+                                        <input
+                                          ref={gIdx === 0 ? serialInputRef : undefined}
+                                          type="text"
+                                          placeholder={`1st battery serial of Set #${gIdx + 1} (e.g. LAB-101)`}
+                                          value={grp.startSerial}
+                                          onFocus={() => setLeadAcidGroupScanIdx(gIdx)}
+                                          onChange={(e) => {
+                                            const nextGroups = synced.map((it, i) =>
+                                              i === gIdx
+                                                ? { ...it, startSerial: e.target.value.toUpperCase() }
+                                                : it
+                                            );
+                                            applyPrimaryLeadAcidGroupsUpdate(nextGroups, quantity);
+                                          }}
+                                          className={`flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono font-bold border rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 ${
+                                            primarySerialValidation.hasError ||
+                                            (validationAttempted &&
+                                              (grp.serials.length === 0 ||
+                                                buildSerialList(serialInput).length !== quantity))
+                                              ? 'border-rose-500 ring-2 ring-rose-500/20 focus:ring-rose-500'
+                                              : 'border-blue-300 focus:ring-blue-500'
+                                          }`}
+                                        />
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setLeadAcidGroupScanIdx(gIdx);
+                                            setScannerTarget('primary');
+                                            setIsAiCameraOpen(true);
+                                          }}
+                                          className="px-2 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-md text-[11px] font-bold flex items-center gap-1 cursor-pointer shrink-0"
+                                          title={`AI Camera for Set #${gIdx + 1} starting serial`}
+                                        >
+                                          <Sparkles className="w-3 h-3 text-amber-300" />
+                                          <span className="hidden sm:inline">AI</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setLeadAcidGroupScanIdx(gIdx);
+                                            setScannerTarget('primary');
+                                            setIsScannerOpen(true);
+                                          }}
+                                          className="px-2.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-md text-[11px] font-bold flex items-center gap-1 cursor-pointer shrink-0"
+                                          title={`Scan 1st battery barcode for Set #${gIdx + 1}`}
+                                        >
+                                          <Camera className="w-3.5 h-3.5" />
+                                          <span>Scan</span>
+                                        </button>
+                                      </div>
+
+                                      {grp.serials.length > 0 ? (
+                                        <div className="flex flex-wrap gap-1.5 pt-0.5">
+                                          {grp.serials.map((sn, sIdx) => (
+                                            <span
+                                              key={`${gIdx}-${sIdx}-${sn}`}
+                                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono font-bold border ${
+                                                sIdx === 0
+                                                  ? 'bg-blue-600 text-white border-blue-700'
+                                                  : 'bg-white text-blue-900 border-blue-300'
+                                              }`}
+                                            >
+                                              <span className="text-[10px] opacity-75">#{sIdx + 1}</span>
+                                              <span>{sn}</span>
+                                            </span>
+                                          ))}
+                                        </div>
+                                      ) : (
+                                        <p className="text-[10px] text-slate-500">
+                                          Type or scan the first battery serial above to auto-generate {grp.count} serials (+1 each).
+                                        </p>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+
+                              <div className="flex items-center justify-between flex-wrap gap-2 pt-0.5">
+                                <span className="text-[10px] text-slate-500">
+                                  Need to customize an individual serial inside a set?
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => switchPrimaryLeadAcidMode('individual')}
+                                  className="text-[10px] font-bold text-blue-700 hover:text-blue-900 underline cursor-pointer"
+                                >
+                                  Edit individually
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })()
+                      ) : (
+                        <div className="relative flex items-center min-w-0">
+                          <input
+                            ref={serialInputRef}
+                            type="text"
+                            required
+                            aria-required="true"
+                            placeholder={
+                              isPrimaryOutwardMode && isVehicle
+                                ? `Type chassis / serial to search above (select ${quantity})`
+                                : isPrimaryOutwardMode
+                                ? `Type serial to search above (select ${quantity})`
+                                : isCharger
+                                ? 'Required: e.g. CHG-48V3AH-001 (or click AI Camera above)'
+                                : isVehicle
+                                ? 'Required: e.g. VEH-VISTA-001 (or click AI Camera above)'
+                                : isFactoryOnlyCategory(category)
+                                ? `Required: e.g. ${serialPrefix}-001 (or click AI Camera above)`
+                                : 'Required: e.g. 6024-FLAT-001 (or click AI Camera above)'
                             }
-                          }}
-                          className={`w-full min-w-0 pl-2.5 pr-20 sm:pr-24 py-2 text-xs font-mono font-medium border rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 shadow-2xs transition-all ${
-                            isAiTypingSerial
-                              ? 'border-indigo-500 ring-2 ring-indigo-500/30 focus:ring-indigo-500'
-                              : primarySerialValidation.hasError ||
-                                (validationAttempted &&
-                                  (buildSerialList(serialInput).length === 0 ||
-                                    (isPrimaryInwardMode && buildSerialList(serialInput).length !== quantity) ||
-                                    (isPrimaryOutwardMode && primarySerialValidation.underQuantity)))
-                              ? 'border-rose-500 ring-2 ring-rose-500/20 focus:ring-rose-500'
-                              : 'border-blue-300 focus:ring-blue-500'
-                          }`}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setScannerTarget('primary');
-                            setIsScannerOpen(true);
-                          }}
-                          className="absolute right-1 px-2 sm:px-2.5 py-1 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white rounded-md text-[11px] font-bold flex items-center gap-1 shadow-xs transition-colors cursor-pointer"
-                          title={`Open Camera to scan ${entityLower} barcode or label`}
-                        >
-                          <Camera className="w-3.5 h-3.5" />
-                          <span>Scan</span>
-                        </button>
-                      </div>
+                            value={serialInput}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              cancelAiTyping(false);
+                              setIsFilteringOutSearch(isPrimaryOutwardMode);
+                              setSerialInput(nextVal);
+                              if (isVehicle && !isAnyOutwardMode) {
+                                const detected = resolveLatestVehicleColourFromRaw(nextVal);
+                                if (detected) {
+                                  applyAutoColourToPrimary(detected, selectedColId);
+                                }
+                              }
+                            }}
+                            className={`w-full min-w-0 pl-2.5 pr-20 sm:pr-24 py-2 text-xs font-mono font-medium border rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 shadow-2xs transition-all ${
+                              isAiTypingSerial
+                                ? 'border-indigo-500 ring-2 ring-indigo-500/30 focus:ring-indigo-500'
+                                : primarySerialValidation.hasError ||
+                                  (validationAttempted &&
+                                    (buildSerialList(serialInput).length === 0 ||
+                                      (isPrimaryInwardMode && buildSerialList(serialInput).length !== quantity) ||
+                                      (isPrimaryOutwardMode && primarySerialValidation.underQuantity)))
+                                ? 'border-rose-500 ring-2 ring-rose-500/20 focus:ring-rose-500'
+                                : 'border-blue-300 focus:ring-blue-500'
+                            }`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setScannerTarget('primary');
+                              setIsScannerOpen(true);
+                            }}
+                            className="absolute right-1 px-2 sm:px-2.5 py-1 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white rounded-md text-[11px] font-bold flex items-center gap-1 shadow-xs transition-colors cursor-pointer"
+                            title={`Open Camera to scan ${entityLower} barcode or label`}
+                          >
+                            <Camera className="w-3.5 h-3.5" />
+                            <span>Scan</span>
+                          </button>
+                        </div>
+                      )}
                       {(primarySerialValidation.hasError ||
                         (validationAttempted &&
                           isPrimaryOutwardMode &&
@@ -7070,13 +7978,93 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                             </div>
                           </div>
 
+                          {isLeadAcidBatteryModel(category, extra.modelId, extraName) && (
+                            <div className="p-2 rounded-lg bg-emerald-50/50 border border-emerald-200 flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-[11px] font-bold text-slate-800 flex items-center gap-1.5">
+                                <Layers className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                <span>Lead Acid Entry Mode:</span>
+                              </span>
+                              <div className="inline-flex rounded-md border border-emerald-200 bg-white p-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExtraInItems((prev) =>
+                                      prev.map((it, i) =>
+                                        i === idx ? { ...it, leadAcidMode: 'individual' } : it
+                                      )
+                                    )
+                                  }
+                                  className={`px-2 py-0.5 text-[10px] font-bold rounded transition-colors cursor-pointer ${
+                                    (extra.leadAcidMode || 'individual') === 'individual'
+                                      ? 'bg-emerald-600 text-white shadow-2xs'
+                                      : 'text-slate-700 hover:bg-emerald-50'
+                                  }`}
+                                >
+                                  Individual Battery
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExtraInItems((prev) =>
+                                      prev.map((it, i) => {
+                                        if (i !== idx) return it;
+                                        const snappedQty =
+                                          it.quantity < 5 ? 5 : Math.ceil(it.quantity / 5) * 5;
+                                        const firstSerial =
+                                          (it.serialInput || '')
+                                            .split(/[\n,;]+/)
+                                            .map((s) => s.trim().toUpperCase())
+                                            .filter(Boolean)[0] || '';
+                                        const baseGroups =
+                                          (it.leadAcidGroups || []).length > 0
+                                            ? (it.leadAcidGroups || []).map((g, gIdx) =>
+                                                gIdx === 0 && !g.startSerial.trim() && firstSerial
+                                                  ? { ...g, startSerial: firstSerial }
+                                                  : g
+                                              )
+                                            : [{ startSerial: firstSerial, groupNo: '' }];
+                                        const syncedGroups = syncLeadAcidGroupDrafts(
+                                          baseGroups,
+                                          snappedQty,
+                                          serials,
+                                          collectReservedGroupNos(idx)
+                                        );
+                                        const { allSerials } = buildSerialsFromLeadAcidGroups(
+                                          syncedGroups,
+                                          snappedQty
+                                        );
+                                        return {
+                                          ...it,
+                                          quantity: snappedQty,
+                                          leadAcidMode: 'group5',
+                                          leadAcidGroups: syncedGroups,
+                                          serialInput: allSerials.join(', '),
+                                        };
+                                      })
+                                    )
+                                  }
+                                  className={`px-2 py-0.5 text-[10px] font-bold rounded transition-colors cursor-pointer ${
+                                    extra.leadAcidMode === 'group5'
+                                      ? 'bg-emerald-600 text-white shadow-2xs'
+                                      : 'text-slate-700 hover:bg-emerald-50'
+                                  }`}
+                                >
+                                  Group of 5 (Set · Auto +1)
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
                           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 min-w-0">
                             <div className="sm:col-span-2 min-w-0">
                               <div className="flex items-center justify-between flex-wrap gap-1 mb-1">
                                 <label className="block text-[11px] font-semibold text-slate-700">
                                   Serial Number(s) <span className="text-rose-600 font-bold">*</span>{' '}
                                   <span className="text-slate-400 font-normal">
-                                    (required · comma or enter separated)
+                                    {isLeadAcidBatteryModel(category, extra.modelId, extraName) &&
+                                    extra.leadAcidMode === 'group5'
+                                      ? '(set of 5 · auto +1 from 1st serial)'
+                                      : '(required · comma or enter separated)'}
                                   </span>
                                   :
                                 </label>
@@ -7086,7 +8074,16 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                     onClick={() =>
                                       setExtraInItems((prev) =>
                                         prev.map((it, i) =>
-                                          i === idx ? { ...it, serialInput: '' } : it
+                                          i === idx
+                                            ? {
+                                                ...it,
+                                                serialInput: '',
+                                                leadAcidGroups: (it.leadAcidGroups || []).map((g) => ({
+                                                  ...g,
+                                                  startSerial: '',
+                                                })),
+                                              }
+                                            : it
                                         )
                                       )
                                     }
@@ -7096,37 +8093,237 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                   </button>
                                 )}
                               </div>
-                              <div className="relative flex items-center min-w-0">
-                                <input
-                                  type="text"
-                                  placeholder={`Required: ${extraName} serial numbers`}
-                                  value={extraRaw}
-                                  onChange={(e) =>
+                              {isLeadAcidBatteryModel(category, extra.modelId, extraName) &&
+                              extra.leadAcidMode === 'group5' ? (
+                                (() => {
+                                  const synced = syncLeadAcidGroupDrafts(
+                                    extra.leadAcidGroups || [],
+                                    extra.quantity,
+                                    serials,
+                                    collectReservedGroupNos(idx)
+                                  );
+                                  const { perGroup } = buildSerialsFromLeadAcidGroups(
+                                    synced,
+                                    extra.quantity
+                                  );
+                                  const setCount = perGroup.length;
+                                  const updateExtraGroups = (
+                                    nextGroups: LeadAcidGroupDraft[],
+                                    nextQty: number
+                                  ) => {
+                                    const resynced = syncLeadAcidGroupDrafts(
+                                      nextGroups,
+                                      nextQty,
+                                      serials,
+                                      collectReservedGroupNos(idx)
+                                    );
+                                    const { allSerials } = buildSerialsFromLeadAcidGroups(
+                                      resynced,
+                                      nextQty
+                                    );
                                     setExtraInItems((prev) =>
                                       prev.map((it, i) =>
-                                        i === idx ? { ...it, serialInput: e.target.value } : it
+                                        i === idx
+                                          ? {
+                                              ...it,
+                                              quantity: nextQty,
+                                              leadAcidGroups: resynced,
+                                              serialInput: allSerials.join(', '),
+                                            }
+                                          : it
                                       )
-                                    )
-                                  }
-                                  className={`w-full min-w-0 pl-2.5 pr-20 sm:pr-24 py-1.5 text-xs font-mono font-medium border rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 ${
-                                    extraVal.hasError ||
-                                    (validationAttempted && extraTokens.length !== extra.quantity)
-                                      ? 'border-rose-500 ring-2 ring-rose-500/20 focus:ring-rose-500'
-                                      : 'border-blue-300 focus:ring-blue-500'
-                                  }`}
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setScannerTarget({ kind: 'in', index: idx });
-                                    setIsScannerOpen(true);
-                                  }}
-                                  className="absolute right-1 px-2 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-md text-[11px] font-bold flex items-center gap-1 cursor-pointer"
-                                >
-                                  <Camera className="w-3 h-3" />
-                                  <span>Scan</span>
-                                </button>
-                              </div>
+                                    );
+                                  };
+                                  return (
+                                    <div className="p-2 rounded-lg bg-emerald-50/30 border border-emerald-200 space-y-2">
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <span className="text-[10px] text-slate-600">
+                                          Enter <strong>1st battery serial</strong> — remaining 4 auto-generate by <strong>+1</strong>.
+                                        </span>
+                                        <div className="flex items-center gap-1">
+                                          <span className="text-[10px] font-bold text-slate-600">Sets:</span>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              updateExtraGroups(synced, Math.max(5, (setCount - 1) * 5))
+                                            }
+                                            disabled={setCount <= 1 && extra.quantity <= 5}
+                                            className="p-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                                          >
+                                            <Minus className="w-3 h-3 text-slate-700" />
+                                          </button>
+                                          <span className="text-[10px] font-mono font-bold px-1 text-emerald-900">
+                                            {setCount} ({extra.quantity})
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              updateExtraGroups(
+                                                synced,
+                                                Math.min(10000, (setCount + 1) * 5)
+                                              )
+                                            }
+                                            className="p-0.5 rounded border border-emerald-300 bg-white hover:bg-emerald-50 cursor-pointer"
+                                          >
+                                            <Plus className="w-3 h-3 text-emerald-800" />
+                                          </button>
+                                        </div>
+                                      </div>
+
+                                      <div className="space-y-1.5 max-h-56 overflow-y-auto pr-0.5">
+                                        {perGroup.map((grp, gIdx) => {
+                                          const prevGrp = gIdx > 0 ? perGroup[gIdx - 1] : null;
+                                          const prevLast =
+                                            prevGrp?.serials[prevGrp.serials.length - 1] || '';
+                                          return (
+                                            <div
+                                              key={gIdx}
+                                              className="p-2 rounded bg-white border border-emerald-200 space-y-1.5"
+                                            >
+                                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                                <span className="text-[10px] font-bold text-emerald-950">
+                                                  Set #{gIdx + 1} · {grp.count} {grp.count === 1 ? 'battery' : 'batteries'}
+                                                </span>
+                                                <div className="flex items-center gap-1.5">
+                                                  {prevLast && (
+                                                    <button
+                                                      type="button"
+                                                      onClick={() => {
+                                                        const nextStart = incrementSerialByOffset(
+                                                          prevLast,
+                                                          1
+                                                        );
+                                                        const nextGroups = synced.map((it, i) =>
+                                                          i === gIdx
+                                                            ? { ...it, startSerial: nextStart }
+                                                            : it
+                                                        );
+                                                        updateExtraGroups(nextGroups, extra.quantity);
+                                                      }}
+                                                      className="text-[10px] font-bold text-emerald-700 hover:text-emerald-900 underline cursor-pointer"
+                                                    >
+                                                      Continue +1 ({incrementSerialByOffset(prevLast, 1)})
+                                                    </button>
+                                                  )}
+                                                  <input
+                                                    type="text"
+                                                    placeholder="Group No."
+                                                    value={grp.groupNo}
+                                                    onChange={(e) => {
+                                                      const nextGroups = synced.map((it, i) =>
+                                                        i === gIdx
+                                                          ? {
+                                                              ...it,
+                                                              groupNo: e.target.value.toUpperCase(),
+                                                            }
+                                                          : it
+                                                      );
+                                                      updateExtraGroups(nextGroups, extra.quantity);
+                                                    }}
+                                                    className="w-24 px-1.5 py-0.5 text-[10px] font-mono font-bold border border-emerald-300 rounded bg-white text-emerald-950"
+                                                  />
+                                                </div>
+                                              </div>
+                                              <div className="flex items-center gap-1.5">
+                                                <input
+                                                  type="text"
+                                                  placeholder={`1st battery serial of Set #${gIdx + 1}`}
+                                                  value={grp.startSerial}
+                                                  onFocus={() => setExtraInGroupScanIdx(gIdx)}
+                                                  onChange={(e) => {
+                                                    const nextGroups = synced.map((it, i) =>
+                                                      i === gIdx
+                                                        ? {
+                                                            ...it,
+                                                            startSerial: e.target.value.toUpperCase(),
+                                                          }
+                                                        : it
+                                                    );
+                                                    updateExtraGroups(nextGroups, extra.quantity);
+                                                  }}
+                                                  className="flex-1 min-w-0 px-2 py-1 text-xs font-mono font-bold border border-emerald-300 rounded bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                                                />
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    setExtraInGroupScanIdx(gIdx);
+                                                    setScannerTarget({ kind: 'in', index: idx });
+                                                    setIsAiCameraOpen(true);
+                                                  }}
+                                                  className="px-2 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded text-[10px] font-bold flex items-center gap-1 cursor-pointer shrink-0"
+                                                >
+                                                  <Sparkles className="w-2.5 h-2.5 text-amber-300" />
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    setExtraInGroupScanIdx(gIdx);
+                                                    setScannerTarget({ kind: 'in', index: idx });
+                                                    setIsScannerOpen(true);
+                                                  }}
+                                                  className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[10px] font-bold flex items-center gap-1 cursor-pointer shrink-0"
+                                                >
+                                                  <Camera className="w-3 h-3" />
+                                                  <span>Scan</span>
+                                                </button>
+                                              </div>
+                                              {grp.serials.length > 0 && (
+                                                <div className="flex flex-wrap gap-1 pt-0.5">
+                                                  {grp.serials.map((sn, sIdx) => (
+                                                    <span
+                                                      key={`${gIdx}-${sIdx}-${sn}`}
+                                                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono font-bold border ${
+                                                        sIdx === 0
+                                                          ? 'bg-emerald-600 text-white border-emerald-700'
+                                                          : 'bg-emerald-50 text-emerald-950 border-emerald-200'
+                                                      }`}
+                                                    >
+                                                      <span className="opacity-75">#{sIdx + 1}</span>
+                                                      <span>{sn}</span>
+                                                    </span>
+                                                  ))}
+                                                </div>
+                                              )}
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  );
+                                })()
+                              ) : (
+                                <div className="relative flex items-center min-w-0">
+                                  <input
+                                    type="text"
+                                    placeholder={`Required: ${extraName} serial numbers`}
+                                    value={extraRaw}
+                                    onChange={(e) =>
+                                      setExtraInItems((prev) =>
+                                        prev.map((it, i) =>
+                                          i === idx ? { ...it, serialInput: e.target.value } : it
+                                        )
+                                      )
+                                    }
+                                    className={`w-full min-w-0 pl-2.5 pr-20 sm:pr-24 py-1.5 text-xs font-mono font-medium border rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 ${
+                                      extraVal.hasError ||
+                                      (validationAttempted && extraTokens.length !== extra.quantity)
+                                        ? 'border-rose-500 ring-2 ring-rose-500/20 focus:ring-rose-500'
+                                        : 'border-blue-300 focus:ring-blue-500'
+                                    }`}
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setScannerTarget({ kind: 'in', index: idx });
+                                      setIsScannerOpen(true);
+                                    }}
+                                    className="absolute right-1 px-2 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-md text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Camera className="w-3 h-3" />
+                                    <span>Scan</span>
+                                  </button>
+                                </div>
+                              )}
                               {extraVal.hasError && (
                                 <div
                                   role="alert"

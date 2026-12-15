@@ -3848,6 +3848,7 @@ export default function App() {
               ...(cleanChsLot ? { chassisLotNo: cleanChsLot } : {}),
               ...(cleanMtrLot ? { motorLotNo: cleanMtrLot } : {}),
               ...(cleanCtlLot ? { controllerLotNo: cleanCtlLot } : {}),
+              ...(entry.groupNo?.trim() ? { groupNo: entry.groupNo.trim().toUpperCase() } : {}),
               batchNo: entry.batchNo,
               modelId: entry.modelId,
               modelName: entry.modelName,
@@ -3902,6 +3903,11 @@ export default function App() {
           existing.outwardCause = undefined;
           existing.outwardPartner = undefined;
           existing.outwardBy = undefined;
+          if (entry.groupNo?.trim()) {
+            existing.groupNo = entry.groupNo.trim().toUpperCase();
+          } else if (isRelocatedBranch || isReInwardFromDispatched) {
+            existing.groupNo = undefined;
+          }
         } else if (entry.type === 'out' || entry.type === 'repair_out') {
           existing.status = 'dispatched';
           existing.outwardDate = updated.date;
