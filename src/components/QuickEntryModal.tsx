@@ -1835,13 +1835,27 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     return getInStockSerialsForModel(effectiveOutSerialModelId, isVehicle ? batchNo : undefined);
   }, [serials, activeBranch.id, effectiveOutSerialModelId, columns, isCharger, isVehicle, batchNo]);
 
-  const inStockSerialsForOutModel = useMemo(() => {
-    return getLeadAcidGroupFilteredSerials(
-      effectiveOutSerialModelId,
-      serialInput,
-      inStockSerialsForOutModelBase
-    );
-  }, [serials, activeBranch.id, effectiveOutSerialModelId, serialInput, inStockSerialsForOutModelBase]);
+  const leadAcidMatchedGroupNos = useMemo(() => {
+    if (!isLeadAcidBatteryColumn(effectiveOutSerialModelId)) return new Set<string>();
+    const tokens = buildSerialList(serialInput);
+    const groups = new Set<string>();
+    tokens.forEach((token) => {
+      const clean = token.trim().toUpperCase();
+      const match = Object.values(serials).find(
+        (s) =>
+          (s.branchId || DEFAULT_BRANCH_ID) === activeBranch.id &&
+          s.serialNo.trim().toUpperCase() === clean &&
+          s.groupNo &&
+          s.groupNo.trim()
+      );
+      if (match && match.groupNo) {
+        groups.add(match.groupNo.trim().toUpperCase());
+      }
+    });
+    return groups;
+  }, [serials, activeBranch.id, effectiveOutSerialModelId, serialInput]);
+
+  const inStockSerialsForOutModel = inStockSerialsForOutModelBase;
 
   const activeOutSearchQuery = isFilteringOutSearch ? extractActiveSearchToken(serialInput) : '';
   const filteredInStockSerialsForOut = useMemo(() => {
@@ -5545,6 +5559,13 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                             className={`px-2 py-0.5 rounded font-mono text-[11px] font-bold border transition-colors cursor-pointer ${
                               isPicked
                                 ? 'bg-rose-600 text-white border-rose-700'
+                                : Boolean(
+                                    isLeadAcidBatteryColumn(effectiveOutSerialModelId) &&
+                                    s.groupNo &&
+                                    s.groupNo.trim() &&
+                                    leadAcidMatchedGroupNos.has(s.groupNo.trim().toUpperCase())
+                                  )
+                                ? 'bg-amber-100 text-amber-950 border-amber-500 ring-2 ring-amber-400 font-extrabold shadow-sm'
                                 : 'bg-rose-50 text-rose-900 border-rose-200 hover:bg-rose-100'
                             }`}
                           >
