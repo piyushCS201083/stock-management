@@ -312,6 +312,56 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   const isBattery = category === 'battery';
   const isCharger = category === 'charger';
   const isVehicle = category === 'vehicle';
+
+  const buildSerialList = (raw: string): string[] =>
+    Array.from(
+      new Set(
+        raw
+          .split(/[\n,;]+/)
+          .map((s) => s.trim().toUpperCase())
+          .filter(Boolean)
+      )
+    );
+
+  const getLeadAcidGroupFilteredSerials = (
+    modelId: string,
+    serialInputStr: string,
+    baseSerials: BatterySerialItem[]
+  ): BatterySerialItem[] => {
+    if (!isLeadAcidBatteryColumn(modelId)) return baseSerials;
+    const tokens = buildSerialList(serialInputStr);
+    if (tokens.length === 0) return baseSerials;
+
+    const matchedGroups = new Set<string>();
+    tokens.forEach((token) => {
+      const clean = token.trim().toUpperCase();
+      const match = Object.values(serials).find(
+        (s) =>
+          (s.branchId || DEFAULT_BRANCH_ID) === activeBranch.id &&
+          s.serialNo.trim().toUpperCase() === clean &&
+          s.groupNo &&
+          s.groupNo.trim()
+      );
+      if (match && match.groupNo) {
+        matchedGroups.add(match.groupNo.trim().toUpperCase());
+      }
+    });
+
+    if (matchedGroups.size > 0) {
+      const groupSerials = Object.values(serials).filter(
+        (s) =>
+          (s.branchId || DEFAULT_BRANCH_ID) === activeBranch.id &&
+          s.groupNo &&
+          matchedGroups.has(s.groupNo.trim().toUpperCase())
+      );
+      if (groupSerials.length > 0) {
+        const map = new Map<string, BatterySerialItem>();
+        groupSerials.forEach((s) => map.set(s.serialNo.trim().toUpperCase(), s));
+        return Array.from(map.values()).sort((a, b) => a.serialNo.localeCompare(b.serialNo));
+      }
+    }
+    return baseSerials;
+  };
   const mainColumns = useMemo(
     () => (isBattery ? columns.filter((c) => !isStandaloneBatteryColumn(c)) : columns),
     [columns, isBattery]
@@ -1776,13 +1826,22 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       .sort((a, b) => a.serialNo.localeCompare(b.serialNo));
   };
 
+
   const inStockSerialsForOutModelAllColours = useMemo(() => {
     return getInStockSerialsForModel(effectiveOutSerialModelId);
   }, [serials, activeBranch.id, effectiveOutSerialModelId, columns, isCharger, isVehicle]);
 
-  const inStockSerialsForOutModel = useMemo(() => {
+  const inStockSerialsForOutModelBase = useMemo(() => {
     return getInStockSerialsForModel(effectiveOutSerialModelId, isVehicle ? batchNo : undefined);
   }, [serials, activeBranch.id, effectiveOutSerialModelId, columns, isCharger, isVehicle, batchNo]);
+
+  const inStockSerialsForOutModel = useMemo(() => {
+    return getLeadAcidGroupFilteredSerials(
+      effectiveOutSerialModelId,
+      serialInput,
+      inStockSerialsForOutModelBase
+    );
+  }, [serials, activeBranch.id, effectiveOutSerialModelId, serialInput, inStockSerialsForOutModelBase]);
 
   const activeOutSearchQuery = isFilteringOutSearch ? extractActiveSearchToken(serialInput) : '';
   const filteredInStockSerialsForOut = useMemo(() => {
@@ -3214,15 +3273,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
   if (!isOpen) return null;
 
-  const buildSerialList = (raw: string): string[] =>
-    Array.from(
-      new Set(
-        raw
-          .split(/[\n,;]+/)
-          .map((s) => s.trim().toUpperCase())
-          .filter(Boolean)
-      )
-    );
+
 
   const allocateSerialsForMovement = (opts: {
     providedSerials: string[];
