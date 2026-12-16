@@ -1455,7 +1455,7 @@ app.post('/api/records', requireBranchAccess, requireBranchCategory('battery'), 
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -1991,7 +1991,7 @@ app.post('/api/charger-records', requireBranchAccess, requireBranchCategory('cha
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2298,7 +2298,7 @@ app.post('/api/vehicle-records', requireBranchAccess, requireBranchCategory('veh
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2737,7 +2737,7 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           remoteError: result.remoteError,
         });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+        res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );

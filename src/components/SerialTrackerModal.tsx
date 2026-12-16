@@ -381,7 +381,14 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
       return;
     }
 
-    if (newStatus !== 'dispatched' && selectedModelClosingStock !== undefined) {
+    if (newStatus === 'dispatched') {
+      setAddSerialError(
+        'Strict rule: A serial cannot be marked Dispatched here unless it is already in stock. Use Quick Entry → OUT Stock to dispatch.'
+      );
+      return;
+    }
+
+    if (selectedModelClosingStock !== undefined) {
       if (selectedModelClosingStock <= 0) {
         setAddSerialError(
           `Cannot register active serial for "${col.name}" because stock quantity is 0. Add inward stock in the ledger first.`
@@ -402,9 +409,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
     const branchId = activeBranchId || DEFAULT_BRANCH_ID;
 
     const eventType: BatteryMovementEvent['type'] =
-      newStatus === 'dispatched'
-        ? 'out'
-        : newStatus === 'in_repair'
+      newStatus === 'in_repair'
         ? 'repair_in'
         : newStatus === 'service_standby'
         ? 'service'
@@ -435,10 +440,10 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
       inwardDate: today,
       inwardCause: newCause.trim() || undefined,
       inwardPartner: newPartner.trim() || undefined,
-      outwardDate: newStatus === 'dispatched' ? today : undefined,
-      outwardPartner: newStatus === 'dispatched' ? (newPartner.trim() || undefined) : undefined,
-      outwardCause: newStatus === 'dispatched' ? (newCause.trim() || undefined) : undefined,
-      outwardBy: newStatus === 'dispatched' ? existingLocal?.outwardBy : undefined,
+      outwardDate: undefined,
+      outwardPartner: undefined,
+      outwardCause: undefined,
+      outwardBy: undefined,
       history: [event, ...priorHistory],
     };
 
@@ -1387,7 +1392,6 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
                   className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white font-medium"
                 >
                   <option value="in_stock">In Stock (Currently in store)</option>
-                  <option value="dispatched">Dispatched (Out to vehicle / dealer)</option>
                   <option value="in_repair">
                     {isVehicle ? 'Old Vehicle (Repair / Exchange)' : 'In Repair'}
                   </option>

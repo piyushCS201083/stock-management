@@ -1317,6 +1317,105 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     );
   };
 
+  const outwardStockValidation = useMemo(() => {
+    if (!isAnyOutwardMode) {
+      return {
+        hasError: false,
+        issues: [] as string[],
+        byModel: {} as Record<string, { requested: number; availableClosing: number; inStockSerialCount: number }>,
+      };
+    }
+
+    const outRequests: Array<{ modelId: string; qty: number }> = [];
+    const primaryOutModelId =
+      entryType === 'repair_out'
+        ? 'repair'
+        : entryType === 'service' && serviceAction === 'out'
+        ? 'service'
+        : selectedColId;
+
+    outRequests.push({ modelId: primaryOutModelId, qty: quantity });
+
+    if (entryType === 'out' || entryType === 'both') {
+      extraOutItems.forEach((extra) => {
+        if (extra.quantity > 0) {
+          outRequests.push({ modelId: extra.modelId, qty: extra.quantity });
+        }
+      });
+    }
+
+    const qtyByModel = new Map<string, number>();
+    outRequests.forEach(({ modelId, qty }) => {
+      qtyByModel.set(modelId, (qtyByModel.get(modelId) || 0) + qty);
+    });
+
+    const issues: string[] = [];
+    const byModel: Record<string, { requested: number; availableClosing: number; inStockSerialCount: number }> = {};
+
+    qtyByModel.forEach((requested, modelId) => {
+      const baseClosing = getModelCurrentClosing(modelId);
+      const bothInCredit = entryType === 'both' && inColId === modelId ? inQuantity : 0;
+      const availableClosing = baseClosing + bothInCredit;
+      const matchingCol = resolveModel(modelId);
+      const modelLabel = matchingCol?.name || modelId;
+
+      const inStockSerialCount = Object.values(serials).filter((s) => {
+        if (!s) return false;
+        const statusOk =
+          modelId === 'repair'
+            ? s.status === 'in_repair' || s.status === 'in_stock'
+            : modelId === 'service'
+            ? s.status === 'in_stock' || s.status === 'service_standby'
+            : s.status === 'in_stock';
+        if (!statusOk) return false;
+        if ((s.branchId || DEFAULT_BRANCH_ID) !== activeBranch.id) return false;
+        return (
+          s.modelId === modelId ||
+          (matchingCol &&
+            (s.modelName === matchingCol.name || (!isVehicle && s.batchNo === matchingCol.name)))
+        );
+      }).length;
+
+      byModel[modelId] = { requested, availableClosing, inStockSerialCount };
+
+      if (availableClosing <= 0) {
+        issues.push(
+          `${modelLabel} has ${Math.max(0, baseClosing)} in stock (Closing: ${baseClosing}) — cannot send ${requested} unit(s) out.`
+        );
+      } else if (requested > availableClosing) {
+        issues.push(
+          `${modelLabel} only has ${availableClosing} unit(s) in stock — cannot send ${requested} unit(s) out.`
+        );
+      } else if (inStockSerialCount < requested && !(entryType === 'both' && inColId === modelId && inStockSerialCount + bothInCredit >= requested)) {
+        issues.push(
+          `${modelLabel} only has ${inStockSerialCount} real serial number(s) in stock at ${activeBranch.shortName} — cannot send ${requested} unit(s) out.`
+        );
+      }
+    });
+
+    return {
+      hasError: issues.length > 0,
+      issues,
+      byModel,
+    };
+  }, [
+    isAnyOutwardMode,
+    entryType,
+    serviceAction,
+    selectedColId,
+    quantity,
+    extraOutItems,
+    inColId,
+    inQuantity,
+    liveClosingStock,
+    record,
+    serials,
+    activeBranch.id,
+    activeBranch.shortName,
+    columns,
+    isVehicle,
+  ]);
+
   const getDefaultBatchName = (
     mode: 'in' | 'out' | 'both' | 'repair_in' | 'repair_out' | 'service',
     colId: string
@@ -3302,6 +3401,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           missingBatch ||
           dupCheck.hasError ||
           outQtyMismatch ||
+          outwardStockValidation.hasError ||
           extraHasSerialError ||
           extraMissingBatch ||
           extraInMissingBatch ||
@@ -3309,6 +3409,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           extraInSerialError
         ) {
           setValidationAttempted(true);
+          if (outwardStockValidation.hasError) {
+            setSaveError(outwardStockValidation.issues[0]);
+          }
           if (missingContainerLot) {
             containerLotInputRef.current?.focus();
           } else if (missingSerial || dupCheck.hasError || outQtyMismatch) {
@@ -3338,11 +3441,15 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         bothInDupCheck.hasError ||
         primarySerialValidation.hasError ||
         outQtyMismatch ||
+        outwardStockValidation.hasError ||
         extraHasSerialError ||
         extraMissingBatch ||
         missingBothVehicleColour
       ) {
         setValidationAttempted(true);
+        if (outwardStockValidation.hasError) {
+          setSaveError(outwardStockValidation.issues[0]);
+        }
         if (missingBothContainerLot) {
           inContainerLotInputRef.current?.focus();
         } else if (missingBothInSerial || bothInDupCheck.hasError) {
@@ -4846,10 +4953,34 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                       2. Stock OUT (Dispatch / Branch Transfer -)
                     </span>
                   </div>
-                  <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded bg-white text-rose-800 border border-rose-300">
-                    {selectedCol?.name}: {currentClosing} → {currentClosing - quantity} (-{quantity})
+                  <span
+                    className={`text-[11px] font-mono font-bold px-2 py-0.5 rounded border ${
+                      currentClosing + (inColId === selectedColId ? inQuantity : 0) - quantity < 0
+                        ? 'bg-rose-600 text-white border-rose-700'
+                        : 'bg-white text-rose-800 border-rose-300'
+                    }`}
+                  >
+                    {selectedCol?.name}: {currentClosing} →{' '}
+                    {currentClosing + (inColId === selectedColId ? inQuantity : 0) - quantity} (-{quantity})
                   </span>
                 </div>
+
+                {outwardStockValidation.hasError && (
+                  <div
+                    role="alert"
+                    className="p-2.5 rounded-lg bg-rose-100 border border-rose-400 text-[11px] text-rose-950 space-y-1"
+                  >
+                    <div className="font-bold flex items-center gap-1.5 text-rose-900">
+                      <AlertCircle className="w-3.5 h-3.5 text-rose-700 shrink-0" />
+                      <span>Strict Stock Rule — Outward Blocked:</span>
+                    </div>
+                    {outwardStockValidation.issues.map((msg, i) => (
+                      <div key={i} className="text-[11px] font-semibold pl-5">
+                        {msg}
+                      </div>
+                    ))}
+                  </div>
+                )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <div className="sm:col-span-2">
@@ -6191,6 +6322,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                         className={`font-bold px-2 sm:px-2.5 py-1 rounded border text-[11px] sm:text-xs shadow-2xs ${
                           entryType === 'in'
                             ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                            : previewClosing < 0
+                            ? 'bg-rose-600 text-white border-rose-700'
                             : 'bg-rose-100 text-rose-900 border-rose-300'
                         }`}
                       >
@@ -6198,6 +6331,22 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                       </span>
                     </div>
                   </div>
+                  {entryType === 'out' && outwardStockValidation.hasError && (
+                    <div
+                      role="alert"
+                      className="p-2 rounded-lg bg-rose-100 border border-rose-400 text-[11px] text-rose-950 space-y-0.5"
+                    >
+                      <div className="font-bold flex items-center gap-1.5 text-rose-900">
+                        <AlertCircle className="w-3.5 h-3.5 text-rose-700 shrink-0" />
+                        <span>Strict Stock Rule — Outward Blocked:</span>
+                      </div>
+                      {outwardStockValidation.issues.map((msg, i) => (
+                        <div key={i} className="font-semibold pl-5">
+                          {msg}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {entryType === 'out' &&
                     extraOutItems.map((extra, idx) => {
                       const extraCol = resolveModel(extra.modelId);
@@ -6242,7 +6391,13 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                               <strong className="text-slate-900">{extraCurrent}</strong>
                             </span>
                             <ArrowRight className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                            <span className="font-bold px-2 sm:px-2.5 py-1 rounded border text-[11px] sm:text-xs shadow-2xs bg-rose-100 text-rose-900 border-rose-300">
+                            <span
+                              className={`font-bold px-2 sm:px-2.5 py-1 rounded border text-[11px] sm:text-xs shadow-2xs ${
+                                extraCurrent - extra.quantity < 0
+                                  ? 'bg-rose-600 text-white border-rose-700'
+                                  : 'bg-rose-100 text-rose-900 border-rose-300'
+                              }`}
+                            >
                               New Closing: {extraCurrent - extra.quantity} (-{extra.quantity})
                             </span>
                           </div>
@@ -6309,56 +6464,102 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                     })}
                 </div>
               ) : entryType === 'repair_in' || entryType === 'repair_out' ? (
-                <div className="p-2.5 sm:p-3 bg-amber-50/70 border border-amber-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs min-w-0">
-                  <span className="text-amber-900 font-semibold flex items-center gap-1.5">
-                    <span className="w-2 h-2 rounded-full bg-amber-600 animate-pulse shrink-0"></span>
-                    <span>{isVehicle ? 'Old Vehicle Pool Impact:' : `Repair ${entityCap} Pool Impact:`}</span>
-                  </span>
-                  <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 font-mono">
-                    {(() => {
-                      const repairClosing = getModelCurrentClosing('repair');
-                      return (
-                        <>
-                          <span className="text-slate-600 bg-white px-2 sm:px-2.5 py-1 rounded border border-amber-200 text-[11px] sm:text-xs">
-                            Current: <strong className="text-slate-900">{repairClosing}</strong>
-                          </span>
-                          <ArrowRight className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                          <span className="font-bold px-2 sm:px-2.5 py-1 rounded border border-amber-300 bg-amber-100 text-amber-900 text-[11px] sm:text-xs">
-                            New Closing:{' '}
-                            {entryType === 'repair_in'
-                              ? repairClosing + quantity
-                              : repairClosing - quantity}
-                          </span>
-                        </>
-                      );
-                    })()}
+                <div className="p-2.5 sm:p-3 bg-amber-50/70 border border-amber-200 rounded-lg space-y-2 text-xs min-w-0">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0">
+                    <span className="text-amber-900 font-semibold flex items-center gap-1.5">
+                      <span className="w-2 h-2 rounded-full bg-amber-600 animate-pulse shrink-0"></span>
+                      <span>{isVehicle ? 'Old Vehicle Pool Impact:' : `Repair ${entityCap} Pool Impact:`}</span>
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 font-mono">
+                      {(() => {
+                        const repairClosing = getModelCurrentClosing('repair');
+                        const nextRepairClosing =
+                          entryType === 'repair_in' ? repairClosing + quantity : repairClosing - quantity;
+                        return (
+                          <>
+                            <span className="text-slate-600 bg-white px-2 sm:px-2.5 py-1 rounded border border-amber-200 text-[11px] sm:text-xs">
+                              Current: <strong className="text-slate-900">{repairClosing}</strong>
+                            </span>
+                            <ArrowRight className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                            <span
+                              className={`font-bold px-2 sm:px-2.5 py-1 rounded border text-[11px] sm:text-xs ${
+                                entryType === 'repair_out' && nextRepairClosing < 0
+                                  ? 'bg-rose-600 text-white border-rose-700'
+                                  : 'border-amber-300 bg-amber-100 text-amber-900'
+                              }`}
+                            >
+                              New Closing: {nextRepairClosing}
+                            </span>
+                          </>
+                        );
+                      })()}
+                    </div>
                   </div>
+                  {entryType === 'repair_out' && outwardStockValidation.hasError && (
+                    <div
+                      role="alert"
+                      className="p-2 rounded-lg bg-rose-100 border border-rose-400 text-[11px] text-rose-950 space-y-0.5"
+                    >
+                      <div className="font-bold flex items-center gap-1.5 text-rose-900">
+                        <AlertCircle className="w-3.5 h-3.5 text-rose-700 shrink-0" />
+                        <span>Strict Stock Rule — Repair OUT Blocked:</span>
+                      </div>
+                      {outwardStockValidation.issues.map((msg, i) => (
+                        <div key={i} className="font-semibold pl-5">
+                          {msg}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ) : (
-                <div className="p-2.5 sm:p-3 bg-indigo-50/70 border border-indigo-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs min-w-0">
-                  <span className="text-indigo-900 font-semibold flex items-center gap-1.5">
-                    <span className="w-2 h-2 rounded-full bg-indigo-600 animate-pulse shrink-0"></span>
-                    <span>{isVehicle ? 'Own Vehicle Pool Impact:' : 'Service Standby Pool Impact:'}</span>
-                  </span>
-                  <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 font-mono">
-                    {(() => {
-                      const serviceClosing = getModelCurrentClosing('service');
-                      return (
-                        <>
-                          <span className="text-slate-600 bg-white px-2 sm:px-2.5 py-1 rounded border border-indigo-200 text-[11px] sm:text-xs">
-                            Current: <strong className="text-slate-900">{serviceClosing}</strong>
-                          </span>
-                          <ArrowRight className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                          <span className="font-bold px-2 sm:px-2.5 py-1 rounded border border-indigo-300 bg-indigo-100 text-indigo-900 text-[11px] sm:text-xs">
-                            New Closing:{' '}
-                            {serviceAction === 'out'
-                              ? serviceClosing - quantity
-                              : serviceClosing + quantity}
-                          </span>
-                        </>
-                      );
-                    })()}
+                <div className="p-2.5 sm:p-3 bg-indigo-50/70 border border-indigo-200 rounded-lg space-y-2 text-xs min-w-0">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0">
+                    <span className="text-indigo-900 font-semibold flex items-center gap-1.5">
+                      <span className="w-2 h-2 rounded-full bg-indigo-600 animate-pulse shrink-0"></span>
+                      <span>{isVehicle ? 'Own Vehicle Pool Impact:' : 'Service Standby Pool Impact:'}</span>
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 font-mono">
+                      {(() => {
+                        const serviceClosing = getModelCurrentClosing('service');
+                        const nextServiceClosing =
+                          serviceAction === 'out' ? serviceClosing - quantity : serviceClosing + quantity;
+                        return (
+                          <>
+                            <span className="text-slate-600 bg-white px-2 sm:px-2.5 py-1 rounded border border-indigo-200 text-[11px] sm:text-xs">
+                              Current: <strong className="text-slate-900">{serviceClosing}</strong>
+                            </span>
+                            <ArrowRight className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                            <span
+                              className={`font-bold px-2 sm:px-2.5 py-1 rounded border text-[11px] sm:text-xs ${
+                                serviceAction === 'out' && nextServiceClosing < 0
+                                  ? 'bg-rose-600 text-white border-rose-700'
+                                  : 'border-indigo-300 bg-indigo-100 text-indigo-900'
+                              }`}
+                            >
+                              New Closing: {nextServiceClosing}
+                            </span>
+                          </>
+                        );
+                      })()}
+                    </div>
                   </div>
+                  {serviceAction === 'out' && outwardStockValidation.hasError && (
+                    <div
+                      role="alert"
+                      className="p-2 rounded-lg bg-rose-100 border border-rose-400 text-[11px] text-rose-950 space-y-0.5"
+                    >
+                      <div className="font-bold flex items-center gap-1.5 text-rose-900">
+                        <AlertCircle className="w-3.5 h-3.5 text-rose-700 shrink-0" />
+                        <span>Strict Stock Rule — Service OUT Blocked:</span>
+                      </div>
+                      {outwardStockValidation.issues.map((msg, i) => (
+                        <div key={i} className="font-semibold pl-5">
+                          {msg}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
 

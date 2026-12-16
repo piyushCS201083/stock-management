@@ -3430,6 +3430,40 @@ export default function App() {
       }
     }
 
+    // Strict outward rule on bulk serial saves: never create/dispatch a serial that is not in stock
+    for (const item of stamped) {
+      if (item.status !== 'dispatched') continue;
+      const prevExisting = currentSerialMap[item.serialNo];
+      if (!prevExisting) {
+        showToast(`❌ Strict rule: Serial "${item.serialNo}" is not in stock and cannot be dispatched.`);
+        return false;
+      }
+      const prevBranch = (isFactoryOnlyCategory(targetCategory)
+        ? FACTORY_BRANCH_ID
+        : prevExisting.branchId || DEFAULT_BRANCH_ID).trim();
+      const nextBranch = (isFactoryOnlyCategory(targetCategory)
+        ? FACTORY_BRANCH_ID
+        : item.branchId || DEFAULT_BRANCH_ID).trim();
+      if (prevExisting.status !== 'dispatched' && prevBranch !== nextBranch) {
+        showToast(`❌ Strict rule: Serial "${item.serialNo}" belongs to another branch and cannot be dispatched here.`);
+        return false;
+      }
+      if (prevExisting.status === 'dispatched') {
+        const prevOutIds = new Set(
+          (prevExisting.history || [])
+            .filter((e) => e && (e.type === 'out' || e.type === 'repair_out'))
+            .map((e) => e.id)
+        );
+        const hasNewOut = (item.history || []).some(
+          (e) => e && (e.type === 'out' || e.type === 'repair_out') && !prevOutIds.has(e.id)
+        );
+        if (hasNewOut || (item.outwardDate && prevExisting.outwardDate && item.outwardDate !== prevExisting.outwardDate)) {
+          showToast(`❌ Strict rule: Serial "${item.serialNo}" is already dispatched (out of stock) and cannot be dispatched again.`);
+          return false;
+        }
+      }
+    }
+
     const updated = { ...prevSerialsSnapshot };
     stamped.forEach((item) => {
       bundle.inFlightSerSet.add(item.serialNo);
@@ -3544,6 +3578,32 @@ export default function App() {
             : `Cannot have ${activeCount} active serial(s) for "${stamped.modelName || colId}" when stock quantity is ${closingQty}.`;
         showToast(`❌ ${msg}`);
         return false;
+      }
+    } else {
+      if (!prevExisting) {
+        showToast(`❌ Strict rule: Serial "${stamped.serialNo}" is not in stock and cannot be dispatched.`);
+        return false;
+      }
+      const prevBranch = (isFactoryOnlyCategory(targetCategory)
+        ? FACTORY_BRANCH_ID
+        : prevExisting.branchId || DEFAULT_BRANCH_ID).trim();
+      if (prevExisting.status !== 'dispatched' && prevBranch !== resolvedBranch.trim()) {
+        showToast(`❌ Strict rule: Serial "${stamped.serialNo}" is in another branch and cannot be dispatched here.`);
+        return false;
+      }
+      if (prevExisting.status === 'dispatched') {
+        const prevOutIds = new Set(
+          (prevExisting.history || [])
+            .filter((e) => e && (e.type === 'out' || e.type === 'repair_out'))
+            .map((e) => e.id)
+        );
+        const hasNewOut = (stamped.history || []).some(
+          (e) => e && (e.type === 'out' || e.type === 'repair_out') && !prevOutIds.has(e.id)
+        );
+        if (hasNewOut || (stamped.outwardDate && prevExisting.outwardDate && stamped.outwardDate !== prevExisting.outwardDate)) {
+          showToast(`❌ Strict rule: Serial "${stamped.serialNo}" is already dispatched (out of stock) and cannot be dispatched again.`);
+          return false;
+        }
       }
     }
 
@@ -3940,6 +4000,121 @@ export default function App() {
       );
       if (badSynthetic) {
         unserialedViolation = `Strict rule: synthetic placeholder serial "${badSynthetic.serialNo}" is not allowed.`;
+      }
+    }
+
+    // Strict stock-quantity rule: outward dispatch cannot drive closing stock below 0
+    if (!unserialedViolation) {
+      const colsToVerify: Array<{ id: string; name: string }> = [
+        ...(targetCategory === 'battery'
+          ? targetCols.filter((c) => !isStandaloneBatteryColumn(c))
+          : targetCols
+        ).map((c) => ({ id: c.id, name: c.name })),
+        { id: 'repair', name: getSpecialModelLabel('repair', targetCategory) },
+        { id: 'service', name: getSpecialModelLabel('service', targetCategory, 'short') },
+        ...(targetCategory === 'battery'
+          ? [
+              {
+                id: LEAD_ACID_BATTERY_COL_ID,
+                name: getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, targetCategory, 'short'),
+              },
+            ]
+          : []),
+      ];
+
+      for (const col of colsToVerify) {
+        const prevOutMag = Math.abs(Number(prevRecordSnapshot?.outStock?.[col.id] || 0));
+        const nextOutMag = Math.abs(Number(updated.outStock?.[col.id] || 0));
+        if (nextOutMag > prevOutMag) {
+          const closingNow =
+            Number(updated.stock?.[col.id] || 0) +
+            Number(updated.inStock?.[col.id] || 0) -
+            nextOutMag;
+          if (closingNow < 0) {
+            const availableBeforeOut = Math.max(
+              0,
+              Number(updated.stock?.[col.id] || 0) + Number(updated.inStock?.[col.id] || 0) - prevOutMag
+            );
+            unserialedViolation = `Strict rule: "${col.name}" only has ${availableBeforeOut} unit(s) in stock — cannot send ${nextOutMag - prevOutMag} unit(s) out.`;
+            break;
+          }
+          for (const dRec of cascadedChanged) {
+            const prevD = currentRecsMap[getBatteryRecordKey(dRec.branchId || targetBranch, dRec.date)];
+            const prevDClosing = prevD
+              ? Number(prevD.stock?.[col.id] || 0) +
+                Number(prevD.inStock?.[col.id] || 0) -
+                Math.abs(Number(prevD.outStock?.[col.id] || 0))
+              : 0;
+            const nextDClosing =
+              Number(dRec.stock?.[col.id] || 0) +
+              Number(dRec.inStock?.[col.id] || 0) -
+              Math.abs(Number(dRec.outStock?.[col.id] || 0));
+            if (nextDClosing < 0 && nextDClosing < prevDClosing) {
+              unserialedViolation = `Strict rule: "${col.name}" outward dispatch on ${updated.date} makes closing stock negative (${nextDClosing}) on ${dRec.date}.`;
+              break;
+            }
+          }
+          if (unserialedViolation) break;
+        }
+      }
+    }
+
+    // Strict outward serial rule: every OUT / repair_out serial must currently exist in stock at this branch & model
+    if (!unserialedViolation && effectiveSerialEntries.length > 0) {
+      const seenOutInBatch = new Set<string>();
+      for (const entry of effectiveSerialEntries) {
+        if (entry.type !== 'out' && entry.type !== 'repair_out') continue;
+        const cleanSerial = String(entry.serialNo || '').trim().toUpperCase();
+        if (!cleanSerial) {
+          unserialedViolation = `Strict rule: real serial number is required for every ${entry.modelName} outward dispatch.`;
+          break;
+        }
+        if (seenOutInBatch.has(cleanSerial)) {
+          unserialedViolation = `Strict rule: Serial "${cleanSerial}" cannot be dispatched twice in the same entry.`;
+          break;
+        }
+        seenOutInBatch.add(cleanSerial);
+
+        const prevExisting =
+          updatedSerials[cleanSerial] ||
+          (isVeh
+            ? Object.values(updatedSerials).find(
+                (v) => v?.chassisNo?.trim().toUpperCase() === cleanSerial
+              )
+            : undefined);
+
+        if (!prevExisting) {
+          unserialedViolation = `Strict rule: Serial "${cleanSerial}" is NOT present in stock and cannot go out.`;
+          break;
+        }
+        if (prevExisting.status === 'dispatched') {
+          unserialedViolation = `Strict rule: Serial "${cleanSerial}" is already dispatched (out of stock${prevExisting.outwardDate ? ` on ${prevExisting.outwardDate}` : ''}) and cannot go out again.`;
+          break;
+        }
+        const prevBranch = (prevExisting.branchId || DEFAULT_BRANCH_ID).trim();
+        if (prevBranch !== targetBranch.trim()) {
+          const bName = BRANCHES.find((b) => b.id === prevBranch)?.shortName || prevBranch;
+          unserialedViolation = `Strict rule: Serial "${cleanSerial}" is in stock at ${bName}, not here — cannot dispatch.`;
+          break;
+        }
+        const statusAllowed =
+          entry.modelId === 'repair' || entry.type === 'repair_out'
+            ? prevExisting.status === 'in_repair' || prevExisting.status === 'in_stock'
+            : entry.modelId === 'service'
+            ? prevExisting.status === 'service_standby' || prevExisting.status === 'in_stock'
+            : prevExisting.status === 'in_stock';
+        if (!statusAllowed) {
+          unserialedViolation = `Strict rule: Serial "${cleanSerial}" has status "${prevExisting.status}" and is not available for ${entry.modelName} dispatch.`;
+          break;
+        }
+        const modelMatches =
+          prevExisting.modelId === entry.modelId ||
+          prevExisting.modelName === entry.modelName ||
+          (!isVeh && prevExisting.batchNo === entry.modelName);
+        if (!modelMatches) {
+          unserialedViolation = `Strict rule: Serial "${cleanSerial}" belongs to ${prevExisting.modelName}, not ${entry.modelName}.`;
+          break;
+        }
       }
     }
 
