@@ -109,6 +109,7 @@ import {
   verifyBranchLoginPassword,
   getBranchCredentialsSummary,
   getBranchCredentialMeta,
+  getSessionSigningSecrets,
   updateBranchLoginPassword,
   bulkUpdateBranchLoginPasswords,
   createBranchLoginUser,
@@ -144,9 +145,7 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
 
-// Admin Session Signing Secret (ephemeral fallback if ADMIN_SESSION_SECRET is unset)
-const ADMIN_SIGNING_SECRET =
-  (process.env.ADMIN_SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+// Admin Session Signing Secret (uses env override or persistent DB-backed secret)
 const ADMIN_TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 const revokedTokenJtis = new Set<string>();
 
@@ -159,7 +158,8 @@ interface AdminTokenClaims {
   exp: number;
 }
 
-function createAdminToken(sub: string, mode: 'env' | 'claimed'): { token: string; exp: number } {
+async function createAdminToken(sub: string, mode: 'env' | 'claimed'): Promise<{ token: string; exp: number }> {
+  const { adminSecret } = await getSessionSigningSecrets();
   const iat = Date.now();
   const exp = iat + ADMIN_TOKEN_TTL_MS;
   const payload: AdminTokenClaims = {
@@ -172,21 +172,25 @@ function createAdminToken(sub: string, mode: 'env' | 'claimed'): { token: string
   };
   const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
   const sig = crypto
-    .createHmac('sha256', ADMIN_SIGNING_SECRET)
+    .createHmac('sha256', adminSecret)
     .update(payloadB64)
     .digest('base64url');
   return { token: `${payloadB64}.${sig}`, exp };
 }
 
-function verifyAdminToken(token?: string): AdminTokenClaims | null {
+async function verifyAdminToken(token?: string): Promise<AdminTokenClaims | null> {
   if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [payloadB64, sigB64] = parts;
   if (!payloadB64 || !sigB64) return null;
 
+  try {
+    await ensureDbReady();
+  } catch {}
+  const { adminSecret } = await getSessionSigningSecrets();
   const expectedSig = crypto
-    .createHmac('sha256', ADMIN_SIGNING_SECRET)
+    .createHmac('sha256', adminSecret)
     .update(payloadB64)
     .digest('base64url');
 
@@ -218,13 +222,13 @@ function extractBearerToken(req: express.Request): string | undefined {
   return undefined;
 }
 
-function requireAdmin(
+async function requireAdmin(
   req: express.Request & { admin?: AdminTokenClaims },
   res: express.Response,
   next: express.NextFunction
 ) {
   const token = extractBearerToken(req);
-  const claims = verifyAdminToken(token);
+  const claims = await verifyAdminToken(token);
   if (!claims) {
     return res.status(401).json({
       success: false,
@@ -235,9 +239,7 @@ function requireAdmin(
   next();
 }
 
-// Branch & Master Access Session Tokens
-const BRANCH_SIGNING_SECRET =
-  (process.env.BRANCH_SESSION_SECRET || '').trim() || ADMIN_SIGNING_SECRET;
+// Branch & Master Access Session Tokens (uses env override or persistent DB-backed secret)
 const BRANCH_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 const revokedBranchJtis = new Set<string>();
 
@@ -263,9 +265,10 @@ export interface BranchAccessContext {
   label: string;
 }
 
-function createBranchToken(
+async function createBranchToken(
   payload: Omit<BranchTokenClaims, 'jti' | 'iat' | 'exp'>
-): { token: string; exp: number } {
+): Promise<{ token: string; exp: number }> {
+  const { branchSecret } = await getSessionSigningSecrets();
   const iat = Date.now();
   const exp = iat + BRANCH_TOKEN_TTL_MS;
   const fullClaims: BranchTokenClaims = {
@@ -276,7 +279,7 @@ function createBranchToken(
   };
   const payloadB64 = Buffer.from(JSON.stringify(fullClaims), 'utf-8').toString('base64url');
   const sig = crypto
-    .createHmac('sha256', BRANCH_SIGNING_SECRET)
+    .createHmac('sha256', branchSecret)
     .update(payloadB64)
     .digest('base64url');
   return { token: `${payloadB64}.${sig}`, exp };
@@ -289,8 +292,12 @@ async function verifyBranchTokenAsync(token?: string): Promise<BranchTokenClaims
   const [payloadB64, sigB64] = parts;
   if (!payloadB64 || !sigB64) return null;
 
+  try {
+    await ensureDbReady();
+  } catch {}
+  const { branchSecret } = await getSessionSigningSecrets();
   const expectedSig = crypto
-    .createHmac('sha256', BRANCH_SIGNING_SECRET)
+    .createHmac('sha256', branchSecret)
     .update(payloadB64)
     .digest('base64url');
 
@@ -343,7 +350,7 @@ async function resolveBranchAccessFromToken(token?: string): Promise<BranchAcces
       label: branchClaims.label,
     };
   }
-  const adminClaims = verifyAdminToken(token);
+  const adminClaims = await verifyAdminToken(token);
   if (adminClaims) {
     return {
       loginId: 'administrator',
@@ -514,18 +521,53 @@ function broadcastRealtime(event: string, payload: any, targetBranchIds?: string
   }
 }
 
-// CORS configuration to allow Vercel frontend or any domain
-const allowedOrigins =
+// CORS configuration: always allow same-origin + configured CORS_ORIGIN without wildcard+credentials reflection
+const configuredCorsOrigins =
   process.env.CORS_ORIGIN && process.env.CORS_ORIGIN.trim() !== '*'
-    ? process.env.CORS_ORIGIN.split(',').map((o) => o.trim())
-    : true;
+    ? process.env.CORS_ORIGIN.split(',')
+        .map((o) => o.trim().replace(/\/+$/, ''))
+        .filter(Boolean)
+    : [];
 
 app.use(
-  cors({
-    origin: allowedOrigins,
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
-    credentials: true,
+  cors((req, callback) => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.replace(/\/+$/, '') : '';
+    const hostHeader = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0].trim();
+    let isSameOrigin = false;
+    if (origin && hostHeader) {
+      try {
+        isSameOrigin = new URL(origin).host === hostHeader;
+      } catch {}
+    }
+    const isExplicitlyAllowed = Boolean(origin && configuredCorsOrigins.includes(origin));
+
+    if (!origin || isSameOrigin || isExplicitlyAllowed) {
+      callback(null, {
+        origin: true,
+        methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+        allowedHeaders: ['Content-Type', 'Authorization'],
+        credentials: true,
+      });
+      return;
+    }
+
+    if (configuredCorsOrigins.length === 0) {
+      // Cross-origin without credentials (auth uses Authorization: Bearer tokens, not cookies)
+      callback(null, {
+        origin: '*',
+        methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+        allowedHeaders: ['Content-Type', 'Authorization'],
+        credentials: false,
+      });
+      return;
+    }
+
+    callback(null, {
+      origin: false,
+      methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+      allowedHeaders: ['Content-Type', 'Authorization'],
+      credentials: false,
+    });
   })
 );
 
@@ -699,7 +741,7 @@ app.get('/api/admin/status', async (req, res) => {
   try {
     const configStatus = await getAdminConfigStatus();
     const token = extractBearerToken(req);
-    const claims = verifyAdminToken(token);
+    const claims = await verifyAdminToken(token);
     res.json({
       success: true,
       configuredViaEnv: configStatus.configuredViaEnv,
@@ -716,7 +758,7 @@ app.get('/api/admin/status', async (req, res) => {
       adminLabel: configStatus.adminLabel,
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -738,7 +780,7 @@ app.post('/api/admin/claim', async (req, res) => {
     }
 
     const claimed = await claimFirstRunAdminPassword(password, adminLabel);
-    const { token, exp } = createAdminToken(claimed.adminLabel, 'claimed');
+    const { token, exp } = await createAdminToken(claimed.adminLabel, 'claimed');
     res.json({
       success: true,
       token,
@@ -780,7 +822,7 @@ app.post('/api/admin/login', async (req, res) => {
     }
 
     const mode: 'env' | 'claimed' = verification.mode === 'env' ? 'env' : 'claimed';
-    const { token, exp } = createAdminToken(verification.adminLabel, mode);
+    const { token, exp } = await createAdminToken(verification.adminLabel, mode);
     await logAudit('ADMIN_LOGIN_SUCCESS', {
       mode,
       adminLabel: verification.adminLabel,
@@ -1149,7 +1191,7 @@ app.post('/api/auth/branch-login', async (req, res) => {
       });
     }
 
-    const { token, exp } = createBranchToken({
+    const { token, exp } = await createBranchToken({
       loginId: result.account.loginId,
       role: result.account.role,
       branchId: result.account.branchId,
@@ -1181,7 +1223,7 @@ app.post('/api/auth/branch-login', async (req, res) => {
       },
     });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 

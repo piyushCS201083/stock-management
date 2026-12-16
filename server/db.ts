@@ -118,6 +118,7 @@ interface DatabaseState {
   resetDateIST?: string;
   adminCredentials?: AdminCredentialsRecord;
   branchCredentials?: Record<string, BranchCredentialRecord>;
+  sessionSecrets?: { adminSecret: string; branchSecret: string; updatedAt?: string };
   logs: any[];
 }
 
@@ -301,6 +302,11 @@ function cleanEnvValue(raw?: string): string {
     val = val.slice(7).trim();
   }
   return val;
+}
+
+function cleanPasscodeEnvValue(raw?: string): string {
+  if (!raw) return '';
+  return raw.replace(/[\r\n\u200B-\u200D\uFEFF]+/g, '').trim();
 }
 
 function parseSupabaseProjectRef(url?: string): string {
@@ -1000,16 +1006,21 @@ export async function initDb(): Promise<{
         supabaseLastError = '';
         lastVerifiedAt = new Date().toISOString();
         await syncEnvAdminPasscodeToDb();
-        await ensureManufactured45TransferredOnceServer().catch((e) =>
-          console.warn('[DBMS] Startup manufactured vehicle factory stock transfer warning:', e?.message || e)
-        );
-        await reconcileZeroStockAndExcessSerialsServer({ silentAudit: false }).catch((e) =>
-          console.warn('[DBMS] Startup serial reconciliation warning:', e?.message || e)
-        );
-        await purgeSerialLessStockServer({ silentAudit: false }).catch((e) =>
-          console.warn('[DBMS] Startup serial-less stock purge warning:', e?.message || e)
+        await getSessionSigningSecrets().catch((e) =>
+          console.warn('[DBMS] Session signing secrets init warning:', e?.message || e)
         );
         console.log('[DBMS] Successfully connected to PostgreSQL database!');
+        void (async () => {
+          await ensureManufactured45TransferredOnceServer().catch((e) =>
+            console.warn('[DBMS] Startup manufactured vehicle factory stock transfer warning:', e?.message || e)
+          );
+          await reconcileZeroStockAndExcessSerialsServer({ silentAudit: false }).catch((e) =>
+            console.warn('[DBMS] Startup serial reconciliation warning:', e?.message || e)
+          );
+          await purgeSerialLessStockServer({ silentAudit: false }).catch((e) =>
+            console.warn('[DBMS] Startup serial-less stock purge warning:', e?.message || e)
+          );
+        })();
         scheduleStartupCloudBackupIfNeeded();
         return { type: 'postgresql', ready: true };
       } finally {
@@ -1132,19 +1143,24 @@ export async function initDb(): Promise<{
             supabaseLastError = '';
             lastVerifiedAt = new Date().toISOString();
             await syncEnvAdminPasscodeToDb();
-            await ensureManufactured45TransferredOnceServer().catch((e) =>
-              console.warn('[DBMS] Startup manufactured vehicle factory stock transfer warning:', e?.message || e)
-            );
-            await reconcileZeroStockAndExcessSerialsServer({ silentAudit: false }).catch((e) =>
-              console.warn('[DBMS] Startup serial reconciliation warning:', e?.message || e)
-            );
-            await purgeSerialLessStockServer({ silentAudit: false }).catch((e) =>
-              console.warn('[DBMS] Startup serial-less stock purge warning:', e?.message || e)
+            await getSessionSigningSecrets().catch((e) =>
+              console.warn('[DBMS] Session signing secrets init warning:', e?.message || e)
             );
             console.log(
               `[DBMS] Connected to Supabase HTTPS REST API (${candidate.mode}):`,
               supabaseUrl
             );
+            void (async () => {
+              await ensureManufactured45TransferredOnceServer().catch((e) =>
+                console.warn('[DBMS] Startup manufactured vehicle factory stock transfer warning:', e?.message || e)
+              );
+              await reconcileZeroStockAndExcessSerialsServer({ silentAudit: false }).catch((e) =>
+                console.warn('[DBMS] Startup serial reconciliation warning:', e?.message || e)
+              );
+              await purgeSerialLessStockServer({ silentAudit: false }).catch((e) =>
+                console.warn('[DBMS] Startup serial-less stock purge warning:', e?.message || e)
+              );
+            })();
             scheduleStartupCloudBackupIfNeeded();
             return { type: 'supabase_rest', ready: true };
           } catch (seedErr: any) {
@@ -11536,7 +11552,7 @@ async function persistAdminCredentials(creds: AdminCredentialsRecord): Promise<v
 
 async function syncEnvAdminPasscodeToDb(): Promise<void> {
   try {
-    const envPasscode = cleanEnvValue(process.env.ADMIN_PASSCODE);
+    const envPasscode = cleanPasscodeEnvValue(process.env.ADMIN_PASSCODE);
     if (!envPasscode) return;
 
     const existing = await getStoredAdminCredentials();
@@ -11574,7 +11590,7 @@ export async function getAdminConfigStatus(): Promise<{
   claimed: boolean;
   adminLabel: string;
 }> {
-  const envPasscode = cleanEnvValue(process.env.ADMIN_PASSCODE);
+  const envPasscode = cleanPasscodeEnvValue(process.env.ADMIN_PASSCODE);
   if (envPasscode) {
     return {
       configuredViaEnv: true,
@@ -11594,7 +11610,7 @@ export async function claimFirstRunAdminPassword(
   password: string,
   adminLabel?: string
 ): Promise<{ success: boolean; adminLabel: string }> {
-  const envPasscode = cleanEnvValue(process.env.ADMIN_PASSCODE);
+  const envPasscode = cleanPasscodeEnvValue(process.env.ADMIN_PASSCODE);
   if (envPasscode) {
     throw new Error('Admin password is already managed via ADMIN_PASSCODE environment secret');
   }
@@ -11638,7 +11654,7 @@ export async function verifyAdminPassword(password: string): Promise<{
     return { valid: false, mode: 'unclaimed', adminLabel: 'Owner & Admin' };
   }
 
-  const envPasscode = cleanEnvValue(process.env.ADMIN_PASSCODE);
+  const envPasscode = cleanPasscodeEnvValue(process.env.ADMIN_PASSCODE);
   if (envPasscode) {
     const valid = constantTimeCompareStrings(password, envPasscode);
     return {
@@ -11670,7 +11686,7 @@ export async function changeClaimedAdminPassword(
   currentPassword: string,
   newPassword: string
 ): Promise<{ success: boolean }> {
-  const envPasscode = cleanEnvValue(process.env.ADMIN_PASSCODE);
+  const envPasscode = cleanPasscodeEnvValue(process.env.ADMIN_PASSCODE);
   if (envPasscode) {
     throw new Error('Cannot change password here while ADMIN_PASSCODE environment secret is active');
   }
@@ -11696,10 +11712,168 @@ export async function changeClaimedAdminPassword(
 }
 
 // =========================================================================
+// Persistent Session Signing Secrets (DB-backed fallback when env secrets unset)
+// =========================================================================
+
+export interface SessionSigningSecrets {
+  adminSecret: string;
+  branchSecret: string;
+}
+
+let cachedSessionSigningSecrets: SessionSigningSecrets | null = null;
+let sessionSigningSecretsPromise: Promise<SessionSigningSecrets> | null = null;
+
+export async function getSessionSigningSecrets(): Promise<SessionSigningSecrets> {
+  const envAdminSecret = cleanPasscodeEnvValue(process.env.ADMIN_SESSION_SECRET);
+  const envBranchSecret = cleanPasscodeEnvValue(process.env.BRANCH_SESSION_SECRET);
+  if (envAdminSecret && envBranchSecret) {
+    return { adminSecret: envAdminSecret, branchSecret: envBranchSecret };
+  }
+
+  if (cachedSessionSigningSecrets) {
+    return {
+      adminSecret: envAdminSecret || cachedSessionSigningSecrets.adminSecret,
+      branchSecret: envBranchSecret || cachedSessionSigningSecrets.branchSecret,
+    };
+  }
+
+  if (sessionSigningSecretsPromise) {
+    const resolved = await sessionSigningSecretsPromise;
+    return {
+      adminSecret: envAdminSecret || resolved.adminSecret,
+      branchSecret: envBranchSecret || resolved.branchSecret,
+    };
+  }
+
+  sessionSigningSecretsPromise = (async (): Promise<SessionSigningSecrets> => {
+    const loadFromStore = async (): Promise<{ adminSecret?: string; branchSecret?: string } | null> => {
+      if (isPostgresConnected && pgPool) {
+        try {
+          const res = await pgQueryWithRetry(
+            "SELECT data FROM battery_metadata WHERE key = 'session_signing_secrets'"
+          );
+          if (res.rows.length > 0 && res.rows[0].data) {
+            return typeof res.rows[0].data === 'string'
+              ? JSON.parse(res.rows[0].data)
+              : res.rows[0].data;
+          }
+        } catch (err) {
+          console.warn('[DBMS] PG read session_signing_secrets warning:', err);
+        }
+      } else if (isSupabaseReady && supabaseClient) {
+        try {
+          const { data, error } = await supabaseClient
+            .from('battery_metadata')
+            .select('data')
+            .eq('key', 'session_signing_secrets')
+            .maybeSingle();
+          if (!error && data?.data) {
+            return typeof data.data === 'string' ? JSON.parse(data.data) : data.data;
+          }
+        } catch (err) {
+          console.warn('[DBMS] Supabase read session_signing_secrets warning:', err);
+        }
+      }
+      if (!isStrictRemoteRequired()) {
+        const local = readLocalFile();
+        if (local.sessionSecrets?.adminSecret && local.sessionSecrets?.branchSecret) {
+          return local.sessionSecrets;
+        }
+      }
+      return null;
+    };
+
+    const existing = await loadFromStore();
+    if (existing?.adminSecret && existing?.branchSecret) {
+      cachedSessionSigningSecrets = {
+        adminSecret: existing.adminSecret,
+        branchSecret: existing.branchSecret,
+      };
+      return cachedSessionSigningSecrets;
+    }
+
+    const generated = {
+      adminSecret: crypto.randomBytes(32).toString('hex'),
+      branchSecret: crypto.randomBytes(32).toString('hex'),
+      updatedAt: new Date().toISOString(),
+    };
+
+    if (isPostgresConnected && pgPool) {
+      try {
+        await pgQueryWithRetry(
+          `INSERT INTO battery_metadata (key, data, updated_at)
+           VALUES ('session_signing_secrets', $1, NOW())
+           ON CONFLICT (key) DO NOTHING`,
+          [JSON.stringify(generated)]
+        );
+        const reloaded = await loadFromStore();
+        if (reloaded?.adminSecret && reloaded?.branchSecret) {
+          cachedSessionSigningSecrets = {
+            adminSecret: reloaded.adminSecret,
+            branchSecret: reloaded.branchSecret,
+          };
+          return cachedSessionSigningSecrets;
+        }
+      } catch (err) {
+        console.warn('[DBMS] PG persist session_signing_secrets warning:', err);
+      }
+    } else if (isSupabaseReady && supabaseClient) {
+      try {
+        await supabaseClient
+          .from('battery_metadata')
+          .upsert(
+            {
+              key: 'session_signing_secrets',
+              data: generated,
+              updated_at: generated.updatedAt,
+            },
+            { onConflict: 'key', ignoreDuplicates: true }
+          );
+        const reloaded = await loadFromStore();
+        if (reloaded?.adminSecret && reloaded?.branchSecret) {
+          cachedSessionSigningSecrets = {
+            adminSecret: reloaded.adminSecret,
+            branchSecret: reloaded.branchSecret,
+          };
+          return cachedSessionSigningSecrets;
+        }
+      } catch (err) {
+        console.warn('[DBMS] Supabase persist session_signing_secrets warning:', err);
+      }
+    }
+
+    if (!isStrictRemoteRequired()) {
+      mirrorToLocalFile((local) => {
+        local.sessionSecrets = generated;
+      });
+    }
+
+    cachedSessionSigningSecrets = {
+      adminSecret: generated.adminSecret,
+      branchSecret: generated.branchSecret,
+    };
+    return cachedSessionSigningSecrets;
+  })();
+
+  try {
+    const resolved = await sessionSigningSecretsPromise;
+    return {
+      adminSecret: envAdminSecret || resolved.adminSecret,
+      branchSecret: envBranchSecret || resolved.branchSecret,
+    };
+  } finally {
+    sessionSigningSecretsPromise = null;
+  }
+}
+
+// =========================================================================
 // Branch & Master Access Credentials (scrypt-hashed, DB + Codebase + GitHub Sync)
 // =========================================================================
 
 let cachedBranchCredentials: Record<string, BranchCredentialRecord> | null = null;
+let cachedBranchCredentialsAt = 0;
+let branchCredentialsInFlight: Promise<Record<string, BranchCredentialRecord>> | null = null;
+const BRANCH_CREDENTIALS_CACHE_TTL_MS = 5000;
 
 function readBranchCredentialsDiskFile(): Record<string, BranchCredentialRecord> {
   try {
@@ -11898,102 +12072,127 @@ function mergeCredentialMaps(
   return changed;
 }
 
-async function ensureBranchCredentialsMap(): Promise<Record<string, BranchCredentialRecord>> {
-  const merged: Record<string, BranchCredentialRecord> = {};
-  if (cachedBranchCredentials) {
-    mergeCredentialMaps(merged, cachedBranchCredentials);
+async function ensureBranchCredentialsMap(
+  options?: { forceRefresh?: boolean }
+): Promise<Record<string, BranchCredentialRecord>> {
+  const forceRefresh = Boolean(options?.forceRefresh);
+  if (
+    !forceRefresh &&
+    cachedBranchCredentials &&
+    Date.now() - cachedBranchCredentialsAt < BRANCH_CREDENTIALS_CACHE_TTL_MS
+  ) {
+    return cachedBranchCredentials;
   }
 
-  // 1. Merge disk codebase credential file
-  mergeCredentialMaps(merged, readBranchCredentialsDiskFile());
-
-  // 2. Merge local cache mirror only when running without remote DB
-  if (!hasRemoteDbEnvConfigured()) {
-    const local = readLocalFile();
-    mergeCredentialMaps(merged, local.branchCredentials || {});
+  if (branchCredentialsInFlight && !forceRefresh) {
+    return branchCredentialsInFlight;
   }
 
-  // 3. Merge remote DB if connected
-  if (isPostgresConnected && pgPool) {
-    try {
-      const res = await pgQueryWithRetry(
-        "SELECT data FROM battery_metadata WHERE key = 'branch_credentials'"
-      );
-      if (res.rows.length > 0 && res.rows[0].data) {
-        const parsed =
-          typeof res.rows[0].data === 'string'
-            ? JSON.parse(res.rows[0].data)
-            : res.rows[0].data;
-        mergeCredentialMaps(merged, parsed);
-      }
-    } catch (err) {
-      console.warn('[DBMS] PG read branch_credentials warning:', err);
+  const runLoad = async (): Promise<Record<string, BranchCredentialRecord>> => {
+    const merged: Record<string, BranchCredentialRecord> = {};
+    if (cachedBranchCredentials) {
+      mergeCredentialMaps(merged, cachedBranchCredentials);
     }
-  } else if (isSupabaseReady && supabaseClient) {
-    try {
-      const { data, error } = await supabaseClient
-        .from('battery_metadata')
-        .select('data')
-        .eq('key', 'branch_credentials')
-        .maybeSingle();
-      if (!error && data?.data) {
-        const parsed = typeof data.data === 'string' ? JSON.parse(data.data) : data.data;
-        mergeCredentialMaps(merged, parsed);
-      }
-    } catch (err) {
-      console.warn('[DBMS] Supabase read branch_credentials warning:', err);
-    }
-  }
 
-  // 4. Bootstrap any missing built-in account slots with hashed initial passcode (never plaintext on disk)
-  const initialPasscode = cleanEnvValue(process.env.DEFAULT_BRANCH_PASSCODE) || '1234';
-  const now = new Date().toISOString();
-  let bootstrapped = false;
-  for (const acct of BRANCH_LOGIN_ACCOUNTS) {
-    if (!merged[acct.loginId] || merged[acct.loginId].deleted) {
-      const salt = crypto.randomBytes(16).toString('hex');
-      merged[acct.loginId] = {
-        loginId: acct.loginId,
-        passwordHash: hashPasswordWithScrypt(initialPasscode, salt),
-        salt,
-        isCustomPassword: false,
-        version: (merged[acct.loginId]?.version || 0) + 1,
-        updatedAt: now,
-        role: acct.role,
-        branchId: acct.branchId,
-        allowedCategories: [...acct.allowedCategories],
-        label: acct.label,
-        isBuiltIn: true,
-      };
-      bootstrapped = true;
-    }
-  }
+    // 1. Merge disk codebase credential file
+    mergeCredentialMaps(merged, readBranchCredentialsDiskFile());
 
-  cachedBranchCredentials = merged;
-  if (bootstrapped || !fs.existsSync(BRANCH_CREDENTIALS_FILE)) {
-    writeBranchCredentialsDiskFile(merged);
-    mirrorToLocalFile((state) => {
-      state.branchCredentials = merged;
-    });
+    // 2. Merge local cache mirror only when running without remote DB
+    if (!hasRemoteDbEnvConfigured()) {
+      const local = readLocalFile();
+      mergeCredentialMaps(merged, local.branchCredentials || {});
+    }
+
+    // 3. Merge remote DB if connected
     if (isPostgresConnected && pgPool) {
-      pgQueryWithRetry(
-        `INSERT INTO battery_metadata (key, data, updated_at)
-         VALUES ('branch_credentials', $1, NOW())
-         ON CONFLICT (key) DO UPDATE SET data = $1, updated_at = NOW()`,
-        [JSON.stringify(merged)]
-      ).catch(() => {});
+      try {
+        const res = await pgQueryWithRetry(
+          "SELECT data FROM battery_metadata WHERE key = 'branch_credentials'"
+        );
+        if (res.rows.length > 0 && res.rows[0].data) {
+          const parsed =
+            typeof res.rows[0].data === 'string'
+              ? JSON.parse(res.rows[0].data)
+              : res.rows[0].data;
+          mergeCredentialMaps(merged, parsed);
+        }
+      } catch (err) {
+        console.warn('[DBMS] PG read branch_credentials warning:', err);
+      }
     } else if (isSupabaseReady && supabaseClient) {
-      supabaseClient
-        .from('battery_metadata')
-        .upsert(
-          { key: 'branch_credentials', data: merged, updated_at: now },
-          { onConflict: 'key' }
-        )
-        .then(() => {}, () => {});
+      try {
+        const { data, error } = await supabaseClient
+          .from('battery_metadata')
+          .select('data')
+          .eq('key', 'branch_credentials')
+          .maybeSingle();
+        if (!error && data?.data) {
+          const parsed = typeof data.data === 'string' ? JSON.parse(data.data) : data.data;
+          mergeCredentialMaps(merged, parsed);
+        }
+      } catch (err) {
+        console.warn('[DBMS] Supabase read branch_credentials warning:', err);
+      }
     }
-  }
 
-  return merged;
+    // 4. Bootstrap any missing built-in account slots with hashed initial passcode (never plaintext on disk)
+    const initialPasscode = cleanPasscodeEnvValue(process.env.DEFAULT_BRANCH_PASSCODE) || '1234';
+    const now = new Date().toISOString();
+    let bootstrapped = false;
+    for (const acct of BRANCH_LOGIN_ACCOUNTS) {
+      if (!merged[acct.loginId] || merged[acct.loginId].deleted) {
+        const salt = crypto.randomBytes(16).toString('hex');
+        merged[acct.loginId] = {
+          loginId: acct.loginId,
+          passwordHash: hashPasswordWithScrypt(initialPasscode, salt),
+          salt,
+          isCustomPassword: false,
+          version: (merged[acct.loginId]?.version || 0) + 1,
+          updatedAt: now,
+          role: acct.role,
+          branchId: acct.branchId,
+          allowedCategories: [...acct.allowedCategories],
+          label: acct.label,
+          isBuiltIn: true,
+        };
+        bootstrapped = true;
+      }
+    }
+
+    cachedBranchCredentials = merged;
+    cachedBranchCredentialsAt = Date.now();
+    if (bootstrapped || !fs.existsSync(BRANCH_CREDENTIALS_FILE)) {
+      writeBranchCredentialsDiskFile(merged);
+      mirrorToLocalFile((state) => {
+        state.branchCredentials = merged;
+      });
+      if (isPostgresConnected && pgPool) {
+        pgQueryWithRetry(
+          `INSERT INTO battery_metadata (key, data, updated_at)
+           VALUES ('branch_credentials', $1, NOW())
+           ON CONFLICT (key) DO UPDATE SET data = $1, updated_at = NOW()`,
+          [JSON.stringify(merged)]
+        ).catch(() => {});
+      } else if (isSupabaseReady && supabaseClient) {
+        supabaseClient
+          .from('battery_metadata')
+          .upsert(
+            { key: 'branch_credentials', data: merged, updated_at: now },
+            { onConflict: 'key' }
+          )
+          .then(() => {}, () => {});
+      }
+    }
+
+    return merged;
+  };
+
+  branchCredentialsInFlight = runLoad();
+  try {
+    return await branchCredentialsInFlight;
+  } finally {
+    branchCredentialsInFlight = null;
+  }
 }
 
 async function persistBranchCredentialsMap(
@@ -12035,6 +12234,7 @@ async function persistBranchCredentialsMap(
   }
 
   cachedBranchCredentials = credsMap;
+  cachedBranchCredentialsAt = Date.now();
   const serializedFile = writeBranchCredentialsDiskFile(credsMap);
 
   if (!isStrictRemoteRequired() || persistedToRemote) {
@@ -12089,7 +12289,7 @@ export async function verifyBranchLoginPassword(
     return { valid: false };
   }
 
-  const map = await ensureBranchCredentialsMap();
+  const map = await ensureBranchCredentialsMap({ forceRefresh: true });
   const rec = map[loginId];
   if (!rec || rec.deleted || !rec.passwordHash || !rec.salt) {
     return { valid: false };

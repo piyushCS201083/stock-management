@@ -55,7 +55,17 @@ export const BranchLoginScreen: React.FC<BranchLoginScreenProps> = ({
       setPassword('');
       onAuthenticated(res.token, res.session);
     } else {
-      setError(res.error || 'Invalid Login ID or password.');
+      const baseError = res.error || 'Invalid Login ID or password.';
+      if (
+        cleanId === 'administrator' &&
+        baseError.toLowerCase().includes('invalid')
+      ) {
+        setError(
+          `${baseError} Note: "administrator" uses the Branch/Master password (set in Admin Password Manager), while "Admin Login" at top-right uses the Owner Admin password.`
+        );
+      } else {
+        setError(baseError);
+      }
     }
   };
 

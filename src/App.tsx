@@ -173,6 +173,7 @@ import {
   subscribeRealtimeSync,
   apiBranchLogout,
   apiGetBranchSession,
+  apiGetAdminStatus,
   setApiBranchToken,
   setOnBranchUnauthorized,
 } from './services/api';
@@ -341,11 +342,22 @@ function ensureBranchesTodayLedgers(
   return working;
 }
 
+const BRANCH_AUTH_SESSION_STORAGE_KEY = 'branch_auth_token';
+const ADMIN_AUTH_SESSION_STORAGE_KEY = 'admin_auth_token';
+
 export default function App() {
-  // Strictly in-memory Branch / Master session (never stored in localStorage)
+  // Tab-scoped sessionStorage token (never stored in localStorage) + React memory state
   const [branchToken, setBranchToken] = useState<string | null>(null);
   const [branchSession, setBranchSession] = useState<BranchAuthSession | null>(null);
   const [branchAuthNotice, setBranchAuthNotice] = useState<string | null>(null);
+  const [isRestoringSession, setIsRestoringSession] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return Boolean(sessionStorage.getItem(BRANCH_AUTH_SESSION_STORAGE_KEY));
+    } catch {
+      return false;
+    }
+  });
   const branchSessionRef = useRef<BranchAuthSession | null>(branchSession);
   const branchTokenRef = useRef<string | null>(branchToken);
 
@@ -465,7 +477,11 @@ export default function App() {
     activeBranchRef.current = activeBranchId;
   }, [activeBranchId]);
 
-  const handleBranchAuthenticated = (token: string, session: BranchAuthSession) => {
+  const handleBranchAuthenticated = (
+    token: string,
+    session: BranchAuthSession,
+    options?: { isRestore?: boolean }
+  ) => {
     // Isolate local browser caches across different login accounts while preserving same-owner pending unsynced entries
     clearAllLocalStockStorage(undefined, undefined, { preservePendingOwner: session.loginId });
     setPendingOwnerLoginId(session.loginId);
@@ -487,6 +503,9 @@ export default function App() {
     componentRecordEditSeqRef.current = { chassis: {}, motor: {}, controller: {} };
     hasCompletedInitialSyncRef.current = false;
 
+    try {
+      sessionStorage.setItem(BRANCH_AUTH_SESSION_STORAGE_KEY, token);
+    } catch {}
     setApiBranchToken(token);
     branchTokenRef.current = token;
     branchSessionRef.current = session;
@@ -636,7 +655,16 @@ export default function App() {
     setPendingSyncCount(countAllPendingSyncKeys());
     setCurrentDate(getIndianTodayDate());
 
-    if (session.role === 'master' || sessionAllowedBranches.length > 1) {
+    const alreadySelectedBranch =
+      Boolean(options?.isRestore) &&
+      (() => {
+        try {
+          return sessionStorage.getItem('has_selected_branch_session') === 'true';
+        } catch {
+          return false;
+        }
+      })();
+    if ((session.role === 'master' || sessionAllowedBranches.length > 1) && !alreadySelectedBranch) {
       sessionStorage.removeItem('has_selected_branch_session');
       setIsBranchPortalOpen(true);
     } else {
@@ -709,7 +737,10 @@ export default function App() {
     setVehicleRecords({});
     setTransfers([]);
     setPendingSyncCount(countAllPendingSyncKeys());
-    sessionStorage.removeItem('has_selected_branch_session');
+    try {
+      sessionStorage.removeItem(BRANCH_AUTH_SESSION_STORAGE_KEY);
+      sessionStorage.removeItem('has_selected_branch_session');
+    } catch {}
     setIsBranchPortalOpen(false);
   };
 
@@ -721,6 +752,59 @@ export default function App() {
     });
     return () => {
       setOnBranchUnauthorized(null);
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const restoreSessions = async () => {
+      let savedBranchToken: string | null = null;
+      let savedAdminToken: string | null = null;
+      try {
+        savedBranchToken = sessionStorage.getItem(BRANCH_AUTH_SESSION_STORAGE_KEY);
+        savedAdminToken = sessionStorage.getItem(ADMIN_AUTH_SESSION_STORAGE_KEY);
+      } catch {}
+
+      try {
+        const [branchRes, adminRes] = await Promise.all([
+          savedBranchToken ? apiGetBranchSession(savedBranchToken) : Promise.resolve(null),
+          savedAdminToken ? apiGetAdminStatus(savedAdminToken) : Promise.resolve(null),
+        ]);
+        if (cancelled) return;
+
+        if (savedAdminToken && adminRes) {
+          if (adminRes.authenticated && adminRes.admin) {
+            setAdminToken(savedAdminToken);
+            setAdminSession(adminRes.admin);
+          } else if (adminRes.success && !adminRes.authenticated) {
+            try {
+              sessionStorage.removeItem(ADMIN_AUTH_SESSION_STORAGE_KEY);
+            } catch {}
+          }
+        }
+
+        if (savedBranchToken && branchRes) {
+          if (branchRes.authenticated && branchRes.session) {
+            handleBranchAuthenticated(savedBranchToken, branchRes.session, { isRestore: true });
+          } else {
+            try {
+              sessionStorage.removeItem(BRANCH_AUTH_SESSION_STORAGE_KEY);
+            } catch {}
+            if (branchRes.success && !branchRes.authenticated) {
+              setBranchAuthNotice('Your previous session expired. Please sign in again.');
+            }
+          }
+        }
+      } finally {
+        if (!cancelled) {
+          setIsRestoringSession(false);
+        }
+      }
+    };
+
+    restoreSessions();
+    return () => {
+      cancelled = true;
     };
   }, []);
 
@@ -5901,6 +5985,9 @@ export default function App() {
       adminToken={adminToken}
       adminSession={adminSession}
       onAuthenticated={(token, session) => {
+        try {
+          sessionStorage.setItem(ADMIN_AUTH_SESSION_STORAGE_KEY, token);
+        } catch {}
         setAdminToken(token);
         setAdminSession(session);
         setAdminPromptReason(null);
@@ -5912,6 +5999,9 @@ export default function App() {
         }
       }}
       onSignedOut={() => {
+        try {
+          sessionStorage.removeItem(ADMIN_AUTH_SESSION_STORAGE_KEY);
+        } catch {}
         setAdminToken(null);
         setAdminSession(null);
         setAdminPromptReason(null);
@@ -5944,6 +6034,17 @@ export default function App() {
       }
     />
   );
+
+  if (isRestoringSession && (!branchSession || !branchToken)) {
+    return (
+      <div className="min-h-screen bg-slate-100 flex items-center justify-center p-6 text-slate-700 font-sans">
+        <div className="bg-white rounded-2xl border border-slate-200 shadow-lg px-6 py-5 flex items-center gap-3">
+          <div className="w-4 h-4 rounded-full border-2 border-blue-600 border-t-transparent animate-spin" />
+          <span className="text-sm font-bold text-slate-800">Restoring your session...</span>
+        </div>
+      </div>
+    );
+  }
 
   if (!branchSession || !branchToken) {
     return (

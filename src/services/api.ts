@@ -136,10 +136,22 @@ export function buildBranchHeaders(includeJson = false): Record<string, string> 
   return headers;
 }
 
+let unauthorizedVerificationPromise: Promise<void> | null = null;
+
 function handleMaybeUnauthorized(res: Response) {
-  if (res.status === 401 && activeBranchToken) {
-    onBranchUnauthorizedCallback?.();
-  }
+  if (res.status !== 401 || !activeBranchToken) return;
+  const tokenAt401 = activeBranchToken;
+  if (unauthorizedVerificationPromise) return;
+  unauthorizedVerificationPromise = (async () => {
+    try {
+      const check = await apiGetBranchSession(tokenAt401);
+      if (activeBranchToken === tokenAt401 && check.success && !check.authenticated) {
+        onBranchUnauthorizedCallback?.();
+      }
+    } finally {
+      unauthorizedVerificationPromise = null;
+    }
+  })();
 }
 
 export interface CloudinaryStatusInfo {

@@ -314,11 +314,14 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
 
     const loadStatus = async () => {
       setStatusLoading(true);
-      const st = await apiGetAdminStatus(adminToken);
-      setAdminStatus(st);
-      setStatusLoading(false);
-      if (adminToken && !st.authenticated) {
-        onSignedOut();
+      try {
+        const st = await apiGetAdminStatus(adminToken);
+        setAdminStatus(st);
+        if (adminToken && st.success && !st.authenticated) {
+          onSignedOut();
+        }
+      } finally {
+        setStatusLoading(false);
       }
     };
     loadStatus();
@@ -458,7 +461,9 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     const isClaimMode = Boolean(
       adminStatus && adminStatus.success && !adminStatus.configuredViaEnv && !adminStatus.claimed
     );
-    if (!isOpen || isAuth || isClaimMode || authSubmitting) return;
+    if (!isOpen || isAuth || statusLoading || !adminStatus?.success || isClaimMode || authSubmitting) {
+      return;
+    }
     if (password.length < 8) return;
 
     let cancelled = false;
@@ -477,28 +482,32 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [isOpen, adminToken, adminStatus, password, authSubmitting]);
+  }, [isOpen, adminToken, adminStatus, statusLoading, password, authSubmitting]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (authSubmitting) return;
     setAuthError(null);
     if (!password) {
       setAuthError('Enter your Admin password.');
       return;
     }
     setAuthSubmitting(true);
-    const res = await apiAdminLogin(password);
-    setAuthSubmitting(false);
-    if (res.success && res.token && res.admin) {
-      setPassword('');
-      onAuthenticated(res.token, res.admin);
-      onShowToast('Signed in as Admin.');
-    } else {
-      if (res.needsClaim) {
-        const st = await apiGetAdminStatus(null);
-        setAdminStatus(st);
+    try {
+      const res = await apiAdminLogin(password);
+      if (res.success && res.token && res.admin) {
+        setPassword('');
+        onAuthenticated(res.token, res.admin);
+        onShowToast('Signed in as Admin.');
+      } else {
+        if (res.needsClaim) {
+          const st = await apiGetAdminStatus(null);
+          setAdminStatus(st);
+        }
+        setAuthError(res.error || 'Invalid Admin password.');
       }
-      setAuthError(res.error || 'Invalid Admin password.');
+    } finally {
+      setAuthSubmitting(false);
     }
   };
 

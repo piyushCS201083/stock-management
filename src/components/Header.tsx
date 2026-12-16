@@ -87,12 +87,13 @@ export const Header: React.FC<HeaderProps> = ({
             <span className="hidden sm:inline">Back</span>
           </button>
 
-          <a
-            href="/"
-            className="order-2 sm:order-none text-sm sm:text-base font-black tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+          <button
+            type="button"
+            onClick={onOpenBranchPortal}
+            className="order-2 sm:order-none text-sm sm:text-base font-black tracking-tight text-slate-900 hover:text-blue-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             Stock Register
-          </a>
+          </button>
 
           <button
             onClick={onOpenBranchPortal}
