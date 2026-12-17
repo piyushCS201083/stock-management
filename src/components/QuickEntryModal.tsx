@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import * as XLSX from 'xlsx';
 import {
   BatteryColumn,
@@ -379,6 +379,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       : isFactoryOnlyCategory(category)
       ? `${category}_std`
       : '60x24_old');
+
+
 
   const [entryType, setEntryType] = useState<'in' | 'out' | 'both' | 'repair_in' | 'repair_out' | 'service'>(
     initialEntryType === 'transfer' ? 'out' : initialEntryType
@@ -1860,10 +1862,40 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   const activeOutSearchQuery = isFilteringOutSearch ? extractActiveSearchToken(serialInput) : '';
   const filteredInStockSerialsForOut = useMemo(() => {
     if (!activeOutSearchQuery) return inStockSerialsForOutModel;
+    if (isLeadAcidBatteryColumn(effectiveOutSerialModelId)) {
+      return inStockSerialsForOutModel; // Keep all serials visible for lead acid battery
+    }
     return inStockSerialsForOutModel.filter((s) =>
       matchesSerialSearchQuery(s, activeOutSearchQuery)
     );
-  }, [inStockSerialsForOutModel, activeOutSearchQuery]);
+  }, [inStockSerialsForOutModel, activeOutSearchQuery, effectiveOutSerialModelId]);
+
+  const serialButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+
+  const matchedSearchSerialItems = useMemo(() => {
+    if (!activeOutSearchQuery) return [];
+    return filteredInStockSerialsForOut.filter((s) =>
+      matchesSerialSearchQuery(s, activeOutSearchQuery)
+    );
+  }, [filteredInStockSerialsForOut, activeOutSearchQuery]);
+
+  const [currentMatchIndex, setCurrentMatchIndex] = useState<number>(0);
+
+  useEffect(() => {
+    setCurrentMatchIndex(0);
+  }, [activeOutSearchQuery]);
+
+  useEffect(() => {
+    if (matchedSearchSerialItems.length === 0) return;
+    const currentMatch = matchedSearchSerialItems[currentMatchIndex % matchedSearchSerialItems.length];
+    if (currentMatch && serialButtonRefs.current[currentMatch.serialNo]) {
+      serialButtonRefs.current[currentMatch.serialNo]?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'nearest',
+        inline: 'nearest',
+      });
+    }
+  }, [activeOutSearchQuery, currentMatchIndex, matchedSearchSerialItems]);
 
   const getVehicleColourOptionsWithStock = (
     modelId: string
