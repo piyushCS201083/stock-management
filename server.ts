@@ -1687,7 +1687,22 @@ app.get('/api/sync/delta', requireBranchAccess, async (req: express.Request & { 
     let cursor: any = null;
     if (typeof req.query.cursor === 'string' && req.query.cursor.trim()) {
       try {
-        cursor = JSON.parse(req.query.cursor);
+        const parsed = JSON.parse(req.query.cursor);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return res.status(400).json({ success: false, error: 'Invalid cursor JSON parameter.' });
+        }
+        cursor = {
+          recTs: typeof parsed.recTs === 'string' ? parsed.recTs : undefined,
+          recKey: typeof parsed.recKey === 'string' ? parsed.recKey : undefined,
+          serTs: typeof parsed.serTs === 'string' ? parsed.serTs : undefined,
+          serKey: typeof parsed.serKey === 'string' ? parsed.serKey : undefined,
+          tombTs: typeof parsed.tombTs === 'string' ? parsed.tombTs : undefined,
+          tombId: typeof parsed.tombId === 'number' && Number.isFinite(parsed.tombId) ? parsed.tombId : undefined,
+          tombKey: typeof parsed.tombKey === 'string' ? parsed.tombKey : undefined,
+          metaTs: typeof parsed.metaTs === 'string' ? parsed.metaTs : undefined,
+          metaKey: typeof parsed.metaKey === 'string' ? parsed.metaKey : undefined,
+          metaDone: typeof parsed.metaDone === 'boolean' ? parsed.metaDone : undefined,
+        };
       } catch {
         return res.status(400).json({ success: false, error: 'Invalid cursor JSON parameter.' });
       }
@@ -1698,6 +1713,8 @@ app.get('/api/sync/delta', requireBranchAccess, async (req: express.Request & { 
       cursor,
       recordBatchLimit: req.query.recordLimit ? Number(req.query.recordLimit) : undefined,
       serialBatchLimit: req.query.serialLimit ? Number(req.query.serialLimit) : undefined,
+      tombstoneBatchLimit: req.query.tombLimit ? Number(req.query.tombLimit) : undefined,
+      metaBatchLimit: req.query.metaLimit ? Number(req.query.metaLimit) : undefined,
       allowedBranchIds: access.allowedBranchIds,
       allowedCategories: access.allowedCategories || [...ALL_STOCK_CATEGORIES],
       isMaster: access.role === 'master',

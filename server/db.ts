@@ -14471,6 +14471,17 @@ async function renewMonthlyBackupLock(): Promise<void> {
       );
       return;
     }
+    if (isSupabaseReady && supabaseClient) {
+      const { error: rpcErr } = await supabaseClient.rpc('rpc_renew_backup_lock', {
+        p_owner_id: BACKUP_INSTANCE_ID,
+        p_lease_ms: BACKUP_LOCK_LEASE_MS,
+      });
+      if (!rpcErr) return;
+      const rpcCode = String((rpcErr as any)?.code || '');
+      if (rpcCode !== 'PGRST202' && rpcCode !== '42883') {
+        throw rpcErr;
+      }
+    }
     const meta = await readBackupScheduleMeta();
     if (meta.lock?.ownerId === BACKUP_INSTANCE_ID) {
       await writeBackupScheduleMeta({
@@ -14501,8 +14512,9 @@ async function acquireMonthlyBackupLock(): Promise<boolean> {
                updated_at = NOW()
          WHERE (battery_metadata.data->'lock'->>'expiresAt') IS NULL
             OR (battery_metadata.data->'lock'->>'expiresAt')::timestamptz < NOW()
+            OR (battery_metadata.data->'lock'->>'ownerId') = $3
          RETURNING key`,
-        [JSON.stringify({ ...cachedBackupMeta, lock: nextLock }), JSON.stringify(nextLock)]
+        [JSON.stringify({ ...cachedBackupMeta, lock: nextLock }), JSON.stringify(nextLock), BACKUP_INSTANCE_ID]
       );
       if ((res.rowCount || 0) > 0) {
         isLocalBackupRunActive = true;
@@ -14514,7 +14526,30 @@ async function acquireMonthlyBackupLock(): Promise<boolean> {
     }
   }
 
-  // Optimistic lease check on Supabase REST / local mode
+  // Atomic lock acquisition via secured RPC on Supabase REST
+  if (isSupabaseReady && supabaseClient) {
+    try {
+      const { data: acquired, error: rpcErr } = await supabaseClient.rpc('rpc_acquire_backup_lock', {
+        p_owner_id: BACKUP_INSTANCE_ID,
+        p_lease_ms: BACKUP_LOCK_LEASE_MS,
+      });
+      if (!rpcErr) {
+        if (acquired === true) {
+          isLocalBackupRunActive = true;
+          return true;
+        }
+        return false;
+      }
+      const rpcCode = String((rpcErr as any)?.code || '');
+      if (rpcCode !== 'PGRST202' && rpcCode !== '42883') {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  // Optimistic lease check fallback (legacy DB before RPC migration or local dev mode)
   const meta = await readBackupScheduleMeta();
   const lockExpiresMs = meta.lock?.expiresAt ? Date.parse(meta.lock.expiresAt) : 0;
   if (meta.lock?.ownerId && meta.lock.ownerId !== BACKUP_INSTANCE_ID && lockExpiresMs > nowMs) {
@@ -14620,6 +14655,7 @@ export async function checkAndRunMonthlyBackupIfDue(): Promise<{
 // Sync Tombstones (in-memory + DB persistence fallback before/after migration)
 // =========================================================================
 export interface SyncTombstoneEntry {
+  id?: number;
   entityType:
     | 'record'
     | 'serial'
@@ -14642,8 +14678,60 @@ export interface SyncTombstoneEntry {
 
 const MAX_TOMBSTONES = 500;
 let memoryTombstones: SyncTombstoneEntry[] = [];
+let nextLocalTombstoneId = 1;
 let hasLoadedTombstonesFromDb = false;
 let tombstonesTableAvailable: boolean | null = null;
+let hasWarnedMissingKeysetRpc = false;
+
+function isMissingRelationOrRpcError(err: any): boolean {
+  const code = String(err?.code || '');
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    code === 'PGRST202' ||
+    code === '42883' ||
+    msg.includes('does not exist') ||
+    msg.includes('could not find the function') ||
+    msg.includes('schema cache')
+  );
+}
+
+function isMissingTableError(err: any): boolean {
+  const code = String(err?.code || '');
+  const msg = String(err?.message || '').toLowerCase();
+  return code === '42P01' || code === 'PGRST205' || (msg.includes('relation') && msg.includes('does not exist'));
+}
+
+function formatPgRowCursorTs(row: any, field: 'updated_at' | 'deleted_at'): string {
+  if (typeof row?.cursor_ts === 'string' && row.cursor_ts.trim()) {
+    return row.cursor_ts.trim();
+  }
+  const raw = row?.[field];
+  if (raw instanceof Date) return raw.toISOString();
+  const str = String(raw || '').trim();
+  if (!str) return new Date(0).toISOString();
+  // Preserve fractional precision if already ISO-like; normalize trailing +00:00 -> Z
+  return str.replace(/\+00:00$/, 'Z');
+}
+
+function buildPostgrestKeysetOrFilter(tsCol: string, keyCol: string, cursorTs: string, cursorKey: string): string {
+  if (!Number.isFinite(Date.parse(cursorTs))) {
+    throw new Error(`Invalid keyset cursor timestamp: ${cursorTs}`);
+  }
+  const normalizedTs = cursorTs.replace(/\+00:00$/, 'Z');
+  const escapedKey = String(cursorKey).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return `${tsCol}.gt."${normalizedTs}",and(${tsCol}.eq."${normalizedTs}",${keyCol}.gt."${escapedKey}")`;
+}
+
+function buildPostgrestNumericKeysetOrFilter(tsCol: string, idCol: string, cursorTs: string, cursorId: number): string {
+  if (!Number.isFinite(Date.parse(cursorTs))) {
+    throw new Error(`Invalid keyset cursor timestamp: ${cursorTs}`);
+  }
+  const normalizedTs = cursorTs.replace(/\+00:00$/, 'Z');
+  const safeId = Math.max(0, Math.floor(Number(cursorId) || 0));
+  return `${tsCol}.gt."${normalizedTs}",and(${tsCol}.eq."${normalizedTs}",${idCol}.gt.${safeId})`;
+}
 
 async function ensureTombstonesLoaded(): Promise<void> {
   if (hasLoadedTombstonesFromDb) return;
@@ -14652,25 +14740,68 @@ async function ensureTombstonesLoaded(): Promise<void> {
     if (isPostgresConnected && pgPool) {
       try {
         const res = await pgQueryWithRetry(
-          `SELECT entity_type, entity_key, branch_id, category, deleted_at
+          `SELECT id, entity_type, entity_key, branch_id, category, deleted_at,
+                  to_char(deleted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
            FROM sync_tombstones
-           ORDER BY deleted_at DESC
+           ORDER BY deleted_at DESC, id DESC
            LIMIT $1`,
           [MAX_TOMBSTONES]
         );
         tombstonesTableAvailable = true;
         memoryTombstones = res.rows.map((r: any) => ({
+          id: r.id !== undefined ? Number(r.id) : undefined,
           entityType: r.entity_type,
           entityKey: r.entity_key,
           branchId: r.branch_id || undefined,
           category: r.category || undefined,
-          deletedAt: r.deleted_at instanceof Date ? r.deleted_at.toISOString() : String(r.deleted_at),
+          deletedAt: formatPgRowCursorTs(r, 'deleted_at'),
         }));
         setTombstonesTracked(memoryTombstones.length);
         return;
-      } catch {
-        tombstonesTableAvailable = false;
+      } catch (err: any) {
+        if (isMissingTableError(err)) {
+          tombstonesTableAvailable = false;
+        } else {
+          // Allow retry on transient failures rather than pinning false forever
+          hasLoadedTombstonesFromDb = false;
+        }
       }
+    }
+    if (isSupabaseReady && supabaseClient) {
+      try {
+        const { data, error } = await supabaseClient
+          .from('sync_tombstones')
+          .select('id, entity_type, entity_key, branch_id, category, deleted_at')
+          .order('deleted_at', { ascending: false })
+          .order('id', { ascending: false })
+          .limit(MAX_TOMBSTONES);
+        if (!error && Array.isArray(data)) {
+          tombstonesTableAvailable = true;
+          memoryTombstones = data.map((r: any) => ({
+            id: r.id !== undefined ? Number(r.id) : undefined,
+            entityType: r.entity_type,
+            entityKey: r.entity_key,
+            branchId: r.branch_id || undefined,
+            category: r.category || undefined,
+            deletedAt: formatPgRowCursorTs(r, 'deleted_at'),
+          }));
+          setTombstonesTracked(memoryTombstones.length);
+          return;
+        }
+        if (error && isMissingTableError(error)) {
+          tombstonesTableAvailable = false;
+        }
+      } catch {
+        hasLoadedTombstonesFromDb = false;
+      }
+    }
+    const local = readLocalFile() as any;
+    if (local && Array.isArray(local.syncTombstones)) {
+      memoryTombstones = local.syncTombstones.slice(0, MAX_TOMBSTONES);
+      const maxId = memoryTombstones.reduce((acc, t) => Math.max(acc, Number(t.id || 0)), 0);
+      nextLocalTombstoneId = Math.max(nextLocalTombstoneId, maxId + 1);
+      setTombstonesTracked(memoryTombstones.length);
+      return;
     }
     const meta = await readMetadataMap<any>('sync_tombstones');
     if (meta && Array.isArray((meta as any).items)) {
@@ -14678,7 +14809,7 @@ async function ensureTombstonesLoaded(): Promise<void> {
       setTombstonesTracked(memoryTombstones.length);
     }
   } catch {
-    // Non-fatal: continue with in-memory tombstones
+    // Non-fatal: continue with loaded state
   }
 }
 
@@ -14691,12 +14822,71 @@ export async function recordSyncTombstone(
   if (!entityKey) return;
   await ensureTombstonesLoaded();
   const entry: SyncTombstoneEntry = {
+    id: nextLocalTombstoneId++,
     entityType,
     entityKey,
     branchId: branchId || undefined,
     category,
     deletedAt: new Date().toISOString(),
   };
+
+  if (isPostgresConnected && pgPool && tombstonesTableAvailable !== false) {
+    try {
+      const ins = await pgQueryWithRetry(
+        `INSERT INTO sync_tombstones (entity_type, entity_key, branch_id, category, deleted_at)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id, to_char(deleted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts`,
+        [entityType, entityKey, entry.branchId || null, category || null, entry.deletedAt]
+      );
+      tombstonesTableAvailable = true;
+      if (ins.rows?.[0]) {
+        entry.id = Number(ins.rows[0].id);
+        entry.deletedAt = formatPgRowCursorTs(ins.rows[0], 'deleted_at');
+      }
+      memoryTombstones.unshift(entry);
+      if (memoryTombstones.length > MAX_TOMBSTONES) memoryTombstones = memoryTombstones.slice(0, MAX_TOMBSTONES);
+      setTombstonesTracked(memoryTombstones.length);
+      return;
+    } catch (err: any) {
+      if (isMissingTableError(err)) {
+        tombstonesTableAvailable = false;
+      } else if (isStrictRemoteRequired()) {
+        throw err;
+      }
+    }
+  }
+
+  if (isSupabaseReady && supabaseClient && tombstonesTableAvailable !== false) {
+    recordDbQuery(false);
+    const { data, error } = await supabaseClient
+      .from('sync_tombstones')
+      .insert({
+        entity_type: entityType,
+        entity_key: entityKey,
+        branch_id: entry.branchId || null,
+        category: category || null,
+        deleted_at: entry.deletedAt,
+      })
+      .select('id, deleted_at')
+      .single();
+    if (!error) {
+      tombstonesTableAvailable = true;
+      if (data) {
+        entry.id = Number(data.id);
+        entry.deletedAt = formatPgRowCursorTs(data, 'deleted_at');
+      }
+      memoryTombstones.unshift(entry);
+      if (memoryTombstones.length > MAX_TOMBSTONES) memoryTombstones = memoryTombstones.slice(0, MAX_TOMBSTONES);
+      setTombstonesTracked(memoryTombstones.length);
+      return;
+    }
+    if (isMissingTableError(error)) {
+      tombstonesTableAvailable = false;
+    } else if (isStrictRemoteRequired()) {
+      throw error;
+    }
+  }
+
   memoryTombstones.unshift(entry);
   if (memoryTombstones.length > MAX_TOMBSTONES) {
     memoryTombstones = memoryTombstones.slice(0, MAX_TOMBSTONES);
@@ -14704,39 +14894,17 @@ export async function recordSyncTombstone(
   setTombstonesTracked(memoryTombstones.length);
 
   try {
-    if (isPostgresConnected && pgPool && tombstonesTableAvailable !== false) {
-      await pgQueryWithRetry(
-        `INSERT INTO sync_tombstones (entity_type, entity_key, branch_id, category, deleted_at)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [entityType, entityKey, entry.branchId || null, category || null, entry.deletedAt]
-      );
-      tombstonesTableAvailable = true;
-      return;
-    }
-    if (isSupabaseReady && supabaseClient && tombstonesTableAvailable !== false) {
-      recordDbQuery(false);
-      const { error } = await supabaseClient.from('sync_tombstones').insert({
-        entity_type: entityType,
-        entity_key: entityKey,
-        branch_id: entry.branchId || null,
-        category: category || null,
-        deleted_at: entry.deletedAt,
-      });
-      if (!error) {
-        tombstonesTableAvailable = true;
-        return;
-      }
-      tombstonesTableAvailable = false;
-    }
-    // Lightweight fallback stored in battery_metadata so deletions survive restarts before migration
-    if (isPostgresConnected && pgPool) {
+    // Metadata fallback ONLY when sync_tombstones table has not been migrated yet
+    if (isPostgresConnected && pgPool && tombstonesTableAvailable === false) {
       await pgQueryWithRetry(
         `INSERT INTO battery_metadata (key, data, updated_at)
          VALUES ('sync_tombstones', $1, NOW())
          ON CONFLICT (key) DO UPDATE SET data = $1, updated_at = NOW()`,
         [JSON.stringify({ items: memoryTombstones.slice(0, 200) })]
       );
-    } else if (isSupabaseReady && supabaseClient) {
+      return;
+    }
+    if (isSupabaseReady && supabaseClient && tombstonesTableAvailable === false) {
       recordDbQuery(false);
       await supabaseClient.from('battery_metadata').upsert(
         {
@@ -14746,9 +14914,16 @@ export async function recordSyncTombstone(
         },
         { onConflict: 'key' }
       );
+      return;
     }
-  } catch {
-    // Non-fatal fallback: in-memory tombstone already recorded
+    if (!isPostgresConnected && !isSupabaseReady) {
+      mirrorToLocalFile((local: any) => {
+        const existing = Array.isArray(local.syncTombstones) ? local.syncTombstones : [];
+        local.syncTombstones = [entry, ...existing].slice(0, MAX_TOMBSTONES);
+      });
+    }
+  } catch (err) {
+    if (isStrictRemoteRequired()) throw err;
   }
 }
 
@@ -14763,6 +14938,41 @@ export async function getSyncTombstonesSince(
   const allowAllBranches = allowedBranchIds.length === 0;
   const branchSet = new Set(allowedBranchIds);
   const catSet = new Set(allowedCategories);
+
+  // Query authoritative PostgreSQL table directly (no 500-item truncation!)
+  if (isPostgresConnected && pgPool && tombstonesTableAvailable !== false) {
+    try {
+      const res = await pgQueryWithRetry(
+        `SELECT id, entity_type, entity_key, branch_id, category, deleted_at,
+                to_char(deleted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
+         FROM sync_tombstones
+         WHERE deleted_at > $1::timestamptz
+         ORDER BY deleted_at ASC, id ASC`,
+        [sinceIso]
+      );
+      tombstonesTableAvailable = true;
+      return (res.rows || [])
+        .map((r: any) => ({
+          id: r.id !== undefined ? Number(r.id) : undefined,
+          entityType: r.entity_type,
+          entityKey: r.entity_key,
+          branchId: r.branch_id || undefined,
+          category: r.category || undefined,
+          deletedAt: formatPgRowCursorTs(r, 'deleted_at'),
+        }))
+        .filter((t) => {
+          if (t.category && !catSet.has(t.category)) return false;
+          if (!allowAllBranches && t.branchId && !branchSet.has(t.branchId)) return false;
+          return true;
+        });
+    } catch (err: any) {
+      if (isMissingTableError(err)) {
+        tombstonesTableAvailable = false;
+      } else {
+        throw err;
+      }
+    }
+  }
 
   return memoryTombstones.filter((t) => {
     const tMs = Date.parse(t.deletedAt);
@@ -15156,7 +15366,10 @@ export interface IncrementalSyncCursor {
   serTs?: string;
   serKey?: string;
   tombTs?: string;
+  tombId?: number;
   tombKey?: string;
+  metaTs?: string;
+  metaKey?: string;
   metaDone?: boolean;
 }
 
@@ -15196,12 +15409,29 @@ export interface IncrementalDeltaResult {
   tombstones: SyncTombstoneEntry[];
 }
 
+function compareIsoWithMicroseconds(a: string, b: string): number {
+  const pa = Date.parse(a);
+  const pb = Date.parse(b);
+  if (Number.isFinite(pa) && Number.isFinite(pb) && pa !== pb) {
+    return pa < pb ? -1 : 1;
+  }
+  const frac = (s: string) => {
+    const m = s.match(/\.(\d+)/);
+    return m ? m[1].padEnd(6, '0').slice(0, 6) : '000000';
+  };
+  const fa = frac(a);
+  const fb = frac(b);
+  if (fa !== fb) return fa < fb ? -1 : 1;
+  return 0;
+}
+
 export async function getIncrementalSyncDelta(params: {
   since: string;
   cursor?: IncrementalSyncCursor | null;
   recordBatchLimit?: number;
   serialBatchLimit?: number;
   tombstoneBatchLimit?: number;
+  metaBatchLimit?: number;
   allowedBranchIds: string[];
   allowedCategories: StockCategoryId[];
   isMaster: boolean;
@@ -15216,14 +15446,19 @@ export async function getIncrementalSyncDelta(params: {
   const recLimit = Math.max(10, Math.min(500, params.recordBatchLimit || 250));
   const serLimit = Math.max(10, Math.min(1000, params.serialBatchLimit || 500));
   const tombLimit = Math.max(10, Math.min(500, params.tombstoneBatchLimit || 200));
+  const metaLimit = Math.max(1, Math.min(100, params.metaBatchLimit || 50));
 
   const cursor = params.cursor || {};
   const recStartTs = cursor.recTs && Number.isFinite(Date.parse(cursor.recTs)) ? cursor.recTs : effectiveSinceIso;
-  const recStartKey = cursor.recKey || '';
+  const recStartKey = typeof cursor.recKey === 'string' ? cursor.recKey : '';
   const serStartTs = cursor.serTs && Number.isFinite(Date.parse(cursor.serTs)) ? cursor.serTs : effectiveSinceIso;
-  const serStartKey = cursor.serKey || '';
+  const serStartKey = typeof cursor.serKey === 'string' ? cursor.serKey : '';
   const tombStartTs = cursor.tombTs && Number.isFinite(Date.parse(cursor.tombTs)) ? cursor.tombTs : effectiveSinceIso;
-  const tombStartKey = cursor.tombKey || '';
+  const tombStartId = typeof cursor.tombId === 'number' && Number.isFinite(cursor.tombId) ? Math.max(0, Math.floor(cursor.tombId)) : 0;
+  const tombStartKey = typeof cursor.tombKey === 'string' ? cursor.tombKey : '';
+  const metaStartTs = cursor.metaTs && Number.isFinite(Date.parse(cursor.metaTs)) ? cursor.metaTs : effectiveSinceIso;
+  const metaStartKey = typeof cursor.metaKey === 'string' ? cursor.metaKey : '';
+  const shouldFetchMeta = cursor.metaDone !== true;
 
   const branchSet = new Set(params.allowedBranchIds);
   const catSet = new Set(params.allowedCategories);
@@ -15248,76 +15483,25 @@ export async function getIncrementalSyncDelta(params: {
     tombstones: [],
   };
 
+  // CRITICAL: Never mark metaDone=true before metadata sync actually finishes!
   const nextCursor: IncrementalSyncCursor = {
     recTs: recStartTs,
     recKey: recStartKey,
     serTs: serStartTs,
     serKey: serStartKey,
     tombTs: tombStartTs,
+    tombId: tombStartId,
     tombKey: tombStartKey,
-    metaDone: true,
+    metaTs: metaStartTs,
+    metaKey: metaStartKey,
+    metaDone: cursor.metaDone === true,
   };
   let hasMoreRecords = false;
   let hasMoreSerials = false;
   let hasMoreTombstones = false;
+  let hasMoreMeta = false;
 
-  // 1. Durable cursor-paginated tombstones (PG table when migrated, else full persistent fallback)
-  if (isPostgresConnected && pgPool && tombstonesTableAvailable !== false) {
-    try {
-      recordDbQuery(true);
-      const tRes = await pgQueryWithRetry(
-        `SELECT entity_type, entity_key, branch_id, category, deleted_at
-         FROM sync_tombstones
-         WHERE (deleted_at > $1) OR (deleted_at = $1 AND entity_key > $2)
-         ORDER BY deleted_at ASC, entity_key ASC
-         LIMIT $3`,
-        [tombStartTs, tombStartKey, tombLimit + 1]
-      );
-      tombstonesTableAvailable = true;
-      const rows = tRes.rows || [];
-      hasMoreTombstones = rows.length > tombLimit;
-      const slice = hasMoreTombstones ? rows.slice(0, tombLimit) : rows;
-      slice.forEach((r: any) => {
-        const tsIso = r.deleted_at instanceof Date ? r.deleted_at.toISOString() : String(r.deleted_at);
-        nextCursor.tombTs = tsIso;
-        nextCursor.tombKey = String(r.entity_key);
-        const cat = r.category as StockCategoryId | undefined;
-        if (cat && !canCat(cat)) return;
-        if (!params.isMaster && r.branch_id && !canBranch(r.branch_id)) return;
-        result.tombstones.push({
-          entityType: r.entity_type,
-          entityKey: r.entity_key,
-          branchId: r.branch_id || undefined,
-          category: cat,
-          deletedAt: tsIso,
-        });
-        result.hasChanges = true;
-      });
-    } catch {
-      tombstonesTableAvailable = false;
-    }
-  }
-  if (tombstonesTableAvailable === false || !(isPostgresConnected && pgPool)) {
-    const allTombs = await getSyncTombstonesSince(
-      tombStartTs,
-      params.isMaster ? [] : params.allowedBranchIds,
-      params.allowedCategories
-    );
-    const ordered = allTombs
-      .sort((a, b) => a.deletedAt.localeCompare(b.deletedAt) || a.entityKey.localeCompare(b.entityKey))
-      .filter((t) => t.deletedAt > tombStartTs || (t.deletedAt === tombStartTs && t.entityKey > tombStartKey));
-    hasMoreTombstones = ordered.length > tombLimit;
-    const slice = hasMoreTombstones ? ordered.slice(0, tombLimit) : ordered;
-    result.tombstones = slice;
-    if (slice.length > 0) {
-      const last = slice[slice.length - 1];
-      nextCursor.tombTs = last.deletedAt;
-      nextCursor.tombKey = last.entityKey;
-      result.hasChanges = true;
-    }
-  }
-
-  // Map metadata keys -> allowed category gate
+  // Map metadata keys -> allowed category gate (strict allowlist excludes all credentials/secrets/internal lock meta)
   const META_CATEGORY_MAP: Record<string, StockCategoryId | 'any' | 'factory'> = {
     columns: 'battery',
     team_members: 'any',
@@ -15352,11 +15536,14 @@ export async function getIncrementalSyncDelta(params: {
   };
 
   const applyChangedMeta = (key: string, rawVal: any) => {
+    if (!isMetaKeyAllowed(key)) return;
     const val = typeof rawVal === 'string' ? JSON.parse(rawVal) : rawVal;
     if (!val) return;
     if (key === 'system_meta') {
       if (val.resetEpoch) result.resetEpoch = val.resetEpoch;
       if (val.resetDateIST) result.resetDateIST = val.resetDateIST;
+      result.changedMetaKeys.push(key);
+      result.hasChanges = true;
       return;
     }
     if (key === 'columns' && Array.isArray(val)) result.columns = val;
@@ -15408,15 +15595,92 @@ export async function getIncrementalSyncDelta(params: {
     result.hasChanges = true;
   };
 
+  // Helper to apply tombstone slice consistently with branch/category checks
+  const applyTombstoneRows = (rows: any[], limit: number, fromSql: boolean) => {
+    hasMoreTombstones = rows.length > limit;
+    const slice = hasMoreTombstones ? rows.slice(0, limit) : rows;
+    slice.forEach((r: any) => {
+      const tsIso = fromSql ? formatPgRowCursorTs(r, 'deleted_at') : String(r.deletedAt || '');
+      const rowId = r.id !== undefined ? Number(r.id) : 0;
+      const entityKey = String(r.entity_key ?? r.entityKey ?? '');
+      nextCursor.tombTs = tsIso;
+      if (Number.isFinite(rowId) && rowId > 0) nextCursor.tombId = rowId;
+      nextCursor.tombKey = entityKey;
+      const cat = (r.category || undefined) as StockCategoryId | undefined;
+      const branchId = (r.branch_id ?? r.branchId ?? undefined) as string | undefined;
+      if (cat && !canCat(cat)) return;
+      if (!params.isMaster && branchId && !canBranch(branchId)) return;
+      result.tombstones.push({
+        id: rowId > 0 ? rowId : undefined,
+        entityType: r.entity_type ?? r.entityType,
+        entityKey,
+        branchId,
+        category: cat,
+        deletedAt: tsIso,
+      });
+      result.hasChanges = true;
+    });
+  };
+
+  // -------------------------------------------------------------------------
+  // MODE A: Direct PostgreSQL (exact row-value tuple keyset pagination)
+  // -------------------------------------------------------------------------
   if (isPostgresConnected && pgPool) {
     const queries: Array<Promise<void>> = [];
+
+    // A1. Durable tombstones keyed by unique (deleted_at, id)
+    if (tombstonesTableAvailable !== false) {
+      queries.push(
+        (async () => {
+          try {
+            recordDbQuery(true);
+            const tRes = await pgQueryWithRetry(
+              `SELECT id, entity_type, entity_key, branch_id, category, deleted_at,
+                      to_char(deleted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
+               FROM sync_tombstones
+               WHERE (deleted_at, id) > ($1::timestamptz, $2::bigint)
+               ORDER BY deleted_at ASC, id ASC
+               LIMIT $3`,
+              [tombStartTs, tombStartId, tombLimit + 1]
+            );
+            tombstonesTableAvailable = true;
+            applyTombstoneRows(tRes.rows || [], tombLimit, true);
+          } catch (err: any) {
+            if (isMissingTableError(err)) {
+              tombstonesTableAvailable = false;
+              const fallbackTombs = await getSyncTombstonesSince(
+                tombStartTs,
+                params.isMaster ? [] : params.allowedBranchIds,
+                params.allowedCategories
+              );
+              const ordered = fallbackTombs
+                .sort((a, b) => compareIsoWithMicroseconds(a.deletedAt, b.deletedAt) || (a.id || 0) - (b.id || 0) || a.entityKey.localeCompare(b.entityKey))
+                .filter((t) => {
+                  const cmp = compareIsoWithMicroseconds(t.deletedAt, tombStartTs);
+                  if (cmp > 0) return true;
+                  if (cmp < 0) return false;
+                  if (tombStartId > 0 && t.id !== undefined) return t.id > tombStartId;
+                  return t.entityKey > tombStartKey;
+                });
+              applyTombstoneRows(ordered, tombLimit, false);
+            } else {
+              throw err;
+            }
+          }
+        })()
+      );
+    }
+
     if (canCat('battery')) {
+      // A2. Stock records keyed by unique (updated_at, date)
       queries.push(
         (async () => {
           recordDbQuery(true);
           const recRes = await pgQueryWithRetry(
-            `SELECT date, data, updated_at FROM stock_records
-             WHERE (updated_at > $1) OR (updated_at = $1 AND date > $2)
+            `SELECT date, data, updated_at,
+                    to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
+             FROM stock_records
+             WHERE (updated_at, date::text) > ($1::timestamptz, $2::text)
              ORDER BY updated_at ASC, date ASC
              LIMIT $3`,
             [recStartTs, recStartKey, recLimit + 1]
@@ -15425,8 +15689,7 @@ export async function getIncrementalSyncDelta(params: {
           hasMoreRecords = rows.length > recLimit;
           const slice = hasMoreRecords ? rows.slice(0, recLimit) : rows;
           slice.forEach((row: any) => {
-            const tsIso = row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at);
-            nextCursor.recTs = tsIso;
+            nextCursor.recTs = formatPgRowCursorTs(row, 'updated_at');
             nextCursor.recKey = String(row.date);
             const parsed = typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
             const bId = parsed?.branchId || parseBatteryRecordKey(row.date).branchId;
@@ -15437,12 +15700,16 @@ export async function getIncrementalSyncDelta(params: {
           });
         })()
       );
+
+      // A3. Battery serials keyed by unique (updated_at, serial_no)
       queries.push(
         (async () => {
           recordDbQuery(true);
           const serRes = await pgQueryWithRetry(
-            `SELECT serial_no, data, updated_at FROM battery_serials
-             WHERE (updated_at > $1) OR (updated_at = $1 AND serial_no > $2)
+            `SELECT serial_no, data, updated_at,
+                    to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
+             FROM battery_serials
+             WHERE (updated_at, serial_no::text) > ($1::timestamptz, $2::text)
              ORDER BY updated_at ASC, serial_no ASC
              LIMIT $3`,
             [serStartTs, serStartKey, serLimit + 1]
@@ -15451,8 +15718,7 @@ export async function getIncrementalSyncDelta(params: {
           hasMoreSerials = rows.length > serLimit;
           const slice = hasMoreSerials ? rows.slice(0, serLimit) : rows;
           slice.forEach((row: any) => {
-            const tsIso = row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at);
-            nextCursor.serTs = tsIso;
+            nextCursor.serTs = formatPgRowCursorTs(row, 'updated_at');
             nextCursor.serKey = String(row.serial_no);
             const parsed = typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
             if (canBranch(parsed?.branchId)) {
@@ -15464,58 +15730,129 @@ export async function getIncrementalSyncDelta(params: {
       );
     }
 
-    if (!cursor.metaDone) {
+    // A4. Metadata keyed by unique (updated_at, key), only until metaDone=true
+    if (shouldFetchMeta) {
       queries.push(
         (async () => {
           recordDbQuery(true);
-          const metaKeyRes = await pgQueryWithRetry(
-            'SELECT key, updated_at FROM battery_metadata WHERE updated_at > $1',
-            [effectiveSinceIso]
+          const metaRes = await pgQueryWithRetry(
+            `SELECT key, data, updated_at,
+                    to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
+             FROM battery_metadata
+             WHERE (updated_at, key::text) > ($1::timestamptz, $2::text)
+               AND key NOT IN ('admin_credentials', 'branch_credentials', 'session_signing_secrets', 'backup_meta', 'sync_tombstones')
+             ORDER BY updated_at ASC, key ASC
+             LIMIT $3`,
+            [metaStartTs, metaStartKey, metaLimit + 1]
           );
-          const keysToFetch = metaKeyRes.rows
-            .map((r: any) => String(r.key))
-            .filter((k) => isMetaKeyAllowed(k));
-          if (keysToFetch.length > 0) {
-            recordDbQuery(true);
-            const metaDataRes = await pgQueryWithRetry(
-              'SELECT key, data FROM battery_metadata WHERE key = ANY($1::text[])',
-              [keysToFetch]
-            );
-            metaDataRes.rows.forEach((r: any) => applyChangedMeta(String(r.key), r.data));
-          }
+          const rows = metaRes.rows || [];
+          hasMoreMeta = rows.length > metaLimit;
+          const slice = hasMoreMeta ? rows.slice(0, metaLimit) : rows;
+          slice.forEach((r: any) => {
+            nextCursor.metaTs = formatPgRowCursorTs(r, 'updated_at');
+            nextCursor.metaKey = String(r.key);
+            applyChangedMeta(String(r.key), r.data);
+          });
+          nextCursor.metaDone = !hasMoreMeta;
         })()
       );
     }
 
     await Promise.all(queries);
-    result.hasMore = hasMoreRecords || hasMoreSerials || hasMoreTombstones;
+    result.hasMore = hasMoreRecords || hasMoreSerials || hasMoreTombstones || hasMoreMeta;
     result.nextCursor = result.hasMore ? nextCursor : null;
     result.checkpointAt = result.hasMore ? undefined : serverTime;
     return result;
   }
 
+  // -------------------------------------------------------------------------
+  // MODE B: Supabase REST (secured DB keyset RPCs + PostgREST .or() DB keyset fallback)
+  // -------------------------------------------------------------------------
   if (isSupabaseReady && supabaseClient) {
     const queries: Array<Promise<void>> = [];
+    const warnRpcOnce = (rpcName: string) => {
+      if (!hasWarnedMissingKeysetRpc) {
+        hasWarnedMissingKeysetRpc = true;
+        console.warn(
+          `[DBMS] Supabase RPC "${rpcName}" not found; using DB-level PostgREST keyset filter fallback. Apply supabase/migrations/20261223020000_keyset_sync_rpc_and_audit.sql for microsecond-accurate keyset RPCs.`
+        );
+      }
+    };
+
+    // B1. Tombstones via RPC or DB-level PostgREST keyset filter
+    queries.push(
+      (async () => {
+        recordDbQuery(true);
+        const { data: rpcData, error: rpcErr } = await supabaseClient!.rpc('rpc_sync_tombstones_page', {
+          p_cursor_ts: tombStartTs,
+          p_cursor_id: tombStartId,
+          p_limit: tombLimit + 1,
+        });
+        if (!rpcErr && Array.isArray(rpcData)) {
+          tombstonesTableAvailable = true;
+          applyTombstoneRows(rpcData, tombLimit, true);
+          return;
+        }
+        if (rpcErr && !isMissingRelationOrRpcError(rpcErr)) {
+          throw rpcErr;
+        }
+        if (rpcErr) warnRpcOnce('rpc_sync_tombstones_page');
+        const orFilter = buildPostgrestNumericKeysetOrFilter('deleted_at', 'id', tombStartTs, tombStartId);
+        const { data, error } = await supabaseClient!
+          .from('sync_tombstones')
+          .select('id, entity_type, entity_key, branch_id, category, deleted_at')
+          .or(orFilter)
+          .order('deleted_at', { ascending: true })
+          .order('id', { ascending: true })
+          .limit(tombLimit + 1);
+        if (error) {
+          if (isMissingTableError(error)) {
+            if (isStrictRemoteRequired()) {
+              throw new Error(
+                'Required table "sync_tombstones" is missing in Supabase. Run supabase/migrations/20261223020000_keyset_sync_rpc_and_audit.sql.'
+              );
+            }
+            tombstonesTableAvailable = false;
+            return;
+          }
+          throw error;
+        }
+        tombstonesTableAvailable = true;
+        applyTombstoneRows(data || [], tombLimit, true);
+      })()
+    );
+
     if (canCat('battery')) {
+      // B2. Stock records via RPC or DB-level PostgREST keyset filter
       queries.push(
         (async () => {
           recordDbQuery(true);
-          const { data, error } = await supabaseClient!
-            .from('stock_records')
-            .select('date, data, updated_at')
-            .gte('updated_at', recStartTs)
-            .order('updated_at', { ascending: true })
-            .order('date', { ascending: true })
-            .limit(recLimit + 1);
-          if (error) throw error;
-          const rows = (data || []).filter((r: any) => {
-            const ts = String(r.updated_at || '');
-            return ts > recStartTs || (ts === recStartTs && String(r.date) > recStartKey);
+          const { data: rpcData, error: rpcErr } = await supabaseClient!.rpc('rpc_sync_records_page', {
+            p_cursor_ts: recStartTs,
+            p_cursor_key: recStartKey,
+            p_limit: recLimit + 1,
           });
+          let rows: any[];
+          if (!rpcErr && Array.isArray(rpcData)) {
+            rows = rpcData;
+          } else {
+            if (rpcErr && !isMissingRelationOrRpcError(rpcErr)) throw rpcErr;
+            if (rpcErr) warnRpcOnce('rpc_sync_records_page');
+            const orFilter = buildPostgrestKeysetOrFilter('updated_at', 'date', recStartTs, recStartKey);
+            const { data, error } = await supabaseClient!
+              .from('stock_records')
+              .select('date, data, updated_at')
+              .or(orFilter)
+              .order('updated_at', { ascending: true })
+              .order('date', { ascending: true })
+              .limit(recLimit + 1);
+            if (error) throw error;
+            rows = data || [];
+          }
           hasMoreRecords = rows.length > recLimit;
           const slice = hasMoreRecords ? rows.slice(0, recLimit) : rows;
           slice.forEach((row: any) => {
-            nextCursor.recTs = String(row.updated_at);
+            nextCursor.recTs = formatPgRowCursorTs(row, 'updated_at');
             nextCursor.recKey = String(row.date);
             const parsed = typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
             const bId = parsed?.branchId || parseBatteryRecordKey(row.date).branchId;
@@ -15526,25 +15863,37 @@ export async function getIncrementalSyncDelta(params: {
           });
         })()
       );
+
+      // B3. Battery serials via RPC or DB-level PostgREST keyset filter
       queries.push(
         (async () => {
           recordDbQuery(true);
-          const { data, error } = await supabaseClient!
-            .from('battery_serials')
-            .select('serial_no, data, updated_at')
-            .gte('updated_at', serStartTs)
-            .order('updated_at', { ascending: true })
-            .order('serial_no', { ascending: true })
-            .limit(serLimit + 1);
-          if (error) throw error;
-          const rows = (data || []).filter((r: any) => {
-            const ts = String(r.updated_at || '');
-            return ts > serStartTs || (ts === serStartTs && String(r.serial_no) > serStartKey);
+          const { data: rpcData, error: rpcErr } = await supabaseClient!.rpc('rpc_sync_serials_page', {
+            p_cursor_ts: serStartTs,
+            p_cursor_key: serStartKey,
+            p_limit: serLimit + 1,
           });
+          let rows: any[];
+          if (!rpcErr && Array.isArray(rpcData)) {
+            rows = rpcData;
+          } else {
+            if (rpcErr && !isMissingRelationOrRpcError(rpcErr)) throw rpcErr;
+            if (rpcErr) warnRpcOnce('rpc_sync_serials_page');
+            const orFilter = buildPostgrestKeysetOrFilter('updated_at', 'serial_no', serStartTs, serStartKey);
+            const { data, error } = await supabaseClient!
+              .from('battery_serials')
+              .select('serial_no, data, updated_at')
+              .or(orFilter)
+              .order('updated_at', { ascending: true })
+              .order('serial_no', { ascending: true })
+              .limit(serLimit + 1);
+            if (error) throw error;
+            rows = data || [];
+          }
           hasMoreSerials = rows.length > serLimit;
           const slice = hasMoreSerials ? rows.slice(0, serLimit) : rows;
           slice.forEach((row: any) => {
-            nextCursor.serTs = String(row.updated_at);
+            nextCursor.serTs = formatPgRowCursorTs(row, 'updated_at');
             nextCursor.serKey = String(row.serial_no);
             const parsed = typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
             if (canBranch(parsed?.branchId)) {
@@ -15555,39 +15904,75 @@ export async function getIncrementalSyncDelta(params: {
         })()
       );
     }
-    if (!cursor.metaDone) {
+
+    // B4. Metadata via RPC or DB-level PostgREST keyset filter
+    if (shouldFetchMeta) {
       queries.push(
         (async () => {
           recordDbQuery(true);
-          const { data: metaKeys, error: keysErr } = await supabaseClient!
-            .from('battery_metadata')
-            .select('key, updated_at')
-            .gt('updated_at', effectiveSinceIso);
-          if (keysErr) throw keysErr;
-          const keysToFetch = (metaKeys || [])
-            .map((r: any) => String(r.key))
-            .filter((k) => isMetaKeyAllowed(k));
-          if (keysToFetch.length > 0) {
-            recordDbQuery(true);
-            const { data: metaRows, error: rowsErr } = await supabaseClient!
+          const { data: rpcData, error: rpcErr } = await supabaseClient!.rpc('rpc_sync_metadata_page', {
+            p_cursor_ts: metaStartTs,
+            p_cursor_key: metaStartKey,
+            p_limit: metaLimit + 1,
+          });
+          let rows: any[];
+          if (!rpcErr && Array.isArray(rpcData)) {
+            rows = rpcData;
+          } else {
+            if (rpcErr && !isMissingRelationOrRpcError(rpcErr)) throw rpcErr;
+            if (rpcErr) warnRpcOnce('rpc_sync_metadata_page');
+            const orFilter = buildPostgrestKeysetOrFilter('updated_at', 'key', metaStartTs, metaStartKey);
+            const { data, error } = await supabaseClient!
               .from('battery_metadata')
-              .select('key, data')
-              .in('key', keysToFetch);
-            if (rowsErr) throw rowsErr;
-            (metaRows || []).forEach((r: any) => applyChangedMeta(String(r.key), r.data));
+              .select('key, data, updated_at')
+              .or(orFilter)
+              .not('key', 'in', '("admin_credentials","branch_credentials","session_signing_secrets","backup_meta","sync_tombstones")')
+              .order('updated_at', { ascending: true })
+              .order('key', { ascending: true })
+              .limit(metaLimit + 1);
+            if (error) throw error;
+            rows = data || [];
           }
+          hasMoreMeta = rows.length > metaLimit;
+          const slice = hasMoreMeta ? rows.slice(0, metaLimit) : rows;
+          slice.forEach((r: any) => {
+            nextCursor.metaTs = formatPgRowCursorTs(r, 'updated_at');
+            nextCursor.metaKey = String(r.key);
+            applyChangedMeta(String(r.key), r.data);
+          });
+          nextCursor.metaDone = !hasMoreMeta;
         })()
       );
     }
+
     await Promise.all(queries);
-    result.hasMore = hasMoreRecords || hasMoreSerials || hasMoreTombstones;
+    result.hasMore = hasMoreRecords || hasMoreSerials || hasMoreTombstones || hasMoreMeta;
     result.nextCursor = result.hasMore ? nextCursor : null;
     result.checkpointAt = result.hasMore ? undefined : serverTime;
     return result;
   }
 
-  // Local JSON fallback (supports cursor pagination for isolated automated testing!)
-  const local = readLocalFile();
+  // -------------------------------------------------------------------------
+  // MODE C: Local JSON fallback (dev / isolated test mode ONLY)
+  // -------------------------------------------------------------------------
+  const local = readLocalFile() as any;
+
+  // C1. Local tombstones keyed by (deletedAt, id)
+  await ensureTombstonesLoaded();
+  const localTombs: SyncTombstoneEntry[] = Array.isArray(local.syncTombstones)
+    ? local.syncTombstones
+    : memoryTombstones;
+  const orderedTombs = [...localTombs]
+    .sort((a, b) => compareIsoWithMicroseconds(a.deletedAt, b.deletedAt) || (a.id || 0) - (b.id || 0) || a.entityKey.localeCompare(b.entityKey))
+    .filter((t) => {
+      const cmp = compareIsoWithMicroseconds(t.deletedAt, tombStartTs);
+      if (cmp > 0) return true;
+      if (cmp < 0) return false;
+      if (tombStartId > 0 && t.id !== undefined) return t.id > tombStartId;
+      return t.entityKey > tombStartKey;
+    });
+  applyTombstoneRows(orderedTombs, tombLimit, false);
+
   if (canCat('battery')) {
     const recEntries = Object.entries(local.records || {})
       .map(([k, r]: [string, any]) => ({
@@ -15595,8 +15980,12 @@ export async function getIncrementalSyncDelta(params: {
         val: r,
         ts: r?.lastModified && Number.isFinite(Date.parse(r.lastModified)) ? new Date(r.lastModified).toISOString() : '',
       }))
-      .filter((e) => e.ts && (e.ts > recStartTs || (e.ts === recStartTs && e.key > recStartKey)))
-      .sort((a, b) => a.ts.localeCompare(b.ts) || a.key.localeCompare(b.key));
+      .filter((e) => {
+        if (!e.ts) return false;
+        const cmp = compareIsoWithMicroseconds(e.ts, recStartTs);
+        return cmp > 0 || (cmp === 0 && e.key > recStartKey);
+      })
+      .sort((a, b) => compareIsoWithMicroseconds(a.ts, b.ts) || a.key.localeCompare(b.key));
     hasMoreRecords = recEntries.length > recLimit;
     (hasMoreRecords ? recEntries.slice(0, recLimit) : recEntries).forEach((e) => {
       nextCursor.recTs = e.ts;
@@ -15616,8 +16005,12 @@ export async function getIncrementalSyncDelta(params: {
             ? new Date(s.updatedAt || s.lastModified).toISOString()
             : '',
       }))
-      .filter((e) => e.ts && (e.ts > serStartTs || (e.ts === serStartTs && e.key > serStartKey)))
-      .sort((a, b) => a.ts.localeCompare(b.ts) || a.key.localeCompare(b.key));
+      .filter((e) => {
+        if (!e.ts) return false;
+        const cmp = compareIsoWithMicroseconds(e.ts, serStartTs);
+        return cmp > 0 || (cmp === 0 && e.key > serStartKey);
+      })
+      .sort((a, b) => compareIsoWithMicroseconds(a.ts, b.ts) || a.key.localeCompare(b.key));
     hasMoreSerials = serEntries.length > serLimit;
     (hasMoreSerials ? serEntries.slice(0, serLimit) : serEntries).forEach((e) => {
       nextCursor.serTs = e.ts;
@@ -15628,11 +16021,84 @@ export async function getIncrementalSyncDelta(params: {
       }
     });
   }
-  result.hasMore = hasMoreRecords || hasMoreSerials || hasMoreTombstones;
+
+  // C4. Local metadata sync with keyset pagination
+  if (shouldFetchMeta) {
+    const localMetaUpdatedAt: Record<string, string> = local.metaUpdatedAt || {};
+    const localMetaCandidates: Array<{ key: string; val: any; ts: string }> = [
+      { key: 'columns', val: local.columns, ts: localMetaUpdatedAt.columns || '' },
+      { key: 'team_members', val: local.teamMembers, ts: localMetaUpdatedAt.team_members || '' },
+      { key: 'charger_columns', val: local.chargerColumns, ts: localMetaUpdatedAt.charger_columns || '' },
+      { key: 'charger_ledgers', val: local.chargerLedgers, ts: localMetaUpdatedAt.charger_ledgers || '' },
+      { key: 'charger_serials', val: local.chargerSerials, ts: localMetaUpdatedAt.charger_serials || '' },
+      { key: 'charger_records', val: local.chargerRecords, ts: localMetaUpdatedAt.charger_records || '' },
+      { key: 'vehicle_columns', val: local.vehicleColumns, ts: localMetaUpdatedAt.vehicle_columns || '' },
+      { key: 'vehicle_ledgers', val: local.vehicleLedgers, ts: localMetaUpdatedAt.vehicle_ledgers || '' },
+      { key: 'vehicle_serials', val: local.vehicleSerials, ts: localMetaUpdatedAt.vehicle_serials || '' },
+      { key: 'vehicle_records', val: local.vehicleRecords, ts: localMetaUpdatedAt.vehicle_records || '' },
+      { key: 'chassis_columns', val: local.chassisColumns, ts: localMetaUpdatedAt.chassis_columns || '' },
+      { key: 'chassis_ledgers', val: local.chassisLedgers, ts: localMetaUpdatedAt.chassis_ledgers || '' },
+      { key: 'chassis_serials', val: local.chassisSerials, ts: localMetaUpdatedAt.chassis_serials || '' },
+      { key: 'motor_columns', val: local.motorColumns, ts: localMetaUpdatedAt.motor_columns || '' },
+      { key: 'motor_ledgers', val: local.motorLedgers, ts: localMetaUpdatedAt.motor_ledgers || '' },
+      { key: 'motor_serials', val: local.motorSerials, ts: localMetaUpdatedAt.motor_serials || '' },
+      { key: 'controller_columns', val: local.controllerColumns, ts: localMetaUpdatedAt.controller_columns || '' },
+      { key: 'controller_ledgers', val: local.controllerLedgers, ts: localMetaUpdatedAt.controller_ledgers || '' },
+      { key: 'controller_serials', val: local.controllerSerials, ts: localMetaUpdatedAt.controller_serials || '' },
+      { key: 'manufacturing_logs', val: local.manufacturingLogs, ts: localMetaUpdatedAt.manufacturing_logs || '' },
+      { key: 'branch_transfers', val: local.transfers, ts: localMetaUpdatedAt.branch_transfers || '' },
+      { key: 'system_meta', val: { resetEpoch: getResetEpoch(), resetDateIST: getResetDateIST() }, ts: localMetaUpdatedAt.system_meta || '' },
+    ]
+      .filter((m) => m.val !== undefined && m.ts && Number.isFinite(Date.parse(m.ts)))
+      .filter((m) => {
+        const cmp = compareIsoWithMicroseconds(m.ts, metaStartTs);
+        return cmp > 0 || (cmp === 0 && m.key > metaStartKey);
+      })
+      .sort((a, b) => compareIsoWithMicroseconds(a.ts, b.ts) || a.key.localeCompare(b.key));
+
+    hasMoreMeta = localMetaCandidates.length > metaLimit;
+    (hasMoreMeta ? localMetaCandidates.slice(0, metaLimit) : localMetaCandidates).forEach((m) => {
+      nextCursor.metaTs = m.ts;
+      nextCursor.metaKey = m.key;
+      applyChangedMeta(m.key, m.val);
+    });
+    nextCursor.metaDone = !hasMoreMeta;
+  }
+
+  result.hasMore = hasMoreRecords || hasMoreSerials || hasMoreTombstones || hasMoreMeta;
   result.nextCursor = result.hasMore ? nextCursor : null;
   result.checkpointAt = result.hasMore ? undefined : serverTime;
   return result;
 }
+
+// Non-production test adapter hook (strictly blocked when NODE_ENV === 'production')
+export function __setDbAdaptersForTesting(opts: {
+  pgPool?: any | null;
+  isPostgresConnected?: boolean;
+  supabaseClient?: any | null;
+  isSupabaseReady?: boolean;
+  tombstonesTableAvailable?: boolean | null;
+  resetTombstoneCache?: boolean;
+  resetRpcWarning?: boolean;
+}): void {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Test DB adapters are disabled in production.');
+  }
+  if ('pgPool' in opts) pgPool = opts.pgPool;
+  if ('isPostgresConnected' in opts) isPostgresConnected = Boolean(opts.isPostgresConnected);
+  if ('supabaseClient' in opts) supabaseClient = opts.supabaseClient;
+  if ('isSupabaseReady' in opts) isSupabaseReady = Boolean(opts.isSupabaseReady);
+  if ('tombstonesTableAvailable' in opts) tombstonesTableAvailable = opts.tombstonesTableAvailable ?? null;
+  if (opts.resetTombstoneCache) {
+    memoryTombstones = [];
+    hasLoadedTombstonesFromDb = false;
+    nextLocalTombstoneId = 1;
+  }
+  if (opts.resetRpcWarning) {
+    hasWarnedMissingKeysetRpc = false;
+  }
+}
+
 
 
 

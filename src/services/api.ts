@@ -6318,7 +6318,10 @@ export interface IncrementalSyncCursor {
   serTs?: string;
   serKey?: string;
   tombTs?: string;
+  tombId?: number;
   tombKey?: string;
+  metaTs?: string;
+  metaKey?: string;
   metaDone?: boolean;
 }
 

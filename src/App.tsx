@@ -2433,7 +2433,7 @@ export default function App() {
       let cursor: any = null;
       let completedAllBatches = false;
       let finalCheckpointAt: string | null = null;
-      const MAX_BATCHES = 40;
+      const MAX_BATCHES = 100;
 
       for (let batchIdx = 0; batchIdx < MAX_BATCHES; batchIdx++) {
         const delta = await apiFetchIncrementalDelta(startSince, cursor);
@@ -2600,6 +2600,50 @@ export default function App() {
           return next;
         });
       }
+      // Apply factory component column/ledger/serial deltas (chassis, motor, controller)
+      (['chassis', 'motor', 'controller'] as const).forEach((compCat) => {
+        const hooks = getComponentHooks(compCat);
+        const colDelta = (delta as any)[`${compCat}Columns`] as BatteryColumn[] | undefined;
+        if (colDelta && Array.isArray(colDelta) && colDelta.length > 0) {
+          hooks.setColumns(colDelta);
+          hooks.saveColumnsLocal(colDelta);
+        }
+        const ledgerDelta = (delta as any)[`${compCat}Ledgers`] as Record<string, DayRecord> | undefined;
+        if (ledgerDelta && Object.keys(ledgerDelta).length > 0) {
+          const protectedSet = new Set(getPendingComponentLedgerSyncKeys(compCat));
+          hooks.setLedgers((prev) => {
+            const next = { ...prev };
+            let changed = false;
+            Object.entries(ledgerDelta).forEach(([k, v]) => {
+              if (!v || protectedSet.has(k)) return;
+              next[k] = v;
+              changed = true;
+            });
+            if (!changed) return prev;
+            hooks.ledgersRef.current = next;
+            hooks.saveLedgersLocal(next);
+            return next;
+          });
+        }
+        const serialDelta = (delta as any)[`${compCat}Serials`] as Record<string, BatterySerialItem> | undefined;
+        if (serialDelta && Object.keys(serialDelta).length > 0) {
+          const protectedSet = new Set(getPendingComponentSerialSyncKeys(compCat));
+          hooks.setSerials((prev) => {
+            const next = { ...prev };
+            let changed = false;
+            Object.entries(serialDelta).forEach(([k, v]) => {
+              const clean = String(k).trim().toUpperCase();
+              if (!v || protectedSet.has(clean)) return;
+              next[clean] = { ...v, serialNo: clean };
+              changed = true;
+            });
+            if (!changed) return prev;
+            hooks.serialsRef.current = next;
+            saveLocalComponentSerials(compCat, next);
+            return next;
+          });
+        }
+      });
 
       // Apply server deletion tombstones so removed records never remain stale
       if (Array.isArray(delta.tombstones) && delta.tombstones.length > 0) {
