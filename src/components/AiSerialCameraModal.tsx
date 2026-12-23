@@ -24,23 +24,46 @@ interface AiSerialCameraModalProps {
   modelHint?: string;
 }
 
+const PRIMARY_OCR_MAX_DIM = 1280;
+const PRIMARY_OCR_JPEG_QUALITY = 0.78;
+const FALLBACK_OCR_MAX_DIM = 1600;
+const FALLBACK_OCR_JPEG_QUALITY = 0.88;
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Failed to encode compressed photo.'));
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.readAsDataURL(blob);
+  });
+}
+
 function canvasToFileAndDataUrl(
-  canvas: HTMLCanvasElement
+  canvas: HTMLCanvasElement,
+  quality = PRIMARY_OCR_JPEG_QUALITY
 ): Promise<{ dataUrl: string; mimeType: string; file?: File }> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     canvas.toBlob(
-      (blob) => {
-        const file = blob
-          ? new File([blob], 'ai-camera-capture.jpg', { type: 'image/jpeg' })
-          : undefined;
-        resolve({
-          dataUrl: canvas.toDataURL('image/jpeg', 0.92),
-          mimeType: 'image/jpeg',
-          file,
-        });
+      async (blob) => {
+        if (!blob) {
+          reject(new Error('Could not compress captured photo.'));
+          return;
+        }
+        try {
+          // Single-pass JPEG encoding: derive dataUrl from the same compressed Blob (EXIF stripped by canvas)
+          const dataUrl = await blobToDataUrl(blob);
+          const file = new File([blob], 'ai-camera-capture.jpg', { type: 'image/jpeg' });
+          resolve({
+            dataUrl,
+            mimeType: 'image/jpeg',
+            file,
+          });
+        } catch (err) {
+          reject(err);
+        }
       },
       'image/jpeg',
-      0.92
+      quality
     );
   });
 }
@@ -48,9 +71,11 @@ function canvasToFileAndDataUrl(
 async function compressImageDataUrl(
   source: HTMLImageElement | HTMLVideoElement,
   naturalWidth: number,
-  naturalHeight: number
+  naturalHeight: number,
+  options?: { maxDim?: number; quality?: number }
 ): Promise<{ dataUrl: string; mimeType: string; file?: File }> {
-  const maxDim = 1600;
+  const maxDim = options?.maxDim ?? PRIMARY_OCR_MAX_DIM;
+  const quality = options?.quality ?? PRIMARY_OCR_JPEG_QUALITY;
   let targetW = naturalWidth || 1280;
   let targetH = naturalHeight || 720;
 
@@ -71,11 +96,17 @@ async function compressImageDataUrl(
   if (!ctx) {
     throw new Error('Could not prepare image canvas.');
   }
+  // Redrawing via canvas strips unnecessary EXIF / GPS / camera metadata automatically
   ctx.drawImage(source, 0, 0, targetW, targetH);
-  return await canvasToFileAndDataUrl(canvas);
+  return await canvasToFileAndDataUrl(canvas, quality);
 }
 
-function fileToCompressedDataUrl(file: File): Promise<{ dataUrl: string; mimeType: string; file: File }> {
+function fileToCompressedDataUrl(file: File): Promise<{
+  dataUrl: string;
+  mimeType: string;
+  file: File;
+  buildHighQualityFallback?: () => Promise<{ dataUrl: string; mimeType: string; file?: File }>;
+}> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error('Failed to read selected photo.'));
@@ -84,15 +115,26 @@ function fileToCompressedDataUrl(file: File): Promise<{ dataUrl: string; mimeTyp
       const img = new Image();
       img.onload = async () => {
         try {
-          const compressed = await compressImageDataUrl(
-            img,
-            img.naturalWidth || img.width,
-            img.naturalHeight || img.height
-          );
+          const natW = img.naturalWidth || img.width;
+          const natH = img.naturalHeight || img.height;
+          const compressed = await compressImageDataUrl(img, natW, natH, {
+            maxDim: PRIMARY_OCR_MAX_DIM,
+            quality: PRIMARY_OCR_JPEG_QUALITY,
+          });
+          // Only offer a lazy higher-resolution retry when the original actually exceeded primary size
+          const buildHighQualityFallback =
+            natW > PRIMARY_OCR_MAX_DIM || natH > PRIMARY_OCR_MAX_DIM
+              ? async () =>
+                  await compressImageDataUrl(img, natW, natH, {
+                    maxDim: FALLBACK_OCR_MAX_DIM,
+                    quality: FALLBACK_OCR_JPEG_QUALITY,
+                  })
+              : undefined;
           resolve({
             dataUrl: compressed.dataUrl,
             mimeType: compressed.mimeType,
             file: compressed.file || file,
+            buildHighQualityFallback,
           });
         } catch {
           resolve({ dataUrl: rawUrl, mimeType: file.type || 'image/jpeg', file });
@@ -173,6 +215,7 @@ export const AiSerialCameraModal: React.FC<AiSerialCameraModalProps> = ({
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const analyzeInFlightRef = useRef<boolean>(false);
   const nativeCameraInputRef = useRef<HTMLInputElement | null>(null);
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -188,6 +231,7 @@ export const AiSerialCameraModal: React.FC<AiSerialCameraModalProps> = ({
     dataUrl: string;
     mimeType: string;
     file?: File;
+    buildHighQualityFallback?: () => Promise<{ dataUrl: string; mimeType: string; file?: File }>;
   } | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -269,15 +313,24 @@ export const AiSerialCameraModal: React.FC<AiSerialCameraModalProps> = ({
   }, [isOpen, startCameraStream, stopCameraStream]);
 
   const analyzePhoto = useCallback(
-    async (dataUrl: string, mimeType: string, file?: File) => {
+    async (
+      dataUrl: string,
+      mimeType: string,
+      file?: File,
+      buildHighQualityFallback?: () => Promise<{ dataUrl: string; mimeType: string; file?: File }>
+    ) => {
+      // Prevent duplicate concurrent Gemini OCR submissions
+      if (analyzeInFlightRef.current) return;
+      analyzeInFlightRef.current = true;
+
       setCapturedPhotoUrl(dataUrl);
-      setCapturedPhotoPayload({ dataUrl, mimeType, file });
+      setCapturedPhotoPayload({ dataUrl, mimeType, file, buildHighQualityFallback });
       setIsAnalyzing(true);
       setErrorMsg(null);
       stopCameraStream();
 
       try {
-        // 1. Fast on-device barcode / QR decode first (works offline without API key)
+        // 1. Fast on-device barcode / QR decode first (zero server bandwidth & offline-ready)
         const barcodeHits = await tryDecodeBarcodesOnDevice(dataUrl, file);
         if (barcodeHits.length > 0) {
           onSerialsDetected({
@@ -290,13 +343,34 @@ export const AiSerialCameraModal: React.FC<AiSerialCameraModalProps> = ({
           return;
         }
 
-        // 2. Gemini AI Vision OCR for printed / etched / stamped serial text
-        const result = await apiScanSerialFromPhoto({
+        // 2. Gemini AI Vision OCR with compressed primary image (max 1280px @ 0.78 JPEG)
+        let result = await apiScanSerialFromPhoto({
           imageBase64: dataUrl,
           mimeType,
           category,
           modelHint,
         });
+
+        // 3. Single higher-resolution fallback (1600px @ 0.88 JPEG) ONLY if confidence is low / no serial found
+        if (
+          buildHighQualityFallback &&
+          (!result.serialNos || result.serialNos.length === 0 || result.confidence === 'low')
+        ) {
+          try {
+            const hq = await buildHighQualityFallback();
+            const retryResult = await apiScanSerialFromPhoto({
+              imageBase64: hq.dataUrl,
+              mimeType: hq.mimeType,
+              category,
+              modelHint,
+            });
+            if (retryResult.serialNos && retryResult.serialNos.length > 0) {
+              result = retryResult;
+            }
+          } catch {
+            // Keep primary OCR result if fallback fails
+          }
+        }
 
         if (!result.serialNos || result.serialNos.length === 0) {
           setErrorMsg(
@@ -313,6 +387,8 @@ export const AiSerialCameraModal: React.FC<AiSerialCameraModalProps> = ({
       } catch (err: any) {
         setErrorMsg(err?.message || 'AI could not read the photo. Please retake or try another photo.');
         setIsAnalyzing(false);
+      } finally {
+        analyzeInFlightRef.current = false;
       }
     },
     [category, modelHint, onClose, onSerialsDetected, stopCameraStream]
@@ -320,7 +396,7 @@ export const AiSerialCameraModal: React.FC<AiSerialCameraModalProps> = ({
 
   const handleCaptureFromLiveVideo = async () => {
     const video = videoRef.current;
-    if (!video || !isCameraActive || isAnalyzing) return;
+    if (!video || !isCameraActive || isAnalyzing || analyzeInFlightRef.current) return;
 
     try {
       const vw = video.videoWidth || 1280;
@@ -335,11 +411,12 @@ export const AiSerialCameraModal: React.FC<AiSerialCameraModalProps> = ({
   const handleFilePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const picked = e.target.files?.[0];
     e.target.value = '';
-    if (!picked) return;
+    if (!picked || analyzeInFlightRef.current) return;
 
     try {
-      const { dataUrl, mimeType, file } = await fileToCompressedDataUrl(picked);
-      await analyzePhoto(dataUrl, mimeType, file);
+      const { dataUrl, mimeType, file, buildHighQualityFallback } =
+        await fileToCompressedDataUrl(picked);
+      await analyzePhoto(dataUrl, mimeType, file, buildHighQualityFallback);
     } catch (err: any) {
       setErrorMsg(err?.message || 'Could not process the selected photo.');
     }

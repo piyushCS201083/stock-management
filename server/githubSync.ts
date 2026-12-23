@@ -1,3 +1,5 @@
+import { recordGithubSyncCall } from './diagnostics.ts';
+
 export interface GitHubSyncConfigStatus {
   configured: boolean;
   repo?: string;
@@ -90,10 +92,12 @@ export async function commitHashedCredentialsToGitHub(
   };
 
   try {
+    recordGithubSyncCall();
     let existingSha: string | undefined;
     const getRes = await fetch(`${apiUrl}?ref=${encodeURIComponent(cfg.branch)}`, {
       method: 'GET',
       headers,
+      signal: AbortSignal.timeout(15000),
     });
     if (getRes.ok) {
       const existingJson: any = await getRes.json();
@@ -124,6 +128,7 @@ export async function commitHashedCredentialsToGitHub(
       method: 'PUT',
       headers,
       body: JSON.stringify(putBody),
+      signal: AbortSignal.timeout(15000),
     });
 
     const putText = await putRes.text();

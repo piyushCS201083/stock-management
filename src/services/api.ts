@@ -246,46 +246,65 @@ function mapHealthResponse(data: any, resolvedUrl: string): BackendStatus {
   };
 }
 
-export async function checkBackendHealth(): Promise<BackendStatus> {
-  const base = getApiBaseUrl();
-  const candidates = base ? [base, ''] : [''];
-  let lastError = 'Cannot reach backend';
-  let lastStatus: number | null = null;
+let inFlightHealthCheckPromise: Promise<BackendStatus> | null = null;
+let lastHealthCache: { value: BackendStatus; at: number } | null = null;
 
-  for (const candidateBase of candidates) {
-    try {
-      const res = await fetch(`${candidateBase}/api/health`, {
-        method: 'GET',
-        cache: 'no-store',
-        headers: { 'Content-Type': 'application/json' },
-      });
-
-      const data = await safeParseJsonResponse(res);
-      if (data && (res.ok || data.db)) {
-        if (base && candidateBase === '' && typeof window !== 'undefined') {
-          localStorage.removeItem('battery_custom_backend_url');
-        }
-        return mapHealthResponse(
-          data,
-          candidateBase || (typeof window !== 'undefined' ? window.location.origin : '')
-        );
-      }
-      lastStatus = res.status;
-      lastError = data?.error || `Server status: ${res.status}`;
-    } catch (err: any) {
-      lastError = err?.message || 'Cannot reach backend';
-    }
+export async function checkBackendHealth(options?: { bypassCache?: boolean }): Promise<BackendStatus> {
+  if (!options?.bypassCache && lastHealthCache && Date.now() - lastHealthCache.at < 10000) {
+    return lastHealthCache.value;
+  }
+  if (inFlightHealthCheckPromise) {
+    return inFlightHealthCheckPromise;
   }
 
-  return {
-    online: false,
-    connectionState: 'disconnected',
-    status: 'disconnected',
-    engine: lastStatus ? 'Disconnected' : 'Backend Unreachable',
-    url: base || (typeof window !== 'undefined' ? window.location.origin : ''),
-    error: lastError,
-    remoteError: lastError,
-  };
+  const promise: Promise<BackendStatus> = (async (): Promise<BackendStatus> => {
+    const base = getApiBaseUrl();
+    const candidates = base ? [base, ''] : [''];
+    let lastError = 'Cannot reach backend';
+    let lastStatus: number | null = null;
+
+    for (const candidateBase of candidates) {
+      try {
+        const res = await fetch(`${candidateBase}/api/health`, {
+          method: 'GET',
+          cache: 'no-store',
+          headers: { 'Content-Type': 'application/json' },
+        });
+
+        const data = await safeParseJsonResponse(res);
+        if (data && (res.ok || data.db)) {
+          if (base && candidateBase === '' && typeof window !== 'undefined') {
+            localStorage.removeItem('battery_custom_backend_url');
+          }
+          const mapped = mapHealthResponse(
+            data,
+            candidateBase || (typeof window !== 'undefined' ? window.location.origin : '')
+          );
+          lastHealthCache = { value: mapped, at: Date.now() };
+          return mapped;
+        }
+        lastStatus = res.status;
+        lastError = data?.error || `Server status: ${res.status}`;
+      } catch (err: any) {
+        lastError = err?.message || 'Cannot reach backend';
+      }
+    }
+
+    return {
+      online: false,
+      connectionState: 'disconnected',
+      status: 'disconnected',
+      engine: lastStatus ? 'Disconnected' : 'Backend Unreachable',
+      url: base || (typeof window !== 'undefined' ? window.location.origin : ''),
+      error: lastError,
+      remoteError: lastError,
+    };
+  })().finally(() => {
+    inFlightHealthCheckPromise = null;
+  });
+
+  inFlightHealthCheckPromise = promise;
+  return promise;
 }
 
 export async function retestBackendConnection(): Promise<BackendStatus> {
@@ -5643,15 +5662,42 @@ export interface RealtimeSyncCallbacks {
   }) => void;
   onConnectionChange?: (connected: boolean) => void;
   onReconnected?: () => void;
+  onSiblingTabSynced?: (serverTime: string) => void;
 }
 
-// Subscribe to Real-Time Cloud Synchronization (SSE + BroadcastChannel)
+// Notify sibling browser tabs that a fresh sync completed so they skip redundant fallback polls
+export function broadcastSyncCompleted(serverTime: string) {
+  if (typeof window === 'undefined' || !('BroadcastChannel' in window)) return;
+  try {
+    const ch = new BroadcastChannel('stock_realtime_hub');
+    ch.postMessage({ event: 'SYNC_COMPLETED', payload: { serverTime }, timestamp: serverTime });
+    ch.close();
+  } catch {
+    // ignore if BroadcastChannel unavailable
+  }
+}
+
+// Subscribe to Real-Time Cloud Synchronization (SSE + BroadcastChannel with exponential backoff & dedup)
 export function subscribeRealtimeSync(callbacks: RealtimeSyncCallbacks): () => void {
   const base = getApiBaseUrl();
   let eventSource: EventSource | null = null;
   let isClosed = false;
   let reconnectTimeout: any = null;
+  let reconnectAttempt = 0;
   let hasOpenedOnce = false;
+  const recentEventSignatures = new Set<string>();
+
+  function shouldProcessEvent(event: string, timestamp?: string): boolean {
+    if (!timestamp) return true;
+    const sig = `${event}|${timestamp}`;
+    if (recentEventSignatures.has(sig)) return false;
+    recentEventSignatures.add(sig);
+    if (recentEventSignatures.size > 120) {
+      const oldest = recentEventSignatures.values().next().value;
+      if (oldest) recentEventSignatures.delete(oldest);
+    }
+    return true;
+  }
 
   // 1. Instant local cross-tab BroadcastChannel
   let channel: BroadcastChannel | null = null;
@@ -5659,8 +5705,14 @@ export function subscribeRealtimeSync(callbacks: RealtimeSyncCallbacks): () => v
     try {
       channel = new BroadcastChannel('stock_realtime_hub');
       channel.onmessage = (evt) => {
-        const { event, payload } = evt.data || {};
-        handleIncomingEvent(event, payload);
+        const { event, payload, timestamp } = evt.data || {};
+        if (event === 'SYNC_COMPLETED' && payload?.serverTime) {
+          callbacks.onSiblingTabSynced?.(String(payload.serverTime));
+          return;
+        }
+        if (shouldProcessEvent(event, timestamp)) {
+          handleIncomingEvent(event, payload);
+        }
       };
     } catch {
       // BroadcastChannel not available
@@ -6017,6 +6069,7 @@ export function subscribeRealtimeSync(callbacks: RealtimeSyncCallbacks): () => v
       eventSource = new EventSource(url);
 
       eventSource.onopen = () => {
+        reconnectAttempt = 0;
         callbacks.onConnectionChange?.(true);
         if (hasOpenedOnce) {
           callbacks.onReconnected?.();
@@ -6028,28 +6081,40 @@ export function subscribeRealtimeSync(callbacks: RealtimeSyncCallbacks): () => v
         try {
           const parsed = JSON.parse(msg.data);
           if (parsed && parsed.event) {
-            handleIncomingEvent(parsed.event, parsed.payload);
-            // Also mirror to other local tabs
-            try {
-              channel?.postMessage(parsed);
-            } catch {}
+            if (shouldProcessEvent(parsed.event, parsed.timestamp)) {
+              handleIncomingEvent(parsed.event, parsed.payload);
+              // Also mirror to other local tabs (deduplicated via timestamp signature)
+              try {
+                channel?.postMessage(parsed);
+              } catch {}
+            }
           }
         } catch {
           // ignore heartbeats
         }
       };
 
+      const scheduleReconnect = () => {
+        if (isClosed) return;
+        const delayMs = Math.min(30000, 2000 * Math.pow(2, reconnectAttempt));
+        reconnectAttempt += 1;
+        clearTimeout(reconnectTimeout);
+        reconnectTimeout = setTimeout(connectSSE, delayMs);
+      };
+
       eventSource.onerror = () => {
         callbacks.onConnectionChange?.(false);
         eventSource?.close();
-        if (!isClosed) {
-          reconnectTimeout = setTimeout(connectSSE, 3000);
-        }
+        eventSource = null;
+        scheduleReconnect();
       };
-    } catch (e) {
+    } catch {
       callbacks.onConnectionChange?.(false);
       if (!isClosed) {
-        reconnectTimeout = setTimeout(connectSSE, 3000);
+        const delayMs = Math.min(30000, 2000 * Math.pow(2, reconnectAttempt));
+        reconnectAttempt += 1;
+        clearTimeout(reconnectTimeout);
+        reconnectTimeout = setTimeout(connectSSE, delayMs);
       }
     }
   }
@@ -6221,4 +6286,126 @@ export async function apiCheckActiveSerialsAcrossBranches(
     return {};
   }
 }
+
+// =========================================================================
+// Unified Incremental Delta Sync & Admin Bandwidth Diagnostics APIs
+// =========================================================================
+
+export interface SyncTombstoneEntry {
+  entityType: string;
+  entityKey: string;
+  branchId?: string;
+  category?: StockCategoryId;
+  deletedAt: string;
+}
+
+export interface IncrementalDeltaResponse {
+  success: boolean;
+  hasChanges: boolean;
+  serverTime: string;
+  resetEpoch?: string;
+  resetDateIST?: string;
+  storage?: string;
+  connectionState?: 'supabase_connected' | 'disconnected' | 'local_mode';
+  changedMetaKeys?: string[];
+  records?: Record<string, DayRecord>;
+  serials?: Record<string, BatterySerialItem>;
+  columns?: BatteryColumn[];
+  teamMembers?: TeamMember[];
+  chargerLedgers?: Record<string, DayRecord>;
+  chargerColumns?: BatteryColumn[];
+  chargerSerials?: Record<string, BatterySerialItem>;
+  chargerRecords?: Record<string, any>;
+  vehicleLedgers?: Record<string, DayRecord>;
+  vehicleColumns?: BatteryColumn[];
+  vehicleSerials?: Record<string, BatterySerialItem>;
+  vehicleRecords?: Record<string, any>;
+  chassisLedgers?: Record<string, DayRecord>;
+  chassisColumns?: BatteryColumn[];
+  chassisSerials?: Record<string, BatterySerialItem>;
+  motorLedgers?: Record<string, DayRecord>;
+  motorColumns?: BatteryColumn[];
+  motorSerials?: Record<string, BatterySerialItem>;
+  controllerLedgers?: Record<string, DayRecord>;
+  controllerColumns?: BatteryColumn[];
+  controllerSerials?: Record<string, BatterySerialItem>;
+  manufacturingLogs?: Record<string, ManufacturingRecord>;
+  transfers?: BranchTransfer[];
+  tombstones?: SyncTombstoneEntry[];
+  error?: string;
+}
+
+let inFlightDeltaPromise: Promise<IncrementalDeltaResponse | null> | null = null;
+
+export async function apiFetchIncrementalDelta(
+  since: string
+): Promise<IncrementalDeltaResponse | null> {
+  if (!activeBranchToken || !since) return null;
+  if (inFlightDeltaPromise) return inFlightDeltaPromise;
+
+  const base = getApiBaseUrl();
+  inFlightDeltaPromise = (async () => {
+    try {
+      const res = await fetch(`${base}/api/sync/delta?since=${encodeURIComponent(since)}`, {
+        method: 'GET',
+        cache: 'no-store',
+        headers: buildBranchHeaders(),
+      });
+      handleMaybeUnauthorized(res);
+      if (!res.ok) return null;
+      const data = await safeParseJsonResponse(res);
+      if (!data?.success) return null;
+      return data as IncrementalDeltaResponse;
+    } catch {
+      return null;
+    }
+  })().finally(() => {
+    inFlightDeltaPromise = null;
+  });
+
+  return inFlightDeltaPromise;
+}
+
+export async function apiFetchAdminDiagnostics(adminToken: string): Promise<{
+  success: boolean;
+  diagnostics?: any;
+  backupSchedule?: any;
+  unauthorized?: boolean;
+  error?: string;
+}> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/admin/diagnostics`, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    if (res.status === 401) return { success: false, unauthorized: true };
+    const data = await safeParseJsonResponse(res);
+    if (!res.ok || !data?.success) {
+      return { success: false, error: data?.error || `HTTP ${res.status}` };
+    }
+    return {
+      success: true,
+      diagnostics: data.diagnostics,
+      backupSchedule: data.backupSchedule,
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error' };
+  }
+}
+
+export async function apiResetAdminDiagnostics(adminToken: string): Promise<boolean> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/admin/diagnostics/reset`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 

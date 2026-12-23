@@ -1,6 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import crypto from 'crypto';
+import zlib from 'zlib';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
@@ -117,6 +118,9 @@ import {
   deleteBranchLoginUser,
   reconcileZeroStockAndExcessSerialsServer,
   purgeSerialLessStockServer,
+  getBackupScheduleStatus,
+  getIncrementalSyncDelta,
+  recordSyncTombstone,
 } from './server/db.ts';
 import {
   ALL_FACTORY_CATEGORIES,
@@ -135,6 +139,24 @@ import {
   listCloudSpaceBackups,
   readCloudSpaceSnapshot,
 } from './server/cloudinary.ts';
+import {
+  getBandwidthDiagnostics,
+  recordFullSyncRequest,
+  recordGeminiOcrError,
+  recordGeminiOcrRequest,
+  recordGeminiOcrRetry,
+  recordHttpResponse,
+  recordIncrementalDeltaRequest,
+  recordSseBroadcast,
+  resetBandwidthDiagnostics,
+  setSseActiveConnections,
+} from './server/diagnostics.ts';
+import {
+  buildScopedCacheKey,
+  getCached,
+  invalidateCacheTags,
+  setCached,
+} from './server/responseCache.ts';
 
 dotenv.config();
 
@@ -476,6 +498,16 @@ function getEventCategory(event: string): StockCategoryId | null {
 function broadcastRealtime(event: string, payload: any, targetBranchIds?: string[]) {
   const timestamp = new Date().toISOString();
   const eventCategory = getEventCategory(event);
+  // Proactively invalidate branch-scoped response cache tags on any live mutation
+  if (event === 'COLUMNS_UPDATED') invalidateCacheTags(['columns', 'battery']);
+  else if (event === 'TEAM_UPDATED') invalidateCacheTags(['team']);
+  else if (event === 'CHARGER_COLUMNS_UPDATED') invalidateCacheTags(['charger_columns']);
+  else if (event === 'VEHICLE_COLUMNS_UPDATED') invalidateCacheTags(['vehicle_columns']);
+  else if (event === 'TRANSFERS_UPDATED') invalidateCacheTags(['transfers']);
+  else if (event === 'FACTORY_RESET' || event === 'PERMANENT_SYNC_COMPLETE') {
+    invalidateCacheTags(['columns', 'team', 'charger_columns', 'vehicle_columns', 'transfers']);
+  }
+  recordSseBroadcast();
   for (let i = realtimeClients.length - 1; i >= 0; i--) {
     const client = realtimeClients[i];
     if (eventCategory && !client.allowedCategories.includes(eventCategory)) {
@@ -574,10 +606,78 @@ app.use(
 app.use(express.json({ limit: '15mb' }));
 app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 
-// Disable browser/proxy caching on all /api/* routes so mobile & desktop always get fresh state
+// Lightweight gzip compression & bandwidth diagnostics middleware for JSON/API responses.
+// Explicitly skips SSE streams (/api/realtime), binary exports, already-encoded payloads, and 204/304.
+app.use('/api', (req, res, next) => {
+  if (req.path === '/realtime') {
+    return next();
+  }
+  const acceptEncoding = String(req.headers['accept-encoding'] || '');
+  const supportsGzip = /\bgzip\b/i.test(acceptEncoding);
+  let recorded = false;
+
+  res.once('finish', () => {
+    if (!recorded) {
+      recorded = true;
+      const lenHeader = Number(res.getHeader('content-length') || 0);
+      recordHttpResponse({
+        method: req.method,
+        path: req.path,
+        rawBytes: lenHeader,
+        wireBytes: lenHeader,
+        gzipped: String(res.getHeader('content-encoding') || '').includes('gzip'),
+        statusCode: res.statusCode,
+      });
+    }
+  });
+
+  res.json = (body: any) => {
+    const jsonString = JSON.stringify(body);
+    const rawBuf = Buffer.from(jsonString, 'utf-8');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+
+    const alreadyEncoded = Boolean(res.getHeader('content-encoding'));
+    if (supportsGzip && !alreadyEncoded && rawBuf.byteLength >= 1024) {
+      try {
+        const gz = zlib.gzipSync(rawBuf, { level: zlib.constants.Z_DEFAULT_COMPRESSION });
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.setHeader('Content-Length', String(gz.byteLength));
+        recorded = true;
+        recordHttpResponse({
+          method: req.method,
+          path: req.path,
+          rawBytes: rawBuf.byteLength,
+          wireBytes: gz.byteLength,
+          gzipped: true,
+          statusCode: res.statusCode,
+        });
+        return res.end(gz);
+      } catch {
+        // Fallback cleanly to uncompressed JSON
+      }
+    }
+
+    res.setHeader('Content-Length', String(rawBuf.byteLength));
+    recorded = true;
+    recordHttpResponse({
+      method: req.method,
+      path: req.path,
+      rawBytes: rawBuf.byteLength,
+      wireBytes: rawBuf.byteLength,
+      gzipped: false,
+      statusCode: res.statusCode,
+    });
+    return res.end(rawBuf);
+  };
+
+  next();
+});
+
+// Disable public proxy caching on all /api/* routes (ETag validation uses private, no-cache)
 app.use('/api', async (req, res, next) => {
   if (req.path !== '/realtime') {
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Cache-Control', 'private, no-cache, must-revalidate');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
     if (req.path !== '/db/test') {
@@ -620,6 +720,7 @@ app.get('/api/realtime', async (req, res) => {
     allowedCategories: access.allowedCategories,
   };
   realtimeClients.push(client);
+  setSseActiveConnections(realtimeClients.length);
 
   res.write(
     `data: ${JSON.stringify({
@@ -636,7 +737,7 @@ app.get('/api/realtime', async (req, res) => {
     } catch {
       clearInterval(pingInterval);
     }
-  }, 15000);
+  }, 25000);
 
   req.on('close', () => {
     clearInterval(pingInterval);
@@ -644,6 +745,7 @@ app.get('/api/realtime', async (req, res) => {
     if (idx !== -1) {
       realtimeClients.splice(idx, 1);
     }
+    setSseActiveConnections(realtimeClients.length);
   });
 });
 
@@ -1110,7 +1212,15 @@ app.delete('/api/admin/transfers/:id', requireAdmin, async (req, res) => {
       });
     }
     const prefix = getSerialEventPrefix(delRes.category);
+    void recordSyncTombstone('transfer', delRes.deleted.id, delRes.deleted.fromBranchId, (delRes.category || 'battery') as StockCategoryId);
+    const serialEntityType =
+      delRes.category === 'charger'
+        ? 'charger_serial'
+        : delRes.category === 'vehicle'
+        ? 'vehicle_serial'
+        : 'serial';
     (delRes.serialDeletions || []).forEach((sn) => {
+      void recordSyncTombstone(serialEntityType, sn, delRes.deleted.fromBranchId, (delRes.category || 'battery') as StockCategoryId);
       broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: sn });
     });
     (delRes.serialUpdates || []).forEach((item) => {
@@ -1381,9 +1491,163 @@ app.delete('/api/admin/branch-credentials/:loginId', requireAdmin, async (req, r
   }
 });
 
-// Stock Records CRUD (Branch-Scoped & Category-Scoped)
+// Helper: optional pagination + filtering for map responses while keeping unpaginated backward compatibility
+function applyMapFiltersAndPagination<T extends Record<string, any>>(
+  map: Record<string, T>,
+  query: express.Request['query'],
+  options?: {
+    dateKey?: boolean;
+    searchFields?: (item: T, key: string) => string;
+  }
+): {
+  data: Record<string, T>;
+  totalCount: number;
+  pagination?: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+    hasMore: boolean;
+  };
+} {
+  const sinceRaw = typeof query.since === 'string' ? query.since.trim() : '';
+  const sinceMs = sinceRaw ? Date.parse(sinceRaw) : NaN;
+  const branchFilter = typeof query.branchId === 'string' ? query.branchId.trim() : '';
+  const statusFilter = typeof query.status === 'string' ? query.status.trim().toLowerCase() : '';
+  const searchFilter = typeof query.search === 'string' ? query.search.trim().toLowerCase() : '';
+
+  const filteredEntries = Object.entries(map).filter(([k, item]) => {
+    if (!item) return false;
+    if (branchFilter) {
+      const bId = item.branchId || (options?.dateKey ? parseBatteryRecordKey(k).branchId : '');
+      if (bId !== branchFilter) return false;
+    }
+    if (statusFilter && String(item.status || '').toLowerCase() !== statusFilter) {
+      return false;
+    }
+    if (Number.isFinite(sinceMs)) {
+      const itemTs = Date.parse(item.lastModified || item.updatedAt || '');
+      if (Number.isFinite(itemTs) && itemTs < sinceMs - 2000) return false;
+    }
+    if (searchFilter && options?.searchFields) {
+      if (!options.searchFields(item, k).toLowerCase().includes(searchFilter)) return false;
+    }
+    return true;
+  });
+
+  const totalCount = filteredEntries.length;
+  const pageRaw = Number(query.page);
+  const limitRaw = Number(query.limit);
+  const wantsPagination =
+    Number.isFinite(limitRaw) && limitRaw > 0 && Number.isFinite(pageRaw) && pageRaw >= 1;
+
+  if (!wantsPagination) {
+    const out: Record<string, T> = {};
+    filteredEntries.forEach(([k, v]) => {
+      out[k] = v;
+    });
+    return { data: out, totalCount };
+  }
+
+  const limit = Math.min(200, Math.max(10, Math.floor(limitRaw)));
+  const totalPages = Math.max(1, Math.ceil(totalCount / limit));
+  const page = Math.min(totalPages, Math.floor(pageRaw));
+  const start = (page - 1) * limit;
+  const out: Record<string, T> = {};
+  filteredEntries.slice(start, start + limit).forEach(([k, v]) => {
+    out[k] = v;
+  });
+  return {
+    data: out,
+    totalCount,
+    pagination: {
+      page,
+      limit,
+      total: totalCount,
+      totalPages,
+      hasMore: page < totalPages,
+    },
+  };
+}
+
+// Unified Incremental Delta Sync Endpoint (Single indexed round-trip for 60s fallback & reconnects)
+app.get('/api/sync/delta', requireBranchAccess, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+  try {
+    const since = typeof req.query.since === 'string' ? req.query.since.trim() : '';
+    if (!since || !Number.isFinite(Date.parse(since))) {
+      return res.status(400).json({
+        success: false,
+        error: 'Valid ISO timestamp query parameter "since" is required.',
+      });
+    }
+    const access = req.branchAccess!;
+    const delta = await getIncrementalSyncDelta({
+      since,
+      allowedBranchIds: access.allowedBranchIds,
+      allowedCategories: access.allowedCategories || [...ALL_STOCK_CATEGORIES],
+      isMaster: access.role === 'master',
+    });
+    recordIncrementalDeltaRequest(delta.hasChanges);
+
+    if (!delta.hasChanges) {
+      return res.json({
+        success: true,
+        hasChanges: false,
+        serverTime: delta.serverTime,
+        resetEpoch: delta.resetEpoch,
+        resetDateIST: delta.resetDateIST,
+        ...getDbResponseMeta(),
+      });
+    }
+
+    res.json({
+      success: true,
+      ...delta,
+      ...getDbResponseMeta(),
+    });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 500).json({
+      success: false,
+      ...getDbResponseMeta(),
+      error: err.message,
+    });
+  }
+});
+
+// Admin Bandwidth Diagnostics & Monthly Backup Schedule Endpoints (Admin Only)
+app.get('/api/admin/diagnostics', requireAdmin, async (_req, res) => {
+  try {
+    const [backupSchedule] = await Promise.all([getBackupScheduleStatus()]);
+    res.json({
+      success: true,
+      diagnostics: getBandwidthDiagnostics(),
+      backupSchedule,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/admin/diagnostics/reset', requireAdmin, (_req, res) => {
+  resetBandwidthDiagnostics();
+  res.json({ success: true, diagnostics: getBandwidthDiagnostics() });
+});
+
+app.get('/api/admin/backup-schedule', requireAdmin, async (_req, res) => {
+  try {
+    const schedule = await getBackupScheduleStatus();
+    res.json({ success: true, ...schedule });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Stock Records CRUD (Branch-Scoped & Category-Scoped, supports ?since=&page=&limit=&branchId=&search=)
 app.get('/api/records', requireBranchAccess, requireBranchCategory('battery'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
+    if (!req.query.since && !req.query.page) {
+      recordFullSyncRequest();
+    }
     const records = await getAllRecords();
     const scoped: Record<string, any> = {};
     Object.entries(records).forEach(([key, rec]) => {
@@ -1392,9 +1656,15 @@ app.get('/api/records', requireBranchAccess, requireBranchCategory('battery'), a
         scoped[key] = rec;
       }
     });
+    const result = applyMapFiltersAndPagination(scoped, req.query, {
+      dateKey: true,
+      searchFields: (r, k) => `${k} ${r.date || ''} ${r.notes || ''} ${r.totalInCause || ''} ${r.totalOutCause || ''}`,
+    });
     res.json({
       success: true,
-      data: scoped,
+      data: result.data,
+      totalCount: result.totalCount,
+      ...(result.pagination ? { pagination: result.pagination } : {}),
       ...getDbResponseMeta(),
       resetEpoch: getResetEpoch(),
       resetDateIST: getResetDateIST(),
@@ -1478,6 +1748,7 @@ app.delete('/api/records/:date', requireBranchAccess, requireBranchCategory('bat
     if (delRes.success) {
       broadcastRealtime('RECORD_DELETED', { date: req.params.date }, [targetBranch]);
       (delRes.reconciledDeletedSerials || []).forEach((sn) => {
+        void recordSyncTombstone('serial', sn, targetBranch, 'battery');
         broadcastRealtime('SERIAL_DELETED', { serialNo: sn }, [targetBranch]);
       });
     }
@@ -1493,11 +1764,22 @@ app.delete('/api/records/:date', requireBranchAccess, requireBranchCategory('bat
   }
 });
 
-// Battery Columns
-app.get('/api/columns', requireBranchAccess, async (req, res) => {
+// Battery Columns (cached with branch-safe ETag / 304)
+app.get('/api/columns', requireBranchAccess, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
-    const columns = await getColumns();
-    res.json({ success: true, data: columns, ...getDbResponseMeta() });
+    const access = req.branchAccess!;
+    const cacheKey = buildScopedCacheKey('columns', access.allowedBranchIds, access.allowedCategories);
+    let cached = getCached<any[]>(cacheKey);
+    if (!cached) {
+      const columns = await getColumns();
+      const etag = setCached(cacheKey, columns, 30000, ['columns', 'battery']);
+      cached = { value: columns, etag };
+    }
+    res.setHeader('ETag', cached.etag);
+    if (req.headers['if-none-match'] === cached.etag) {
+      return res.status(304).end();
+    }
+    res.json({ success: true, data: cached.value, ...getDbResponseMeta() });
   } catch (err: any) {
     res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
@@ -1521,6 +1803,7 @@ app.post('/api/columns', requireBranchAccess, requireBranchCategory('battery'), 
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
     }
+    invalidateCacheTags(['columns', 'battery']);
     broadcastRealtime('COLUMNS_UPDATED', result.columns);
     res.json({
       success: true,
@@ -1534,11 +1817,22 @@ app.post('/api/columns', requireBranchAccess, requireBranchCategory('battery'), 
   }
 });
 
-// Team Members
-app.get('/api/team', requireBranchAccess, async (req, res) => {
+// Team Members (cached with branch-safe ETag / 304)
+app.get('/api/team', requireBranchAccess, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
-    const team = await getTeamMembers();
-    res.json({ success: true, data: team, ...getDbResponseMeta() });
+    const access = req.branchAccess!;
+    const cacheKey = buildScopedCacheKey('team', access.allowedBranchIds, access.allowedCategories);
+    let cached = getCached<any[]>(cacheKey);
+    if (!cached) {
+      const team = await getTeamMembers();
+      const etag = setCached(cacheKey, team, 30000, ['team']);
+      cached = { value: team, etag };
+    }
+    res.setHeader('ETag', cached.etag);
+    if (req.headers['if-none-match'] === cached.etag) {
+      return res.status(304).end();
+    }
+    res.json({ success: true, data: cached.value, ...getDbResponseMeta() });
   } catch (err: any) {
     res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
@@ -1562,6 +1856,7 @@ app.post('/api/team', requireBranchAccess, async (req, res) => {
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
     }
+    invalidateCacheTags(['team']);
     broadcastRealtime('TEAM_UPDATED', result.team);
     res.json({
       success: true,
@@ -1761,20 +2056,32 @@ app.post('/api/serials/check-active', requireBranchAccess, async (req: express.R
   }
 });
 
-// Battery Serial & Batch Tracker Routes (Branch-Scoped & Category-Scoped)
+// Battery Serial & Batch Tracker Routes (Branch-Scoped, Category-Scoped, supports pagination & aggregates)
 app.get('/api/serials', requireBranchAccess, requireBranchCategory('battery'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
     const serials = await getAllSerials();
     const scoped: Record<string, any> = {};
+    const statusCounts: Record<string, number> = {};
     Object.entries(serials).forEach(([k, item]) => {
       const bId = item?.branchId || DEFAULT_BRANCH_ID;
       if (isBranchAllowed(req.branchAccess, bId)) {
         scoped[k] = item;
+        const st = String(item?.status || 'unknown').toLowerCase();
+        statusCounts[st] = (statusCounts[st] || 0) + 1;
       }
+    });
+    const result = applyMapFiltersAndPagination(scoped, req.query, {
+      searchFields: (s, k) => `${k} ${s.serialNo || ''} ${s.modelName || ''} ${s.batchNo || ''} ${s.partyName || ''}`,
     });
     res.json({
       success: true,
-      data: scoped,
+      data: result.data,
+      totalCount: result.totalCount,
+      aggregates: {
+        totalAuthorizedSerials: Object.keys(scoped).length,
+        byStatus: statusCounts,
+      },
+      ...(result.pagination ? { pagination: result.pagination } : {}),
       ...getDbResponseMeta(),
       resetEpoch: getResetEpoch(),
       resetDateIST: getResetDateIST(),
@@ -1901,6 +2208,7 @@ app.delete('/api/serials/:serialNo', requireBranchAccess, requireBranchCategory(
       });
     }
     if (delRes.success) {
+      void recordSyncTombstone('serial', req.params.serialNo, bId, 'battery');
       broadcastRealtime('SERIAL_DELETED', { serialNo: req.params.serialNo }, [bId]);
     }
     res.json({
@@ -1928,9 +2236,15 @@ app.get('/api/charger-records', requireBranchAccess, requireBranchCategory('char
         scoped[key] = rec;
       }
     });
+    const result = applyMapFiltersAndPagination(scoped, req.query, {
+      dateKey: true,
+      searchFields: (r, k) => `${k} ${r.date || ''} ${r.notes || ''}`,
+    });
     res.json({
       success: true,
-      data: scoped,
+      data: result.data,
+      totalCount: result.totalCount,
+      ...(result.pagination ? { pagination: result.pagination } : {}),
       ...getDbResponseMeta(),
       resetEpoch: getResetEpoch(),
       resetDateIST: getResetDateIST(),
@@ -2012,8 +2326,10 @@ app.delete('/api/charger-records/:date', requireBranchAccess, requireBranchCateg
       });
     }
     if (delRes.success) {
+      void recordSyncTombstone('charger_record', req.params.date, targetBranch, 'charger');
       broadcastRealtime('CHARGER_RECORD_DELETED', { date: req.params.date }, [targetBranch]);
       (delRes.reconciledDeletedSerials || []).forEach((sn) => {
+        void recordSyncTombstone('charger_serial', sn, targetBranch, 'charger');
         broadcastRealtime('CHARGER_SERIAL_DELETED', { serialNo: sn }, [targetBranch]);
       });
     }
@@ -2029,10 +2345,21 @@ app.delete('/api/charger-records/:date', requireBranchAccess, requireBranchCateg
   }
 });
 
-app.get('/api/charger-columns', requireBranchAccess, async (req, res) => {
+app.get('/api/charger-columns', requireBranchAccess, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
-    const columns = await getChargerColumns();
-    res.json({ success: true, data: columns, ...getDbResponseMeta() });
+    const access = req.branchAccess!;
+    const cacheKey = buildScopedCacheKey('charger_columns', access.allowedBranchIds, access.allowedCategories);
+    let cached = getCached<any[]>(cacheKey);
+    if (!cached) {
+      const columns = await getChargerColumns();
+      const etag = setCached(cacheKey, columns, 30000, ['charger_columns']);
+      cached = { value: columns, etag };
+    }
+    res.setHeader('ETag', cached.etag);
+    if (req.headers['if-none-match'] === cached.etag) {
+      return res.status(304).end();
+    }
+    res.json({ success: true, data: cached.value, ...getDbResponseMeta() });
   } catch (err: any) {
     res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
@@ -2056,6 +2383,7 @@ app.post('/api/charger-columns', requireBranchAccess, requireBranchCategory('cha
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
     }
+    invalidateCacheTags(['charger_columns']);
     broadcastRealtime('CHARGER_COLUMNS_UPDATED', result.columns);
     res.json({
       success: true,
@@ -2073,15 +2401,24 @@ app.get('/api/charger-serials', requireBranchAccess, requireBranchCategory('char
   try {
     const serials = await getAllChargerSerials();
     const scoped: Record<string, any> = {};
+    const statusCounts: Record<string, number> = {};
     Object.entries(serials).forEach(([k, item]) => {
       const bId = item?.branchId || DEFAULT_BRANCH_ID;
       if (isBranchAllowed(req.branchAccess, bId)) {
         scoped[k] = item;
+        const st = String(item?.status || 'unknown').toLowerCase();
+        statusCounts[st] = (statusCounts[st] || 0) + 1;
       }
+    });
+    const result = applyMapFiltersAndPagination(scoped, req.query, {
+      searchFields: (s, k) => `${k} ${s.serialNo || ''} ${s.modelName || ''} ${s.batchNo || ''} ${s.partyName || ''}`,
     });
     res.json({
       success: true,
-      data: scoped,
+      data: result.data,
+      totalCount: result.totalCount,
+      aggregates: { totalAuthorizedSerials: Object.keys(scoped).length, byStatus: statusCounts },
+      ...(result.pagination ? { pagination: result.pagination } : {}),
       ...getDbResponseMeta(),
       resetEpoch: getResetEpoch(),
       resetDateIST: getResetDateIST(),
@@ -2208,6 +2545,7 @@ app.delete('/api/charger-serials/:serialNo', requireBranchAccess, requireBranchC
       });
     }
     if (delRes.success) {
+      void recordSyncTombstone('charger_serial', req.params.serialNo, bId, 'charger');
       broadcastRealtime('CHARGER_SERIAL_DELETED', { serialNo: req.params.serialNo }, [bId]);
     }
     res.json({
@@ -2319,8 +2657,10 @@ app.delete('/api/vehicle-records/:date', requireBranchAccess, requireBranchCateg
       });
     }
     if (delRes.success) {
+      void recordSyncTombstone('vehicle_record', req.params.date, targetBranch, 'vehicle');
       broadcastRealtime('VEHICLE_RECORD_DELETED', { date: req.params.date }, [targetBranch]);
       (delRes.reconciledDeletedSerials || []).forEach((sn) => {
+        void recordSyncTombstone('vehicle_serial', sn, targetBranch, 'vehicle');
         broadcastRealtime('VEHICLE_SERIAL_DELETED', { serialNo: sn }, [targetBranch]);
       });
     }
@@ -2336,10 +2676,21 @@ app.delete('/api/vehicle-records/:date', requireBranchAccess, requireBranchCateg
   }
 });
 
-app.get('/api/vehicle-columns', requireBranchAccess, async (req, res) => {
+app.get('/api/vehicle-columns', requireBranchAccess, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
-    const columns = await getVehicleColumns();
-    res.json({ success: true, data: columns, ...getDbResponseMeta() });
+    const access = req.branchAccess!;
+    const cacheKey = buildScopedCacheKey('vehicle_columns', access.allowedBranchIds, access.allowedCategories);
+    let cached = getCached<any[]>(cacheKey);
+    if (!cached) {
+      const columns = await getVehicleColumns();
+      const etag = setCached(cacheKey, columns, 30000, ['vehicle_columns']);
+      cached = { value: columns, etag };
+    }
+    res.setHeader('ETag', cached.etag);
+    if (req.headers['if-none-match'] === cached.etag) {
+      return res.status(304).end();
+    }
+    res.json({ success: true, data: cached.value, ...getDbResponseMeta() });
   } catch (err: any) {
     res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
@@ -2363,6 +2714,7 @@ app.post('/api/vehicle-columns', requireBranchAccess, requireBranchCategory('veh
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
     }
+    invalidateCacheTags(['vehicle_columns']);
     broadcastRealtime('VEHICLE_COLUMNS_UPDATED', result.columns);
     res.json({
       success: true,
@@ -2380,15 +2732,24 @@ app.get('/api/vehicle-serials', requireBranchAccess, requireBranchCategory('vehi
   try {
     const serials = await getAllVehicleSerials();
     const scoped: Record<string, any> = {};
+    const statusCounts: Record<string, number> = {};
     Object.entries(serials).forEach(([k, item]) => {
       const bId = item?.branchId || DEFAULT_BRANCH_ID;
       if (isBranchAllowed(req.branchAccess, bId)) {
         scoped[k] = item;
+        const st = String(item?.status || 'unknown').toLowerCase();
+        statusCounts[st] = (statusCounts[st] || 0) + 1;
       }
+    });
+    const result = applyMapFiltersAndPagination(scoped, req.query, {
+      searchFields: (s, k) => `${k} ${s.serialNo || ''} ${s.modelName || ''} ${s.batchNo || ''} ${s.partyName || ''}`,
     });
     res.json({
       success: true,
-      data: scoped,
+      data: result.data,
+      totalCount: result.totalCount,
+      aggregates: { totalAuthorizedSerials: Object.keys(scoped).length, byStatus: statusCounts },
+      ...(result.pagination ? { pagination: result.pagination } : {}),
       ...getDbResponseMeta(),
       resetEpoch: getResetEpoch(),
       resetDateIST: getResetDateIST(),
@@ -2515,6 +2876,7 @@ app.delete('/api/vehicle-serials/:serialNo', requireBranchAccess, requireBranchC
       });
     }
     if (delRes.success) {
+      void recordSyncTombstone('vehicle_serial', req.params.serialNo, bId, 'vehicle');
       broadcastRealtime('VEHICLE_SERIAL_DELETED', { serialNo: req.params.serialNo }, [bId]);
     }
     res.json({
@@ -3188,14 +3550,69 @@ app.post(
 // Inter-Branch Stock Transfers & Receive Goods Notifications (Branch-Scoped & Category-Scoped)
 app.get('/api/transfers', requireBranchAccess, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
-    const transfers = await getBranchTransfers();
-    const scoped = transfers.filter(
-      (t) =>
-        (isBranchAllowed(req.branchAccess, t.fromBranchId) ||
-          isBranchAllowed(req.branchAccess, t.toBranchId)) &&
-        isCategoryAllowed(req.branchAccess, t.category || 'battery')
+    const access = req.branchAccess!;
+    const sinceRaw = typeof req.query.since === 'string' ? req.query.since.trim() : '';
+    const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : '';
+    const cacheKey = buildScopedCacheKey(
+      'transfers',
+      access.allowedBranchIds,
+      access.allowedCategories,
+      `s:${statusFilter}|t:${sinceRaw}`
     );
-    res.json({ success: true, data: scoped, ...getDbResponseMeta() });
+    let cached = getCached<{ data: any[]; totalCount: number; pendingCount: number }>(cacheKey);
+    if (!cached) {
+      const transfers = await getBranchTransfers();
+      const allScoped = transfers.filter(
+        (t) =>
+          (isBranchAllowed(access, t.fromBranchId) || isBranchAllowed(access, t.toBranchId)) &&
+          isCategoryAllowed(access, t.category || 'battery')
+      );
+      const pendingCount = allScoped.filter((t) => t.status !== 'received').length;
+      const sinceMs = sinceRaw ? Date.parse(sinceRaw) : NaN;
+      const filtered = allScoped.filter((t) => {
+        if (statusFilter && String(t.status || '').toLowerCase() !== statusFilter) return false;
+        if (Number.isFinite(sinceMs)) {
+          const ts = Date.parse((t as any).updatedAt || t.createdAt || '');
+          if (Number.isFinite(ts) && ts < sinceMs - 2000) return false;
+        }
+        return true;
+      });
+      const payload = { data: filtered, totalCount: allScoped.length, pendingCount };
+      const etag = setCached(cacheKey, payload, 15000, ['transfers']);
+      cached = { value: payload, etag };
+    }
+
+    res.setHeader('ETag', cached.etag);
+    if (req.headers['if-none-match'] === cached.etag) {
+      return res.status(304).end();
+    }
+
+    // Optional pagination while preserving totalCount & pendingCount aggregates
+    const pageRaw = Number(req.query.page);
+    const limitRaw = Number(req.query.limit);
+    if (Number.isFinite(pageRaw) && pageRaw >= 1 && Number.isFinite(limitRaw) && limitRaw > 0) {
+      const limit = Math.min(200, Math.max(10, Math.floor(limitRaw)));
+      const total = cached.value.data.length;
+      const totalPages = Math.max(1, Math.ceil(total / limit));
+      const page = Math.min(totalPages, Math.floor(pageRaw));
+      const start = (page - 1) * limit;
+      return res.json({
+        success: true,
+        data: cached.value.data.slice(start, start + limit),
+        totalCount: cached.value.totalCount,
+        pendingCount: cached.value.pendingCount,
+        pagination: { page, limit, total, totalPages, hasMore: page < totalPages },
+        ...getDbResponseMeta(),
+      });
+    }
+
+    res.json({
+      success: true,
+      data: cached.value.data,
+      totalCount: cached.value.totalCount,
+      pendingCount: cached.value.pendingCount,
+      ...getDbResponseMeta(),
+    });
   } catch (err: any) {
     res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
@@ -3408,6 +3825,8 @@ app.delete('/api/transfers/:id', requireBranchAccess, async (req: express.Reques
       });
     }
     if (target) {
+      void recordSyncTombstone('transfer', target.id, target.fromBranchId, (target.category || 'battery') as StockCategoryId);
+      invalidateCacheTags(['transfers']);
       broadcastRealtime('TRANSFERS_UPDATED', delRes.transfers, [target.fromBranchId, target.toBranchId]);
     }
     res.json({
@@ -3688,6 +4107,14 @@ app.post('/api/scan-barcode-ocr', requireBranchAccess, async (req: express.Reque
     if (!cleanBase64) {
       return res.status(400).json({ success: false, error: 'Invalid image payload.' });
     }
+    // Guard against oversized uncompressed images (~3 MB binary / ~4 MB base64)
+    if (cleanBase64.length > 4 * 1024 * 1024) {
+      return res.status(413).json({
+        success: false,
+        error: 'Image is too large for OCR. Please capture or upload a smaller photo.',
+      });
+    }
+    recordGeminiOcrRequest(cleanBase64.length);
 
     const apiKey = (
       process.env.GEMINI_API_KEY ||
@@ -3815,11 +4242,10 @@ Extract:
       return { status, message, isTransient };
     };
 
+    // Optimized max 2 attempts (primary hydrogen low-thinking + single lite fallback on transient errors)
     const ocrAttempts: Array<{ model: string; useLowThinking: boolean; delayBeforeMs: number }> = [
       { model: 'gemini-4-hydrogen', useLowThinking: true, delayBeforeMs: 0 },
-      { model: 'gemini-3.1-flash-lite', useLowThinking: false, delayBeforeMs: 250 },
-      { model: 'gemini-4-hydrogen', useLowThinking: true, delayBeforeMs: 900 },
-      { model: 'gemini-3.1-flash-lite', useLowThinking: false, delayBeforeMs: 1400 },
+      { model: 'gemini-3.1-flash-lite', useLowThinking: false, delayBeforeMs: 350 },
     ];
 
     let response: any = null;
@@ -3828,8 +4254,11 @@ Extract:
 
     for (let i = 0; i < ocrAttempts.length; i++) {
       const attempt = ocrAttempts[i];
-      if (i > 0 && attempt.delayBeforeMs > 0) {
-        await new Promise((r) => setTimeout(r, attempt.delayBeforeMs));
+      if (i > 0) {
+        recordGeminiOcrRetry();
+        if (attempt.delayBeforeMs > 0) {
+          await new Promise((r) => setTimeout(r, attempt.delayBeforeMs));
+        }
       }
       try {
         response = await ai.models.generateContent({
@@ -3847,6 +4276,7 @@ Extract:
         lastErrInfo = null;
         break;
       } catch (err: any) {
+        recordGeminiOcrError();
         lastErrInfo = extractErrorInfo(err);
         if (!lastErrInfo.isTransient) {
           break;

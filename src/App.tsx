@@ -176,6 +176,8 @@ import {
   apiGetAdminStatus,
   setApiBranchToken,
   setOnBranchUnauthorized,
+  apiFetchIncrementalDelta,
+  broadcastSyncCompleted,
 } from './services/api';
 import {
   exportRecordToExcel,
@@ -1248,6 +1250,9 @@ export default function App() {
 
   const isSyncingRef = useRef(false);
   const hasCompletedInitialSyncRef = useRef(false);
+  const lastSuccessfulSyncAtRef = useRef<string | null>(null);
+  const lastIncrementalAttemptMsRef = useRef<number>(0);
+  const isIncrementalSyncingRef = useRef(false);
   const inFlightRecordKeysRef = useRef<Set<string>>(new Set());
   const inFlightSerialKeysRef = useRef<Set<string>>(new Set());
   const recordEditSeqRef = useRef<Record<string, number>>({});
@@ -2405,12 +2410,329 @@ export default function App() {
         setSaveState('saved');
       }
       setIsRealtimeActive(Boolean(health.online && healthState !== 'disconnected'));
+      const syncedAt = new Date().toISOString();
+      lastSuccessfulSyncAtRef.current = syncedAt;
+      broadcastSyncCompleted(syncedAt);
     } catch (e: any) {
       console.warn('Cloud sync error:', e);
       setDbSyncError(e?.message || 'Unable to reach backend database.');
       setSaveState('error');
     } finally {
       isSyncingRef.current = false;
+    }
+  };
+
+  // Lightweight incremental delta sync (replaces repeated full DB downloads)
+  const syncIncrementalWithCloudBackend = async (options?: { bypassThrottle?: boolean }) => {
+    if (!branchTokenRef.current) return;
+    if (isSyncingRef.current || isIncrementalSyncingRef.current) return;
+
+    const now = Date.now();
+    // Avoid back-to-back calls within 5 seconds on rapid focus/visibility switches or sibling tab sync
+    if (!options?.bypassThrottle && now - lastIncrementalAttemptMsRef.current < 5000) {
+      return;
+    }
+
+    if (!hasCompletedInitialSyncRef.current || !lastSuccessfulSyncAtRef.current) {
+      await syncWithCloudBackend(false);
+      return;
+    }
+
+    isIncrementalSyncingRef.current = true;
+    lastIncrementalAttemptMsRef.current = now;
+    try {
+      const delta = await apiFetchIncrementalDelta(lastSuccessfulSyncAtRef.current);
+      if (!delta || !delta.success) {
+        return;
+      }
+
+      // Escalate to clean full sync if server factory reset epoch changed
+      const localEpoch = getLocalResetEpoch();
+      if (delta.resetEpoch && localEpoch && delta.resetEpoch !== localEpoch) {
+        await syncWithCloudBackend(true, true);
+        return;
+      }
+
+      lastSuccessfulSyncAtRef.current = delta.serverTime || new Date().toISOString();
+      broadcastSyncCompleted(lastSuccessfulSyncAtRef.current);
+
+      if (!delta.hasChanges) {
+        setIsRealtimeActive(true);
+        return;
+      }
+
+      // Merge changed battery records safely without overwriting in-flight/pending edits
+      if (delta.records && Object.keys(delta.records).length > 0) {
+        const protectedSet = new Set([
+          ...getPendingSyncKeys(),
+          ...Array.from(inFlightRecordKeysRef.current),
+        ]);
+        setRecords((prev) => {
+          const next = { ...prev };
+          let changed = false;
+          Object.entries(delta.records!).forEach(([key, rec]) => {
+            if (!rec || protectedSet.has(key)) return;
+            const existing = next[key];
+            const prevTs = existing?.lastModified ? Date.parse(existing.lastModified) : 0;
+            const nextTs = rec.lastModified ? Date.parse(rec.lastModified) : 0;
+            if (!existing || nextTs >= prevTs) {
+              next[key] = rec;
+              changed = true;
+            }
+          });
+          if (!changed) return prev;
+          recordsRef.current = next;
+          saveRecords(next);
+          return next;
+        });
+      }
+
+      // Merge changed battery serials safely
+      if (delta.serials && Object.keys(delta.serials).length > 0) {
+        const protectedSet = new Set([
+          ...getPendingSerialSyncKeys(),
+          ...Array.from(inFlightSerialKeysRef.current),
+        ]);
+        setSerials((prev) => {
+          const next = { ...prev };
+          let changed = false;
+          Object.entries(delta.serials!).forEach(([key, item]) => {
+            const clean = String(key).trim().toUpperCase();
+            if (!item || protectedSet.has(clean)) return;
+            next[clean] = { ...item, serialNo: clean };
+            changed = true;
+          });
+          if (!changed) return prev;
+          serialsRef.current = next;
+          saveLocalSerials(next);
+          return next;
+        });
+      }
+
+      if (delta.columns && Array.isArray(delta.columns) && delta.columns.length > 0) {
+        setColumns(delta.columns);
+        saveColumns(delta.columns);
+      }
+      if (delta.teamMembers && Array.isArray(delta.teamMembers)) {
+        setTeamMembers(delta.teamMembers);
+        saveTeamMembers(delta.teamMembers);
+      }
+      if (delta.chargerColumns && Array.isArray(delta.chargerColumns) && delta.chargerColumns.length > 0) {
+        setChargerColumns(delta.chargerColumns);
+        saveChargerColumns(delta.chargerColumns);
+      }
+      if (delta.vehicleColumns && Array.isArray(delta.vehicleColumns) && delta.vehicleColumns.length > 0) {
+        setVehicleColumns(delta.vehicleColumns);
+        saveVehicleColumns(delta.vehicleColumns);
+      }
+      if (delta.chargerLedgers && Object.keys(delta.chargerLedgers).length > 0) {
+        const protectedSet = new Set([
+          ...getPendingChargerSyncKeys(),
+          ...Array.from(inFlightChargerRecordKeysRef.current),
+        ]);
+        setChargerLedgers((prev) => {
+          const next = { ...prev };
+          Object.entries(delta.chargerLedgers!).forEach(([k, v]) => {
+            if (!protectedSet.has(k)) next[k] = v;
+          });
+          chargerLedgersRef.current = next;
+          saveChargerRecords(next);
+          return next;
+        });
+      }
+      if (delta.chargerSerials && Object.keys(delta.chargerSerials).length > 0) {
+        const protectedSet = new Set([
+          ...getPendingChargerSerialSyncKeys(),
+          ...Array.from(inFlightChargerSerialKeysRef.current),
+        ]);
+        setChargerSerials((prev) => {
+          const next = { ...prev };
+          Object.entries(delta.chargerSerials!).forEach(([k, v]) => {
+            const clean = String(k).trim().toUpperCase();
+            if (!protectedSet.has(clean)) next[clean] = { ...v, serialNo: clean };
+          });
+          chargerSerialsRef.current = next;
+          saveLocalChargerSerials(next);
+          return next;
+        });
+      }
+      if (delta.vehicleLedgers && Object.keys(delta.vehicleLedgers).length > 0) {
+        const protectedSet = new Set([
+          ...getPendingVehicleLedgerSyncKeys(),
+          ...Array.from(inFlightVehicleRecordKeysRef.current),
+        ]);
+        setVehicleLedgers((prev) => {
+          const next = { ...prev };
+          Object.entries(delta.vehicleLedgers!).forEach(([k, v]) => {
+            if (!protectedSet.has(k)) next[k] = v;
+          });
+          vehicleLedgersRef.current = next;
+          saveVehicleRecords(next);
+          return next;
+        });
+      }
+      if (delta.vehicleSerials && Object.keys(delta.vehicleSerials).length > 0) {
+        const protectedSet = new Set([
+          ...getPendingVehicleSerialSyncKeys(),
+          ...Array.from(inFlightVehicleSerialKeysRef.current),
+        ]);
+        setVehicleSerials((prev) => {
+          const next = { ...prev };
+          Object.entries(delta.vehicleSerials!).forEach(([k, v]) => {
+            const clean = String(k).trim().toUpperCase();
+            if (!protectedSet.has(clean)) next[clean] = { ...v, serialNo: clean };
+          });
+          vehicleSerialsRef.current = next;
+          saveLocalVehicleSerials(next);
+          return next;
+        });
+      }
+      if (delta.transfers && Array.isArray(delta.transfers)) {
+        setTransfers(delta.transfers);
+        saveLocalTransfers(delta.transfers);
+      }
+      if (delta.manufacturingLogs && Object.keys(delta.manufacturingLogs).length > 0) {
+        setManufacturingLogs((prev) => {
+          const next = { ...prev, ...delta.manufacturingLogs! };
+          saveLocalManufacturingLogs(next);
+          return next;
+        });
+      }
+
+      // Apply server deletion tombstones so removed records never remain stale
+      if (Array.isArray(delta.tombstones) && delta.tombstones.length > 0) {
+        const deletedRecords = delta.tombstones
+          .filter((t) => t.entityType === 'record')
+          .map((t) => t.entityKey);
+        const deletedSerials = delta.tombstones
+          .filter((t) => t.entityType === 'serial')
+          .map((t) => String(t.entityKey).trim().toUpperCase());
+        const deletedTransfers = delta.tombstones
+          .filter((t) => t.entityType === 'transfer')
+          .map((t) => t.entityKey);
+
+        if (deletedRecords.length > 0) {
+          setRecords((prev) => {
+            const next = { ...prev };
+            let changed = false;
+            deletedRecords.forEach((k) => {
+              if (k in next && !inFlightRecordKeysRef.current.has(k)) {
+                delete next[k];
+                changed = true;
+              }
+            });
+            if (!changed) return prev;
+            recordsRef.current = next;
+            saveRecords(next);
+            return next;
+          });
+        }
+        if (deletedSerials.length > 0) {
+          setSerials((prev) => {
+            const next = { ...prev };
+            let changed = false;
+            deletedSerials.forEach((sn) => {
+              if (sn in next && !inFlightSerialKeysRef.current.has(sn)) {
+                delete next[sn];
+                changed = true;
+              }
+            });
+            if (!changed) return prev;
+            serialsRef.current = next;
+            saveLocalSerials(next);
+            return next;
+          });
+        }
+        if (deletedTransfers.length > 0) {
+          const delSet = new Set(deletedTransfers);
+          setTransfers((prev) => {
+            const next = prev.filter((t) => !delSet.has(t.id));
+            if (next.length === prev.length) return prev;
+            saveLocalTransfers(next);
+            return next;
+          });
+        }
+        const deletedChargerRecords = delta.tombstones
+          .filter((t) => t.entityType === 'charger_record')
+          .map((t) => t.entityKey);
+        if (deletedChargerRecords.length > 0) {
+          setChargerLedgers((prev) => {
+            const next = { ...prev };
+            let changed = false;
+            deletedChargerRecords.forEach((k) => {
+              if (k in next && !inFlightChargerRecordKeysRef.current.has(k)) {
+                delete next[k];
+                changed = true;
+              }
+            });
+            if (!changed) return prev;
+            chargerLedgersRef.current = next;
+            saveChargerRecords(next);
+            return next;
+          });
+        }
+        const deletedChargerSerials = delta.tombstones
+          .filter((t) => t.entityType === 'charger_serial')
+          .map((t) => String(t.entityKey).trim().toUpperCase());
+        if (deletedChargerSerials.length > 0) {
+          setChargerSerials((prev) => {
+            const next = { ...prev };
+            let changed = false;
+            deletedChargerSerials.forEach((sn) => {
+              if (sn in next && !inFlightChargerSerialKeysRef.current.has(sn)) {
+                delete next[sn];
+                changed = true;
+              }
+            });
+            if (!changed) return prev;
+            chargerSerialsRef.current = next;
+            saveLocalChargerSerials(next);
+            return next;
+          });
+        }
+        const deletedVehicleRecords = delta.tombstones
+          .filter((t) => t.entityType === 'vehicle_record')
+          .map((t) => t.entityKey);
+        if (deletedVehicleRecords.length > 0) {
+          setVehicleLedgers((prev) => {
+            const next = { ...prev };
+            let changed = false;
+            deletedVehicleRecords.forEach((k) => {
+              if (k in next && !inFlightVehicleRecordKeysRef.current.has(k)) {
+                delete next[k];
+                changed = true;
+              }
+            });
+            if (!changed) return prev;
+            vehicleLedgersRef.current = next;
+            saveVehicleRecords(next);
+            return next;
+          });
+        }
+        const deletedVehicleSerials = delta.tombstones
+          .filter((t) => t.entityType === 'vehicle_serial')
+          .map((t) => String(t.entityKey).trim().toUpperCase());
+        if (deletedVehicleSerials.length > 0) {
+          setVehicleSerials((prev) => {
+            const next = { ...prev };
+            let changed = false;
+            deletedVehicleSerials.forEach((sn) => {
+              if (sn in next && !inFlightVehicleSerialKeysRef.current.has(sn)) {
+                delete next[sn];
+                changed = true;
+              }
+            });
+            if (!changed) return prev;
+            vehicleSerialsRef.current = next;
+            saveLocalVehicleSerials(next);
+            return next;
+          });
+        }
+      }
+
+      setIsRealtimeActive(true);
+    } finally {
+      isIncrementalSyncingRef.current = false;
     }
   };
 
@@ -3074,30 +3396,35 @@ export default function App() {
         setIsRealtimeActive(connected);
       },
       onReconnected: () => {
-        syncWithCloudBackend();
+        syncIncrementalWithCloudBackend({ bypassThrottle: true });
+      },
+      onSiblingTabSynced: (serverTime) => {
+        // Defer this tab's next fallback poll when another open tab already synced fresh data
+        lastSuccessfulSyncAtRef.current = serverTime;
+        lastIncrementalAttemptMsRef.current = Date.now();
       },
     });
 
-    // Re-sync immediately when mobile screen wakes up, tab regains focus, or network reconnects
+    // Recover missed events via incremental delta sync on tab return / wake / network reconnect
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
-        syncWithCloudBackend();
+        syncIncrementalWithCloudBackend();
       }
     };
     const handleOnline = () => {
-      syncWithCloudBackend();
+      syncIncrementalWithCloudBackend({ bypassThrottle: true });
     };
 
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
     window.addEventListener('focus', handleVisibilityOrFocus);
     window.addEventListener('online', handleOnline);
 
-    // Lightweight 5s background sync fallback when tab is active (ensures mobile updates even if SSE is throttled)
+    // 60-second INCREMENTAL fallback sync (replaces legacy 5-second full DB dump download)
     const pollInterval = setInterval(() => {
       if (document.visibilityState === 'visible') {
-        syncWithCloudBackend();
+        syncIncrementalWithCloudBackend();
       }
-    }, 5000);
+    }, 60000);
 
     return () => {
       unsubscribe();

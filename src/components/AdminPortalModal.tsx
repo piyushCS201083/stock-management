@@ -65,9 +65,11 @@ import {
   apiFactoryResetBranch,
   apiFactoryResetCategory,
   apiFetchAdminAnalytics,
+  apiFetchAdminDiagnostics,
   apiFetchBranchCredentials,
   apiGetAdminStatus,
   apiListCloudinaryBackups,
+  apiResetAdminDiagnostics,
   apiRestoreCloudinaryBackup,
   apiTriggerCloudinaryBackup,
   apiUpdateBranchPassword,
@@ -176,6 +178,9 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
   const [confirmRestoreSnap, setConfirmRestoreSnap] = useState<CloudBackupSnapshotMeta | null>(null);
   const [isRestoring, setIsRestoring] = useState(false);
   const [actionMessage, setActionMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [diagnosticsData, setDiagnosticsData] = useState<any | null>(null);
+  const [backupSchedule, setBackupSchedule] = useState<any | null>(null);
+  const [diagnosticsLoading, setDiagnosticsLoading] = useState(false);
 
   // Search/Filter & Pagination states in Backend Data / Audit Logs
   const ENTRIES_PER_PAGE = 50;
@@ -333,13 +338,18 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     setBackupsLoading(true);
     setCredsLoading(true);
     try {
-      const [anaRes, bkRes, credsRes, healthRes] = await Promise.all([
+      const [anaRes, bkRes, credsRes, healthRes, diagRes] = await Promise.all([
         apiFetchAdminAnalytics(token),
         apiListCloudinaryBackups(token),
         apiFetchBranchCredentials(token),
         retestBackendConnection(),
+        apiFetchAdminDiagnostics(token),
       ]);
       setLiveDbStatus(healthRes);
+      if (diagRes.success) {
+        setDiagnosticsData(diagRes.diagnostics || null);
+        setBackupSchedule(diagRes.backupSchedule || null);
+      }
       if (anaRes.unauthorized || bkRes.unauthorized || credsRes.unauthorized) {
         onSignedOut();
         setAuthError('Admin session expired. Please sign in again.');
@@ -4159,6 +4169,113 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                  ========================================================= */}
               {activeTab === 'backups' && (
                 <div className="space-y-5">
+                  <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
+                          Bandwidth Efficiency & 30-Day Backup Schedule
+                        </h3>
+                        <p className="text-[11px] text-slate-500">
+                          Automatic Cloudinary full backups run once every 30 days. Incremental sync runs every 60s as SSE fallback.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={diagnosticsLoading || !adminToken}
+                          onClick={async () => {
+                            if (!adminToken) return;
+                            setDiagnosticsLoading(true);
+                            const res = await apiFetchAdminDiagnostics(adminToken);
+                            if (res.success) {
+                              setDiagnosticsData(res.diagnostics || null);
+                              setBackupSchedule(res.backupSchedule || null);
+                            }
+                            setDiagnosticsLoading(false);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer disabled:opacity-60"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${diagnosticsLoading ? 'animate-spin' : ''}`} />
+                          <span>Refresh</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={diagnosticsLoading || !adminToken}
+                          onClick={async () => {
+                            if (!adminToken) return;
+                            setDiagnosticsLoading(true);
+                            await apiResetAdminDiagnostics(adminToken);
+                            const res = await apiFetchAdminDiagnostics(adminToken);
+                            if (res.success) {
+                              setDiagnosticsData(res.diagnostics || null);
+                              setBackupSchedule(res.backupSchedule || null);
+                            }
+                            setDiagnosticsLoading(false);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded cursor-pointer disabled:opacity-60"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Reset Counters</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                      <div className="bg-slate-50 border border-slate-200 rounded p-2.5">
+                        <div className="text-[10px] font-semibold text-slate-500 uppercase">HTTP Transfer</div>
+                        <div className="font-mono font-bold text-slate-900 mt-0.5">
+                          {diagnosticsData
+                            ? `${((diagnosticsData.http?.wireBytesSent || 0) / 1024).toFixed(1)} KB`
+                            : '—'}
+                        </div>
+                        <div className="text-[10px] text-slate-500">
+                          {diagnosticsData
+                            ? `${diagnosticsData.http?.gzipResponses || 0} gzip · ${diagnosticsData.http?.notModified304Responses || 0} 304`
+                            : 'Awaiting load'}
+                        </div>
+                      </div>
+                      <div className="bg-slate-50 border border-slate-200 rounded p-2.5">
+                        <div className="text-[10px] font-semibold text-slate-500 uppercase">Sync & SSE</div>
+                        <div className="font-mono font-bold text-slate-900 mt-0.5">
+                          {diagnosticsData
+                            ? `${diagnosticsData.sync?.sseActiveConnections || 0} live`
+                            : '—'}
+                        </div>
+                        <div className="text-[10px] text-slate-500">
+                          {diagnosticsData
+                            ? `${diagnosticsData.sync?.incrementalDeltaRequests || 0} delta · ${diagnosticsData.sync?.incrementalNoChangeHits || 0} idle`
+                            : 'Awaiting load'}
+                        </div>
+                      </div>
+                      <div className="bg-slate-50 border border-slate-200 rounded p-2.5">
+                        <div className="text-[10px] font-semibold text-slate-500 uppercase">Cloudinary Uploads</div>
+                        <div className="font-mono font-bold text-slate-900 mt-0.5">
+                          {diagnosticsData
+                            ? `${diagnosticsData.external?.cloudinaryUploads || 0} (${((diagnosticsData.external?.cloudinaryUploadBytes || 0) / 1024).toFixed(0)} KB)`
+                            : '—'}
+                        </div>
+                        <div className="text-[10px] text-slate-500">
+                          {diagnosticsData
+                            ? `${diagnosticsData.external?.cloudinarySkippedRedundantBackups || 0} per-edit skipped`
+                            : 'Awaiting load'}
+                        </div>
+                      </div>
+                      <div className="bg-slate-50 border border-slate-200 rounded p-2.5">
+                        <div className="text-[10px] font-semibold text-slate-500 uppercase">Next Auto Backup</div>
+                        <div className="font-mono font-bold text-slate-900 mt-0.5 text-[11px] truncate">
+                          {backupSchedule?.nextDueAt
+                            ? new Date(backupSchedule.nextDueAt).toLocaleDateString()
+                            : 'On schedule'}
+                        </div>
+                        <div className="text-[10px] text-slate-500 truncate">
+                          {backupSchedule?.lastFullBackupAt
+                            ? `Last: ${new Date(backupSchedule.lastFullBackupAt).toLocaleDateString()}`
+                            : 'No full backup yet'}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
                   <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div>

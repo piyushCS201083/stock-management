@@ -1,6 +1,11 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import {
+  recordCloudinaryBackupKind,
+  recordCloudinaryDownload,
+  recordCloudinaryUpload,
+} from './diagnostics.ts';
 
 export interface CloudinaryConfig {
   configured: boolean;
@@ -57,6 +62,7 @@ let lastSerialExcelUrl: string | null = null;
 let lastBackupError: string | null = null;
 let lastBackupSource: 'cloudinary' | 'local_disk' | null = null;
 let lastVersionedArchiveMs = 0;
+let isBackupUploadInFlight = false;
 
 function cleanEnvValue(raw?: string): string {
   if (!raw) return '';
@@ -183,25 +189,51 @@ async function uploadRawToCloudinary(
   form.append('signature', signature);
 
   const endpoint = `https://api.cloudinary.com/v1_1/${encodeURIComponent(cfg.cloudName)}/raw/upload`;
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    body: form,
-  });
+  const payloadLength =
+    typeof content === 'string' ? Buffer.byteLength(content, 'utf-8') : content.byteLength;
 
-  const bodyText = await res.text();
-  let parsed: any = null;
-  try {
-    parsed = JSON.parse(bodyText);
-  } catch {
-    // non-json response
+  let lastErr: Error | null = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(30000),
+      });
+
+      const bodyText = await res.text();
+      let parsed: any = null;
+      try {
+        parsed = JSON.parse(bodyText);
+      } catch {
+        // non-json response
+      }
+
+      if (!res.ok) {
+        const errMsg = parsed?.error?.message || bodyText || `Cloudinary HTTP ${res.status}`;
+        if (res.status >= 500 && attempt === 0) {
+          lastErr = new Error(errMsg);
+          await new Promise((r) => setTimeout(r, 1000));
+          continue;
+        }
+        throw new Error(errMsg);
+      }
+
+      recordCloudinaryUpload(payloadLength);
+      return parsed;
+    } catch (err: any) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+      const isRetryable =
+        attempt === 0 &&
+        /timeout|abort|network|ECONNRESET|ETIMEDOUT|fetch failed/i.test(lastErr.message);
+      if (isRetryable) {
+        await new Promise((r) => setTimeout(r, 1000));
+        continue;
+      }
+      throw lastErr;
+    }
   }
-
-  if (!res.ok) {
-    const errMsg = parsed?.error?.message || bodyText || `Cloudinary HTTP ${res.status}`;
-    throw new Error(errMsg);
-  }
-
-  return parsed;
+  throw lastErr || new Error('Cloudinary upload failed');
 }
 
 function writeLocalBackupFiles(
@@ -269,48 +301,64 @@ function writeLocalBackupFiles(
 export async function uploadSnapshotToCloudSpace(
   snapshotPayload: any,
   excelBuffer?: Buffer,
-  options?: { archiveVersioned?: boolean; serialExcelBuffer?: Buffer }
+  options?: { archiveVersioned?: boolean; serialExcelBuffer?: Buffer; backupKind?: 'auto' | 'manual' }
 ): Promise<CloudinaryBackupResult> {
-  const nowMs = Date.now();
-  const now = new Date(nowMs).toISOString();
-  const timestampSlug = now.replace(/[:.]/g, '-');
-  const jsonContent = JSON.stringify(snapshotPayload, null, 2);
-  const serialExcelBuffer = options?.serialExcelBuffer;
-
-  // Create versioned snapshot on explicit request or at most every 5 minutes automatically
-  const shouldArchive =
-    Boolean(options?.archiveVersioned) || nowMs - lastVersionedArchiveMs >= 5 * 60 * 1000;
-  if (shouldArchive) {
-    lastVersionedArchiveMs = nowMs;
-  }
-
-  const localFiles = writeLocalBackupFiles(
-    jsonContent,
-    excelBuffer,
-    serialExcelBuffer,
-    timestampSlug,
-    shouldArchive
-  );
-
-  const cfg = getCloudinaryConfig();
-  if (!cfg.configured) {
-    lastBackupAt = now;
-    lastBackupSource = 'local_disk';
-    lastBackupError = null;
+  if (isBackupUploadInFlight) {
+    recordCloudinaryBackupKind('skipped');
     return {
-      success: true,
-      cloudinaryConfigured: false,
+      success: false,
+      cloudinaryConfigured: getCloudinaryConfig().configured,
       uploadedToCloudinary: false,
       uploadedExcelToCloudinary: false,
       uploadedSerialExcelToCloudinary: false,
-      localBackupPath: localFiles.jsonPath,
-      localExcelPath: localFiles.excelPath,
-      localSerialExcelPath: localFiles.serialExcelPath,
-      timestamp: now,
+      localBackupPath: path.join(LOCAL_BACKUP_DIR, 'latest_snapshot.json'),
+      timestamp: new Date().toISOString(),
+      error: 'Another backup upload is already in progress. Please wait a moment.',
     };
   }
 
+  isBackupUploadInFlight = true;
   try {
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const timestampSlug = now.replace(/[:.]/g, '-');
+    // Compact JSON (no pretty indentation) cuts backup size by ~35-50% while staying 100% valid JSON
+    const jsonContent = JSON.stringify(snapshotPayload);
+    const serialExcelBuffer = options?.serialExcelBuffer;
+
+    // Create versioned snapshot only on explicit manual/monthly backups (not every 5 minutes!)
+    const shouldArchive = Boolean(options?.archiveVersioned);
+    if (shouldArchive) {
+      lastVersionedArchiveMs = nowMs;
+    }
+
+    const localFiles = writeLocalBackupFiles(
+      jsonContent,
+      excelBuffer,
+      serialExcelBuffer,
+      timestampSlug,
+      shouldArchive
+    );
+
+    const cfg = getCloudinaryConfig();
+    if (!cfg.configured) {
+      lastBackupAt = now;
+      lastBackupSource = 'local_disk';
+      lastBackupError = null;
+      return {
+        success: true,
+        cloudinaryConfigured: false,
+        uploadedToCloudinary: false,
+        uploadedExcelToCloudinary: false,
+        uploadedSerialExcelToCloudinary: false,
+        localBackupPath: localFiles.jsonPath,
+        localExcelPath: localFiles.excelPath,
+        localSerialExcelPath: localFiles.serialExcelPath,
+        timestamp: now,
+      };
+    }
+
+    try {
     const latestJsonId = `${cfg.folder}/latest_snapshot.json`;
     const uploads: Array<Promise<any>> = [
       uploadRawToCloudinary(cfg, jsonContent, 'application/json', latestJsonId, true),
@@ -370,6 +418,7 @@ export async function uploadSnapshotToCloudSpace(
     lastBackupSource = 'cloudinary';
     lastBackupError = null;
 
+    recordCloudinaryBackupKind(options?.backupKind === 'auto' ? 'auto' : 'manual');
     return {
       success: true,
       cloudinaryConfigured: true,
@@ -395,19 +444,22 @@ export async function uploadSnapshotToCloudSpace(
     lastBackupError = errMsg;
     lastBackupSource = 'local_disk';
     console.warn('[Cloudinary] Cloud Space upload failed (local disk snapshot preserved):', errMsg);
-    return {
-      success: false,
-      cloudinaryConfigured: true,
-      uploadedToCloudinary: false,
-      uploadedExcelToCloudinary: false,
-      uploadedSerialExcelToCloudinary: false,
-      cloudName: cfg.cloudName,
-      localBackupPath: localFiles.jsonPath,
-      localExcelPath: localFiles.excelPath,
-      localSerialExcelPath: localFiles.serialExcelPath,
-      timestamp: now,
-      error: errMsg,
-    };
+      return {
+        success: false,
+        cloudinaryConfigured: true,
+        uploadedToCloudinary: false,
+        uploadedExcelToCloudinary: false,
+        uploadedSerialExcelToCloudinary: false,
+        cloudName: cfg.cloudName,
+        localBackupPath: localFiles.jsonPath,
+        localExcelPath: localFiles.excelPath,
+        localSerialExcelPath: localFiles.serialExcelPath,
+        timestamp: now,
+        error: errMsg,
+      };
+    }
+  } finally {
+    isBackupUploadInFlight = false;
   }
 }
 
@@ -533,11 +585,13 @@ export async function readCloudSpaceSnapshot(input: {
     throw new Error('Invalid Cloudinary snapshot URL for configured cloud');
   }
 
-  const res = await fetch(urlStr, { cache: 'no-store' });
+  const res = await fetch(urlStr, { cache: 'no-store', signal: AbortSignal.timeout(30000) });
   if (!res.ok) {
     throw new Error(`Failed to download Cloudinary snapshot (HTTP ${res.status})`);
   }
-  return res.json();
+  const rawText = await res.text();
+  recordCloudinaryDownload(Buffer.byteLength(rawText, 'utf-8'));
+  return JSON.parse(rawText);
 }
 
 export async function purgeAndResetCloudSpace(
