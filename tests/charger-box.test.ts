@@ -1,0 +1,654 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  __setDbAdaptersForTesting,
+  bulkInwardChargerExcel,
+  createAndInwardChargerBox,
+  discardBranchTransfers,
+  getChargerBoxSummaries,
+  getIncrementalSyncDelta,
+  outwardChargerBox,
+  receiveBranchTransfers,
+  saveChargerSerialWithStatus,
+  validateChargerBoxSerials,
+} from '../server/db.ts';
+import { CHARGER_BOX_CAPACITY, DEFAULT_BRANCH_ID } from '../src/types/stock.ts';
+
+interface MetaRow {
+  key: string;
+  data: any;
+  updated_at: string;
+}
+
+function makeSerials(prefix: string, count: number, start = 1): string[] {
+  return Array.from({ length: count }, (_, i) => `${prefix}${String(start + i).padStart(3, '0')}`);
+}
+
+function createIsolatedChargerMockPool() {
+  const metadata = new Map<string, MetaRow>();
+  const records = new Map<string, { date: string; data: any; updated_at: string }>();
+  const serials = new Map<string, { serial_no: string; data: any; updated_at: string }>();
+  const auditLogs: any[] = [];
+  let seqMs = Date.parse('2026-12-20T10:00:00.000Z');
+  const nextIso = () => {
+    seqMs += 10;
+    return new Date(seqMs).toISOString();
+  };
+
+  let txLock = Promise.resolve();
+
+  const execQuery = async (
+    targetMeta: Map<string, MetaRow>,
+    sql: string,
+    params: any[] = []
+  ) => {
+    const q = sql.replace(/\s+/g, ' ').trim();
+
+    if (q === 'BEGIN' || q === 'COMMIT' || q === 'ROLLBACK' || q.includes('pg_advisory_xact_lock')) {
+      return { rows: [], rowCount: 0 };
+    }
+
+    if (q.includes('INSERT INTO audit_logs')) {
+      auditLogs.push(params);
+      return { rows: [], rowCount: 1 };
+    }
+
+    if (q.includes('FROM battery_metadata') && q.includes('WHERE key = ANY(')) {
+      const keys: string[] = Array.isArray(params[0]) ? params[0] : [];
+      const rows = keys
+        .filter((k) => targetMeta.has(k))
+        .map((k) => {
+          const r = targetMeta.get(k)!;
+          return { key: r.key, data: structuredClone(r.data), updated_at: r.updated_at };
+        });
+      return { rows, rowCount: rows.length };
+    }
+
+    if (q.includes('FROM battery_metadata') && q.includes('WHERE key = $1')) {
+      const key = String(params[0] || '');
+      const r = targetMeta.get(key);
+      if (!r) return { rows: [], rowCount: 0 };
+      return {
+        rows: [{ key: r.key, data: structuredClone(r.data), updated_at: r.updated_at }],
+        rowCount: 1,
+      };
+    }
+
+    const literalKeyMatch = q.match(/FROM battery_metadata WHERE key = '([^']+)'/);
+    if (literalKeyMatch) {
+      const key = literalKeyMatch[1];
+      const r = targetMeta.get(key);
+      if (!r) return { rows: [], rowCount: 0 };
+      return {
+        rows: [{ key: r.key, data: structuredClone(r.data), updated_at: r.updated_at }],
+        rowCount: 1,
+      };
+    }
+
+    if (q.includes('FROM battery_metadata') && q.includes('WHERE (updated_at, key::text) >')) {
+      const [ts, key, limit] = params;
+      const excluded = new Set([
+        'admin_credentials',
+        'branch_credentials',
+        'session_signing_secrets',
+        'backup_meta',
+        'sync_tombstones',
+      ]);
+      const rows = Array.from(targetMeta.values())
+        .filter((m) => !excluded.has(m.key))
+        .filter((m) => {
+          const pm = Date.parse(m.updated_at);
+          const pt = Date.parse(String(ts));
+          return pm > pt || (pm === pt && m.key > String(key));
+        })
+        .sort((a, b) => Date.parse(a.updated_at) - Date.parse(b.updated_at) || a.key.localeCompare(b.key))
+        .slice(0, Number(limit || 200))
+        .map((m) => ({ key: m.key, data: structuredClone(m.data), updated_at: m.updated_at, cursor_ts: m.updated_at }));
+      return { rows, rowCount: rows.length };
+    }
+
+    if (q.includes('INSERT INTO battery_metadata')) {
+      const key = String(params[0]);
+      const rawData = params[1];
+      const parsed = typeof rawData === 'string' ? JSON.parse(rawData) : structuredClone(rawData);
+      targetMeta.set(key, { key, data: parsed, updated_at: nextIso() });
+      return { rows: [], rowCount: 1 };
+    }
+
+    if (q.includes('FROM stock_records') && q.includes('WHERE (updated_at, date::text) >')) {
+      const [ts, key, limit] = params;
+      const rows = Array.from(records.values())
+        .filter((r) => Date.parse(r.updated_at) > Date.parse(String(ts)) || (Date.parse(r.updated_at) === Date.parse(String(ts)) && r.date > String(key)))
+        .slice(0, Number(limit || 200))
+        .map((r) => ({ ...r, cursor_ts: r.updated_at }));
+      return { rows, rowCount: rows.length };
+    }
+
+    if (q.includes('FROM battery_serials') && q.includes('WHERE (updated_at, serial_no::text) >')) {
+      const [ts, key, limit] = params;
+      const rows = Array.from(serials.values())
+        .filter((s) => Date.parse(s.updated_at) > Date.parse(String(ts)) || (Date.parse(s.updated_at) === Date.parse(String(ts)) && s.serial_no > String(key)))
+        .slice(0, Number(limit || 200))
+        .map((s) => ({ ...s, cursor_ts: s.updated_at }));
+      return { rows, rowCount: rows.length };
+    }
+
+    if (q.includes('FROM sync_tombstones')) {
+      return { rows: [], rowCount: 0 };
+    }
+
+    return { rows: [], rowCount: 0 };
+  };
+
+  const pool = {
+    async query(sql: string, params: any[] = []) {
+      return execQuery(metadata, sql, params);
+    },
+    async connect() {
+      let releaseLock!: () => void;
+      let workingMeta: Map<string, MetaRow> | null = null;
+      let inTx = false;
+      return {
+        async query(sql: string, params: any[] = []) {
+          const q = sql.replace(/\s+/g, ' ').trim();
+          if (q === 'BEGIN') {
+            let resolveNext!: () => void;
+            const prev = txLock;
+            txLock = new Promise<void>((res) => {
+              resolveNext = res;
+            });
+            await prev;
+            releaseLock = resolveNext;
+            workingMeta = new Map(
+              Array.from(metadata.entries()).map(([k, v]) => [k, structuredClone(v)])
+            );
+            inTx = true;
+            return { rows: [], rowCount: 0 };
+          }
+          if (q === 'COMMIT') {
+            if (inTx && workingMeta) {
+              metadata.clear();
+              workingMeta.forEach((v, k) => metadata.set(k, v));
+            }
+            inTx = false;
+            workingMeta = null;
+            releaseLock?.();
+            return { rows: [], rowCount: 0 };
+          }
+          if (q === 'ROLLBACK') {
+            inTx = false;
+            workingMeta = null;
+            releaseLock?.();
+            return { rows: [], rowCount: 0 };
+          }
+          return execQuery(inTx && workingMeta ? workingMeta : metadata, sql, params);
+        },
+        release() {
+          if (inTx) {
+            inTx = false;
+            workingMeta = null;
+            releaseLock?.();
+          }
+        },
+      };
+    },
+  };
+
+  // Seed default charger columns
+  metadata.set('charger_columns', {
+    key: 'charger_columns',
+    data: [{ id: 'chg_48v', name: '48V Standard Charger' }],
+    updated_at: nextIso(),
+  });
+
+  return { pool, metadata, auditLogs };
+}
+
+function setup() {
+  const ctx = createIsolatedChargerMockPool();
+  __setDbAdaptersForTesting({
+    isPostgresConnected: true,
+    pgPool: ctx.pool as any,
+    supabaseClient: null,
+    isSupabaseReady: false,
+  });
+  return ctx;
+}
+
+const teardown = () => {
+  __setDbAdaptersForTesting({
+    isPostgresConnected: false,
+    pgPool: null,
+    supabaseClient: null,
+    isSupabaseReady: false,
+  });
+};
+
+test('1-3: Create box of 30, reject <30, reject duplicates', async () => {
+  setup();
+  try {
+    // 2. Reject < 30
+    await assert.rejects(
+      () =>
+        createAndInwardChargerBox(
+          {
+            modelId: 'chg_48v',
+            modelName: '48V Standard Charger',
+            branchId: DEFAULT_BRANCH_ID,
+            serialNos: makeSerials('SHORT-', 29),
+            inwardDate: '20/12/2026',
+          },
+          'master'
+        ),
+      /exactly 30/i
+    );
+
+    // 3. Reject duplicates inside box
+    const dupList = makeSerials('DUP-', 29);
+    dupList.push('DUP-001');
+    await assert.rejects(
+      () =>
+        createAndInwardChargerBox(
+          {
+            modelId: 'chg_48v',
+            modelName: '48V Standard Charger',
+            branchId: DEFAULT_BRANCH_ID,
+            serialNos: dupList,
+            inwardDate: '20/12/2026',
+          },
+          'master'
+        ),
+      /duplicate|issue|valid/i
+    );
+
+    // 1. Create valid box of 30
+    const created = await createAndInwardChargerBox(
+      {
+        modelId: 'chg_48v',
+        modelName: '48V Standard Charger',
+        branchId: DEFAULT_BRANCH_ID,
+        serialNos: makeSerials('BOXA-', 30),
+        supplier: 'Volmo Supplier',
+        referenceNo: 'INV-101',
+        inwardDate: '20/12/2026',
+      },
+      'master'
+    );
+    assert.equal(created.box.capacity, CHARGER_BOX_CAPACITY);
+    assert.equal(created.box.serialNos.length, 30);
+    assert.equal(created.summary.status, 'full');
+    assert.equal(created.summary.availableCount, 30);
+    assert.equal(created.updatedLedger.inStock.chg_48v, 30);
+    assert.match(created.box.boxCode, /^VOLMO-CH-BOX-001$/);
+  } finally {
+    teardown();
+  }
+});
+
+test('4-8: Excel inward 30 (1 box), 60 (2 boxes), 75 (2 boxes + 15 loose), duplicates, existing', async () => {
+  setup();
+  try {
+    // 4. 30 serials -> 1 box + 0 loose
+    const r30 = await bulkInwardChargerExcel(
+      {
+        serialNos: makeSerials('EX30-', 30),
+        modelId: 'chg_48v',
+        modelName: '48V Standard Charger',
+        branchId: DEFAULT_BRANCH_ID,
+        inwardDate: '20/12/2026',
+        autoCreateBoxes: true,
+      },
+      'master'
+    );
+    assert.equal(r30.createdBoxes.length, 1);
+    assert.equal(r30.looseSerials.length, 0);
+    assert.equal(r30.totalInwarded, 30);
+
+    // 5. 60 serials -> 2 boxes + 0 loose
+    const r60 = await bulkInwardChargerExcel(
+      {
+        serialNos: makeSerials('EX60-', 60),
+        modelId: 'chg_48v',
+        modelName: '48V Standard Charger',
+        branchId: DEFAULT_BRANCH_ID,
+        inwardDate: '20/12/2026',
+        autoCreateBoxes: true,
+      },
+      'master'
+    );
+    assert.equal(r60.createdBoxes.length, 2);
+    assert.equal(r60.looseSerials.length, 0);
+    assert.equal(r60.totalInwarded, 60);
+
+    // 6. 75 serials -> 2 boxes + 15 loose
+    const r75 = await bulkInwardChargerExcel(
+      {
+        serialNos: makeSerials('EX75-', 75),
+        modelId: 'chg_48v',
+        modelName: '48V Standard Charger',
+        branchId: DEFAULT_BRANCH_ID,
+        inwardDate: '20/12/2026',
+        autoCreateBoxes: true,
+      },
+      'master'
+    );
+    assert.equal(r75.createdBoxes.length, 2);
+    assert.equal(r75.looseSerials.length, 15);
+    assert.equal(r75.totalInwarded, 75);
+
+    // 7. Validation detects duplicates inside Excel file
+    const vDup = await validateChargerBoxSerials({
+      serials: ['EXDUP-001', 'EXDUP-002', 'exdup-001', ''],
+      branchId: DEFAULT_BRANCH_ID,
+      autoCreateBoxes: true,
+    });
+    assert.equal(vDup.duplicateInFile.length, 1);
+    assert.equal(vDup.blankOrInvalid.length, 1);
+    assert.equal(vDup.validSerials.length, 2);
+
+    // 8. Validation detects serials already existing in DB / boxes
+    const vExist = await validateChargerBoxSerials({
+      serials: ['EX30-001', 'EX75-075', 'NEW-999'],
+      branchId: DEFAULT_BRANCH_ID,
+      autoCreateBoxes: true,
+    });
+    assert.equal(vExist.existingInDb.length, 2);
+    assert.equal(vExist.validSerials.length, 1);
+    assert.equal(vExist.validSerials[0], 'NEW-999');
+
+    // Server also blocks direct submission containing existing serial
+    await assert.rejects(
+      () =>
+        bulkInwardChargerExcel(
+          {
+            serialNos: ['EX30-001', 'FRESH-001'],
+            modelId: 'chg_48v',
+            modelName: '48V Standard Charger',
+            branchId: DEFAULT_BRANCH_ID,
+            inwardDate: '20/12/2026',
+            autoCreateBoxes: true,
+          },
+          'master'
+        ),
+      /already|issue|valid/i
+    );
+  } finally {
+    teardown();
+  }
+});
+
+test('9-11: Complete box outward, individual charger outward from box, partial box status & guard', async () => {
+  setup();
+  try {
+    const box1 = await createAndInwardChargerBox(
+      {
+        modelId: 'chg_48v',
+        modelName: '48V Standard Charger',
+        branchId: DEFAULT_BRANCH_ID,
+        serialNos: makeSerials('OUT1-', 30),
+        inwardDate: '20/12/2026',
+      },
+      'master'
+    );
+
+    // 9. Complete box outward (dispatch)
+    const dispatched = await outwardChargerBox(
+      {
+        boxId: box1.box.id,
+        sourceBranchId: DEFAULT_BRANCH_ID,
+        mode: 'dispatch',
+        purpose: 'Dealer Sale',
+        partner: 'Test Dealer',
+        date: '20/12/2026',
+      },
+      'master'
+    );
+    assert.equal(dispatched.summary.status, 'empty');
+    assert.equal(dispatched.summary.availableCount, 0);
+    assert.equal(dispatched.summary.dispatchedCount, 30);
+
+    // 10 & 11. Individual outward from a full box turns it PARTIAL (29/30) and blocks full-box outward
+    const box2 = await createAndInwardChargerBox(
+      {
+        modelId: 'chg_48v',
+        modelName: '48V Standard Charger',
+        branchId: DEFAULT_BRANCH_ID,
+        serialNos: makeSerials('PART-', 30),
+        inwardDate: '20/12/2026',
+      },
+      'master'
+    );
+    await saveChargerSerialWithStatus(
+      {
+        serialNo: 'PART-005',
+        status: 'dispatched',
+        modelId: 'chg_48v',
+        modelName: '48V Standard Charger',
+        branchId: DEFAULT_BRANCH_ID,
+        inwardDate: '20/12/2026',
+        outwardDate: '20/12/2026',
+        outwardPartner: 'Walk-in Customer',
+        outwardCause: 'Single charger sale',
+        history: [],
+      },
+      'master'
+    );
+
+    const summaries = await getChargerBoxSummaries();
+    const afterSingle = summaries.boxes.find((b) => b.id === box2.box.id)!;
+    assert.equal(afterSingle.status, 'partial');
+    assert.equal(afterSingle.availableCount, 29);
+    assert.equal(afterSingle.dispatchedCount, 1);
+
+    await assert.rejects(
+      () =>
+        outwardChargerBox(
+          {
+            boxId: box2.box.id,
+            sourceBranchId: DEFAULT_BRANCH_ID,
+            mode: 'dispatch',
+            purpose: 'Should Fail',
+            date: '20/12/2026',
+          },
+          'master'
+        ),
+      /29\/30|FULL/i
+    );
+  } finally {
+    teardown();
+  }
+});
+
+test('12-14: Full box branch transfer, destination acceptance (blocks partial), rejection & atomic rollback', async () => {
+  setup();
+  try {
+    // Box A: transfer & ACCEPT
+    const boxA = await createAndInwardChargerBox(
+      {
+        modelId: 'chg_48v',
+        modelName: '48V Standard Charger',
+        branchId: DEFAULT_BRANCH_ID,
+        serialNos: makeSerials('TRFA-', 30),
+        inwardDate: '20/12/2026',
+      },
+      'master'
+    );
+    const outA = await outwardChargerBox(
+      {
+        boxId: boxA.box.id,
+        sourceBranchId: DEFAULT_BRANCH_ID,
+        mode: 'transfer',
+        destinationBranchId: 'morar',
+        date: '20/12/2026',
+      },
+      'master'
+    );
+    assert.equal(outA.summary.status, 'in_transit');
+    assert.ok(outA.createdTransfer);
+    assert.equal(outA.createdTransfer!.isFullBoxTransfer, true);
+    assert.equal(outA.createdTransfer!.items[0].serialNos?.length, 30);
+
+    // Block partial receipt (only 10 serials)
+    await assert.rejects(
+      () =>
+        receiveBranchTransfers(
+          [{ transferId: outA.createdTransfer!.id, itemIds: [outA.createdTransfer!.items[0].id] }],
+          'Morar Battery Factory',
+          'morar',
+          [
+            {
+              transferId: outA.createdTransfer!.id,
+              itemId: outA.createdTransfer!.items[0].id,
+              quantity: 10,
+              serialNos: makeSerials('TRFA-', 10),
+            },
+          ]
+        ),
+      /partial|30|full/i
+    );
+
+    // 13. Full acceptance moves all 30 atomically to destination
+    const rcvA = await receiveBranchTransfers(
+      [{ transferId: outA.createdTransfer!.id, itemIds: [outA.createdTransfer!.items[0].id] }],
+      'Morar Battery Factory',
+      'morar',
+      undefined,
+      { receivingDate: '20/12/2026' }
+    );
+    assert.equal(rcvA.boxTransferHandledServerSide, true);
+    const afterRcvSummary = (await getChargerBoxSummaries()).boxes.find((b) => b.id === boxA.box.id)!;
+    assert.equal(afterRcvSummary.branchId, 'morar');
+    assert.equal(afterRcvSummary.status, 'full');
+    assert.equal(afterRcvSummary.availableCount, 30);
+
+    // Box B: transfer & REJECT -> atomic rollback to source branch
+    const boxB = await createAndInwardChargerBox(
+      {
+        modelId: 'chg_48v',
+        modelName: '48V Standard Charger',
+        branchId: DEFAULT_BRANCH_ID,
+        serialNos: makeSerials('TRFB-', 30),
+        inwardDate: '20/12/2026',
+      },
+      'master'
+    );
+    const outB = await outwardChargerBox(
+      {
+        boxId: boxB.box.id,
+        sourceBranchId: DEFAULT_BRANCH_ID,
+        mode: 'transfer',
+        destinationBranchId: 'morar',
+        date: '20/12/2026',
+      },
+      'master'
+    );
+    assert.equal(outB.summary.status, 'in_transit');
+
+    const rejB = await discardBranchTransfers(
+      [{ transferId: outB.createdTransfer!.id, itemIds: [outB.createdTransfer!.items[0].id] }],
+      'Morar Battery Factory',
+      'Wrong box sent',
+      'morar'
+    );
+    assert.equal(rejB.boxTransferRejectedServerSide, true);
+    const afterRejSummary = (await getChargerBoxSummaries()).boxes.find((b) => b.id === boxB.box.id)!;
+    assert.equal(afterRejSummary.branchId, DEFAULT_BRANCH_ID);
+    assert.equal(afterRejSummary.status, 'full');
+    assert.equal(afterRejSummary.availableCount, 30);
+  } finally {
+    teardown();
+  }
+});
+
+test('15-17: Concurrent outward race returns 409, delta sync includes box state, loose chargers remain compatible', async () => {
+  setup();
+  try {
+    const box = await createAndInwardChargerBox(
+      {
+        modelId: 'chg_48v',
+        modelName: '48V Standard Charger',
+        branchId: DEFAULT_BRANCH_ID,
+        serialNos: makeSerials('RACE-', 30),
+        inwardDate: '20/12/2026',
+      },
+      'master'
+    );
+
+    // 15. Simultaneous outward attempts -> exactly 1 succeeds, 1 fails with 409
+    const results = await Promise.allSettled([
+      outwardChargerBox(
+        {
+          boxId: box.box.id,
+          sourceBranchId: DEFAULT_BRANCH_ID,
+          mode: 'transfer',
+          destinationBranchId: 'morar',
+          date: '20/12/2026',
+        },
+        'master'
+      ),
+      outwardChargerBox(
+        {
+          boxId: box.box.id,
+          sourceBranchId: DEFAULT_BRANCH_ID,
+          mode: 'dispatch',
+          purpose: 'Duplicate attempt',
+          date: '20/12/2026',
+        },
+        'master'
+      ),
+    ]);
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.equal((rejected[0].reason as any)?.statusCode, 409);
+
+    // 16. Incremental delta sync returns chargerBoxes + chargerBoxTransactions + transfers
+    const delta = await getIncrementalSyncDelta({
+      since: '2026-12-20T09:00:00.000Z',
+      allowedBranchIds: [DEFAULT_BRANCH_ID, 'morar'],
+      allowedCategories: ['charger'],
+      isMaster: true,
+    });
+    assert.ok(delta.chargerBoxes && Object.keys(delta.chargerBoxes).length >= 1);
+    assert.ok(Array.isArray(delta.chargerBoxTransactions) && delta.chargerBoxTransactions.length >= 2);
+    assert.ok(Array.isArray(delta.transfers));
+
+    // 17. Existing loose charger inward/outward compatibility unaffected
+    await saveChargerSerialWithStatus(
+      {
+        serialNo: 'LOOSE-001',
+        status: 'in_stock',
+        modelId: 'chg_48v',
+        modelName: '48V Standard Charger',
+        branchId: DEFAULT_BRANCH_ID,
+        inwardDate: '20/12/2026',
+        history: [],
+      },
+      'master'
+    );
+    const looseSummaries = await getChargerBoxSummaries();
+    assert.ok(looseSummaries.looseChargerSerials.some((s) => s.serialNo === 'LOOSE-001'));
+    await saveChargerSerialWithStatus(
+      {
+        serialNo: 'LOOSE-001',
+        status: 'dispatched',
+        modelId: 'chg_48v',
+        modelName: '48V Standard Charger',
+        branchId: DEFAULT_BRANCH_ID,
+        inwardDate: '20/12/2026',
+        outwardDate: '20/12/2026',
+        outwardPartner: 'Loose Sale',
+        history: [],
+      },
+      'master'
+    );
+    const afterLooseOut = await getChargerBoxSummaries();
+    assert.equal(
+      afterLooseOut.looseChargerSerials.find((s) => s.serialNo === 'LOOSE-001')?.status,
+      'dispatched'
+    );
+  } finally {
+    teardown();
+  }
+});

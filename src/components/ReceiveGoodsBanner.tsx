@@ -15,6 +15,7 @@ import {
   Truck,
   ArrowRight,
   Barcode,
+  Box,
   Loader2,
   Pencil,
   RotateCcw,
@@ -125,7 +126,27 @@ export const ReceiveGoodsBanner: React.FC<ReceiveGoodsBannerProps> = ({
   );
   const hasDiscardReturns = pendingRows.some((r) => Boolean(r.transfer.isDiscardReturn));
 
+  const isFullBoxRow = (row: PendingRow) =>
+    Boolean(row.transfer.isFullBoxTransfer || row.item.isFullBox);
+
   const toggleRow = (key: string) => {
+    const clicked = pendingRows.find((r) => r.key === key);
+    if (!clicked) return;
+    if (isFullBoxRow(clicked)) {
+      const siblingKeys = pendingRows
+        .filter((r) => r.transfer.id === clicked.transfer.id)
+        .map((r) => r.key);
+      setCheckedKeys((prev) => {
+        const next = new Set(prev);
+        const alreadyAll = siblingKeys.every((k) => next.has(k));
+        siblingKeys.forEach((k) => {
+          if (alreadyAll) next.delete(k);
+          else next.add(k);
+        });
+        return next;
+      });
+      return;
+    }
     setCheckedKeys((prev) => {
       const next = new Set(prev);
       if (next.has(key)) next.delete(key);
@@ -157,7 +178,10 @@ export const ReceiveGoodsBanner: React.FC<ReceiveGoodsBannerProps> = ({
 
   const handleReceiveSingle = (row: PendingRow) => {
     if (isBusy) return;
-    onReceiveSelected(buildSelections([row]));
+    const rowsToUse = isFullBoxRow(row)
+      ? pendingRows.filter((r) => r.transfer.id === row.transfer.id)
+      : [row];
+    onReceiveSelected(buildSelections(rowsToUse));
   };
 
   const handleReceiveChecked = () => {
@@ -173,8 +197,18 @@ export const ReceiveGoodsBanner: React.FC<ReceiveGoodsBannerProps> = ({
 
   const openDiscardConfirm = (rows: PendingRow[]) => {
     if (!onDiscardSelected || rows.length === 0 || isBusy) return;
+    const expanded = new Map<string, PendingRow>();
+    rows.forEach((r) => {
+      if (isFullBoxRow(r)) {
+        pendingRows
+          .filter((pr) => pr.transfer.id === r.transfer.id)
+          .forEach((pr) => expanded.set(pr.key, pr));
+      } else {
+        expanded.set(r.key, r);
+      }
+    });
     setDiscardReasonInput('');
-    setPendingDiscardRows(rows);
+    setPendingDiscardRows(Array.from(expanded.values()));
   };
 
   const handleConfirmDiscard = async () => {
@@ -316,6 +350,15 @@ export const ReceiveGoodsBanner: React.FC<ReceiveGoodsBannerProps> = ({
                         <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase tracking-wide px-2 py-0.5 rounded bg-rose-600 text-white shadow-2xs">
                           <RotateCcw className="w-3 h-3" />
                           <span>Discarded Back to You</span>
+                        </span>
+                      )}
+                      {isFullBoxRow(row) && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase tracking-wide px-2 py-0.5 rounded bg-slate-900 text-amber-300 shadow-2xs">
+                          <Box className="w-3 h-3" />
+                          <span>
+                            FULL BOX ({item.quantity || 30} CHARGERS)
+                            {transfer.boxCode || item.boxCode ? ` · ${transfer.boxCode || item.boxCode}` : ''}
+                          </span>
                         </span>
                       )}
                       <span className="text-xs font-extrabold text-slate-900 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
@@ -529,12 +572,26 @@ export const ReceiveGoodsBanner: React.FC<ReceiveGoodsBannerProps> = ({
 
             <div className="p-5 space-y-4">
               <p className="text-xs text-slate-700 leading-relaxed">
-                This will discard{' '}
-                <strong className="text-slate-900">
-                  {confirmDiscardUnits} {formatUnitWord(confirmDiscardUnits)}
-                </strong>{' '}
-                wrongly sent to <strong>{activeBranch.shortName}</strong> and send a return alert back to{' '}
-                <strong className="text-rose-700">{confirmReturnBranches.join(', ')}</strong> so they receive it back into their stock.
+                {(pendingDiscardRows || []).some((r) => isFullBoxRow(r)) ? (
+                  <>
+                    Rejecting a <strong>FULL BOX transfer</strong> atomically returns all{' '}
+                    <strong className="text-slate-900">
+                      {confirmDiscardUnits} {formatUnitWord(confirmDiscardUnits)}
+                    </strong>{' '}
+                    directly back into{' '}
+                    <strong className="text-rose-700">{confirmReturnBranches.join(', ')}</strong>&apos;s
+                    available box inventory (no partial rejection allowed).
+                  </>
+                ) : (
+                  <>
+                    This will discard{' '}
+                    <strong className="text-slate-900">
+                      {confirmDiscardUnits} {formatUnitWord(confirmDiscardUnits)}
+                    </strong>{' '}
+                    wrongly sent to <strong>{activeBranch.shortName}</strong> and send a return alert back to{' '}
+                    <strong className="text-rose-700">{confirmReturnBranches.join(', ')}</strong> so they receive it back into their stock.
+                  </>
+                )}
               </p>
 
               <div className="max-h-36 overflow-y-auto space-y-1.5 bg-slate-50 border border-slate-200 rounded-xl p-2.5">

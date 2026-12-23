@@ -20,9 +20,11 @@ import {
 import {
   AlertCircle,
   Barcode,
+  Box,
   Calendar,
   Camera,
   CheckCircle2,
+  Lock,
   PackageCheck,
   Truck,
   ArrowRight,
@@ -51,6 +53,8 @@ export interface EditableReceiveItem {
   serialInput: string;
   serialDetails: BranchTransferSerialDetail[];
   notes: string;
+  isFullBox?: boolean;
+  boxCode?: string;
 }
 
 export interface ReceiveTransferConfirmPayload {
@@ -211,6 +215,8 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
           batchNo: resolvedBatch,
           serialInput: mergedSerialNos.join(', '),
           serialDetails: initialDetails,
+          isFullBox: Boolean(transfer.isFullBoxTransfer || item.isFullBox),
+          boxCode: transfer.boxCode || item.boxCode,
           notes: transfer.isDiscardReturn
             ? `Discarded back by ${transfer.fromBranchName}${transfer.discardReason ? ` (${transfer.discardReason})` : ''} — received back into stock`
             : item.notes && !item.notes.startsWith('Sent to ')
@@ -580,11 +586,22 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
                 className="p-3.5 bg-white border-2 border-amber-200 rounded-xl space-y-3 shadow-2xs"
               >
                 <div className="flex items-center justify-between gap-2 flex-wrap border-b border-slate-100 pb-2">
-                  <div className="inline-flex items-center gap-1.5 text-[11px] font-bold text-blue-900 bg-blue-50 px-2.5 py-1 rounded-md border border-blue-200">
-                    <Truck className="w-3.5 h-3.5 text-blue-600" />
-                    <span>From: {item.fromBranchName}</span>
-                    <span className="text-blue-400">·</span>
-                    <span className="font-mono">Sent {item.sentDate}</span>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <div className="inline-flex items-center gap-1.5 text-[11px] font-bold text-blue-900 bg-blue-50 px-2.5 py-1 rounded-md border border-blue-200">
+                      <Truck className="w-3.5 h-3.5 text-blue-600" />
+                      <span>From: {item.fromBranchName}</span>
+                      <span className="text-blue-400">·</span>
+                      <span className="font-mono">Sent {item.sentDate}</span>
+                    </div>
+                    {item.isFullBox && (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase px-2 py-1 rounded bg-slate-900 text-amber-300">
+                        <Box className="w-3 h-3" />
+                        <span>
+                          FULL BOX ({item.quantity} CHARGERS){item.boxCode ? ` · ${item.boxCode}` : ''}
+                        </span>
+                        <Lock className="w-3 h-3 text-amber-400" />
+                      </span>
+                    )}
                   </div>
                   <span className="text-xs font-black text-emerald-700">
                     +{item.quantity} Unit{item.quantity === 1 ? '' : 's'}
@@ -598,8 +615,9 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
                     </label>
                     <select
                       value={item.modelId}
+                      disabled={Boolean(item.isFullBox)}
                       onChange={(e) => handleModelChange(idx, e.target.value)}
-                      className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white font-semibold text-slate-900"
+                      className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white font-semibold text-slate-900 disabled:bg-slate-100 disabled:text-slate-600"
                     >
                       {mainColumns.map((col) => (
                         <option key={col.id} value={col.id}>
@@ -625,13 +643,14 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
                       min="1"
                       max="200"
                       value={item.quantity}
+                      disabled={Boolean(item.isFullBox)}
                       onChange={(e) => {
                         const val = Math.max(1, parseInt(e.target.value, 10) || 1);
                         setItems((prev) =>
                           prev.map((it, i) => (i === idx ? { ...it, quantity: val } : it))
                         );
                       }}
-                      className="w-full px-2.5 py-1.5 text-xs font-bold border border-slate-300 rounded-lg bg-white text-slate-900 tabular-nums"
+                      className="w-full px-2.5 py-1.5 text-xs font-bold border border-slate-300 rounded-lg bg-white text-slate-900 tabular-nums disabled:bg-slate-100 disabled:text-slate-600"
                     />
                   </div>
                 </div>
@@ -752,8 +771,9 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
                       })()}
                       <button
                         type="button"
+                        disabled={Boolean(item.isFullBox)}
                         onClick={() => setScannerItemIndex(idx)}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-bold text-white bg-blue-600 hover:bg-blue-700 rounded cursor-pointer"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-bold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-40 rounded cursor-pointer"
                       >
                         <Camera className="w-3 h-3" />
                         <span>Scan</span>
@@ -763,8 +783,10 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
                   <input
                     type="text"
                     required
+                    readOnly={Boolean(item.isFullBox)}
                     value={item.serialInput}
                     onChange={(e) => {
+                      if (item.isFullBox) return;
                       const nextRaw = e.target.value;
                       const parsed = parseSerials(nextRaw);
                       setValidationError(null);
@@ -785,12 +807,19 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
                       );
                     }}
                     placeholder={`Required: enter or scan ${item.quantity} real ${entityLower} serial number(s)...`}
-                    className={`w-full px-2.5 py-1.5 text-xs font-mono border rounded-lg bg-white text-slate-900 ${
+                    className={`w-full px-2.5 py-1.5 text-xs font-mono border rounded-lg text-slate-900 ${
+                      item.isFullBox ? 'bg-slate-100 cursor-not-allowed' : 'bg-white'
+                    } ${
                       parseSerials(item.serialInput).length !== item.quantity
                         ? 'border-rose-400 focus:ring-2 focus:ring-rose-500/30 focus:outline-none'
                         : 'border-blue-200'
                     }`}
                   />
+                  {item.isFullBox && (
+                    <div className="text-[10px] font-semibold text-amber-800">
+                      Locked full-box transfer: all {item.quantity} chargers must be received together (no partial acceptance).
+                    </div>
+                  )}
 
                   {(isVehicle || requiresLot) && item.serialDetails.length > 0 && (
                     <div className="space-y-1.5 pt-1 border-t border-blue-200/80">

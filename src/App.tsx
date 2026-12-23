@@ -40,6 +40,7 @@ import {
   ReceiveTransferModal,
   ReceiveTransferConfirmPayload,
 } from './components/ReceiveTransferModal';
+import { ChargerBoxPanel } from './components/ChargerBoxPanel';
 import {
   loadRecords,
   saveRecords,
@@ -920,6 +921,7 @@ export default function App() {
   }, [activeBranchId, activeLedgerCategory, pendingIncomingForActiveBranch]);
 
   const [dismissedPopupSignature, setDismissedPopupSignature] = useState<string | null>(null);
+  const [chargerBoxRefreshTrigger, setChargerBoxRefreshTrigger] = useState<number>(0);
   const [receiveModalState, setReceiveModalState] = useState<{
     isOpen: boolean;
     items: Array<{ transfer: BranchTransfer; item: BranchTransferItem }>;
@@ -2558,6 +2560,12 @@ export default function App() {
           return next;
         });
       }
+      if (
+        (delta.chargerBoxes && Object.keys(delta.chargerBoxes).length > 0) ||
+        (Array.isArray(delta.chargerBoxTransactions) && delta.chargerBoxTransactions.length > 0)
+      ) {
+        setChargerBoxRefreshTrigger((n) => n + 1);
+      }
       if (delta.vehicleLedgers && Object.keys(delta.vehicleLedgers).length > 0) {
         const protectedSet = new Set([
           ...getPendingVehicleLedgerSyncKeys(),
@@ -3140,6 +3148,9 @@ export default function App() {
           saveLocalChargerSerials(copy);
           return copy;
         });
+      },
+      onChargerBoxesUpdated: () => {
+        setChargerBoxRefreshTrigger((n) => n + 1);
       },
       onVehicleLedgerUpdated: (updatedRecord) => {
         const branchId = updatedRecord.branchId || activeBranchRef.current;
@@ -5169,6 +5180,31 @@ export default function App() {
       }
       setTransfers(discardRes.transfers);
       setDismissedPopupSignature(null);
+      if (discardRes.boxTransferRejectedServerSide) {
+        if (discardRes.updatedChargerLedgers && Object.keys(discardRes.updatedChargerLedgers).length > 0) {
+          setChargerLedgers((prev) => {
+            const next = { ...prev, ...discardRes.updatedChargerLedgers! };
+            chargerLedgersRef.current = next;
+            saveChargerRecords(next);
+            return next;
+          });
+        }
+        if (discardRes.updatedChargerSerials && Object.keys(discardRes.updatedChargerSerials).length > 0) {
+          setChargerSerials((prev) => {
+            const next = { ...prev };
+            Object.entries(discardRes.updatedChargerSerials!).forEach(([k, v]) => {
+              const clean = String(k).trim().toUpperCase();
+              next[clean] = { ...v, serialNo: clean };
+            });
+            chargerSerialsRef.current = next;
+            saveLocalChargerSerials(next);
+            return next;
+          });
+        }
+        setChargerBoxRefreshTrigger((n) => n + 1);
+        showToast('↩ Full box transfer rejected — all 30 chargers returned atomically to sender branch stock.');
+        return;
+      }
       const returnedToNames = Array.from(
         new Set((discardRes.createdReturns || []).map((r) => r.toBranchName))
       );
@@ -5279,7 +5315,8 @@ export default function App() {
       const receiveRes = await apiReceiveTransfersWithMeta(
         payload.selections,
         activeBranch.name,
-        receivedItemsMeta
+        receivedItemsMeta,
+        payload.receivingDate
       );
       if (!receiveRes.persistedToServer) {
         if (receiveRes.alreadyReceived) {
@@ -5301,6 +5338,33 @@ export default function App() {
       if (receiveRes.alreadyReceived || !receiveRes.newlyReceived || receiveRes.newlyReceived.length === 0) {
         setReceiveModalState({ isOpen: false, items: [] });
         showToast('⚠ Transfer was already received earlier — duplicate inward blocked.');
+        return;
+      }
+
+      if (receiveRes.boxTransferHandledServerSide) {
+        if (receiveRes.updatedChargerLedgers && Object.keys(receiveRes.updatedChargerLedgers).length > 0) {
+          setChargerLedgers((prev) => {
+            const next = { ...prev, ...receiveRes.updatedChargerLedgers! };
+            chargerLedgersRef.current = next;
+            saveChargerRecords(next);
+            return next;
+          });
+        }
+        if (receiveRes.updatedChargerSerials && Object.keys(receiveRes.updatedChargerSerials).length > 0) {
+          setChargerSerials((prev) => {
+            const next = { ...prev };
+            Object.entries(receiveRes.updatedChargerSerials!).forEach(([k, v]) => {
+              const clean = String(k).trim().toUpperCase();
+              next[clean] = { ...v, serialNo: clean };
+            });
+            chargerSerialsRef.current = next;
+            saveLocalChargerSerials(next);
+            return next;
+          });
+        }
+        setChargerBoxRefreshTrigger((n) => n + 1);
+        setReceiveModalState({ isOpen: false, items: [] });
+        showToast(`✅ Full charger box received atomically into ${activeBranch.shortName} stock!`);
         return;
       }
 
@@ -7561,6 +7625,51 @@ export default function App() {
             </div>
           </div>
 
+          {activeLedgerCategory === 'charger' && (
+            <ChargerBoxPanel
+              activeBranchId={activeBranchId}
+              columns={chargerColumns}
+              chargerSerials={chargerSerials}
+              defaultDate={currentDate}
+              refreshTrigger={chargerBoxRefreshTrigger}
+              onDataChanged={({ updatedLedger, serials: updatedSerialList, transfers: updatedTransfers, toastMessage }) => {
+                if (updatedLedger) {
+                  const key = getBatteryRecordKey(updatedLedger.branchId || activeBranchId, updatedLedger.date);
+                  setChargerLedgers((prev) => {
+                    const next = { ...prev, [key]: updatedLedger };
+                    const { updatedRecordsMap } = cascadeBranchOpeningStock(
+                      next,
+                      updatedLedger.branchId || activeBranchId,
+                      updatedLedger.date,
+                      chargerColumnsRef.current
+                    );
+                    chargerLedgersRef.current = updatedRecordsMap;
+                    saveChargerRecords(updatedRecordsMap);
+                    return updatedRecordsMap;
+                  });
+                }
+                if (Array.isArray(updatedSerialList) && updatedSerialList.length > 0) {
+                  setChargerSerials((prev) => {
+                    const next = { ...prev };
+                    updatedSerialList.forEach((s) => {
+                      const clean = String(s.serialNo || '').trim().toUpperCase();
+                      if (clean) next[clean] = { ...s, serialNo: clean };
+                    });
+                    chargerSerialsRef.current = next;
+                    saveLocalChargerSerials(next);
+                    return next;
+                  });
+                }
+                if (Array.isArray(updatedTransfers)) {
+                  setTransfers(updatedTransfers);
+                }
+                setChargerBoxRefreshTrigger((n) => n + 1);
+                showToast(`✅ ${toastMessage}`);
+              }}
+              onSelectSerialHistory={(item) => setSelectedSerialHistory(item)}
+            />
+          )}
+
           {/* Below: Batchwise Stock (Battery / Charger / Vehicle Models) & Serial Number History Search */}
           <BatchStockOverview
             currentRecord={currentRecord}
@@ -8022,6 +8131,37 @@ export default function App() {
         controllerSerials={controllerSerials}
         closingStock={totals.closingStock}
         category={activeLedgerCategory}
+        onChargerBoxInwardSuccess={({ updatedLedger, serials: updatedSerialList, toastMessage }) => {
+          if (updatedLedger) {
+            const key = getBatteryRecordKey(updatedLedger.branchId || activeBranchId, updatedLedger.date);
+            setChargerLedgers((prev) => {
+              const next = { ...prev, [key]: updatedLedger };
+              const { updatedRecordsMap } = cascadeBranchOpeningStock(
+                next,
+                updatedLedger.branchId || activeBranchId,
+                updatedLedger.date,
+                chargerColumnsRef.current
+              );
+              chargerLedgersRef.current = updatedRecordsMap;
+              saveChargerRecords(updatedRecordsMap);
+              return updatedRecordsMap;
+            });
+          }
+          if (Array.isArray(updatedSerialList) && updatedSerialList.length > 0) {
+            setChargerSerials((prev) => {
+              const next = { ...prev };
+              updatedSerialList.forEach((s) => {
+                const clean = String(s.serialNo || '').trim().toUpperCase();
+                if (clean) next[clean] = { ...s, serialNo: clean };
+              });
+              chargerSerialsRef.current = next;
+              saveLocalChargerSerials(next);
+              return next;
+            });
+          }
+          setChargerBoxRefreshTrigger((n) => n + 1);
+          showToast(`✅ ${toastMessage}`);
+        }}
       />
 
       <ReceiveTransferModal

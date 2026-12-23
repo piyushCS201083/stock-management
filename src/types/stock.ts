@@ -559,7 +559,85 @@ export interface BatterySerialItem {
   motorLotNo?: string;
   controllerLotNo?: string;
   groupNo?: string; // Group No. for lead acid battery set of 5
+  boxId?: string; // Charger box ID when charger belongs to a box
+  boxCode?: string; // Human-readable charger box code (e.g. VOLMO-CH-BOX-001)
   history: BatteryMovementEvent[];
+}
+
+export const CHARGER_BOX_CAPACITY = 30;
+
+export type ChargerBoxStatus = 'full' | 'partial' | 'in_transit' | 'transferred' | 'empty';
+
+export interface ChargerBox {
+  id: string;
+  boxCode: string;
+  boxName: string;
+  productType: 'charger';
+  modelId: string;
+  modelName: string;
+  capacity: number; // Strictly 30 for standard charger boxes
+  branchId: string;
+  status: ChargerBoxStatus;
+  serialNos: string[];
+  supplier?: string;
+  referenceNo?: string;
+  inwardDate: string; // DD-MM-YYYY
+  lastTransferDate?: string; // DD-MM-YYYY
+  remarks?: string;
+  activeTransferId?: string;
+  destinationBranchId?: string;
+  createdBy?: string;
+  createdAt: string; // ISO string
+  updatedAt: string; // ISO string
+}
+
+export type ChargerBoxTransactionType =
+  | 'box_create'
+  | 'box_inward'
+  | 'box_outward'
+  | 'box_transfer_out'
+  | 'box_transfer_receive'
+  | 'box_transfer_reject'
+  | 'individual_outward'
+  | 'individual_inward';
+
+export interface ChargerBoxTransaction {
+  id: string;
+  boxId: string;
+  boxCode: string;
+  transactionType: ChargerBoxTransactionType;
+  sourceBranchId?: string;
+  destinationBranchId?: string;
+  referenceNumber?: string;
+  transferId?: string;
+  partner?: string;
+  remarks?: string;
+  serialNos: string[];
+  quantity: number;
+  date: string; // DD-MM-YYYY
+  performedBy: string;
+  status: 'completed' | 'pending' | 'rejected';
+  createdAt: string; // ISO string
+}
+
+export interface ChargerBoxSerialSummary {
+  serialNo: string;
+  status: 'in_stock' | 'dispatched' | 'in_repair' | 'service_standby' | 'in_transit' | 'missing';
+  branchId: string;
+  inwardDate?: string;
+  outwardDate?: string;
+  outwardPartner?: string;
+  outwardCause?: string;
+  currentHolderOrLocation?: string;
+}
+
+export interface ChargerBoxSummary extends ChargerBox {
+  totalCount: number;
+  availableCount: number;
+  inTransitCount: number;
+  dispatchedCount: number;
+  otherBranchCount: number;
+  serialDetails: ChargerBoxSerialSummary[];
 }
 
 export interface BranchTransferSerialDetail {
@@ -583,6 +661,9 @@ export interface BranchTransferItem {
   serialNos?: string[];
   serialDetails?: BranchTransferSerialDetail[];
   notes?: string;
+  isFullBox?: boolean;
+  boxId?: string;
+  boxCode?: string;
   received?: boolean;
   receivedAt?: string;
   discarded?: boolean;
@@ -607,6 +688,10 @@ export interface BranchTransfer {
   receivedAt?: string;
   receivedBy?: string;
   receivedByLoginId?: string;
+  isFullBoxTransfer?: boolean;
+  boxId?: string;
+  boxCode?: string;
+  referenceNumber?: string;
   isDiscardReturn?: boolean;
   returnedFromTransferId?: string;
   discardReason?: string;

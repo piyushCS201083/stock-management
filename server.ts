@@ -125,6 +125,13 @@ import {
   getRecordsPage,
   getSerialsPage,
   recordSyncTombstone,
+  getChargerBoxes,
+  getChargerBoxSummaries,
+  getNextChargerBoxCode,
+  validateChargerBoxSerials,
+  createAndInwardChargerBox,
+  bulkInwardChargerExcel,
+  outwardChargerBox,
 } from './server/db.ts';
 import {
   ALL_FACTORY_CATEGORIES,
@@ -511,10 +518,11 @@ function broadcastRealtime(event: string, payload: any, targetBranchIds?: string
   if (event === 'COLUMNS_UPDATED') invalidateCacheTags(['columns', 'battery']);
   else if (event === 'TEAM_UPDATED') invalidateCacheTags(['team']);
   else if (event === 'CHARGER_COLUMNS_UPDATED') invalidateCacheTags(['charger_columns']);
+  else if (event === 'CHARGER_BOXES_UPDATED') invalidateCacheTags(['charger_boxes']);
   else if (event === 'VEHICLE_COLUMNS_UPDATED') invalidateCacheTags(['vehicle_columns']);
-  else if (event === 'TRANSFERS_UPDATED') invalidateCacheTags(['transfers']);
+  else if (event === 'TRANSFERS_UPDATED') invalidateCacheTags(['transfers', 'charger_boxes']);
   else if (event === 'FACTORY_RESET' || event === 'PERMANENT_SYNC_COMPLETE') {
-    invalidateCacheTags(['columns', 'team', 'charger_columns', 'vehicle_columns', 'transfers']);
+    invalidateCacheTags(['columns', 'team', 'charger_columns', 'charger_boxes', 'vehicle_columns', 'transfers']);
   }
   recordSseBroadcast();
   for (let i = realtimeClients.length - 1; i >= 0; i--) {
@@ -2746,6 +2754,282 @@ app.delete('/api/charger-serials/:serialNo', requireBranchAccess, requireBranchC
 });
 
 // =========================================================================
+// Charger Box-Wise Inventory Management Routes (30 Chargers Per Box)
+// =========================================================================
+
+app.get('/api/charger-boxes', requireBranchAccess, requireBranchCategory('charger'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+  try {
+    const access = req.branchAccess!;
+    const summaryData = await getChargerBoxSummaries();
+    const qBranch = typeof req.query.branchId === 'string' ? req.query.branchId.trim() : '';
+    const qStatus = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : '';
+    const qSearch = typeof req.query.search === 'string' ? req.query.search.trim().toUpperCase() : '';
+    const qInwardDate = typeof req.query.inwardDate === 'string' ? req.query.inwardDate.trim() : '';
+    const qTransferDate = typeof req.query.transferDate === 'string' ? req.query.transferDate.trim() : '';
+
+    const scopedBoxes = summaryData.boxes.filter((b) => {
+      const canSee =
+        isBranchAllowed(access, b.branchId) ||
+        Boolean(b.destinationBranchId && isBranchAllowed(access, b.destinationBranchId));
+      if (!canSee) return false;
+      if (qBranch && qBranch !== 'all' && b.branchId !== qBranch) return false;
+      if (qStatus && qStatus !== 'all' && b.status !== qStatus) return false;
+      if (qInwardDate && b.inwardDate !== qInwardDate) return false;
+      if (qTransferDate && b.lastTransferDate !== qTransferDate) return false;
+      if (qSearch) {
+        const hitBox =
+          b.boxCode.toUpperCase().includes(qSearch) ||
+          b.boxName.toUpperCase().includes(qSearch) ||
+          b.modelName.toUpperCase().includes(qSearch) ||
+          (b.supplier || '').toUpperCase().includes(qSearch) ||
+          (b.referenceNo || '').toUpperCase().includes(qSearch) ||
+          b.serialNos.some((sn) => sn.toUpperCase().includes(qSearch));
+        if (!hitBox) return false;
+      }
+      return true;
+    });
+
+    const scopedTransactions = summaryData.transactions.filter(
+      (t) =>
+        (t.sourceBranchId ? isBranchAllowed(access, t.sourceBranchId) : false) ||
+        (t.destinationBranchId ? isBranchAllowed(access, t.destinationBranchId) : false) ||
+        access.role === 'master'
+    );
+
+    const scopedLoose = summaryData.looseChargerSerials.filter((s) =>
+      isBranchAllowed(access, s.branchId || DEFAULT_BRANCH_ID)
+    );
+
+    const nextBoxCode = await getNextChargerBoxCode();
+    res.json({
+      success: true,
+      data: scopedBoxes,
+      transactions: scopedTransactions.slice(0, 300),
+      looseChargerSerials: scopedLoose,
+      nextBoxCode,
+      ...getDbResponseMeta(),
+    });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+  }
+});
+
+app.get('/api/charger-boxes/next-code', requireBranchAccess, requireBranchCategory('charger'), async (_req, res) => {
+  try {
+    const nextBoxCode = await getNextChargerBoxCode();
+    res.json({ success: true, nextBoxCode });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/charger-boxes/validate-serials', requireBranchAccess, requireBranchCategory('charger'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+  try {
+    const { serials, branchId, autoCreateBoxes } = req.body || {};
+    const targetBranch = String(branchId || DEFAULT_BRANCH_ID).trim();
+    if (!isBranchAllowed(req.branchAccess, targetBranch)) {
+      return res.status(403).json({ success: false, error: 'Access denied for this branch' });
+    }
+    const validation = await validateChargerBoxSerials({
+      serials: Array.isArray(serials) ? serials : [],
+      branchId: targetBranch,
+      autoCreateBoxes: autoCreateBoxes !== false,
+    });
+    res.json({ success: true, data: validation, ...getDbResponseMeta() });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/charger-boxes', requireBranchAccess, requireBranchCategory('charger'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+  try {
+    const body = req.body || {};
+    const targetBranch = String(body.branchId || DEFAULT_BRANCH_ID).trim();
+    if (!isBranchAllowed(req.branchAccess, targetBranch)) {
+      return res.status(403).json({ success: false, error: 'Access denied for this branch' });
+    }
+    const result = await createAndInwardChargerBox(
+      {
+        boxCode: body.boxCode,
+        boxName: body.boxName,
+        modelId: body.modelId,
+        modelName: body.modelName,
+        branchId: targetBranch,
+        serialNos: body.serialNos,
+        supplier: body.supplier,
+        referenceNo: body.referenceNo,
+        inwardDate: body.inwardDate,
+        remarks: body.remarks,
+      },
+      req.branchAccess?.loginId
+    );
+    const dbMeta = getDbResponseMeta();
+    if (isStrictRemoteRequired() && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        ...dbMeta,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database write failed',
+      });
+    }
+    invalidateCacheTags(['charger_boxes']);
+    broadcastRealtime('CHARGER_BOXES_UPDATED', { boxId: result.box.id, box: result.box }, [targetBranch]);
+    broadcastRealtime('CHARGER_RECORD_UPDATED', result.updatedLedger, [targetBranch]);
+    broadcastRealtime('CHARGER_SERIALS_BULK_UPDATED', result.serials, [targetBranch]);
+    res.json({
+      success: true,
+      data: result.summary,
+      box: result.box,
+      transaction: result.transaction,
+      updatedLedger: result.updatedLedger,
+      serials: result.serials,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
+    });
+  } catch (err: any) {
+    const code = err?.statusCode === 503 ? 503 : err?.statusCode === 409 ? 409 : 400;
+    res.status(code).json({
+      success: false,
+      issues: err?.issues,
+      ...getDbResponseMeta(),
+      error: err.message,
+    });
+  }
+});
+
+app.post('/api/charger-boxes/excel-inward', requireBranchAccess, requireBranchCategory('charger'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+  try {
+    const body = req.body || {};
+    const targetBranch = String(body.branchId || DEFAULT_BRANCH_ID).trim();
+    if (!isBranchAllowed(req.branchAccess, targetBranch)) {
+      return res.status(403).json({ success: false, error: 'Access denied for this branch' });
+    }
+    const result = await bulkInwardChargerExcel(
+      {
+        serialNos: body.serialNos,
+        modelId: body.modelId,
+        modelName: body.modelName,
+        branchId: targetBranch,
+        supplier: body.supplier,
+        referenceNo: body.referenceNo,
+        inwardDate: body.inwardDate,
+        remarks: body.remarks,
+        autoCreateBoxes: body.autoCreateBoxes !== false,
+      },
+      req.branchAccess?.loginId
+    );
+    const dbMeta = getDbResponseMeta();
+    if (isStrictRemoteRequired() && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        ...dbMeta,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database write failed',
+      });
+    }
+    invalidateCacheTags(['charger_boxes']);
+    broadcastRealtime('CHARGER_BOXES_UPDATED', { createdBoxes: result.createdBoxes }, [targetBranch]);
+    broadcastRealtime('CHARGER_RECORD_UPDATED', result.updatedLedger, [targetBranch]);
+    const inwardedSerialObjs = (body.serialNos || [])
+      .map((sn: string) => result.serialsMap[String(sn).trim().toUpperCase()])
+      .filter(Boolean);
+    broadcastRealtime('CHARGER_SERIALS_BULK_UPDATED', inwardedSerialObjs, [targetBranch]);
+    res.json({
+      success: true,
+      createdBoxes: result.createdBoxes,
+      looseSerials: result.looseSerials,
+      totalInwarded: result.totalInwarded,
+      updatedLedger: result.updatedLedger,
+      serials: inwardedSerialObjs,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
+    });
+  } catch (err: any) {
+    const code = err?.statusCode === 503 ? 503 : err?.statusCode === 409 ? 409 : 400;
+    res.status(code).json({
+      success: false,
+      issues: err?.issues,
+      ...getDbResponseMeta(),
+      error: err.message,
+    });
+  }
+});
+
+app.post('/api/charger-boxes/:boxId/outward', requireBranchAccess, requireBranchCategory('charger'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+  try {
+    const boxId = String(req.params.boxId || '').trim();
+    const body = req.body || {};
+    const existingBoxes = await getChargerBoxes();
+    const foundBox = existingBoxes[boxId] || Object.values(existingBoxes).find((b) => b.boxCode === boxId);
+    const sourceBranchId = String(body.sourceBranchId || foundBox?.branchId || DEFAULT_BRANCH_ID).trim();
+    if (!isBranchAllowed(req.branchAccess, sourceBranchId)) {
+      return res.status(403).json({ success: false, error: 'Access denied for outwarding from this branch' });
+    }
+    const result = await outwardChargerBox(
+      {
+        boxId,
+        sourceBranchId,
+        mode: body.mode === 'transfer' ? 'transfer' : 'dispatch',
+        destinationBranchId: body.destinationBranchId,
+        purpose: body.purpose,
+        partner: body.partner,
+        referenceNo: body.referenceNo,
+        date: body.date,
+        remarks: body.remarks,
+      },
+      req.branchAccess?.loginId
+    );
+    const dbMeta = getDbResponseMeta();
+    if (isStrictRemoteRequired() && !result.persistedToRemote) {
+      return res.status(503).json({
+        success: false,
+        ...dbMeta,
+        persistedToRemote: false,
+        error: result.remoteError || 'Remote database write failed',
+      });
+    }
+    const affectedBranches = result.createdTransfer
+      ? [sourceBranchId, result.createdTransfer.toBranchId]
+      : [sourceBranchId];
+    invalidateCacheTags(['charger_boxes', 'transfers']);
+    broadcastRealtime('CHARGER_BOXES_UPDATED', { boxId: result.box.id, box: result.box }, affectedBranches);
+    broadcastRealtime('CHARGER_RECORD_UPDATED', result.updatedLedger, [sourceBranchId]);
+    const movedSerials = result.box.serialNos
+      .map((sn) => result.serialsMap[String(sn).trim().toUpperCase()])
+      .filter(Boolean);
+    broadcastRealtime('CHARGER_SERIALS_BULK_UPDATED', movedSerials, affectedBranches);
+    if (result.createdTransfer) {
+      broadcastRealtime('TRANSFERS_UPDATED', result.transfers, affectedBranches);
+    }
+    const filteredTransfers = result.transfers.filter(
+      (t) =>
+        (isBranchAllowed(req.branchAccess, t.fromBranchId) ||
+          isBranchAllowed(req.branchAccess, t.toBranchId)) &&
+        isCategoryAllowed(req.branchAccess, t.category || 'battery')
+    );
+    res.json({
+      success: true,
+      data: result.summary,
+      box: result.box,
+      transaction: result.transaction,
+      createdTransfer: result.createdTransfer,
+      transfers: filteredTransfers,
+      updatedLedger: result.updatedLedger,
+      serials: movedSerials,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
+    });
+  } catch (err: any) {
+    const code = err?.statusCode === 503 ? 503 : err?.statusCode === 409 ? 409 : err?.statusCode === 404 ? 404 : 400;
+    res.status(code).json({
+      success: false,
+      ...getDbResponseMeta(),
+      error: err.message,
+    });
+  }
+});
+
+// =========================================================================
 // Vehicle Stock Register Parity Routes (Exact Mirror of Battery/Charger Stock)
 // =========================================================================
 
@@ -3874,7 +4158,7 @@ app.post('/api/transfers', requireBranchAccess, async (req: express.Request & { 
 
 app.post('/api/transfers/receive', requireBranchAccess, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
-    const { selections, receivedBy, receivedItemsMeta } = req.body || {};
+    const { selections, receivedBy, receivedItemsMeta, receivingDate } = req.body || {};
     if (!Array.isArray(selections) || selections.length === 0) {
       return res.status(400).json({ success: false, error: 'selections array is required' });
     }
@@ -3892,7 +4176,8 @@ app.post('/api/transfers/receive', requireBranchAccess, async (req: express.Requ
       selections,
       receivedBy,
       req.branchAccess?.loginId,
-      Array.isArray(receivedItemsMeta) ? receivedItemsMeta : undefined
+      Array.isArray(receivedItemsMeta) ? receivedItemsMeta : undefined,
+      receivingDate ? { receivingDate: String(receivingDate) } : undefined
     );
     const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
@@ -3929,11 +4214,29 @@ app.post('/api/transfers/receive', requireBranchAccess, async (req: express.Requ
       )
     );
     broadcastRealtime('TRANSFERS_UPDATED', result.transfers, affectedBranches);
+    if (result.boxTransferHandledServerSide) {
+      invalidateCacheTags(['charger_boxes']);
+      broadcastRealtime('CHARGER_BOXES_UPDATED', { boxes: result.updatedChargerBoxes }, affectedBranches);
+      Object.values(result.updatedChargerLedgers || {}).forEach((ledger) => {
+        broadcastRealtime('CHARGER_RECORD_UPDATED', ledger, [ledger.branchId || DEFAULT_BRANCH_ID]);
+      });
+      if (result.updatedChargerSerials) {
+        const touchedSerials = result.newlyReceived
+          .flatMap((nr) => nr.items.flatMap((it) => it.serialNos || []))
+          .map((sn) => result.updatedChargerSerials![sn.trim().toUpperCase()])
+          .filter(Boolean);
+        broadcastRealtime('CHARGER_SERIALS_BULK_UPDATED', touchedSerials, affectedBranches);
+      }
+    }
     res.json({
       success: true,
       data: filteredTransfers,
       newlyReceived: result.newlyReceived,
       alreadyReceived: false,
+      boxTransferHandledServerSide: Boolean(result.boxTransferHandledServerSide),
+      updatedChargerBoxes: result.updatedChargerBoxes,
+      updatedChargerLedgers: result.updatedChargerLedgers,
+      updatedChargerSerials: result.updatedChargerSerials,
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
@@ -3992,11 +4295,29 @@ app.post('/api/transfers/discard', requireBranchAccess, async (req: express.Requ
       ])
     );
     broadcastRealtime('TRANSFERS_UPDATED', result.transfers, affectedBranches);
+    if (result.boxTransferRejectedServerSide) {
+      invalidateCacheTags(['charger_boxes']);
+      broadcastRealtime('CHARGER_BOXES_UPDATED', { boxes: result.updatedChargerBoxes }, affectedBranches);
+      Object.values(result.updatedChargerLedgers || {}).forEach((ledger) => {
+        broadcastRealtime('CHARGER_RECORD_UPDATED', ledger, [ledger.branchId || DEFAULT_BRANCH_ID]);
+      });
+      if (result.updatedChargerSerials) {
+        const touchedSerials = result.discardedSources
+          .flatMap((ds) => ds.items.flatMap((it) => it.serialNos || []))
+          .map((sn) => result.updatedChargerSerials![sn.trim().toUpperCase()])
+          .filter(Boolean);
+        broadcastRealtime('CHARGER_SERIALS_BULK_UPDATED', touchedSerials, affectedBranches);
+      }
+    }
     res.json({
       success: true,
       data: filteredTransfers,
       createdReturns: result.createdReturns,
       discardedSources: result.discardedSources,
+      boxTransferRejectedServerSide: Boolean(result.boxTransferRejectedServerSide),
+      updatedChargerBoxes: result.updatedChargerBoxes,
+      updatedChargerLedgers: result.updatedChargerLedgers,
+      updatedChargerSerials: result.updatedChargerSerials,
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,

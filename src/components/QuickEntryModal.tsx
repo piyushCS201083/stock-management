@@ -6,6 +6,7 @@ import {
   BRANCHES,
   BranchInfo,
   BranchTransferSerialDetail,
+  CHARGER_BOX_CAPACITY,
   DayRecord,
   DEFAULT_BRANCH_ID,
   StockCategoryId,
@@ -45,10 +46,15 @@ import {
   Upload,
   Layers,
   Minus,
+  Box,
 } from 'lucide-react';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
 import { AiSerialCameraModal } from './AiSerialCameraModal';
-import { AiSerialScanResult, apiCheckActiveSerialsAcrossBranches } from '../services/api';
+import {
+  AiSerialScanResult,
+  apiCheckActiveSerialsAcrossBranches,
+  apiExcelInwardChargerBoxes,
+} from '../services/api';
 import {
   toISODateString,
   fromISODateString,
@@ -289,6 +295,11 @@ interface QuickEntryModalProps {
   controllerSerials?: Record<string, BatterySerialItem>;
   closingStock?: Record<string, number>;
   category?: StockCategoryId;
+  onChargerBoxInwardSuccess?: (payload: {
+    updatedLedger?: DayRecord;
+    serials?: BatterySerialItem[];
+    toastMessage: string;
+  }) => void;
 }
 
 export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
@@ -307,6 +318,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   controllerSerials = {},
   closingStock,
   category = 'battery',
+  onChargerBoxInwardSuccess,
 }) => {
   const catMeta = getCategoryMeta(category);
   const isBattery = category === 'battery';
@@ -447,6 +459,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   ]);
   const [bothInGroupScanIdx, setBothInGroupScanIdx] = useState<number>(0);
   const [extraInGroupScanIdx, setExtraInGroupScanIdx] = useState<number>(0);
+
+  // Charger Whole-Box (30 chargers / box) inward mode
+  const [chargerInwardMode, setChargerInwardMode] = useState<'single' | 'box'>('single');
+  const [chargerBoxCount, setChargerBoxCount] = useState<number>(1);
 
   // Additional INWARD fields used exclusively when entryType === 'both'
   const [inColId, setInColId] = useState<string>(defaultFallbackColId);
@@ -3237,6 +3253,18 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
       setSerialInput(extracted.join(', '));
       setQuantity(extracted.length);
+      if (isCharger && extracted.length >= CHARGER_BOX_CAPACITY) {
+        const fullBoxes = Math.floor(extracted.length / CHARGER_BOX_CAPACITY);
+        const loose = extracted.length % CHARGER_BOX_CAPACITY;
+        setChargerInwardMode('box');
+        setChargerBoxCount(Math.max(1, fullBoxes));
+        setValidationAttempted(false);
+        setExcelImportStatus({
+          type: 'success',
+          message: `Fetched ${extracted.length} charger serial${extracted.length === 1 ? '' : 's'} from "${file.name}" (${fullBoxes} full box${fullBoxes === 1 ? '' : 'es'}${loose > 0 ? ` + ${loose} loose` : ''}) — Quantity set to ${extracted.length}.`,
+        });
+        return;
+      }
       if (detectedLot && !containerLotNo.trim()) {
         setContainerLotNo(detectedLot);
       }
@@ -4337,6 +4365,55 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     setIsSaving(true);
     setSaveError(null);
     try {
+      // Atomic Charger Box inward when in Whole Box mode or >= 30 chargers inwarded via Excel/batch
+      if (
+        isCharger &&
+        entryType === 'in' &&
+        extraInItems.length === 0 &&
+        (chargerInwardMode === 'box' || allSerialEntries.length >= CHARGER_BOX_CAPACITY) &&
+        allSerialEntries.length > 0 &&
+        onChargerBoxInwardSuccess
+      ) {
+        const primaryModel = resolveModel(selectedColId);
+        const boxRes = await apiExcelInwardChargerBoxes({
+          serialNos: allSerialEntries.map((s) => s.serialNo),
+          modelId: selectedColId,
+          modelName: primaryModel?.name || selectedColId,
+          branchId: activeBranch.id,
+          supplier: partnerName.trim() || undefined,
+          referenceNo: vehicleOrLocation.trim() || undefined,
+          inwardDate: record.date,
+          remarks: cause.trim() || undefined,
+          autoCreateBoxes: true,
+        });
+        if (!boxRes.success) {
+          setSaveError(boxRes.error || 'Failed to inward charger box(es) in database.');
+          return;
+        }
+        const bCount = boxRes.createdBoxes?.length || 0;
+        const lCount = boxRes.looseSerials?.length || 0;
+        onChargerBoxInwardSuccess({
+          updatedLedger: boxRes.updatedLedger,
+          serials: boxRes.serials,
+          toastMessage: `Inwarded ${boxRes.totalInwarded || allSerialEntries.length} charger(s) (${bCount} box${bCount === 1 ? '' : 'es'}${lCount > 0 ? ` + ${lCount} loose` : ''})`,
+        });
+        onClose();
+        setQuantity(1);
+        setInQuantity(1);
+        setCause('');
+        setInCauseText('');
+        setPartnerName('');
+        setInPartner('');
+        setVehicleOrLocation('');
+        setSerialInput('');
+        setInSerialInput('');
+        setChargerInwardMode('single');
+        setChargerBoxCount(1);
+        setExcelImportStatus(null);
+        setValidationAttempted(false);
+        return;
+      }
+
       updated.lastModified = new Date().toISOString();
       const saveOutcome = await onSaveRecord(updated, andSendWhatsApp, allSerialEntries);
       if (saveOutcome && saveOutcome.ok === false) {
@@ -4388,6 +4465,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       setBothInGroupScanIdx(0);
       setExtraInGroupScanIdx(0);
       setExcelImportStatus(null);
+      setChargerInwardMode('single');
+      setChargerBoxCount(1);
       setValidationAttempted(false);
     } catch (err: any) {
       setSaveError(err?.message || 'Failed to save transaction to Supabase.');
@@ -6717,6 +6796,124 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
               {/* Dedicated Serial No. & Batch Section */}
               <div className="p-3 sm:p-3.5 bg-blue-50/70 border border-blue-200 rounded-lg space-y-2.5 min-w-0">
+                {/* Charger Whole Box Inward Selector (Auto-fetches 30 qty per box) */}
+                {isCharger && isPrimaryInwardMode && entryType === 'in' && (
+                  <div className="p-2.5 bg-amber-50/95 border border-amber-300 rounded-lg space-y-2">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <div className="flex items-center gap-1.5 text-xs font-extrabold text-amber-950">
+                        <Box className="w-4 h-4 text-amber-600 shrink-0" />
+                        <span>Charger Inward Mode ({CHARGER_BOX_CAPACITY} Chargers / Box)</span>
+                      </div>
+                      <div className="inline-flex items-center rounded-md border border-amber-300 bg-white p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setChargerInwardMode('single');
+                            if (quantity === chargerBoxCount * CHARGER_BOX_CAPACITY) {
+                              const parsedCount = buildSerialList(serialInput).length;
+                              setQuantity(parsedCount > 0 ? parsedCount : 1);
+                            }
+                          }}
+                          className={`px-2 py-1 text-[11px] font-bold rounded transition-colors cursor-pointer ${
+                            chargerInwardMode === 'single'
+                              ? 'bg-slate-900 text-white'
+                              : 'text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          Loose / Individual
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setChargerInwardMode('box');
+                            const boxes = Math.max(1, chargerBoxCount);
+                            setChargerBoxCount(boxes);
+                            setQuantity(boxes * CHARGER_BOX_CAPACITY);
+                            setValidationAttempted(false);
+                          }}
+                          className={`px-2 py-1 text-[11px] font-bold rounded transition-colors cursor-pointer ${
+                            chargerInwardMode === 'box'
+                              ? 'bg-amber-500 text-slate-950'
+                              : 'text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          Whole Box (×{CHARGER_BOX_CAPACITY})
+                        </button>
+                      </div>
+                    </div>
+
+                    {chargerInwardMode === 'box' && (
+                      <div className="flex items-center justify-between flex-wrap gap-2 pt-1 border-t border-amber-200/80">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-[11px] font-bold text-amber-900">Boxes:</span>
+                          <div className="inline-flex items-center border border-amber-300 rounded-md bg-white overflow-hidden">
+                            <button
+                              type="button"
+                              aria-label="Decrease box count"
+                              onClick={() => {
+                                const next = Math.max(1, chargerBoxCount - 1);
+                                setChargerBoxCount(next);
+                                setQuantity(next * CHARGER_BOX_CAPACITY);
+                              }}
+                              className="px-2 py-1 text-slate-700 hover:bg-amber-100 cursor-pointer"
+                            >
+                              <Minus className="w-3 h-3" />
+                            </button>
+                            <input
+                              type="number"
+                              min={1}
+                              max={50}
+                              value={chargerBoxCount}
+                              onChange={(e) => {
+                                const next = Math.min(50, Math.max(1, parseInt(e.target.value, 10) || 1));
+                                setChargerBoxCount(next);
+                                setQuantity(next * CHARGER_BOX_CAPACITY);
+                              }}
+                              className="w-12 text-center text-xs font-extrabold text-slate-900 focus:outline-none tabular-nums"
+                            />
+                            <button
+                              type="button"
+                              aria-label="Increase box count"
+                              onClick={() => {
+                                const next = Math.min(50, chargerBoxCount + 1);
+                                setChargerBoxCount(next);
+                                setQuantity(next * CHARGER_BOX_CAPACITY);
+                              }}
+                              className="px-2 py-1 text-slate-700 hover:bg-amber-100 cursor-pointer"
+                            >
+                              <Plus className="w-3 h-3" />
+                            </button>
+                          </div>
+
+                          <div className="flex items-center gap-1">
+                            {[1, 2, 3].map((preset) => (
+                              <button
+                                key={preset}
+                                type="button"
+                                onClick={() => {
+                                  setChargerBoxCount(preset);
+                                  setQuantity(preset * CHARGER_BOX_CAPACITY);
+                                }}
+                                className={`px-2 py-0.5 text-[10px] font-bold rounded border cursor-pointer ${
+                                  chargerBoxCount === preset && quantity === preset * CHARGER_BOX_CAPACITY
+                                    ? 'bg-slate-900 text-amber-300 border-slate-900'
+                                    : 'bg-white text-amber-900 border-amber-300 hover:bg-amber-100'
+                                }`}
+                              >
+                                {preset} Box{preset > 1 ? 'es' : ''} ({preset * CHARGER_BOX_CAPACITY})
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <span className="px-2.5 py-0.5 rounded-md bg-slate-900 text-amber-300 text-[11px] font-mono font-extrabold">
+                          {chargerBoxCount} Box{chargerBoxCount === 1 ? '' : 'es'} × {CHARGER_BOX_CAPACITY} = {quantity} Qty
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="flex items-center justify-between flex-wrap gap-2">
                   <div className="flex items-center gap-1.5 font-bold text-xs text-blue-900 min-w-0">
                     <Barcode className="w-4 h-4 text-blue-700 shrink-0" />
@@ -6727,7 +6924,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                     </span>
                   </div>
                   <div className="flex items-center flex-wrap gap-2">
-                    {(isFactoryOnlyCategory(category) || isPrimaryLeadAcidInward) && isPrimaryInwardMode && (
+                    {(isFactoryOnlyCategory(category) || isPrimaryLeadAcidInward || isCharger) && isPrimaryInwardMode && (
                       <>
                         <input
                           ref={excelFileInputRef}
@@ -6743,6 +6940,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                           title={
                             isPrimaryLeadAcidInward
                               ? 'Upload Excel (.xlsx, .xls, .csv) — reads row 1 then next column and groups every 5 batteries into Group 1, Group 2, ...'
+                              : isCharger
+                              ? `Upload Excel (.xlsx, .xls, .csv) to bulk-fetch charger quantity & serial numbers (auto-groups into boxes of ${CHARGER_BOX_CAPACITY})`
                               : `Upload Excel (.xlsx, .xls, .csv) to bulk-fetch ${entityLower} quantity and serial numbers`
                           }
                         >

@@ -17,6 +17,9 @@ import type {
   BranchTransfer,
   BranchTransferItem,
   BranchTransferSerialDetail,
+  ChargerBox,
+  ChargerBoxSummary,
+  ChargerBoxTransaction,
   DayRecord,
   ManufacturingRecord,
   StockCategoryId,
@@ -28,6 +31,7 @@ import {
   ALL_STOCK_CATEGORIES,
   BRANCHES,
   BRANCH_LOGIN_ACCOUNTS,
+  CHARGER_BOX_CAPACITY,
   DEFAULT_BATTERY_COLUMNS,
   DEFAULT_BRANCH_ID,
   DEFAULT_CHARGER_COLUMNS,
@@ -46,6 +50,14 @@ import {
   normalizeVehicleColourName,
   parseBatteryRecordKey,
 } from '../src/types/stock.ts';
+import {
+  computeChargerBoxSummary,
+  generateNextChargerBoxCode,
+  isInvalidOrSyntheticChargerSerial,
+  normalizeChargerSerial,
+  partitionSerialsIntoBoxes,
+  validateChargerSerialBatch,
+} from '../src/utils/chargerBox.ts';
 import {
   uploadSnapshotToCloudSpace,
   purgeAndResetCloudSpace,
@@ -119,6 +131,8 @@ interface DatabaseState {
   chargerRecords?: Record<string, any>;
   vehicleRecords?: Record<string, any>;
   branchTransfers?: BranchTransfer[];
+  chargerBoxes?: Record<string, ChargerBox>;
+  chargerBoxTransactions?: ChargerBoxTransaction[];
   resetEpoch?: string;
   resetDateIST?: string;
   adminCredentials?: AdminCredentialsRecord;
@@ -3140,6 +3154,15 @@ export async function saveChargerSerialWithStatus(
       mirrorToLocalFile((local) => {
         local.chargerSerials = merged;
       });
+      if (attributedItem.status === 'dispatched' && (!prevItem || prevItem.status !== 'dispatched')) {
+        await syncChargerBoxesForIndividualMovement(
+          [attributedItem],
+          'individual_outward',
+          merged,
+          actorLoginId || attributedItem.outwardBy || 'system',
+          attributedItem.outwardDate || getIndianTodayDateServer()
+        ).catch(() => {});
+      }
     }
     return { item: attributedItem, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
   });
@@ -3194,6 +3217,19 @@ export async function bulkSaveChargerSerialsWithStatus(
       mirrorToLocalFile((local) => {
         local.chargerSerials = merged;
       });
+      const newlyDispatched = attributedItems.filter((it) => {
+        const prev = existingByUpper[it.serialNo];
+        return it.status === 'dispatched' && (!prev || prev.status !== 'dispatched');
+      });
+      if (newlyDispatched.length > 0) {
+        await syncChargerBoxesForIndividualMovement(
+          newlyDispatched,
+          'individual_outward',
+          merged,
+          actorLoginId || newlyDispatched[0].outwardBy || 'system',
+          newlyDispatched[0].outwardDate || getIndianTodayDateServer()
+        ).catch(() => {});
+      }
     }
     return { items: attributedItems, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
   });
@@ -6416,6 +6452,8 @@ export async function exportFullDatabaseSnapshot(reason = 'manual') {
     controllerColumns,
     controllerSerials,
     manufacturingLogs,
+    chargerBoxes,
+    chargerBoxTransactions,
   ] = await Promise.all([
     getAllRecords(),
     getColumns(),
@@ -6440,6 +6478,8 @@ export async function exportFullDatabaseSnapshot(reason = 'manual') {
     getComponentColumns('controller'),
     getAllComponentSerials('controller'),
     getAllManufacturingLogs(),
+    getChargerBoxes(),
+    getChargerBoxTransactions(),
   ]);
 
   return {
@@ -6452,6 +6492,8 @@ export async function exportFullDatabaseSnapshot(reason = 'manual') {
       serials: Object.keys(serials).length,
       chargerLedgers: Object.keys(chargerLedgers).length,
       chargerSerials: Object.keys(chargerSerials).length,
+      chargerBoxes: Object.keys(chargerBoxes).length,
+      chargerBoxTransactions: chargerBoxTransactions.length,
       vehicleLedgers: Object.keys(vehicleLedgers).length,
       vehicleSerials: Object.keys(vehicleSerials).length,
       chassisLedgers: Object.keys(chassisLedgers).length,
@@ -6470,6 +6512,8 @@ export async function exportFullDatabaseSnapshot(reason = 'manual') {
       chargerLedgers,
       chargerColumns,
       chargerSerials,
+      chargerBoxes,
+      chargerBoxTransactions,
       vehicleLedgers,
       vehicleColumns,
       vehicleSerials,
@@ -7520,11 +7564,16 @@ export async function receiveBranchTransfers(
     quantity?: number;
     serialNos?: string[];
     serialDetails?: BranchTransferSerialDetail[];
-  }>
+  }>,
+  options?: { receivingDate?: string }
 ): Promise<{
   transfers: BranchTransfer[];
   newlyReceived: Array<{ transfer: BranchTransfer; items: BranchTransferItem[] }>;
   alreadyReceived?: boolean;
+  boxTransferHandledServerSide?: boolean;
+  updatedChargerBoxes?: Record<string, ChargerBox>;
+  updatedChargerLedgers?: Record<string, DayRecord>;
+  updatedChargerSerials?: Record<string, BatterySerialItem>;
   persistedToRemote: boolean;
   remoteError?: string;
 }> {
@@ -7561,6 +7610,43 @@ export async function receiveBranchTransfers(
         metaByItemKey.set(`${m.transferId}::${m.itemId}`, m);
       }
     });
+
+    // Strict check: full-box charger transfers MUST be accepted completely (no partial acceptance or edited counts)
+    const fullBoxTransfersToReceive: BranchTransfer[] = [];
+    for (const trf of existing) {
+      if (!selectionMap.has(trf.id)) continue;
+      if (trf.isFullBoxTransfer) {
+        const filter = selectionMap.get(trf.id);
+        const pendingItems = (trf.items || []).filter((i) => !i.received);
+        if (pendingItems.length > 0) {
+          if (filter && pendingItems.some((i) => !filter.has(i.id))) {
+            throw createSerialCapacityError(
+              `Full-box transfer ${trf.boxCode || trf.id} must be accepted completely. Partial acceptance is not allowed.`
+            );
+          }
+          for (const it of pendingItems) {
+            const ov = metaByItemKey.get(`${trf.id}::${it.id}`);
+            if (ov) {
+              if (ov.quantity !== undefined && Math.floor(Number(ov.quantity)) !== it.quantity) {
+                throw createSerialCapacityError(
+                  `Full-box transfer ${trf.boxCode || trf.id} requires all ${it.quantity} chargers. Quantity cannot be changed.`
+                );
+              }
+              if (Array.isArray(ov.serialNos) && ov.serialNos.length > 0) {
+                const origSet = new Set((it.serialNos || []).map((s) => normalizeChargerSerial(s)));
+                const ovSet = new Set(ov.serialNos.map((s) => normalizeChargerSerial(s)));
+                if (ovSet.size !== origSet.size || [...origSet].some((s) => !ovSet.has(s))) {
+                  throw createSerialCapacityError(
+                    `Full-box transfer ${trf.boxCode || trf.id} must include all ${origSet.size} original box serial numbers.`
+                  );
+                }
+              }
+            }
+          }
+          fullBoxTransfersToReceive.push(trf);
+        }
+      }
+    }
 
     const serialsCacheByCat = new Map<StockCategoryId, Map<string, BatterySerialItem>>();
     const getCatLookup = async (cat: StockCategoryId) => {
@@ -7713,6 +7799,196 @@ export async function receiveBranchTransfers(
       };
     }
 
+    // If any received transfer is a full-box charger transfer, execute atomic update of
+    // branch_transfers + charger_boxes + charger_box_transactions + charger_serials + charger_ledgers
+    if (fullBoxTransfersToReceive.length > 0) {
+      const receivingDate =
+        (options?.receivingDate && options.receivingDate.trim()) || getIndianTodayDateServer();
+      const boxResult = await withAtomicChargerBoxStore('receiveFullBoxTransfer', async (store) => {
+        const nextBoxes = { ...store.chargerBoxes };
+        const nextBoxTx = [...store.chargerBoxTransactions];
+        const nextSerials = { ...store.chargerSerials };
+        const nextLedgers = { ...store.chargerLedgers };
+        const touchedLedgers: Record<string, DayRecord> = {};
+        const touchedBoxes: Record<string, ChargerBox> = {};
+
+        for (const trf of fullBoxTransfersToReceive) {
+          const item = trf.items[0];
+          const boxId = trf.boxId || item?.boxId || '';
+          const box = nextBoxes[boxId];
+          if (!box) {
+            throw createSerialCapacityError(`Charger box "${trf.boxCode || boxId}" not found.`);
+          }
+          if (box.activeTransferId && box.activeTransferId !== trf.id) {
+            throw createSerialCapacityError(
+              `Charger box ${box.boxCode} is linked to a different active transfer.`
+            );
+          }
+          const serialNos = (box.serialNos || []).map((s) => normalizeChargerSerial(s));
+          const toBranchName = BRANCHES.find((b) => b.id === trf.toBranchId)?.name || trf.toBranchName;
+          const fromBranchName = BRANCHES.find((b) => b.id === trf.fromBranchId)?.name || trf.fromBranchName;
+          const causeStr = `Full Box ${box.boxCode} received from ${fromBranchName} (${serialNos.length} chargers)${trf.referenceNumber ? ` · Ref: ${trf.referenceNumber}` : ''}`;
+
+          // Move all 30 individual serials to destination branch
+          for (const sn of serialNos) {
+            const prevSer = nextSerials[sn];
+            if (!prevSer) continue;
+            const hist: BatteryMovementEvent[] = Array.isArray(prevSer.history) ? [...prevSer.history] : [];
+            hist.push({
+              id: `evt_box_rcv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              timestamp: now,
+              date: receivingDate,
+              type: 'in',
+              cause: causeStr,
+              partner: fromBranchName,
+              vehicleOrLocation: toBranchName,
+              branchId: trf.toBranchId,
+              performedBy: cleanActor || receivedBy || 'system',
+            });
+            nextSerials[sn] = {
+              ...prevSer,
+              serialNo: sn,
+              branchId: trf.toBranchId,
+              boxId: box.id,
+              boxCode: box.boxCode,
+              status: 'in_stock',
+              inwardDate: receivingDate,
+              inwardCause: causeStr,
+              inwardPartner: fromBranchName,
+              inwardBy: cleanActor || receivedBy || prevSer.inwardBy,
+              outwardDate: undefined,
+              outwardCause: undefined,
+              outwardPartner: undefined,
+              lastUpdatedBy: cleanActor || receivedBy || prevSer.lastUpdatedBy,
+              currentHolderOrLocation: toBranchName,
+              history: hist,
+            };
+          }
+
+          // Update destination branch charger ledger (+30)
+          const ledgerKey = getBatteryRecordKey(trf.toBranchId, receivingDate);
+          const baseLedger = buildOrCarryForwardChargerLedger(
+            nextLedgers,
+            trf.toBranchId,
+            receivingDate,
+            store.chargerColumns
+          );
+          const updatedLedger: DayRecord = {
+            ...baseLedger,
+            date: receivingDate,
+            branchId: trf.toBranchId,
+            inStock: {
+              ...baseLedger.inStock,
+              [box.modelId]: Number(baseLedger.inStock?.[box.modelId] || 0) + serialNos.length,
+            },
+            inCause: {
+              ...baseLedger.inCause,
+              [box.modelId]: baseLedger.inCause?.[box.modelId]
+                ? `${baseLedger.inCause[box.modelId]}\n${causeStr}`
+                : causeStr,
+            },
+            totalInCause: baseLedger.totalInCause
+              ? `${baseLedger.totalInCause}\n${causeStr}`
+              : causeStr,
+            lastModified: now,
+            lastModifiedBy: cleanActor || receivedBy || 'system',
+            isAutoGenerated: false,
+            transactions: [
+              ...(Array.isArray(baseLedger.transactions) ? baseLedger.transactions : []),
+              {
+                id: `tx_box_rcv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                timestamp: now,
+                date: receivingDate,
+                branchId: trf.toBranchId,
+                category: 'charger' as const,
+                action: 'transfer_in' as const,
+                modelId: box.modelId,
+                modelName: box.modelName,
+                quantity: serialNos.length,
+                cause: causeStr,
+                partner: fromBranchName,
+                serialNos,
+                performedBy: cleanActor || receivedBy || 'system',
+              },
+            ].slice(-500),
+          };
+          nextLedgers[ledgerKey] = updatedLedger;
+          touchedLedgers[ledgerKey] = updatedLedger;
+
+          const updatedBox: ChargerBox = {
+            ...box,
+            branchId: trf.toBranchId,
+            status: 'full',
+            activeTransferId: undefined,
+            destinationBranchId: undefined,
+            lastTransferDate: receivingDate,
+            updatedAt: now,
+          };
+          nextBoxes[box.id] = updatedBox;
+          touchedBoxes[box.id] = updatedBox;
+
+          nextBoxTx.unshift({
+            id: `btx_rcv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            boxId: box.id,
+            boxCode: box.boxCode,
+            transactionType: 'box_transfer_receive',
+            sourceBranchId: trf.fromBranchId,
+            destinationBranchId: trf.toBranchId,
+            referenceNumber: trf.referenceNumber || trf.id,
+            transferId: trf.id,
+            partner: fromBranchName,
+            remarks: causeStr,
+            serialNos,
+            quantity: serialNos.length,
+            date: receivingDate,
+            performedBy: cleanActor || receivedBy || 'system',
+            status: 'completed',
+            createdAt: now,
+          });
+        }
+
+        const updates: Array<{ key: string; value: any }> = [
+          { key: 'branch_transfers', value: updatedTransfers },
+          { key: 'charger_boxes', value: nextBoxes },
+          { key: 'charger_box_transactions', value: nextBoxTx.slice(0, 1000) },
+          { key: 'charger_serials', value: nextSerials },
+          { key: 'charger_ledgers', value: nextLedgers },
+        ];
+        return {
+          updates,
+          value: { touchedBoxes, touchedLedgers, nextSerials, nextBoxes, nextBoxTx: nextBoxTx.slice(0, 1000), nextLedgers },
+        };
+      });
+
+      if (!isStrictRemoteRequired() || boxResult.persistedToRemote) {
+        mirrorToLocalFile((local) => {
+          local.branchTransfers = updatedTransfers;
+          local.chargerBoxes = boxResult.value.nextBoxes;
+          local.chargerBoxTransactions = boxResult.value.nextBoxTx;
+          local.chargerSerials = boxResult.value.nextSerials;
+          local.chargerLedgers = boxResult.value.nextLedgers;
+        });
+        await logAudit('RECEIVE_FULL_BOX_TRANSFER', {
+          count: fullBoxTransfersToReceive.length,
+          boxes: fullBoxTransfersToReceive.map((t) => t.boxCode || t.boxId),
+          receivedBy: receivedBy || cleanActor || 'Branch User',
+          performedBy: cleanActor || receivedBy || 'system',
+          timestamp: now,
+        });
+      }
+
+      return {
+        transfers: updatedTransfers,
+        newlyReceived,
+        boxTransferHandledServerSide: true,
+        updatedChargerBoxes: boxResult.value.touchedBoxes,
+        updatedChargerLedgers: boxResult.value.touchedLedgers,
+        updatedChargerSerials: boxResult.value.nextSerials,
+        persistedToRemote: boxResult.persistedToRemote,
+        remoteError: boxResult.remoteError,
+      };
+    }
+
     const saveRes = await saveBranchTransfersList(updatedTransfers);
     const persistedToRemote = saveRes.persistedToRemote;
     const remoteError = saveRes.remoteError;
@@ -7738,6 +8014,10 @@ export async function discardBranchTransfers(
   transfers: BranchTransfer[];
   createdReturns: BranchTransfer[];
   discardedSources: Array<{ transfer: BranchTransfer; items: BranchTransferItem[] }>;
+  boxTransferRejectedServerSide?: boolean;
+  updatedChargerBoxes?: Record<string, ChargerBox>;
+  updatedChargerLedgers?: Record<string, DayRecord>;
+  updatedChargerSerials?: Record<string, BatterySerialItem>;
   persistedToRemote: boolean;
   remoteError?: string;
 }> {
@@ -7765,6 +8045,23 @@ export async function discardBranchTransfers(
         selectionMap.set(sel.transferId, nextSet);
       } else {
         selectionMap.set(sel.transferId, null);
+      }
+    }
+
+    const fullBoxTransfersToReject: BranchTransfer[] = [];
+    for (const trf of existing) {
+      if (!selectionMap.has(trf.id)) continue;
+      if (trf.isFullBoxTransfer) {
+        const filter = selectionMap.get(trf.id);
+        const pendingItems = (trf.items || []).filter((i) => !i.received);
+        if (pendingItems.length > 0) {
+          if (filter && pendingItems.some((i) => !filter.has(i.id))) {
+            throw createSerialCapacityError(
+              `Full-box transfer ${trf.boxCode || trf.id} must be rejected completely. Partial rejection is not allowed.`
+            );
+          }
+          fullBoxTransfersToReject.push(trf);
+        }
       }
     }
 
@@ -7806,7 +8103,8 @@ export async function discardBranchTransfers(
 
       discardedSources.push({ transfer: nextTransfer, items: discardedItemsForTrf });
 
-      if (trf.fromBranchId && trf.toBranchId && trf.fromBranchId !== trf.toBranchId) {
+      // Full-box charger transfers roll back atomically straight to source branch inventory (no secondary pending return needed)
+      if (!trf.isFullBoxTransfer && trf.fromBranchId && trf.toBranchId && trf.fromBranchId !== trf.toBranchId) {
         const returnItems: BranchTransferItem[] = discardedItemsForTrf.map((dItem, idx) => ({
           id: `item_ret_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
           modelId: dItem.modelId,
@@ -7854,6 +8152,184 @@ export async function discardBranchTransfers(
 
     const finalTransfers =
       createdReturns.length > 0 ? [...createdReturns, ...updatedTransfers] : updatedTransfers;
+
+    if (fullBoxTransfersToReject.length > 0) {
+      const rejectResult = await withAtomicChargerBoxStore('rejectFullBoxTransfer', async (store) => {
+        const nextBoxes = { ...store.chargerBoxes };
+        const nextBoxTx = [...store.chargerBoxTransactions];
+        const nextSerials = { ...store.chargerSerials };
+        const nextLedgers = { ...store.chargerLedgers };
+        const touchedBoxes: Record<string, ChargerBox> = {};
+        const touchedLedgers: Record<string, DayRecord> = {};
+
+        for (const trf of fullBoxTransfersToReject) {
+          const item = trf.items[0];
+          const boxId = trf.boxId || item?.boxId || '';
+          const box = nextBoxes[boxId];
+          if (!box) continue;
+
+          const serialNos = (box.serialNos || []).map((s) => normalizeChargerSerial(s));
+          const toBranchName = BRANCHES.find((b) => b.id === trf.toBranchId)?.name || trf.toBranchName;
+          const fromBranchName = BRANCHES.find((b) => b.id === trf.fromBranchId)?.name || trf.fromBranchName;
+          const reasonSuffix = cleanReason ? ` — Reason: ${cleanReason}` : '';
+          const causeStr = `Full Box ${box.boxCode} transfer rejected by ${toBranchName}; all ${serialNos.length} chargers returned to ${fromBranchName}${reasonSuffix}`;
+
+          // Roll back all 30 serials to source branch inventory
+          for (const sn of serialNos) {
+            const prevSer = nextSerials[sn];
+            if (!prevSer) continue;
+            const hist: BatteryMovementEvent[] = Array.isArray(prevSer.history) ? [...prevSer.history] : [];
+            hist.push({
+              id: `evt_box_rej_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              timestamp: now,
+              date: todayIST,
+              type: 'in',
+              cause: causeStr,
+              partner: toBranchName,
+              vehicleOrLocation: fromBranchName,
+              branchId: trf.fromBranchId,
+              performedBy: cleanActor || cleanDiscardedBy || 'system',
+            });
+            nextSerials[sn] = {
+              ...prevSer,
+              serialNo: sn,
+              branchId: trf.fromBranchId,
+              boxId: box.id,
+              boxCode: box.boxCode,
+              status: 'in_stock',
+              outwardDate: undefined,
+              outwardCause: undefined,
+              outwardPartner: undefined,
+              lastUpdatedBy: cleanActor || cleanDiscardedBy || prevSer.lastUpdatedBy,
+              currentHolderOrLocation: fromBranchName,
+              history: hist,
+            };
+          }
+
+          // Credit back source branch ledger (+30) so inventory matches physical return
+          const ledgerKey = getBatteryRecordKey(trf.fromBranchId, todayIST);
+          const baseLedger = buildOrCarryForwardChargerLedger(
+            nextLedgers,
+            trf.fromBranchId,
+            todayIST,
+            store.chargerColumns
+          );
+          const updatedLedger: DayRecord = {
+            ...baseLedger,
+            date: todayIST,
+            branchId: trf.fromBranchId,
+            inStock: {
+              ...baseLedger.inStock,
+              [box.modelId]: Number(baseLedger.inStock?.[box.modelId] || 0) + serialNos.length,
+            },
+            inCause: {
+              ...baseLedger.inCause,
+              [box.modelId]: baseLedger.inCause?.[box.modelId]
+                ? `${baseLedger.inCause[box.modelId]}\n${causeStr}`
+                : causeStr,
+            },
+            totalInCause: baseLedger.totalInCause
+              ? `${baseLedger.totalInCause}\n${causeStr}`
+              : causeStr,
+            lastModified: now,
+            lastModifiedBy: cleanActor || cleanDiscardedBy || 'system',
+            isAutoGenerated: false,
+            transactions: [
+              ...(Array.isArray(baseLedger.transactions) ? baseLedger.transactions : []),
+              {
+                id: `tx_box_rej_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                timestamp: now,
+                date: todayIST,
+                branchId: trf.fromBranchId,
+                category: 'charger' as const,
+                action: 'transfer_in' as const,
+                modelId: box.modelId,
+                modelName: box.modelName,
+                quantity: serialNos.length,
+                cause: causeStr,
+                partner: toBranchName,
+                serialNos,
+                performedBy: cleanActor || cleanDiscardedBy || 'system',
+              },
+            ].slice(-500),
+          };
+          nextLedgers[ledgerKey] = updatedLedger;
+          touchedLedgers[ledgerKey] = updatedLedger;
+
+          const restoredBox: ChargerBox = {
+            ...box,
+            branchId: trf.fromBranchId,
+            status: 'full',
+            activeTransferId: undefined,
+            destinationBranchId: undefined,
+            updatedAt: now,
+          };
+          nextBoxes[box.id] = restoredBox;
+          touchedBoxes[box.id] = restoredBox;
+
+          nextBoxTx.unshift({
+            id: `btx_rej_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            boxId: box.id,
+            boxCode: box.boxCode,
+            transactionType: 'box_transfer_reject',
+            sourceBranchId: trf.fromBranchId,
+            destinationBranchId: trf.toBranchId,
+            referenceNumber: trf.referenceNumber || trf.id,
+            transferId: trf.id,
+            partner: toBranchName,
+            remarks: causeStr,
+            serialNos,
+            quantity: serialNos.length,
+            date: todayIST,
+            performedBy: cleanActor || cleanDiscardedBy || 'system',
+            status: 'rejected',
+            createdAt: now,
+          });
+        }
+
+        const updates: Array<{ key: string; value: any }> = [
+          { key: 'branch_transfers', value: finalTransfers },
+          { key: 'charger_boxes', value: nextBoxes },
+          { key: 'charger_box_transactions', value: nextBoxTx.slice(0, 1000) },
+          { key: 'charger_serials', value: nextSerials },
+          { key: 'charger_ledgers', value: nextLedgers },
+        ];
+        return {
+          updates,
+          value: { touchedBoxes, touchedLedgers, nextBoxes, nextBoxTx: nextBoxTx.slice(0, 1000), nextSerials, nextLedgers },
+        };
+      });
+
+      if (!isStrictRemoteRequired() || rejectResult.persistedToRemote) {
+        mirrorToLocalFile((local) => {
+          local.branchTransfers = finalTransfers;
+          local.chargerBoxes = rejectResult.value.nextBoxes;
+          local.chargerBoxTransactions = rejectResult.value.nextBoxTx;
+          local.chargerSerials = rejectResult.value.nextSerials;
+          local.chargerLedgers = rejectResult.value.nextLedgers;
+        });
+        await logAudit('REJECT_FULL_BOX_TRANSFER', {
+          count: fullBoxTransfersToReject.length,
+          boxes: fullBoxTransfersToReject.map((t) => t.boxCode || t.boxId),
+          discardReason: cleanReason || undefined,
+          discardedBy: cleanDiscardedBy || cleanActor || 'Branch User',
+          performedBy: cleanActor || cleanDiscardedBy || 'system',
+          timestamp: now,
+        });
+      }
+
+      return {
+        transfers: finalTransfers,
+        createdReturns,
+        discardedSources,
+        boxTransferRejectedServerSide: true,
+        updatedChargerBoxes: rejectResult.value.touchedBoxes,
+        updatedChargerLedgers: rejectResult.value.touchedLedgers,
+        updatedChargerSerials: rejectResult.value.nextSerials,
+        persistedToRemote: rejectResult.persistedToRemote,
+        remoteError: rejectResult.remoteError,
+      };
+    }
 
     let persistedToRemote = isRemoteDbConfigured();
     let remoteError: string | undefined;
@@ -15390,6 +15866,8 @@ export interface IncrementalDeltaResult {
   chargerLedgers?: Record<string, DayRecord>;
   chargerColumns?: BatteryColumn[];
   chargerSerials?: Record<string, BatterySerialItem>;
+  chargerBoxes?: Record<string, ChargerBox>;
+  chargerBoxTransactions?: ChargerBoxTransaction[];
   chargerRecords?: Record<string, any>;
   vehicleLedgers?: Record<string, DayRecord>;
   vehicleColumns?: BatteryColumn[];
@@ -15508,6 +15986,8 @@ export async function getIncrementalSyncDelta(params: {
     charger_ledgers: 'charger',
     charger_columns: 'charger',
     charger_serials: 'charger',
+    charger_boxes: 'charger',
+    charger_box_transactions: 'charger',
     charger_records: 'charger',
     vehicle_ledgers: 'vehicle',
     vehicle_columns: 'vehicle',
@@ -15561,6 +16041,23 @@ export async function getIncrementalSyncDelta(params: {
       );
     } else if (key === 'manufacturing_logs' && typeof val === 'object') {
       result.manufacturingLogs = val;
+    } else if (key === 'charger_box_transactions' && Array.isArray(val)) {
+      result.chargerBoxTransactions = val.filter(
+        (t: any) =>
+          params.isMaster ||
+          canBranch(t?.sourceBranchId) ||
+          canBranch(t?.destinationBranchId)
+      );
+    } else if (key === 'charger_boxes' && typeof val === 'object') {
+      const filteredBoxes: Record<string, ChargerBox> = {};
+      Object.entries(val).forEach(([boxKey, boxVal]: [string, any]) => {
+        if (!boxVal) return;
+        if (canBranch(boxVal.branchId) || canBranch(boxVal.destinationBranchId)) {
+          filteredBoxes[boxKey] = boxVal;
+        }
+      });
+      if (Object.keys(filteredBoxes).length === 0) return;
+      result.chargerBoxes = filteredBoxes;
     } else if (typeof val === 'object') {
       const filtered: Record<string, any> = {};
       Object.entries(val).forEach(([entryKey, item]: [string, any]) => {
@@ -16031,6 +16528,8 @@ export async function getIncrementalSyncDelta(params: {
       { key: 'charger_columns', val: local.chargerColumns, ts: localMetaUpdatedAt.charger_columns || '' },
       { key: 'charger_ledgers', val: local.chargerLedgers, ts: localMetaUpdatedAt.charger_ledgers || '' },
       { key: 'charger_serials', val: local.chargerSerials, ts: localMetaUpdatedAt.charger_serials || '' },
+      { key: 'charger_boxes', val: local.chargerBoxes, ts: localMetaUpdatedAt.charger_boxes || '' },
+      { key: 'charger_box_transactions', val: local.chargerBoxTransactions, ts: localMetaUpdatedAt.charger_box_transactions || '' },
       { key: 'charger_records', val: local.chargerRecords, ts: localMetaUpdatedAt.charger_records || '' },
       { key: 'vehicle_columns', val: local.vehicleColumns, ts: localMetaUpdatedAt.vehicle_columns || '' },
       { key: 'vehicle_ledgers', val: local.vehicleLedgers, ts: localMetaUpdatedAt.vehicle_ledgers || '' },
@@ -16069,6 +16568,1237 @@ export async function getIncrementalSyncDelta(params: {
   result.nextCursor = result.hasMore ? nextCursor : null;
   result.checkpointAt = result.hasMore ? undefined : serverTime;
   return result;
+}
+
+// =========================================================================
+// CHARGER BOX-WISE INVENTORY MANAGEMENT (Capacity = 30, Atomic & Locked)
+// =========================================================================
+
+interface ChargerBoxStoreSnapshot {
+  chargerBoxes: Record<string, ChargerBox>;
+  chargerBoxTransactions: ChargerBoxTransaction[];
+  chargerSerials: Record<string, BatterySerialItem>;
+  chargerLedgers: Record<string, DayRecord>;
+  chargerColumns: BatteryColumn[];
+  branchTransfers: BranchTransfer[];
+}
+
+function buildOrCarryForwardChargerLedger(
+  allLedgers: Record<string, DayRecord>,
+  branchId: string,
+  targetDate: string,
+  columns: BatteryColumn[]
+): DayRecord {
+  const key = getBatteryRecordKey(branchId, targetDate);
+  const existing = allLedgers[key];
+  const cols = columns.length > 0 ? columns : DEFAULT_CHARGER_COLUMNS;
+  if (existing) {
+    return {
+      ...existing,
+      branchId,
+      date: targetDate,
+      stock: { ...(existing.stock || {}) },
+      inStock: { ...(existing.inStock || {}) },
+      inCause: { ...(existing.inCause || {}) },
+      outStock: { ...(existing.outStock || {}) },
+      outCause: { ...(existing.outCause || {}) },
+      transactions: Array.isArray(existing.transactions) ? [...existing.transactions] : [],
+    };
+  }
+
+  const parseD = (d: string) => {
+    const parts = String(d || '').split('-');
+    if (parts.length !== 3) return '';
+    return `${parts[2]}-${parts[1]}-${parts[0]}`;
+  };
+  const targetIso = parseD(targetDate);
+  const branchEntries = Object.entries(allLedgers || {})
+    .filter(([k, r]) => (r?.branchId || parseBatteryRecordKey(k).branchId) === branchId && r?.date)
+    .map(([, r]) => r)
+    .filter((r) => !targetIso || parseD(r.date) <= targetIso)
+    .sort((a, b) => parseD(a.date).localeCompare(parseD(b.date)));
+
+  const stock: Record<string, number> = {};
+  const inStock: Record<string, number> = {};
+  const inCause: Record<string, string> = {};
+  const outStock: Record<string, number> = {};
+  const outCause: Record<string, string> = {};
+  const prev = branchEntries.length > 0 ? branchEntries[branchEntries.length - 1] : null;
+  cols.forEach((c) => {
+    const closing = prev
+      ? Number(prev.stock?.[c.id] || 0) + Number(prev.inStock?.[c.id] || 0) + Number(prev.outStock?.[c.id] || 0)
+      : 0;
+    stock[c.id] = Math.max(0, closing);
+    inStock[c.id] = 0;
+    inCause[c.id] = '';
+    outStock[c.id] = 0;
+    outCause[c.id] = '';
+  });
+  return {
+    date: targetDate,
+    branchId,
+    stock,
+    inStock,
+    inCause,
+    outStock,
+    outCause,
+    repairInCause: '',
+    repairOutCause: '',
+    totalInCause: '',
+    totalOutCause: '',
+    transactions: [],
+    lastModified: new Date().toISOString(),
+  };
+}
+
+async function withAtomicChargerBoxStore<T>(
+  reason: string,
+  fn: (store: ChargerBoxStoreSnapshot) => Promise<{
+    updates: Array<{ key: string; value: any }>;
+    value: T;
+  }>
+): Promise<{ value: T; persistedToRemote: boolean; remoteError?: string }> {
+  return withDbKeyLock('atomic:charger_box_store', async () => {
+    await assertRemoteDbReadyIfConfigured();
+
+    // Direct PostgreSQL: real ACID transaction + cross-instance advisory lock + FOR UPDATE row locks
+    if (isPostgresConnected && pgPool) {
+      const client = await pgPool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query("SELECT pg_advisory_xact_lock(hashtext('volmo_charger_box_store'))");
+        const metaKeys = [
+          'charger_boxes',
+          'charger_box_transactions',
+          'charger_serials',
+          'charger_ledgers',
+          'charger_columns',
+          'branch_transfers',
+        ];
+        const res = await client.query(
+          'SELECT key, data FROM battery_metadata WHERE key = ANY($1::text[]) FOR UPDATE',
+          [metaKeys]
+        );
+        const rawMap: Record<string, any> = {};
+        (res.rows || []).forEach((r: any) => {
+          rawMap[r.key] = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
+        });
+
+        const snapshot: ChargerBoxStoreSnapshot = {
+          chargerBoxes:
+            rawMap.charger_boxes && typeof rawMap.charger_boxes === 'object' && !Array.isArray(rawMap.charger_boxes)
+              ? rawMap.charger_boxes
+              : {},
+          chargerBoxTransactions: Array.isArray(rawMap.charger_box_transactions)
+            ? rawMap.charger_box_transactions
+            : [],
+          chargerSerials:
+            rawMap.charger_serials && typeof rawMap.charger_serials === 'object' && !Array.isArray(rawMap.charger_serials)
+              ? rawMap.charger_serials
+              : {},
+          chargerLedgers:
+            rawMap.charger_ledgers && typeof rawMap.charger_ledgers === 'object' && !Array.isArray(rawMap.charger_ledgers)
+              ? rawMap.charger_ledgers
+              : {},
+          chargerColumns:
+            Array.isArray(rawMap.charger_columns) && rawMap.charger_columns.length > 0
+              ? rawMap.charger_columns
+              : DEFAULT_CHARGER_COLUMNS,
+          branchTransfers: Array.isArray(rawMap.branch_transfers) ? rawMap.branch_transfers : [],
+        };
+
+        const out = await fn(snapshot);
+        for (const entry of out.updates) {
+          await client.query(
+            `INSERT INTO battery_metadata (key, data, updated_at)
+             VALUES ($1, $2, NOW())
+             ON CONFLICT (key) DO UPDATE SET data = $2, updated_at = NOW()`,
+            [entry.key, JSON.stringify(entry.value)]
+          );
+        }
+        await client.query('COMMIT');
+        lastVerifiedAt = new Date().toISOString();
+        supabaseLastError = '';
+        scheduleCloudSpaceBackup(reason);
+        return { value: out.value, persistedToRemote: true };
+      } catch (err: any) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+    }
+
+    // Supabase REST or Local JSON fallback
+    const [boxes, boxTxs, serials, ledgers, cols, transfers] = await Promise.all([
+      getChargerBoxes(),
+      getChargerBoxTransactions(),
+      getAllChargerSerials(),
+      getAllChargerLedgers(),
+      getChargerColumns(),
+      readRawBranchTransfers(),
+    ]);
+
+    const out = await fn({
+      chargerBoxes: boxes,
+      chargerBoxTransactions: boxTxs,
+      chargerSerials: serials,
+      chargerLedgers: ledgers,
+      chargerColumns: cols.length > 0 ? cols : DEFAULT_CHARGER_COLUMNS,
+      branchTransfers: transfers,
+    });
+
+    if (out.updates.length === 0) {
+      return { value: out.value, persistedToRemote: isRemoteDbConfigured() };
+    }
+
+    const writeRes = await writeMetadataBatch(out.updates, reason);
+    return {
+      value: out.value,
+      persistedToRemote: writeRes.persistedToRemote,
+      remoteError: writeRes.remoteError,
+    };
+  });
+}
+
+export async function getChargerBoxes(): Promise<Record<string, ChargerBox>> {
+  const remoteMap = await readMetadataMap<ChargerBox>('charger_boxes');
+  if (remoteMap !== null) {
+    const clean: Record<string, ChargerBox> = {};
+    Object.entries(remoteMap).forEach(([k, v]) => {
+      if (v && (v.id || v.boxCode)) clean[v.id || k] = v;
+    });
+    return clean;
+  }
+  const local = readLocalFile();
+  return local.chargerBoxes || {};
+}
+
+export async function getChargerBoxTransactions(): Promise<ChargerBoxTransaction[]> {
+  if (isPostgresConnected && pgPool) {
+    const res = await pgQueryWithRetry(
+      "SELECT data FROM battery_metadata WHERE key = 'charger_box_transactions'"
+    );
+    if (res.rows.length > 0 && res.rows[0].data) {
+      const parsed = typeof res.rows[0].data === 'string' ? JSON.parse(res.rows[0].data) : res.rows[0].data;
+      return Array.isArray(parsed) ? parsed : [];
+    }
+    return [];
+  }
+  if (isSupabaseReady && supabaseClient) {
+    const { data, error } = await supabaseClient
+      .from('battery_metadata')
+      .select('data')
+      .eq('key', 'charger_box_transactions')
+      .maybeSingle();
+    if (error) throw new Error(error.message || 'Failed to read charger_box_transactions');
+    if (!data?.data) return [];
+    const parsed = typeof data.data === 'string' ? JSON.parse(data.data) : data.data;
+    return Array.isArray(parsed) ? parsed : [];
+  }
+  const local = readLocalFile();
+  return Array.isArray(local.chargerBoxTransactions) ? local.chargerBoxTransactions : [];
+}
+
+export async function getNextChargerBoxCode(): Promise<string> {
+  const boxes = await getChargerBoxes();
+  return generateNextChargerBoxCode(boxes);
+}
+
+export async function getChargerBoxSummaries(): Promise<{
+  boxes: ChargerBoxSummary[];
+  transactions: ChargerBoxTransaction[];
+  looseChargerSerials: BatterySerialItem[];
+}> {
+  const [boxesMap, serialsMap, transactions, transfers] = await Promise.all([
+    getChargerBoxes(),
+    getAllChargerSerials(),
+    getChargerBoxTransactions(),
+    readRawBranchTransfers(),
+  ]);
+
+  const pendingChargerSerials = new Set<string>();
+  const boxedSerialSet = new Set<string>();
+  Object.values(boxesMap).forEach((b) => {
+    (b.serialNos || []).forEach((s) => boxedSerialSet.add(normalizeChargerSerial(s)));
+  });
+
+  transfers.forEach((trf) => {
+    if (!trf || trf.category !== 'charger' || trf.status === 'received') return;
+    (trf.items || []).forEach((it) => {
+      if (!it || it.received || it.discarded) return;
+      (it.serialNos || []).forEach((sn) => pendingChargerSerials.add(normalizeChargerSerial(sn)));
+    });
+  });
+
+  const boxes = Object.values(boxesMap)
+    .map((b) => computeChargerBoxSummary(b, serialsMap, pendingChargerSerials))
+    .sort((a, b) => Date.parse(b.updatedAt || b.createdAt || '') - Date.parse(a.updatedAt || a.createdAt || ''));
+
+  const looseChargerSerials = Object.values(serialsMap).filter((s) => {
+    if (!s || !s.serialNo) return false;
+    return !boxedSerialSet.has(normalizeChargerSerial(s.serialNo)) && !s.boxId;
+  });
+
+  return { boxes, transactions, looseChargerSerials };
+}
+
+export async function validateChargerBoxSerials(params: {
+  serials: unknown[];
+  branchId: string;
+  autoCreateBoxes?: boolean;
+}) {
+  const [existingSerials, existingBoxes] = await Promise.all([
+    getAllChargerSerials(),
+    getChargerBoxes(),
+  ]);
+  const rows = (Array.isArray(params.serials) ? params.serials : []).map((value, idx) => ({
+    rowNumber: idx + 1,
+    value,
+  }));
+  return validateChargerSerialBatch(
+    rows,
+    existingSerials,
+    existingBoxes,
+    params.branchId || DEFAULT_BRANCH_ID,
+    params.autoCreateBoxes !== false
+  );
+}
+
+async function syncChargerBoxesForIndividualMovement(
+  movedSerials: BatterySerialItem[],
+  movementType: 'individual_outward' | 'individual_inward',
+  latestSerialsMap: Record<string, BatterySerialItem>,
+  actorLoginId: string,
+  date: string
+): Promise<void> {
+  const boxes = await getChargerBoxes();
+  if (!boxes || Object.keys(boxes).length === 0) return;
+
+  const serialToBoxId = new Map<string, string>();
+  Object.values(boxes).forEach((box) => {
+    (box.serialNos || []).forEach((sn) => {
+      serialToBoxId.set(normalizeChargerSerial(sn), box.id);
+    });
+  });
+
+  const affected = new Map<string, string[]>();
+  movedSerials.forEach((item) => {
+    const norm = normalizeChargerSerial(item.serialNo);
+    const boxId = item.boxId || serialToBoxId.get(norm);
+    if (!boxId || !boxes[boxId]) return;
+    const list = affected.get(boxId) || [];
+    list.push(norm);
+    affected.set(boxId, list);
+  });
+  if (affected.size === 0) return;
+
+  const now = new Date().toISOString();
+  const nextBoxes = { ...boxes };
+  const nextTx = [...(await getChargerBoxTransactions())];
+
+  affected.forEach((serialList, boxId) => {
+    const box = nextBoxes[boxId];
+    const summary = computeChargerBoxSummary(box, latestSerialsMap);
+    const updatedBox: ChargerBox = {
+      ...box,
+      status: summary.status,
+      updatedAt: now,
+    };
+    nextBoxes[boxId] = updatedBox;
+    nextTx.unshift({
+      id: `btx_ind_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      boxId: box.id,
+      boxCode: box.boxCode,
+      transactionType: movementType,
+      sourceBranchId: box.branchId,
+      remarks: `${serialList.length} individual charger(s) ${
+        movementType === 'individual_outward' ? 'outwarded' : 'inwarded'
+      } — box status updated to ${summary.status.toUpperCase()} (${summary.availableCount}/${summary.totalCount} available)`,
+      serialNos: serialList,
+      quantity: serialList.length,
+      date,
+      performedBy: actorLoginId || 'system',
+      status: 'completed',
+      createdAt: now,
+    });
+  });
+
+  const trimmedTx = nextTx.slice(0, 1000);
+  const res = await writeMetadataBatch(
+    [
+      { key: 'charger_boxes', value: nextBoxes },
+      { key: 'charger_box_transactions', value: trimmedTx },
+    ],
+    `syncChargerBoxesForIndividualMovement:${movementType}`
+  );
+  if (!isStrictRemoteRequired() || res.persistedToRemote) {
+    mirrorToLocalFile((local) => {
+      local.chargerBoxes = nextBoxes;
+      local.chargerBoxTransactions = trimmedTx;
+    });
+  }
+}
+
+export async function createAndInwardChargerBox(
+  input: {
+    boxCode?: string;
+    boxName?: string;
+    modelId: string;
+    modelName?: string;
+    branchId: string;
+    serialNos: string[];
+    supplier?: string;
+    referenceNo?: string;
+    inwardDate: string;
+    remarks?: string;
+  },
+  actorLoginId?: string
+): Promise<{
+  box: ChargerBox;
+  summary: ChargerBoxSummary;
+  transaction: ChargerBoxTransaction;
+  updatedLedger: DayRecord;
+  serials: BatterySerialItem[];
+  boxes: Record<string, ChargerBox>;
+  transactions: ChargerBoxTransaction[];
+  ledgers: Record<string, DayRecord>;
+  serialsMap: Record<string, BatterySerialItem>;
+  persistedToRemote: boolean;
+  remoteError?: string;
+}> {
+  const branchId = String(input.branchId || '').trim();
+  const modelId = String(input.modelId || '').trim();
+  const inwardDate = String(input.inwardDate || '').trim() || getIndianTodayDateServer();
+  const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : 'system';
+
+  if (!branchId || !BRANCHES.some((b) => b.id === branchId)) {
+    throw createSerialCapacityError('A valid destination branch is required.');
+  }
+  if (!modelId) {
+    throw createSerialCapacityError('A valid charger model is required.');
+  }
+  const rawSerials = Array.isArray(input.serialNos) ? input.serialNos : [];
+  if (rawSerials.length !== CHARGER_BOX_CAPACITY) {
+    throw createSerialCapacityError(
+      `A complete charger box must contain exactly ${CHARGER_BOX_CAPACITY} serial numbers (received ${rawSerials.length}).`
+    );
+  }
+
+  const out = await withAtomicChargerBoxStore('createAndInwardChargerBox', async (store) => {
+    const validation = validateChargerSerialBatch(
+      rawSerials.map((v, idx) => ({ rowNumber: idx + 1, value: v })),
+      store.chargerSerials,
+      store.chargerBoxes,
+      branchId,
+      true
+    );
+
+    if (validation.allIssues.length > 0 || validation.validSerials.length !== CHARGER_BOX_CAPACITY) {
+      const firstIssue = validation.allIssues[0]?.message || 'Invalid serial numbers in box.';
+      const err = new Error(
+        `Box creation rejected (${validation.allIssues.length} issue(s)): ${firstIssue}`
+      ) as Error & { statusCode: number; issues?: any[] };
+      err.statusCode = 400;
+      err.issues = validation.allIssues;
+      throw err;
+    }
+
+    const generatedCode = generateNextChargerBoxCode(store.chargerBoxes);
+    const boxCode = input.boxCode && input.boxCode.trim()
+      ? input.boxCode.trim().toUpperCase().replace(/\s+/g, '-')
+      : generatedCode;
+
+    if (store.chargerBoxes[boxCode] || Object.values(store.chargerBoxes).some((b) => b.boxCode.toUpperCase() === boxCode)) {
+      const conflictErr = new Error(`Charger Box ID "${boxCode}" already exists.`) as Error & { statusCode: number };
+      conflictErr.statusCode = 409;
+      throw conflictErr;
+    }
+
+    const colMatch = store.chargerColumns.find((c) => c.id === modelId);
+    const modelName = String(input.modelName || colMatch?.name || modelId).trim();
+    const branchName = BRANCHES.find((b) => b.id === branchId)?.name || branchId;
+    const now = new Date().toISOString();
+    const cleanSerials = validation.validSerials;
+
+    const box: ChargerBox = {
+      id: boxCode,
+      boxCode,
+      boxName: (input.boxName && input.boxName.trim()) || `${boxCode} (${modelName})`,
+      productType: 'charger',
+      modelId,
+      modelName,
+      capacity: CHARGER_BOX_CAPACITY,
+      branchId,
+      status: 'full',
+      serialNos: cleanSerials,
+      supplier: input.supplier?.trim() || undefined,
+      referenceNo: input.referenceNo?.trim() || undefined,
+      inwardDate,
+      remarks: input.remarks?.trim() || undefined,
+      createdBy: cleanActor,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const causeStr = [
+      `Box Inward ${boxCode} (${CHARGER_BOX_CAPACITY} ${modelName} chargers)`,
+      input.supplier?.trim() ? `Supplier: ${input.supplier.trim()}` : '',
+      input.referenceNo?.trim() ? `Ref: ${input.referenceNo.trim()}` : '',
+      input.remarks?.trim() || '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    const nextSerials = { ...store.chargerSerials };
+    const createdSerialItems: BatterySerialItem[] = [];
+    for (const sn of cleanSerials) {
+      const prev = nextSerials[sn];
+      const hist: BatteryMovementEvent[] = Array.isArray(prev?.history) ? [...prev.history] : [];
+      hist.push({
+        id: `evt_box_in_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: now,
+        date: inwardDate,
+        type: 'in',
+        cause: causeStr,
+        partner: input.supplier?.trim() || 'Box Supplier',
+        vehicleOrLocation: branchName,
+        branchId,
+        notes: `Assigned to box ${boxCode}`,
+        performedBy: cleanActor,
+      });
+      const item: BatterySerialItem = {
+        serialNo: sn,
+        batchNo: modelName,
+        modelId,
+        modelName,
+        branchId,
+        boxId: box.id,
+        boxCode: box.boxCode,
+        status: 'in_stock',
+        inwardDate,
+        inwardCause: causeStr,
+        inwardPartner: input.supplier?.trim() || undefined,
+        inwardBy: cleanActor,
+        lastUpdatedBy: cleanActor,
+        currentHolderOrLocation: branchName,
+        history: hist,
+      };
+      nextSerials[sn] = item;
+      createdSerialItems.push(item);
+    }
+
+    const ledgerKey = getBatteryRecordKey(branchId, inwardDate);
+    const baseLedger = buildOrCarryForwardChargerLedger(store.chargerLedgers, branchId, inwardDate, store.chargerColumns);
+    const updatedLedger: DayRecord = {
+      ...baseLedger,
+      date: inwardDate,
+      branchId,
+      inStock: {
+        ...baseLedger.inStock,
+        [modelId]: Number(baseLedger.inStock?.[modelId] || 0) + CHARGER_BOX_CAPACITY,
+      },
+      inCause: {
+        ...baseLedger.inCause,
+        [modelId]: baseLedger.inCause?.[modelId]
+          ? `${baseLedger.inCause[modelId]}\n${causeStr}`
+          : causeStr,
+      },
+      totalInCause: baseLedger.totalInCause ? `${baseLedger.totalInCause}\n${causeStr}` : causeStr,
+      lastModified: now,
+      lastModifiedBy: cleanActor,
+      isAutoGenerated: false,
+      transactions: [
+        ...(Array.isArray(baseLedger.transactions) ? baseLedger.transactions : []),
+        {
+          id: `tx_box_in_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: now,
+          date: inwardDate,
+          branchId,
+          category: 'charger' as const,
+          action: 'in' as const,
+          modelId,
+          modelName,
+          quantity: CHARGER_BOX_CAPACITY,
+          cause: causeStr,
+          partner: input.supplier?.trim() || undefined,
+          serialNos: cleanSerials,
+          performedBy: cleanActor,
+        },
+      ].slice(-500),
+    };
+
+    const nextLedgers = { ...store.chargerLedgers, [ledgerKey]: updatedLedger };
+    const nextBoxes = { ...store.chargerBoxes, [box.id]: box };
+    const transaction: ChargerBoxTransaction = {
+      id: `btx_in_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      boxId: box.id,
+      boxCode: box.boxCode,
+      transactionType: 'box_inward',
+      destinationBranchId: branchId,
+      referenceNumber: input.referenceNo?.trim() || undefined,
+      partner: input.supplier?.trim() || undefined,
+      remarks: causeStr,
+      serialNos: cleanSerials,
+      quantity: CHARGER_BOX_CAPACITY,
+      date: inwardDate,
+      performedBy: cleanActor,
+      status: 'completed',
+      createdAt: now,
+    };
+    const nextTx = [transaction, ...store.chargerBoxTransactions].slice(0, 1000);
+
+    return {
+      updates: [
+        { key: 'charger_boxes', value: nextBoxes },
+        { key: 'charger_box_transactions', value: nextTx },
+        { key: 'charger_serials', value: nextSerials },
+        { key: 'charger_ledgers', value: nextLedgers },
+      ],
+      value: {
+        box,
+        summary: computeChargerBoxSummary(box, nextSerials),
+        transaction,
+        updatedLedger,
+        serials: createdSerialItems,
+        boxes: nextBoxes,
+        transactions: nextTx,
+        ledgers: nextLedgers,
+        serialsMap: nextSerials,
+      },
+    };
+  });
+
+  if (!isStrictRemoteRequired() || out.persistedToRemote) {
+    mirrorToLocalFile((local) => {
+      local.chargerBoxes = out.value.boxes;
+      local.chargerBoxTransactions = out.value.transactions;
+      local.chargerSerials = out.value.serialsMap;
+      local.chargerLedgers = out.value.ledgers;
+    });
+    await logAudit('CHARGER_BOX_INWARD', {
+      boxCode: out.value.box.boxCode,
+      branchId,
+      modelId,
+      quantity: CHARGER_BOX_CAPACITY,
+      performedBy: cleanActor,
+    });
+  }
+
+  return {
+    ...out.value,
+    persistedToRemote: out.persistedToRemote,
+    remoteError: out.remoteError,
+  };
+}
+
+export async function bulkInwardChargerExcel(
+  input: {
+    serialNos: string[];
+    modelId: string;
+    modelName?: string;
+    branchId: string;
+    supplier?: string;
+    referenceNo?: string;
+    inwardDate: string;
+    remarks?: string;
+    autoCreateBoxes?: boolean;
+  },
+  actorLoginId?: string
+): Promise<{
+  createdBoxes: ChargerBox[];
+  looseSerials: string[];
+  totalInwarded: number;
+  updatedLedger: DayRecord;
+  boxes: Record<string, ChargerBox>;
+  transactions: ChargerBoxTransaction[];
+  ledgers: Record<string, DayRecord>;
+  serialsMap: Record<string, BatterySerialItem>;
+  persistedToRemote: boolean;
+  remoteError?: string;
+}> {
+  const branchId = String(input.branchId || '').trim();
+  const modelId = String(input.modelId || '').trim();
+  const inwardDate = String(input.inwardDate || '').trim() || getIndianTodayDateServer();
+  const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : 'system';
+  const autoCreateBoxes = input.autoCreateBoxes !== false;
+
+  if (!branchId || !BRANCHES.some((b) => b.id === branchId)) {
+    throw createSerialCapacityError('A valid destination branch is required.');
+  }
+  if (!modelId) {
+    throw createSerialCapacityError('A valid charger model is required.');
+  }
+  const rawSerials = Array.isArray(input.serialNos) ? input.serialNos : [];
+  if (rawSerials.length === 0) {
+    throw createSerialCapacityError('At least one valid charger serial number is required.');
+  }
+  if (rawSerials.length > 3000) {
+    throw createSerialCapacityError('Maximum 3,000 charger serial numbers can be imported per batch.');
+  }
+
+  const out = await withAtomicChargerBoxStore('bulkInwardChargerExcel', async (store) => {
+    const validation = validateChargerSerialBatch(
+      rawSerials.map((v, idx) => ({ rowNumber: idx + 1, value: v })),
+      store.chargerSerials,
+      store.chargerBoxes,
+      branchId,
+      autoCreateBoxes
+    );
+    if (validation.allIssues.length > 0) {
+      const firstIssue = validation.allIssues[0]?.message || 'Validation failed.';
+      const err = new Error(
+        `Excel inward rejected (${validation.allIssues.length} invalid/duplicate/existing serial(s)): ${firstIssue}`
+      ) as Error & { statusCode: number; issues?: any[] };
+      err.statusCode = 400;
+      err.issues = validation.allIssues;
+      throw err;
+    }
+
+    const { boxChunks, looseSerials } = partitionSerialsIntoBoxes(
+      validation.validSerials,
+      autoCreateBoxes,
+      CHARGER_BOX_CAPACITY
+    );
+    const colMatch = store.chargerColumns.find((c) => c.id === modelId);
+    const modelName = String(input.modelName || colMatch?.name || modelId).trim();
+    const branchName = BRANCHES.find((b) => b.id === branchId)?.name || branchId;
+    const now = new Date().toISOString();
+
+    const nextBoxes = { ...store.chargerBoxes };
+    const nextBoxTx = [...store.chargerBoxTransactions];
+    const nextSerials = { ...store.chargerSerials };
+    const createdBoxes: ChargerBox[] = [];
+
+    for (const chunk of boxChunks) {
+      const boxCode = generateNextChargerBoxCode(nextBoxes);
+      const box: ChargerBox = {
+        id: boxCode,
+        boxCode,
+        boxName: `${boxCode} (${modelName})`,
+        productType: 'charger',
+        modelId,
+        modelName,
+        capacity: CHARGER_BOX_CAPACITY,
+        branchId,
+        status: 'full',
+        serialNos: chunk,
+        supplier: input.supplier?.trim() || undefined,
+        referenceNo: input.referenceNo?.trim() || undefined,
+        inwardDate,
+        remarks: input.remarks?.trim() || undefined,
+        createdBy: cleanActor,
+        createdAt: now,
+        updatedAt: now,
+      };
+      nextBoxes[box.id] = box;
+      createdBoxes.push(box);
+
+      const boxCause = [
+        `Excel Box Inward ${boxCode} (${chunk.length} ${modelName})`,
+        input.supplier?.trim() ? `Supplier: ${input.supplier.trim()}` : '',
+        input.referenceNo?.trim() ? `Ref: ${input.referenceNo.trim()}` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+
+      for (const sn of chunk) {
+        const prev = nextSerials[sn];
+        const hist: BatteryMovementEvent[] = Array.isArray(prev?.history) ? [...prev.history] : [];
+        hist.push({
+          id: `evt_xls_box_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: now,
+          date: inwardDate,
+          type: 'in',
+          cause: boxCause,
+          partner: input.supplier?.trim() || 'Excel Import',
+          vehicleOrLocation: branchName,
+          branchId,
+          notes: `Auto-grouped into ${boxCode}`,
+          performedBy: cleanActor,
+        });
+        nextSerials[sn] = {
+          serialNo: sn,
+          batchNo: modelName,
+          modelId,
+          modelName,
+          branchId,
+          boxId: box.id,
+          boxCode: box.boxCode,
+          status: 'in_stock',
+          inwardDate,
+          inwardCause: boxCause,
+          inwardPartner: input.supplier?.trim() || undefined,
+          inwardBy: cleanActor,
+          lastUpdatedBy: cleanActor,
+          currentHolderOrLocation: branchName,
+          history: hist,
+        };
+      }
+
+      nextBoxTx.unshift({
+        id: `btx_xls_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        boxId: box.id,
+        boxCode: box.boxCode,
+        transactionType: 'box_inward',
+        destinationBranchId: branchId,
+        referenceNumber: input.referenceNo?.trim() || undefined,
+        partner: input.supplier?.trim() || undefined,
+        remarks: boxCause,
+        serialNos: chunk,
+        quantity: chunk.length,
+        date: inwardDate,
+        performedBy: cleanActor,
+        status: 'completed',
+        createdAt: now,
+      });
+    }
+
+    // Handle remaining loose serials
+    if (looseSerials.length > 0) {
+      const looseCause = [
+        `Excel Loose Charger Inward (${looseSerials.length} ${modelName})`,
+        input.supplier?.trim() ? `Supplier: ${input.supplier.trim()}` : '',
+        input.referenceNo?.trim() ? `Ref: ${input.referenceNo.trim()}` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+
+      for (const sn of looseSerials) {
+        const prev = nextSerials[sn];
+        const hist: BatteryMovementEvent[] = Array.isArray(prev?.history) ? [...prev.history] : [];
+        hist.push({
+          id: `evt_xls_loose_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: now,
+          date: inwardDate,
+          type: 'in',
+          cause: looseCause,
+          partner: input.supplier?.trim() || 'Excel Import',
+          vehicleOrLocation: branchName,
+          branchId,
+          performedBy: cleanActor,
+        });
+        nextSerials[sn] = {
+          serialNo: sn,
+          batchNo: modelName,
+          modelId,
+          modelName,
+          branchId,
+          status: 'in_stock',
+          inwardDate,
+          inwardCause: looseCause,
+          inwardPartner: input.supplier?.trim() || undefined,
+          inwardBy: cleanActor,
+          lastUpdatedBy: cleanActor,
+          currentHolderOrLocation: branchName,
+          history: hist,
+        };
+      }
+    }
+
+    const totalInwarded = validation.validSerials.length;
+    const summaryCause = [
+      `Excel Charger Inward: ${totalInwarded} ${modelName}`,
+      createdBoxes.length > 0
+        ? `(${createdBoxes.length} box(es): ${createdBoxes.map((b) => b.boxCode).join(', ')}${looseSerials.length > 0 ? ` + ${looseSerials.length} loose` : ''})`
+        : '(loose chargers)',
+      input.supplier?.trim() ? `Supplier: ${input.supplier.trim()}` : '',
+      input.referenceNo?.trim() ? `Ref: ${input.referenceNo.trim()}` : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    const ledgerKey = getBatteryRecordKey(branchId, inwardDate);
+    const baseLedger = buildOrCarryForwardChargerLedger(store.chargerLedgers, branchId, inwardDate, store.chargerColumns);
+    const updatedLedger: DayRecord = {
+      ...baseLedger,
+      date: inwardDate,
+      branchId,
+      inStock: {
+        ...baseLedger.inStock,
+        [modelId]: Number(baseLedger.inStock?.[modelId] || 0) + totalInwarded,
+      },
+      inCause: {
+        ...baseLedger.inCause,
+        [modelId]: baseLedger.inCause?.[modelId]
+          ? `${baseLedger.inCause[modelId]}\n${summaryCause}`
+          : summaryCause,
+      },
+      totalInCause: baseLedger.totalInCause ? `${baseLedger.totalInCause}\n${summaryCause}` : summaryCause,
+      lastModified: now,
+      lastModifiedBy: cleanActor,
+      isAutoGenerated: false,
+      transactions: [
+        ...(Array.isArray(baseLedger.transactions) ? baseLedger.transactions : []),
+        {
+          id: `tx_xls_in_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: now,
+          date: inwardDate,
+          branchId,
+          category: 'charger' as const,
+          action: 'in' as const,
+          modelId,
+          modelName,
+          quantity: totalInwarded,
+          cause: summaryCause,
+          partner: input.supplier?.trim() || undefined,
+          serialNos: validation.validSerials,
+          performedBy: cleanActor,
+        },
+      ].slice(-500),
+    };
+    const nextLedgers = { ...store.chargerLedgers, [ledgerKey]: updatedLedger };
+    const trimmedTx = nextBoxTx.slice(0, 1000);
+
+    return {
+      updates: [
+        { key: 'charger_boxes', value: nextBoxes },
+        { key: 'charger_box_transactions', value: trimmedTx },
+        { key: 'charger_serials', value: nextSerials },
+        { key: 'charger_ledgers', value: nextLedgers },
+      ],
+      value: {
+        createdBoxes,
+        looseSerials,
+        totalInwarded,
+        updatedLedger,
+        boxes: nextBoxes,
+        transactions: trimmedTx,
+        ledgers: nextLedgers,
+        serialsMap: nextSerials,
+      },
+    };
+  });
+
+  if (!isStrictRemoteRequired() || out.persistedToRemote) {
+    mirrorToLocalFile((local) => {
+      local.chargerBoxes = out.value.boxes;
+      local.chargerBoxTransactions = out.value.transactions;
+      local.chargerSerials = out.value.serialsMap;
+      local.chargerLedgers = out.value.ledgers;
+    });
+    await logAudit('CHARGER_EXCEL_INWARD', {
+      branchId,
+      modelId,
+      totalInwarded: out.value.totalInwarded,
+      boxesCreated: out.value.createdBoxes.length,
+      looseCount: out.value.looseSerials.length,
+      performedBy: cleanActor,
+    });
+  }
+
+  return {
+    ...out.value,
+    persistedToRemote: out.persistedToRemote,
+    remoteError: out.remoteError,
+  };
+}
+
+export async function outwardChargerBox(
+  input: {
+    boxId: string;
+    sourceBranchId: string;
+    mode: 'transfer' | 'dispatch';
+    destinationBranchId?: string;
+    purpose?: string;
+    partner?: string;
+    referenceNo?: string;
+    date: string;
+    remarks?: string;
+  },
+  actorLoginId?: string
+): Promise<{
+  box: ChargerBox;
+  summary: ChargerBoxSummary;
+  transaction: ChargerBoxTransaction;
+  createdTransfer?: BranchTransfer;
+  updatedLedger: DayRecord;
+  boxes: Record<string, ChargerBox>;
+  transactions: ChargerBoxTransaction[];
+  transfers: BranchTransfer[];
+  ledgers: Record<string, DayRecord>;
+  serialsMap: Record<string, BatterySerialItem>;
+  persistedToRemote: boolean;
+  remoteError?: string;
+}> {
+  const boxId = String(input.boxId || '').trim();
+  const sourceBranchId = String(input.sourceBranchId || '').trim();
+  const date = String(input.date || '').trim() || getIndianTodayDateServer();
+  const mode = input.mode === 'transfer' ? 'transfer' : 'dispatch';
+  const destinationBranchId = input.destinationBranchId ? String(input.destinationBranchId).trim() : '';
+  const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : 'system';
+
+  if (!boxId) throw createSerialCapacityError('Box ID is required.');
+  if (mode === 'transfer') {
+    if (!destinationBranchId || !BRANCHES.some((b) => b.id === destinationBranchId)) {
+      throw createSerialCapacityError('A valid destination branch is required for full-box transfer.');
+    }
+    if (destinationBranchId === sourceBranchId) {
+      throw createSerialCapacityError('Source and destination branches must be different.');
+    }
+  }
+
+  const out = await withAtomicChargerBoxStore('outwardChargerBox', async (store) => {
+    const box = store.chargerBoxes[boxId] || Object.values(store.chargerBoxes).find((b) => b.boxCode === boxId);
+    if (!box) {
+      const err = new Error(`Charger box "${boxId}" not found.`) as Error & { statusCode: number };
+      err.statusCode = 404;
+      throw err;
+    }
+    if (box.branchId !== sourceBranchId) {
+      const err = new Error(
+        `Charger box ${box.boxCode} belongs to ${box.branchId}, not ${sourceBranchId}.`
+      ) as Error & { statusCode: number };
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const pendingSerials = new Set<string>();
+    store.branchTransfers.forEach((trf) => {
+      if (!trf || trf.category !== 'charger' || trf.status === 'received') return;
+      (trf.items || []).forEach((it) => {
+        if (it && !it.received && !it.discarded) {
+          (it.serialNos || []).forEach((sn) => pendingSerials.add(normalizeChargerSerial(sn)));
+        }
+      });
+    });
+
+    const summary = computeChargerBoxSummary(box, store.chargerSerials, pendingSerials);
+    if (box.status === 'in_transit' || summary.inTransitCount > 0) {
+      const err = new Error(
+        `Charger box ${box.boxCode} is already in transit and cannot be outwarded again.`
+      ) as Error & { statusCode: number };
+      err.statusCode = 409;
+      throw err;
+    }
+    if (box.serialNos.length !== CHARGER_BOX_CAPACITY || summary.availableCount !== CHARGER_BOX_CAPACITY) {
+      const err = new Error(
+        `Complete box outward blocked: box ${box.boxCode} only has ${summary.availableCount}/${CHARGER_BOX_CAPACITY} chargers available (status: ${summary.status}). Only FULL 30-charger boxes can be outwarded as a complete box.`
+      ) as Error & { statusCode: number };
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const now = new Date().toISOString();
+    const fromBranch = BRANCHES.find((b) => b.id === sourceBranchId);
+    const toBranch = mode === 'transfer' ? BRANCHES.find((b) => b.id === destinationBranchId) : undefined;
+    const referenceNumber =
+      (input.referenceNo && input.referenceNo.trim()) ||
+      `TR-BOX-${Date.now().toString(36).toUpperCase()}`;
+    const targetLabel =
+      mode === 'transfer'
+        ? toBranch?.name || destinationBranchId
+        : input.purpose?.trim() || input.partner?.trim() || 'Direct Outward / Sale';
+
+    const causeStr = [
+      mode === 'transfer'
+        ? `Full Box Transfer ${box.boxCode} → ${targetLabel}`
+        : `Full Box Outward ${box.boxCode} (${targetLabel})`,
+      `Ref: ${referenceNumber}`,
+      input.remarks?.trim() || '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    const serialNos = box.serialNos.map((s) => normalizeChargerSerial(s));
+    const nextSerials = { ...store.chargerSerials };
+
+    for (const sn of serialNos) {
+      const prevSer = nextSerials[sn];
+      if (!prevSer || prevSer.status !== 'in_stock' || (prevSer.branchId || DEFAULT_BRANCH_ID) !== sourceBranchId) {
+        const err = new Error(
+          `Atomic check failed: charger serial "${sn}" in box ${box.boxCode} is not available at ${fromBranch?.name || sourceBranchId}.`
+        ) as Error & { statusCode: number };
+        err.statusCode = 409;
+        throw err;
+      }
+      const hist: BatteryMovementEvent[] = Array.isArray(prevSer.history) ? [...prevSer.history] : [];
+      hist.push({
+        id: `evt_box_out_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: now,
+        date,
+        type: 'out',
+        cause: causeStr,
+        partner: input.partner?.trim() || targetLabel,
+        vehicleOrLocation: targetLabel,
+        branchId: sourceBranchId,
+        notes: causeStr,
+        performedBy: cleanActor,
+      });
+      nextSerials[sn] = {
+        ...prevSer,
+        serialNo: sn,
+        status: 'dispatched',
+        outwardDate: date,
+        outwardCause: causeStr,
+        outwardPartner: input.partner?.trim() || targetLabel,
+        outwardBy: cleanActor,
+        lastUpdatedBy: cleanActor,
+        currentHolderOrLocation: targetLabel,
+        history: hist,
+      };
+    }
+
+    const ledgerKey = getBatteryRecordKey(sourceBranchId, date);
+    const baseLedger = buildOrCarryForwardChargerLedger(store.chargerLedgers, sourceBranchId, date, store.chargerColumns);
+    const updatedLedger: DayRecord = {
+      ...baseLedger,
+      date,
+      branchId: sourceBranchId,
+      outStock: {
+        ...baseLedger.outStock,
+        [box.modelId]: Number(baseLedger.outStock?.[box.modelId] || 0) - serialNos.length,
+      },
+      outCause: {
+        ...baseLedger.outCause,
+        [box.modelId]: baseLedger.outCause?.[box.modelId]
+          ? `${baseLedger.outCause[box.modelId]}\n${causeStr}`
+          : causeStr,
+      },
+      totalOutCause: baseLedger.totalOutCause ? `${baseLedger.totalOutCause}\n${causeStr}` : causeStr,
+      lastModified: now,
+      lastModifiedBy: cleanActor,
+      isAutoGenerated: false,
+      transactions: [
+        ...(Array.isArray(baseLedger.transactions) ? baseLedger.transactions : []),
+        {
+          id: `tx_box_out_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: now,
+          date,
+          branchId: sourceBranchId,
+          category: 'charger' as const,
+          action: mode === 'transfer' ? ('transfer_out' as const) : ('out' as const),
+          modelId: box.modelId,
+          modelName: box.modelName,
+          quantity: -serialNos.length,
+          cause: causeStr,
+          partner: input.partner?.trim() || targetLabel,
+          serialNos,
+          performedBy: cleanActor,
+        },
+      ].slice(-500),
+    };
+    const nextLedgers = { ...store.chargerLedgers, [ledgerKey]: updatedLedger };
+
+    let createdTransfer: BranchTransfer | undefined;
+    let nextTransfers = store.branchTransfers;
+    if (mode === 'transfer') {
+      createdTransfer = {
+        id: `trf_box_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        fromBranchId: sourceBranchId,
+        fromBranchName: fromBranch?.name || sourceBranchId,
+        toBranchId: destinationBranchId,
+        toBranchName: toBranch?.name || destinationBranchId,
+        date,
+        category: 'charger',
+        isFullBoxTransfer: true,
+        boxId: box.id,
+        boxCode: box.boxCode,
+        referenceNumber,
+        partner: input.partner?.trim() || undefined,
+        notes: causeStr,
+        status: 'pending',
+        createdAt: now,
+        createdBy: cleanActor,
+        items: [
+          {
+            id: `item_box_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            modelId: box.modelId,
+            modelName: `${box.modelName} (Box ${box.boxCode})`,
+            quantity: serialNos.length,
+            batchNo: box.boxCode,
+            serialNos,
+            isFullBox: true,
+            boxId: box.id,
+            boxCode: box.boxCode,
+            notes: causeStr,
+            received: false,
+          },
+        ],
+      };
+      nextTransfers = [createdTransfer, ...store.branchTransfers];
+    }
+
+    const updatedBox: ChargerBox = {
+      ...box,
+      status: mode === 'transfer' ? 'in_transit' : 'empty',
+      activeTransferId: createdTransfer?.id,
+      destinationBranchId: mode === 'transfer' ? destinationBranchId : undefined,
+      lastTransferDate: date,
+      updatedAt: now,
+    };
+    const nextBoxes = { ...store.chargerBoxes, [box.id]: updatedBox };
+
+    const transaction: ChargerBoxTransaction = {
+      id: `btx_out_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      boxId: box.id,
+      boxCode: box.boxCode,
+      transactionType: mode === 'transfer' ? 'box_transfer_out' : 'box_outward',
+      sourceBranchId,
+      destinationBranchId: mode === 'transfer' ? destinationBranchId : undefined,
+      referenceNumber,
+      transferId: createdTransfer?.id,
+      partner: input.partner?.trim() || targetLabel,
+      remarks: causeStr,
+      serialNos,
+      quantity: serialNos.length,
+      date,
+      performedBy: cleanActor,
+      status: mode === 'transfer' ? 'pending' : 'completed',
+      createdAt: now,
+    };
+    const nextTx = [transaction, ...store.chargerBoxTransactions].slice(0, 1000);
+
+    const updates: Array<{ key: string; value: any }> = [
+      { key: 'charger_boxes', value: nextBoxes },
+      { key: 'charger_box_transactions', value: nextTx },
+      { key: 'charger_serials', value: nextSerials },
+      { key: 'charger_ledgers', value: nextLedgers },
+    ];
+    if (createdTransfer) {
+      updates.push({ key: 'branch_transfers', value: nextTransfers });
+    }
+
+    return {
+      updates,
+      value: {
+        box: updatedBox,
+        summary: computeChargerBoxSummary(updatedBox, nextSerials, mode === 'transfer' ? new Set(serialNos) : undefined),
+        transaction,
+        createdTransfer,
+        updatedLedger,
+        boxes: nextBoxes,
+        transactions: nextTx,
+        transfers: nextTransfers,
+        ledgers: nextLedgers,
+        serialsMap: nextSerials,
+      },
+    };
+  });
+
+  if (!isStrictRemoteRequired() || out.persistedToRemote) {
+    mirrorToLocalFile((local) => {
+      local.chargerBoxes = out.value.boxes;
+      local.chargerBoxTransactions = out.value.transactions;
+      local.chargerSerials = out.value.serialsMap;
+      local.chargerLedgers = out.value.ledgers;
+      if (out.value.createdTransfer) local.branchTransfers = out.value.transfers;
+    });
+    await logAudit(mode === 'transfer' ? 'CHARGER_BOX_TRANSFER_OUT' : 'CHARGER_BOX_OUTWARD', {
+      boxCode: out.value.box.boxCode,
+      sourceBranchId,
+      destinationBranchId: destinationBranchId || undefined,
+      quantity: CHARGER_BOX_CAPACITY,
+      transferId: out.value.createdTransfer?.id,
+      performedBy: cleanActor,
+    });
+  }
+
+  return {
+    ...out.value,
+    persistedToRemote: out.persistedToRemote,
+    remoteError: out.remoteError,
+  };
 }
 
 // Non-production test adapter hook (strictly blocked when NODE_ENV === 'production')

@@ -6,6 +6,9 @@ import {
   BranchTransfer,
   BranchTransferItem,
   BranchTransferSerialDetail,
+  ChargerBox,
+  ChargerBoxSummary,
+  ChargerBoxTransaction,
   DayRecord,
   DEFAULT_BRANCH_ID,
   FACTORY_BRANCH_ID,
@@ -4303,6 +4306,10 @@ export interface ReceiveTransfersResult {
   transfers: BranchTransfer[];
   newlyReceived?: Array<{ transfer: BranchTransfer; items: BranchTransferItem[] }>;
   alreadyReceived?: boolean;
+  boxTransferHandledServerSide?: boolean;
+  updatedChargerBoxes?: Record<string, ChargerBox>;
+  updatedChargerLedgers?: Record<string, DayRecord>;
+  updatedChargerSerials?: Record<string, BatterySerialItem>;
   persistedToServer: boolean;
   persistedToRemote: boolean;
   isLocalMode?: boolean;
@@ -4320,14 +4327,15 @@ export async function apiReceiveTransfersWithMeta(
     quantity?: number;
     serialNos?: string[];
     serialDetails?: BranchTransferSerialDetail[];
-  }>
+  }>,
+  receivingDate?: string
 ): Promise<ReceiveTransfersResult> {
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/transfers/receive`, {
       method: 'POST',
       headers: buildBranchHeaders(true),
-      body: JSON.stringify({ selections, receivedBy, receivedItemsMeta }),
+      body: JSON.stringify({ selections, receivedBy, receivedItemsMeta, receivingDate }),
     });
     handleMaybeUnauthorized(res);
     const json = await safeParseJsonResponse(res);
@@ -4345,6 +4353,10 @@ export async function apiReceiveTransfersWithMeta(
         transfers: json.data,
         newlyReceived: Array.isArray(json.newlyReceived) ? json.newlyReceived : undefined,
         alreadyReceived: Boolean(json.alreadyReceived),
+        boxTransferHandledServerSide: Boolean(json.boxTransferHandledServerSide),
+        updatedChargerBoxes: json.updatedChargerBoxes,
+        updatedChargerLedgers: json.updatedChargerLedgers,
+        updatedChargerSerials: json.updatedChargerSerials,
         persistedToServer: true,
         persistedToRemote,
         isLocalMode,
@@ -4396,6 +4408,7 @@ export async function apiReceiveTransfers(
 
 export interface DiscardTransfersResult extends ReceiveTransfersResult {
   createdReturns?: BranchTransfer[];
+  boxTransferRejectedServerSide?: boolean;
 }
 
 export async function apiDiscardTransfersWithMeta(
@@ -4423,6 +4436,10 @@ export async function apiDiscardTransfersWithMeta(
       return {
         transfers: json.data,
         createdReturns: Array.isArray(json.createdReturns) ? json.createdReturns : [],
+        boxTransferRejectedServerSide: Boolean(json.boxTransferRejectedServerSide),
+        updatedChargerBoxes: json.updatedChargerBoxes,
+        updatedChargerLedgers: json.updatedChargerLedgers,
+        updatedChargerSerials: json.updatedChargerSerials,
         persistedToServer: true,
         persistedToRemote,
         isLocalMode,
@@ -5634,6 +5651,7 @@ export interface RealtimeSyncCallbacks {
   onChargerSerialUpdated?: (serial: BatterySerialItem) => void;
   onChargerSerialsBulkUpdated?: (serials: BatterySerialItem[]) => void;
   onChargerSerialDeleted?: (serialNo: string) => void;
+  onChargerBoxesUpdated?: (payload: any) => void;
   onVehicleLedgerUpdated?: (record: DayRecord) => void;
   onVehicleLedgerDeleted?: (key: string) => void;
   onVehicleColumnsUpdated?: (columns: BatteryColumn[]) => void;
@@ -5862,6 +5880,9 @@ export function subscribeRealtimeSync(callbacks: RealtimeSyncCallbacks): () => v
           saveLocalChargerSerials(local);
           callbacks.onChargerSerialDeleted?.(clean);
         }
+        break;
+      case 'CHARGER_BOXES_UPDATED':
+        callbacks.onChargerBoxesUpdated?.(payload);
         break;
       case 'VEHICLE_RECORD_UPDATED':
         if (payload?.date) {
@@ -6344,6 +6365,8 @@ export interface IncrementalDeltaResponse {
   chargerLedgers?: Record<string, DayRecord>;
   chargerColumns?: BatteryColumn[];
   chargerSerials?: Record<string, BatterySerialItem>;
+  chargerBoxes?: Record<string, ChargerBox>;
+  chargerBoxTransactions?: ChargerBoxTransaction[];
   chargerRecords?: Record<string, any>;
   vehicleLedgers?: Record<string, DayRecord>;
   vehicleColumns?: BatteryColumn[];
@@ -6444,6 +6467,281 @@ export async function apiResetAdminDiagnostics(adminToken: string): Promise<bool
     return res.ok;
   } catch {
     return false;
+  }
+}
+
+// =========================================================================
+// Charger Box-Wise Inventory Management APIs
+// =========================================================================
+
+export interface ChargerBoxesResponse {
+  success: boolean;
+  data: ChargerBoxSummary[];
+  transactions: ChargerBoxTransaction[];
+  looseChargerSerials: BatterySerialItem[];
+  nextBoxCode: string;
+  storage?: string;
+  connectionState?: 'supabase_connected' | 'disconnected' | 'local_mode';
+  error?: string;
+}
+
+export async function apiFetchChargerBoxes(filters?: {
+  branchId?: string;
+  status?: string;
+  search?: string;
+  inwardDate?: string;
+  transferDate?: string;
+}): Promise<ChargerBoxesResponse> {
+  const base = getApiBaseUrl();
+  const qs = new URLSearchParams();
+  if (filters?.branchId) qs.set('branchId', filters.branchId);
+  if (filters?.status) qs.set('status', filters.status);
+  if (filters?.search) qs.set('search', filters.search);
+  if (filters?.inwardDate) qs.set('inwardDate', filters.inwardDate);
+  if (filters?.transferDate) qs.set('transferDate', filters.transferDate);
+  const query = qs.toString() ? `?${qs.toString()}` : '';
+  try {
+    const res = await fetch(`${base}/api/charger-boxes${query}`, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: buildBranchHeaders(),
+    });
+    handleMaybeUnauthorized(res);
+    const json = await safeParseJsonResponse(res);
+    if (!res.ok || !json?.success) {
+      return {
+        success: false,
+        data: [],
+        transactions: [],
+        looseChargerSerials: [],
+        nextBoxCode: 'VOLMO-CH-BOX-001',
+        error: json?.error || `HTTP ${res.status}`,
+      };
+    }
+    return {
+      success: true,
+      data: Array.isArray(json.data) ? json.data : [],
+      transactions: Array.isArray(json.transactions) ? json.transactions : [],
+      looseChargerSerials: Array.isArray(json.looseChargerSerials) ? json.looseChargerSerials : [],
+      nextBoxCode: json.nextBoxCode || 'VOLMO-CH-BOX-001',
+      storage: json.storage,
+      connectionState: json.connectionState,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      data: [],
+      transactions: [],
+      looseChargerSerials: [],
+      nextBoxCode: 'VOLMO-CH-BOX-001',
+      error: err?.message || 'Network error',
+    };
+  }
+}
+
+export async function apiGetNextChargerBoxCode(): Promise<string> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/charger-boxes/next-code`, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: buildBranchHeaders(),
+    });
+    handleMaybeUnauthorized(res);
+    const json = await safeParseJsonResponse(res);
+    if (res.ok && json?.success && typeof json.nextBoxCode === 'string') {
+      return json.nextBoxCode;
+    }
+  } catch {
+    // Fallback below
+  }
+  return 'VOLMO-CH-BOX-001';
+}
+
+export async function apiValidateChargerBoxSerials(payload: {
+  serials: string[];
+  branchId: string;
+  autoCreateBoxes?: boolean;
+}): Promise<{ success: boolean; data?: any; error?: string }> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/charger-boxes/validate-serials`, {
+      method: 'POST',
+      headers: buildBranchHeaders(true),
+      body: JSON.stringify(payload),
+    });
+    handleMaybeUnauthorized(res);
+    const json = await safeParseJsonResponse(res);
+    if (!res.ok || !json?.success) {
+      return { success: false, error: json?.error || `HTTP ${res.status}` };
+    }
+    return { success: true, data: json.data };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error' };
+  }
+}
+
+export async function apiCreateChargerBox(payload: {
+  boxCode?: string;
+  boxName?: string;
+  modelId: string;
+  modelName: string;
+  branchId: string;
+  serialNos: string[];
+  supplier?: string;
+  referenceNo?: string;
+  inwardDate: string;
+  remarks?: string;
+}): Promise<{
+  success: boolean;
+  statusCode?: number;
+  data?: ChargerBoxSummary;
+  box?: ChargerBox;
+  transaction?: ChargerBoxTransaction;
+  updatedLedger?: DayRecord;
+  serials?: BatterySerialItem[];
+  issues?: any[];
+  error?: string;
+}> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/charger-boxes`, {
+      method: 'POST',
+      headers: buildBranchHeaders(true),
+      body: JSON.stringify(payload),
+    });
+    handleMaybeUnauthorized(res);
+    const json = await safeParseJsonResponse(res);
+    if (!res.ok || !json?.success) {
+      return {
+        success: false,
+        statusCode: res.status,
+        issues: json?.issues,
+        error: json?.error || `HTTP ${res.status}`,
+      };
+    }
+    return {
+      success: true,
+      statusCode: res.status,
+      data: json.data,
+      box: json.box,
+      transaction: json.transaction,
+      updatedLedger: json.updatedLedger,
+      serials: Array.isArray(json.serials) ? json.serials : undefined,
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error' };
+  }
+}
+
+export async function apiExcelInwardChargerBoxes(payload: {
+  serialNos: string[];
+  modelId: string;
+  modelName: string;
+  branchId: string;
+  supplier?: string;
+  referenceNo?: string;
+  inwardDate: string;
+  remarks?: string;
+  autoCreateBoxes: boolean;
+}): Promise<{
+  success: boolean;
+  statusCode?: number;
+  createdBoxes?: ChargerBox[];
+  looseSerials?: string[];
+  totalInwarded?: number;
+  updatedLedger?: DayRecord;
+  serials?: BatterySerialItem[];
+  issues?: any[];
+  error?: string;
+}> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/charger-boxes/excel-inward`, {
+      method: 'POST',
+      headers: buildBranchHeaders(true),
+      body: JSON.stringify(payload),
+    });
+    handleMaybeUnauthorized(res);
+    const json = await safeParseJsonResponse(res);
+    if (!res.ok || !json?.success) {
+      return {
+        success: false,
+        statusCode: res.status,
+        issues: json?.issues,
+        error: json?.error || `HTTP ${res.status}`,
+      };
+    }
+    return {
+      success: true,
+      statusCode: res.status,
+      createdBoxes: Array.isArray(json.createdBoxes) ? json.createdBoxes : [],
+      looseSerials: Array.isArray(json.looseSerials) ? json.looseSerials : [],
+      totalInwarded: Number(json.totalInwarded || 0),
+      updatedLedger: json.updatedLedger,
+      serials: Array.isArray(json.serials) ? json.serials : undefined,
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error' };
+  }
+}
+
+export async function apiOutwardChargerBox(
+  boxId: string,
+  payload: {
+    sourceBranchId: string;
+    mode: 'transfer' | 'dispatch';
+    destinationBranchId?: string;
+    purpose?: string;
+    partner?: string;
+    referenceNo?: string;
+    date: string;
+    remarks?: string;
+  }
+): Promise<{
+  success: boolean;
+  statusCode?: number;
+  data?: ChargerBoxSummary;
+  box?: ChargerBox;
+  transaction?: ChargerBoxTransaction;
+  createdTransfer?: BranchTransfer;
+  transfers?: BranchTransfer[];
+  updatedLedger?: DayRecord;
+  serials?: BatterySerialItem[];
+  error?: string;
+}> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/charger-boxes/${encodeURIComponent(boxId)}/outward`, {
+      method: 'POST',
+      headers: buildBranchHeaders(true),
+      body: JSON.stringify(payload),
+    });
+    handleMaybeUnauthorized(res);
+    const json = await safeParseJsonResponse(res);
+    if (!res.ok || !json?.success) {
+      return {
+        success: false,
+        statusCode: res.status,
+        error: json?.error || `HTTP ${res.status}`,
+      };
+    }
+    if (Array.isArray(json.transfers)) {
+      saveLocalTransfers(json.transfers);
+    }
+    return {
+      success: true,
+      statusCode: res.status,
+      data: json.data,
+      box: json.box,
+      transaction: json.transaction,
+      createdTransfer: json.createdTransfer,
+      transfers: Array.isArray(json.transfers) ? json.transfers : undefined,
+      updatedLedger: json.updatedLedger,
+      serials: Array.isArray(json.serials) ? json.serials : undefined,
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error' };
   }
 }
 
