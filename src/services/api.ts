@@ -6059,13 +6059,26 @@ export function subscribeRealtimeSync(callbacks: RealtimeSyncCallbacks): () => v
     }
   }
 
-  // 2. Connect to Server-Sent Events stream from Cloud backend
-  function connectSSE() {
+  // 2. Connect to Server-Sent Events stream using a short-lived single-use ticket
+  async function connectSSE() {
     if (isClosed) return;
     const token = callbacks.branchToken ?? activeBranchToken;
     if (!token) return;
     try {
-      const url = `${base}/api/realtime?branchToken=${encodeURIComponent(token)}`;
+      const ticketRes = await fetch(`${base}/api/realtime/ticket`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!ticketRes.ok) {
+        if (ticketRes.status === 401) {
+          handleMaybeUnauthorized(ticketRes);
+          return;
+        }
+        throw new Error(`SSE ticket HTTP ${ticketRes.status}`);
+      }
+      const ticketData = await safeParseJsonResponse(ticketRes);
+      if (isClosed || !ticketData?.ticket) return;
+      const url = `${base}/api/realtime?ticket=${encodeURIComponent(ticketData.ticket)}`;
       eventSource = new EventSource(url);
 
       eventSource.onopen = () => {
@@ -6299,9 +6312,22 @@ export interface SyncTombstoneEntry {
   deletedAt: string;
 }
 
+export interface IncrementalSyncCursor {
+  recTs?: string;
+  recKey?: string;
+  serTs?: string;
+  serKey?: string;
+  tombTs?: string;
+  tombKey?: string;
+  metaDone?: boolean;
+}
+
 export interface IncrementalDeltaResponse {
   success: boolean;
   hasChanges: boolean;
+  hasMore?: boolean;
+  nextCursor?: IncrementalSyncCursor | null;
+  checkpointAt?: string;
   serverTime: string;
   resetEpoch?: string;
   resetDateIST?: string;
@@ -6338,15 +6364,21 @@ export interface IncrementalDeltaResponse {
 let inFlightDeltaPromise: Promise<IncrementalDeltaResponse | null> | null = null;
 
 export async function apiFetchIncrementalDelta(
-  since: string
+  since: string,
+  cursor?: IncrementalSyncCursor | null
 ): Promise<IncrementalDeltaResponse | null> {
   if (!activeBranchToken || !since) return null;
-  if (inFlightDeltaPromise) return inFlightDeltaPromise;
+  // Only deduplicate initial batch (cursorless); continuation cursor batches must run sequentially
+  if (!cursor && inFlightDeltaPromise) return inFlightDeltaPromise;
 
   const base = getApiBaseUrl();
-  inFlightDeltaPromise = (async () => {
+  const qs = new URLSearchParams({ since });
+  if (cursor) {
+    qs.set('cursor', JSON.stringify(cursor));
+  }
+  const run = (async () => {
     try {
-      const res = await fetch(`${base}/api/sync/delta?since=${encodeURIComponent(since)}`, {
+      const res = await fetch(`${base}/api/sync/delta?${qs.toString()}`, {
         method: 'GET',
         cache: 'no-store',
         headers: buildBranchHeaders(),
@@ -6359,11 +6391,15 @@ export async function apiFetchIncrementalDelta(
     } catch {
       return null;
     }
-  })().finally(() => {
-    inFlightDeltaPromise = null;
-  });
+  })();
 
-  return inFlightDeltaPromise;
+  if (!cursor) {
+    inFlightDeltaPromise = run.finally(() => {
+      inFlightDeltaPromise = null;
+    });
+    return inFlightDeltaPromise;
+  }
+  return run;
 }
 
 export async function apiFetchAdminDiagnostics(adminToken: string): Promise<{

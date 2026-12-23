@@ -2084,21 +2084,9 @@ export default function App() {
         setVehicleColumns(remoteVehicleCols);
       }
       if (remoteTeam && remoteTeam.length > 0) {
-        const removedIds = ['luvkush', 'sonu_bhaiya', 'nikhil', 'reena_ent', 'store_staff'];
-        const sanitized = remoteTeam
-          .filter((m) => !removedIds.includes(m.id))
-          .map((m) =>
-            m.name.toLowerCase().includes('piyush') || m.id.includes('piyush')
-              ? {
-                  ...m,
-                  id: 'piyush_shivhare',
-                  name: 'Piyush Shivhare',
-                  role: 'Owner & Admin',
-                  phone: '9009156696',
-                }
-              : m
-          );
-        setTeamMembers(sanitized.length > 0 ? sanitized : loadTeamMembers());
+        // Trust authoritative database team roster — never silently drop or rewrite employee records
+        setTeamMembers(remoteTeam);
+        saveTeamMembers(remoteTeam);
       }
       if (canBattery && (health.online || Object.keys(remoteSerials || {}).length > 0 || Object.keys(serialsRef.current).length > 0)) {
         const latestProtectedSerials = isInitialUnsynced
@@ -2441,25 +2429,39 @@ export default function App() {
     isIncrementalSyncingRef.current = true;
     lastIncrementalAttemptMsRef.current = now;
     try {
-      const delta = await apiFetchIncrementalDelta(lastSuccessfulSyncAtRef.current);
-      if (!delta || !delta.success) {
-        return;
-      }
+      const startSince = lastSuccessfulSyncAtRef.current;
+      let cursor: any = null;
+      let completedAllBatches = false;
+      let finalCheckpointAt: string | null = null;
+      const MAX_BATCHES = 40;
 
-      // Escalate to clean full sync if server factory reset epoch changed
-      const localEpoch = getLocalResetEpoch();
-      if (delta.resetEpoch && localEpoch && delta.resetEpoch !== localEpoch) {
-        await syncWithCloudBackend(true, true);
-        return;
-      }
+      for (let batchIdx = 0; batchIdx < MAX_BATCHES; batchIdx++) {
+        const delta = await apiFetchIncrementalDelta(startSince, cursor);
+        if (!delta || !delta.success) {
+          // Do NOT advance checkpoint on network/server failure — retry cleanly next cycle
+          return;
+        }
 
-      lastSuccessfulSyncAtRef.current = delta.serverTime || new Date().toISOString();
-      broadcastSyncCompleted(lastSuccessfulSyncAtRef.current);
+        // Escalate to clean full sync if server factory reset epoch changed
+        const localEpoch = getLocalResetEpoch();
+        if (delta.resetEpoch && localEpoch && delta.resetEpoch !== localEpoch) {
+          await syncWithCloudBackend(true, true);
+          return;
+        }
 
-      if (!delta.hasChanges) {
-        setIsRealtimeActive(true);
-        return;
-      }
+        if (!delta.hasChanges && !delta.hasMore) {
+          finalCheckpointAt = delta.checkpointAt || delta.serverTime || new Date().toISOString();
+          completedAllBatches = true;
+          break;
+        }
+
+        // Save continuation state for loop end
+        const shouldContinue = Boolean(delta.hasMore && delta.nextCursor);
+        if (!shouldContinue) {
+          finalCheckpointAt = delta.checkpointAt || delta.serverTime || new Date().toISOString();
+          completedAllBatches = true;
+        }
+        cursor = shouldContinue ? delta.nextCursor : null;
 
       // Merge changed battery records safely without overwriting in-flight/pending edits
       if (delta.records && Object.keys(delta.records).length > 0) {
@@ -2728,6 +2730,59 @@ export default function App() {
             return next;
           });
         }
+        // Handle factory component deletion tombstones (chassis, motor, controller)
+        (['chassis', 'motor', 'controller'] as const).forEach((compCat) => {
+          const hooks = getComponentHooks(compCat);
+          const delRecs = delta.tombstones!
+            .filter((t) => t.entityType === `${compCat}_record`)
+            .map((t) => t.entityKey);
+          if (delRecs.length > 0) {
+            hooks.setLedgers((prev) => {
+              const next = { ...prev };
+              let changed = false;
+              delRecs.forEach((k) => {
+                if (k in next) {
+                  delete next[k];
+                  changed = true;
+                }
+              });
+              if (!changed) return prev;
+              hooks.ledgersRef.current = next;
+              hooks.saveLedgersLocal(next);
+              return next;
+            });
+          }
+          const delSers = delta.tombstones!
+            .filter((t) => t.entityType === `${compCat}_serial`)
+            .map((t) => String(t.entityKey).trim().toUpperCase());
+          if (delSers.length > 0) {
+            hooks.setSerials((prev) => {
+              const next = { ...prev };
+              let changed = false;
+              delSers.forEach((sn) => {
+                if (sn in next) {
+                  delete next[sn];
+                  changed = true;
+                }
+              });
+              if (!changed) return prev;
+              hooks.serialsRef.current = next;
+              saveLocalComponentSerials(compCat, next);
+              return next;
+            });
+          }
+        });
+      }
+
+        if (!cursor) {
+          break;
+        }
+      } // end cursor batch loop
+
+      // CRITICAL: Only advance the final sync checkpoint once ALL batches finished safely
+      if (completedAllBatches && finalCheckpointAt) {
+        lastSuccessfulSyncAtRef.current = finalCheckpointAt;
+        broadcastSyncCompleted(finalCheckpointAt);
       }
 
       setIsRealtimeActive(true);

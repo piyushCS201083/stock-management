@@ -9,10 +9,12 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
+      - key: NODE_VERSION
+        value: 22.14.0
       - key: PORT
         value: 10000
       - key: CORS_ORIGIN
-        value: "*"
+        sync: false # Set to your exact Vercel frontend URL(s), comma-separated (e.g. https://your-app.vercel.app)
       # Optional: To connect Render PostgreSQL, create a Database on Render and set DATABASE_URL
       # - key: DATABASE_URL
       #   fromDatabase:

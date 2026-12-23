@@ -13,10 +13,12 @@ export interface RouteMetric {
 export interface BandwidthDiagnosticsSnapshot {
   startedAt: string;
   uptimeSeconds: number;
+  persistenceNote: string;
   http: {
     totalRequests: number;
     totalRawResponseBytes: number;
     totalWireResponseBytes: number;
+    byteMeasurementMode: 'measured_uncompressed_and_compressed' | 'mixed_streaming';
     gzipResponses: number;
     notModified304Count: number;
     estimatedBytesSaved: number;
@@ -46,6 +48,8 @@ export interface BandwidthDiagnosticsSnapshot {
   };
   external: {
     cloudinaryUploadCount: number;
+    cloudinaryUploadAttempts: number;
+    cloudinaryUploadRetries: number;
     cloudinaryUploadBytes: number;
     cloudinaryDownloadCount: number;
     cloudinaryDownloadBytes: number;
@@ -82,6 +86,8 @@ let incrementalQueries = 0;
 let cacheInvalidations = 0;
 
 let cloudinaryUploadCount = 0;
+let cloudinaryUploadAttempts = 0;
+let cloudinaryUploadRetries = 0;
 let cloudinaryUploadBytes = 0;
 let cloudinaryDownloadCount = 0;
 let cloudinaryDownloadBytes = 0;
@@ -188,6 +194,11 @@ export function recordCloudinaryUpload(bytes: number) {
   cloudinaryUploadBytes += Math.max(0, Math.floor(bytes || 0));
 }
 
+export function recordCloudinaryUploadAttempt(isRetry = false) {
+  cloudinaryUploadAttempts += 1;
+  if (isRetry) cloudinaryUploadRetries += 1;
+}
+
 export function recordCloudinaryDownload(bytes: number) {
   cloudinaryDownloadCount += 1;
   cloudinaryDownloadBytes += Math.max(0, Math.floor(bytes || 0));
@@ -235,10 +246,13 @@ export function getBandwidthDiagnostics(): BandwidthDiagnosticsSnapshot {
   return {
     startedAt,
     uptimeSeconds: Math.round(process.uptime()),
+    persistenceNote:
+      'In-memory diagnostics counters reset automatically when the Render service restarts or redeploys. Persistent backup schedule timestamps are stored in Supabase.',
     http: {
       totalRequests,
       totalRawResponseBytes,
       totalWireResponseBytes,
+      byteMeasurementMode: 'mixed_streaming',
       gzipResponses,
       notModified304Count,
       estimatedBytesSaved: saved,
@@ -262,6 +276,8 @@ export function getBandwidthDiagnostics(): BandwidthDiagnosticsSnapshot {
     },
     external: {
       cloudinaryUploadCount,
+      cloudinaryUploadAttempts,
+      cloudinaryUploadRetries,
       cloudinaryUploadBytes,
       cloudinaryDownloadCount,
       cloudinaryDownloadBytes,
@@ -298,6 +314,8 @@ export function resetBandwidthDiagnostics() {
   cacheInvalidations = 0;
 
   cloudinaryUploadCount = 0;
+  cloudinaryUploadAttempts = 0;
+  cloudinaryUploadRetries = 0;
   cloudinaryUploadBytes = 0;
   cloudinaryDownloadCount = 0;
   cloudinaryDownloadBytes = 0;

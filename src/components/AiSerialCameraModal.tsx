@@ -136,8 +136,13 @@ function fileToCompressedDataUrl(file: File): Promise<{
             file: compressed.file || file,
             buildHighQualityFallback,
           });
-        } catch {
-          resolve({ dataUrl: rawUrl, mimeType: file.type || 'image/jpeg', file });
+        } catch (compErr: any) {
+          reject(
+            new Error(
+              compErr?.message ||
+                'Could not compress the selected photo safely. Please try taking another photo.'
+            )
+          );
         }
       };
       img.onerror = () => reject(new Error('Unsupported or corrupted photo file.'));

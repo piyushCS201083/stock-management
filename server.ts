@@ -1,7 +1,8 @@
 import express from 'express';
 import cors from 'cors';
+import helmet from 'helmet';
+import compression from 'compression';
 import crypto from 'crypto';
-import zlib from 'zlib';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
@@ -118,8 +119,11 @@ import {
   deleteBranchLoginUser,
   reconcileZeroStockAndExcessSerialsServer,
   purgeSerialLessStockServer,
+  generateReconciliationDryRunReport,
   getBackupScheduleStatus,
   getIncrementalSyncDelta,
+  getRecordsPage,
+  getSerialsPage,
   recordSyncTombstone,
 } from './server/db.ts';
 import {
@@ -157,6 +161,11 @@ import {
   invalidateCacheTags,
   setCached,
 } from './server/responseCache.ts';
+import {
+  consumeSseTicket,
+  createRateLimiter,
+  issueSseTicket,
+} from './server/security.ts';
 
 dotenv.config();
 
@@ -603,73 +612,102 @@ app.use(
   })
 );
 
-app.use(express.json({ limit: '15mb' }));
-app.use(express.urlencoded({ extended: true, limit: '15mb' }));
+// Security headers (iframe-friendly for embedded previews and cross-origin API calls)
+app.use(
+  helmet({
+    contentSecurityPolicy: false,
+    crossOriginEmbedderPolicy: false,
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+    frameguard: false,
+  })
+);
 
-// Lightweight gzip compression & bandwidth diagnostics middleware for JSON/API responses.
-// Explicitly skips SSE streams (/api/realtime), binary exports, already-encoded payloads, and 204/304.
+// Tighter global body size limit; large limits apply only to explicit restore/OCR routes
+app.use((req, res, next) => {
+  const largePayloadRoute =
+    req.path === '/api/scan-barcode-ocr' ||
+    req.path === '/api/cloud/cloudinary/restore' ||
+    req.path === '/api/records/bulk' ||
+    req.path.endsWith('/serials/bulk');
+  express.json({ limit: largePayloadRoute ? '15mb' : '2mb' })(req, res, next);
+});
+app.use(express.urlencoded({ extended: true, limit: '2mb' }));
+
+// Rate limiters for sensitive auth & AI OCR endpoints
+const loginRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 25,
+  keyPrefix: 'login',
+  keyFn: (req) => String(req.body?.loginId || 'admin').trim().toLowerCase(),
+  message: 'Too many login attempts. Please wait 15 minutes before trying again.',
+});
+const ocrRateLimiter = createRateLimiter({
+  windowMs: 5 * 60 * 1000,
+  maxRequests: 30,
+  keyPrefix: 'ocr',
+  message: 'OCR scan rate limit reached. Please wait a moment before scanning again.',
+});
+
+// Streaming gzip/deflate compression middleware for JSON/API responses.
+// Automatically skips SSE streams (/api/realtime), binary/already-compressed formats, and 204/304.
+app.use(
+  compression({
+    threshold: 1024,
+    filter: (req, res) => {
+      if (req.path === '/api/realtime' || req.path === '/realtime') return false;
+      const contentType = String(res.getHeader('content-type') || '');
+      if (contentType.includes('text/event-stream')) return false;
+      if (
+        contentType.includes('image/') ||
+        contentType.includes('video/') ||
+        contentType.includes('application/zip') ||
+        contentType.includes('application/vnd.openxmlformats-officedocument')
+      ) {
+        return false;
+      }
+      return compression.filter(req, res);
+    },
+  })
+);
+
+// Lightweight non-blocking bandwidth diagnostics tracker on /api (never buffers or blocks event loop)
 app.use('/api', (req, res, next) => {
-  if (req.path === '/realtime') {
-    return next();
-  }
-  const acceptEncoding = String(req.headers['accept-encoding'] || '');
-  const supportsGzip = /\bgzip\b/i.test(acceptEncoding);
+  if (req.path === '/realtime') return next();
+  let rawBytes = 0;
+  let wireBytes = 0;
   let recorded = false;
 
+  const origWrite = res.write.bind(res);
+  const origEnd = res.end.bind(res);
+  (res as any).write = (chunk: any, encoding?: any, cb?: any) => {
+    if (chunk) {
+      rawBytes += Buffer.isBuffer(chunk) ? chunk.byteLength : Buffer.byteLength(String(chunk), encoding || 'utf-8');
+    }
+    return origWrite(chunk, encoding, cb);
+  };
+  (res as any).end = (chunk?: any, encoding?: any, cb?: any) => {
+    if (chunk && typeof chunk !== 'function') {
+      rawBytes += Buffer.isBuffer(chunk) ? chunk.byteLength : Buffer.byteLength(String(chunk), encoding || 'utf-8');
+    }
+    return origEnd(chunk, encoding, cb);
+  };
+
   res.once('finish', () => {
-    if (!recorded) {
-      recorded = true;
-      const lenHeader = Number(res.getHeader('content-length') || 0);
-      recordHttpResponse({
-        method: req.method,
-        path: req.path,
-        rawBytes: lenHeader,
-        wireBytes: lenHeader,
-        gzipped: String(res.getHeader('content-encoding') || '').includes('gzip'),
-        statusCode: res.statusCode,
-      });
-    }
-  });
-
-  res.json = (body: any) => {
-    const jsonString = JSON.stringify(body);
-    const rawBuf = Buffer.from(jsonString, 'utf-8');
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-
-    const alreadyEncoded = Boolean(res.getHeader('content-encoding'));
-    if (supportsGzip && !alreadyEncoded && rawBuf.byteLength >= 1024) {
-      try {
-        const gz = zlib.gzipSync(rawBuf, { level: zlib.constants.Z_DEFAULT_COMPRESSION });
-        res.setHeader('Content-Encoding', 'gzip');
-        res.setHeader('Vary', 'Accept-Encoding');
-        res.setHeader('Content-Length', String(gz.byteLength));
-        recorded = true;
-        recordHttpResponse({
-          method: req.method,
-          path: req.path,
-          rawBytes: rawBuf.byteLength,
-          wireBytes: gz.byteLength,
-          gzipped: true,
-          statusCode: res.statusCode,
-        });
-        return res.end(gz);
-      } catch {
-        // Fallback cleanly to uncompressed JSON
-      }
-    }
-
-    res.setHeader('Content-Length', String(rawBuf.byteLength));
+    if (recorded) return;
     recorded = true;
+    const contentLen = Number(res.getHeader('content-length') || 0);
+    const gzipped = /gzip|deflate|br/i.test(String(res.getHeader('content-encoding') || ''));
+    wireBytes = contentLen > 0 ? contentLen : rawBytes;
+    const effectiveRaw = Math.max(rawBytes, contentLen);
     recordHttpResponse({
       method: req.method,
       path: req.path,
-      rawBytes: rawBuf.byteLength,
-      wireBytes: rawBuf.byteLength,
-      gzipped: false,
+      rawBytes: effectiveRaw,
+      wireBytes,
+      gzipped,
       statusCode: res.statusCode,
     });
-    return res.end(rawBuf);
-  };
+  });
 
   next();
 });
@@ -696,12 +734,45 @@ initDb().catch((err) => {
   console.error('[Server] DBMS initialization error:', err);
 });
 
-// Real-Time SSE Stream Endpoint (branch-scoped)
+// Short-lived, single-use SSE ticket endpoint (avoids long-lived branch tokens in URL query strings)
+app.post('/api/realtime/ticket', requireBranchAccess, (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+  const access = req.branchAccess!;
+  const issued = issueSseTicket({
+    loginId: access.loginId,
+    role: access.role,
+    branchId: access.branchId,
+    allowedBranchIds: access.allowedBranchIds,
+    allowedCategories: access.allowedCategories || [...ALL_STOCK_CATEGORIES],
+    label: access.label,
+  });
+  res.json({ success: true, ...issued });
+});
+
+// Real-Time SSE Stream Endpoint (prefers single-use ticket or Authorization Bearer header)
 app.get('/api/realtime', async (req, res) => {
-  const queryToken =
-    typeof req.query.branchToken === 'string' ? req.query.branchToken.trim() : undefined;
-  const token = extractBearerToken(req) || queryToken;
-  const access = await resolveBranchAccessFromToken(token);
+  const ticketParam = typeof req.query.ticket === 'string' ? req.query.ticket.trim() : '';
+  let access: BranchAccessContext | null = null;
+  if (ticketParam) {
+    const consumed = consumeSseTicket(ticketParam);
+    if (consumed) {
+      access = {
+        loginId: consumed.loginId,
+        role: consumed.role,
+        branchId: consumed.branchId,
+        allowedBranchIds: consumed.allowedBranchIds,
+        allowedCategories: consumed.allowedCategories,
+        label: consumed.label,
+      };
+    }
+  } else {
+    const bearer = extractBearerToken(req);
+    if (bearer) {
+      access = await resolveBranchAccessFromToken(bearer);
+    } else if (process.env.NODE_ENV !== 'production' && typeof req.query.branchToken === 'string') {
+      // Dev-only legacy fallback; production requires short-lived ticket or Bearer header
+      access = await resolveBranchAccessFromToken(req.query.branchToken.trim());
+    }
+  }
   if (!access) {
     return res.status(401).json({ success: false, error: 'Authentication required for live stream' });
   }
@@ -898,7 +969,7 @@ app.post('/api/admin/claim', async (req, res) => {
   }
 });
 
-app.post('/api/admin/login', async (req, res) => {
+app.post('/api/admin/login', loginRateLimiter, async (req, res) => {
   try {
     const { password, silent } = req.body || {};
     const status = await getAdminConfigStatus();
@@ -1250,10 +1321,43 @@ app.delete('/api/admin/transfers/:id', requireAdmin, async (req, res) => {
   }
 });
 
-app.post('/api/admin/reconcile-serial-stock', requireAdmin, async (_req, res) => {
+app.get('/api/admin/reconcile-serial-stock/dry-run', requireAdmin, async (req, res) => {
   try {
-    const reconcileRes = await reconcileZeroStockAndExcessSerialsServer({ silentAudit: false });
-    const purgeRes = await purgeSerialLessStockServer({ silentAudit: false });
+    const branchId = typeof req.query.branchId === 'string' ? req.query.branchId.trim() : undefined;
+    const report = await generateReconciliationDryRunReport({ branchId });
+    res.json({ success: true, ...report, ...getDbResponseMeta() });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 500).json({
+      success: false,
+      ...getDbResponseMeta(),
+      error: err?.message || 'Dry-run reconciliation report failed',
+    });
+  }
+});
+
+app.post('/api/admin/reconcile-serial-stock', requireAdmin, async (req, res) => {
+  try {
+    const confirmedByAdmin = req.body?.confirmedByAdmin === true;
+    if (!confirmedByAdmin) {
+      const report = await generateReconciliationDryRunReport({
+        branchId: typeof req.body?.branchId === 'string' ? req.body.branchId.trim() : undefined,
+      });
+      return res.json({
+        success: true,
+        requiresAdminConfirmation: true,
+        message: 'Dry-run report generated. No stock or serial records were deleted. Pass confirmedByAdmin: true after review to apply destructive changes.',
+        report,
+        ...getDbResponseMeta(),
+      });
+    }
+    const reconcileRes = await reconcileZeroStockAndExcessSerialsServer({
+      silentAudit: false,
+      confirmedByAdmin: true,
+    });
+    const purgeRes = await purgeSerialLessStockServer({
+      silentAudit: false,
+      confirmedByAdmin: true,
+    });
     const dbMeta = getDbResponseMeta();
     broadcastRealtime('PERMANENT_SYNC_COMPLETE', {
       reconciled: reconcileRes,
@@ -1279,7 +1383,7 @@ app.post('/api/admin/reconcile-serial-stock', requireAdmin, async (_req, res) =>
 // Branch & Master Access Authentication + Password Manager Routes
 // =========================================================================
 
-app.post('/api/auth/branch-login', async (req, res) => {
+app.post('/api/auth/branch-login', loginRateLimiter, async (req, res) => {
   try {
     const { loginId, password } = req.body || {};
     if (typeof loginId !== 'string' || !loginId.trim() || typeof password !== 'string' || !password) {
@@ -1580,20 +1684,34 @@ app.get('/api/sync/delta', requireBranchAccess, async (req: express.Request & { 
         error: 'Valid ISO timestamp query parameter "since" is required.',
       });
     }
+    let cursor: any = null;
+    if (typeof req.query.cursor === 'string' && req.query.cursor.trim()) {
+      try {
+        cursor = JSON.parse(req.query.cursor);
+      } catch {
+        return res.status(400).json({ success: false, error: 'Invalid cursor JSON parameter.' });
+      }
+    }
     const access = req.branchAccess!;
     const delta = await getIncrementalSyncDelta({
       since,
+      cursor,
+      recordBatchLimit: req.query.recordLimit ? Number(req.query.recordLimit) : undefined,
+      serialBatchLimit: req.query.serialLimit ? Number(req.query.serialLimit) : undefined,
       allowedBranchIds: access.allowedBranchIds,
       allowedCategories: access.allowedCategories || [...ALL_STOCK_CATEGORIES],
       isMaster: access.role === 'master',
     });
     recordIncrementalDeltaRequest(delta.hasChanges);
 
-    if (!delta.hasChanges) {
+    if (!delta.hasChanges && !delta.hasMore) {
       return res.json({
         success: true,
         hasChanges: false,
+        hasMore: false,
+        nextCursor: null,
         serverTime: delta.serverTime,
+        checkpointAt: delta.checkpointAt,
         resetEpoch: delta.resetEpoch,
         resetDateIST: delta.resetDateIST,
         ...getDbResponseMeta(),
@@ -1645,7 +1763,32 @@ app.get('/api/admin/backup-schedule', requireAdmin, async (_req, res) => {
 // Stock Records CRUD (Branch-Scoped & Category-Scoped, supports ?since=&page=&limit=&branchId=&search=)
 app.get('/api/records', requireBranchAccess, requireBranchCategory('battery'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
-    if (!req.query.since && !req.query.page) {
+    const access = req.branchAccess!;
+    const pageNum = req.query.page ? Number(req.query.page) : 0;
+    if (Number.isFinite(pageNum) && pageNum > 0) {
+      // True database-level pagination: never loads the entire stock_records table
+      const paged = await getRecordsPage({
+        allowedBranchIds: access.allowedBranchIds,
+        isMaster: access.role === 'master',
+        branchId: typeof req.query.branchId === 'string' ? req.query.branchId.trim() : undefined,
+        since: typeof req.query.since === 'string' ? req.query.since.trim() : undefined,
+        search: typeof req.query.search === 'string' ? req.query.search.trim() : undefined,
+        page: pageNum,
+        limit: req.query.limit ? Number(req.query.limit) : 25,
+      });
+      return res.json({
+        success: true,
+        data: paged.data,
+        totalCount: paged.totalCount,
+        totalAuthorizedCount: paged.totalAuthorizedCount,
+        pagination: paged.pagination,
+        ...getDbResponseMeta(),
+        resetEpoch: getResetEpoch(),
+        resetDateIST: getResetDateIST(),
+      });
+    }
+
+    if (!req.query.since) {
       recordFullSyncRequest();
     }
     const records = await getAllRecords();
@@ -2059,6 +2202,32 @@ app.post('/api/serials/check-active', requireBranchAccess, async (req: express.R
 // Battery Serial & Batch Tracker Routes (Branch-Scoped, Category-Scoped, supports pagination & aggregates)
 app.get('/api/serials', requireBranchAccess, requireBranchCategory('battery'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
+    const access = req.branchAccess!;
+    const pageNum = req.query.page ? Number(req.query.page) : 0;
+    if (Number.isFinite(pageNum) && pageNum > 0) {
+      // True database-level pagination + GROUP BY status aggregate
+      const paged = await getSerialsPage({
+        allowedBranchIds: access.allowedBranchIds,
+        isMaster: access.role === 'master',
+        branchId: typeof req.query.branchId === 'string' ? req.query.branchId.trim() : undefined,
+        status: typeof req.query.status === 'string' ? req.query.status.trim() : undefined,
+        since: typeof req.query.since === 'string' ? req.query.since.trim() : undefined,
+        search: typeof req.query.search === 'string' ? req.query.search.trim() : undefined,
+        page: pageNum,
+        limit: req.query.limit ? Number(req.query.limit) : 25,
+      });
+      return res.json({
+        success: true,
+        data: paged.data,
+        totalCount: paged.totalCount,
+        aggregates: paged.aggregates,
+        pagination: paged.pagination,
+        ...getDbResponseMeta(),
+        resetEpoch: getResetEpoch(),
+        resetDateIST: getResetDateIST(),
+      });
+    }
+
     const serials = await getAllSerials();
     const scoped: Record<string, any> = {};
     const statusCounts: Record<string, number> = {};
@@ -3124,8 +3293,20 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           });
         }
         if (delRes.success) {
+          void recordSyncTombstone(
+            `${componentCategory}_record` as any,
+            req.params.date,
+            FACTORY_BRANCH_ID,
+            componentCategory
+          );
           broadcastRealtime(`${upperPrefix}_RECORD_DELETED`, { date: req.params.date }, [FACTORY_BRANCH_ID]);
           (delRes.reconciledDeletedSerials || []).forEach((sn) => {
+            void recordSyncTombstone(
+              `${componentCategory}_serial` as any,
+              sn,
+              FACTORY_BRANCH_ID,
+              componentCategory
+            );
             broadcastRealtime(`${upperPrefix}_SERIAL_DELETED`, { serialNo: sn }, [FACTORY_BRANCH_ID]);
           });
         }
@@ -3356,6 +3537,12 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           });
         }
         if (delRes.success) {
+          void recordSyncTombstone(
+            `${componentCategory}_serial` as any,
+            req.params.serialNo,
+            FACTORY_BRANCH_ID,
+            componentCategory
+          );
           broadcastRealtime(
             `${upperPrefix}_SERIAL_DELETED`,
             { serialNo: req.params.serialNo },
@@ -3922,20 +4109,28 @@ app.post('/api/cloud/cloudinary/backup', requireAdmin, async (req, res) => {
 
 app.post('/api/cloud/cloudinary/restore', requireAdmin, async (req, res) => {
   try {
-    const { source, secureUrl, fileName } = req.body || {};
+    const { source, secureUrl, fileName, dryRun, mode } = req.body || {};
     if (source !== 'cloudinary' && source !== 'local_disk') {
       return res.status(400).json({ success: false, error: 'Valid source (cloudinary or local_disk) is required' });
     }
+    const restoreMode: 'merge' | 'replace' = mode === 'replace' ? 'replace' : 'merge';
     const snapshot = await readCloudSpaceSnapshot({ source, secureUrl, fileName });
-    const restored = await restoreFullDatabaseSnapshot(snapshot);
-    await logAudit('ADMIN_SNAPSHOT_RESTORE', {
-      source,
-      fileName: fileName || 'snapshot',
-      restoredRecords: restored.restoredRecords,
-      restoredSerials: restored.restoredSerials,
-      timestamp: new Date().toISOString(),
+    const restored = await restoreFullDatabaseSnapshot(snapshot, {
+      dryRun: Boolean(dryRun),
+      mode: restoreMode,
     });
-    broadcastRealtime('PERMANENT_SYNC_COMPLETE', restored);
+    if (!dryRun) {
+      await logAudit('ADMIN_SNAPSHOT_RESTORE', {
+        source,
+        mode: restoreMode,
+        fileName: fileName || 'snapshot',
+        restoredRecords: restored.restoredRecords,
+        restoredSerials: restored.restoredSerials,
+        safetyBackupCreated: restored.safetyBackupCreated,
+        timestamp: new Date().toISOString(),
+      });
+      broadcastRealtime('PERMANENT_SYNC_COMPLETE', restored);
+    }
     res.json({
       ...restored,
       source,
@@ -4089,7 +4284,7 @@ app.post('/api/whatsapp/dispatch', requireBranchAccess, async (req: express.Requ
 });
 
 // Battery, Charger, Vehicle & Factory Component Barcode & Serial OCR via Gemini Vision
-app.post('/api/scan-barcode-ocr', requireBranchAccess, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+app.post('/api/scan-barcode-ocr', requireBranchAccess, ocrRateLimiter, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
     const { imageBase64, mimeType = 'image/jpeg', category, modelHint } = req.body || {};
     const scanCategory: StockCategoryId = normalizeCategoryId(category);
@@ -4242,10 +4437,10 @@ Extract:
       return { status, message, isTransient };
     };
 
-    // Optimized max 2 attempts (primary hydrogen low-thinking + single lite fallback on transient errors)
+    // Max 2 attempts using current supported Gemini models (primary hydrogen low-thinking + 3.5-flash-lite fallback)
     const ocrAttempts: Array<{ model: string; useLowThinking: boolean; delayBeforeMs: number }> = [
       { model: 'gemini-4-hydrogen', useLowThinking: true, delayBeforeMs: 0 },
-      { model: 'gemini-3.1-flash-lite', useLowThinking: false, delayBeforeMs: 350 },
+      { model: 'gemini-3.5-flash-lite', useLowThinking: false, delayBeforeMs: 350 },
     ];
 
     let response: any = null;

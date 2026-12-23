@@ -6,21 +6,28 @@
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
-    "start": "node server.ts",
+    "start": "tsx server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "node --import tsx --test tests/production-audit.test.ts"
+  },
+  "engines": {
+    "node": ">=20.18.0 <23.0.0"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
     "@supabase/server": "^1.9.2",
     "@supabase/supabase-js": "^2.119.2",
     "@tailwindcss/vite": "^4.3.3",
+    "@types/compression": "^1.8.1",
     "@vitejs/plugin-react": "^6.1.1",
     "@zxing/library": "^0.23.0",
+    "compression": "^1.8.2",
     "cors": "^2.8.6",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
+    "helmet": "^9.0.0",
     "html-to-image": "^1.11.13",
     "html5-qrcode": "^2.3.8",
     "lucide-react": "^0.546.0",

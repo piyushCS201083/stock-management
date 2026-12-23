@@ -5,7 +5,9 @@ import {
   recordCloudinaryBackupKind,
   recordCloudinaryDownload,
   recordCloudinaryUpload,
+  recordCloudinaryUploadAttempt,
 } from './diagnostics.ts';
+import { computeSha256Hex } from './security.ts';
 
 export interface CloudinaryConfig {
   configured: boolean;
@@ -26,8 +28,32 @@ export interface CloudBackupSnapshotMeta {
   secureUrl?: string;
 }
 
+export interface BackupManifestFile {
+  publicId: string;
+  secureUrl?: string;
+  bytes: number;
+  sha256: string;
+  format: 'json' | 'xlsx';
+  required: boolean;
+}
+
+export interface BackupManifest {
+  backupId: string;
+  createdAt: string;
+  kind: 'auto' | 'manual';
+  verified: boolean;
+  stats?: Record<string, any>;
+  files: {
+    snapshotJson: BackupManifestFile;
+    stockRegisterXlsx?: BackupManifestFile;
+    serialHistoryXlsx?: BackupManifestFile;
+  };
+}
+
 export interface CloudinaryBackupResult {
   success: boolean;
+  backupId?: string;
+  manifest?: BackupManifest;
   cloudinaryConfigured: boolean;
   uploadedToCloudinary: boolean;
   uploadedExcelToCloudinary: boolean;
@@ -322,16 +348,29 @@ export async function uploadSnapshotToCloudSpace(
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
     const timestampSlug = now.replace(/[:.]/g, '-');
+    const shortRand = crypto.randomBytes(3).toString('hex');
+    const backupId = `bk_${timestampSlug}_${shortRand}`;
+    const backupKind: 'auto' | 'manual' = options?.backupKind === 'auto' ? 'auto' : 'manual';
+
     // Compact JSON (no pretty indentation) cuts backup size by ~35-50% while staying 100% valid JSON
     const jsonContent = JSON.stringify(snapshotPayload);
+    const jsonBuf = Buffer.from(jsonContent, 'utf-8');
+    const jsonSha256 = computeSha256Hex(jsonBuf);
     const serialExcelBuffer = options?.serialExcelBuffer;
+    const excelSha256 =
+      excelBuffer && excelBuffer.length > 0 ? computeSha256Hex(excelBuffer) : undefined;
+    const serialExcelSha256 =
+      serialExcelBuffer && serialExcelBuffer.length > 0
+        ? computeSha256Hex(serialExcelBuffer)
+        : undefined;
 
-    // Create versioned snapshot only on explicit manual/monthly backups (not every 5 minutes!)
+    // Create versioned snapshot on explicit manual/monthly backups
     const shouldArchive = Boolean(options?.archiveVersioned);
     if (shouldArchive) {
       lastVersionedArchiveMs = nowMs;
     }
 
+    // Write local archives atomically (never overwrite latest_* on partial failure)
     const localFiles = writeLocalBackupFiles(
       jsonContent,
       excelBuffer,
@@ -340,6 +379,55 @@ export async function uploadSnapshotToCloudSpace(
       shouldArchive
     );
 
+    const baseManifest: BackupManifest = {
+      backupId,
+      createdAt: now,
+      kind: backupKind,
+      verified: true,
+      stats: snapshotPayload?.stats || undefined,
+      files: {
+        snapshotJson: {
+          publicId: `local/${path.basename(localFiles.jsonPath)}`,
+          bytes: jsonBuf.byteLength,
+          sha256: jsonSha256,
+          format: 'json',
+          required: true,
+        },
+        ...(excelBuffer && excelBuffer.length > 0 && excelSha256
+          ? {
+              stockRegisterXlsx: {
+                publicId: localFiles.excelPath ? `local/${path.basename(localFiles.excelPath)}` : '',
+                bytes: excelBuffer.byteLength,
+                sha256: excelSha256,
+                format: 'xlsx',
+                required: true,
+              },
+            }
+          : {}),
+        ...(serialExcelBuffer && serialExcelBuffer.length > 0 && serialExcelSha256
+          ? {
+              serialHistoryXlsx: {
+                publicId: localFiles.serialExcelPath
+                  ? `local/${path.basename(localFiles.serialExcelPath)}`
+                  : '',
+                bytes: serialExcelBuffer.byteLength,
+                sha256: serialExcelSha256,
+                format: 'xlsx',
+                required: false,
+              },
+            }
+          : {}),
+      },
+    };
+
+    try {
+      fs.writeFileSync(
+        path.join(LOCAL_BACKUP_DIR, 'latest_manifest.json'),
+        JSON.stringify(baseManifest),
+        'utf-8'
+      );
+    } catch {}
+
     const cfg = getCloudinaryConfig();
     if (!cfg.configured) {
       lastBackupAt = now;
@@ -347,6 +435,8 @@ export async function uploadSnapshotToCloudSpace(
       lastBackupError = null;
       return {
         success: true,
+        backupId,
+        manifest: baseManifest,
         cloudinaryConfigured: false,
         uploadedToCloudinary: false,
         uploadedExcelToCloudinary: false,
@@ -359,93 +449,194 @@ export async function uploadSnapshotToCloudSpace(
     }
 
     try {
-    const latestJsonId = `${cfg.folder}/latest_snapshot.json`;
-    const uploads: Array<Promise<any>> = [
-      uploadRawToCloudinary(cfg, jsonContent, 'application/json', latestJsonId, true),
-    ];
-
-    if (shouldArchive) {
-      const versionedJsonId = `${cfg.folder}/snapshot_${timestampSlug}.json`;
-      uploads.push(uploadRawToCloudinary(cfg, jsonContent, 'application/json', versionedJsonId, false));
-    } else {
-      uploads.push(Promise.resolve(null));
-    }
-
-    if (excelBuffer && excelBuffer.length > 0) {
-      const latestExcelId = `${cfg.folder}/latest_stock_register.xlsx`;
-      uploads.push(uploadRawToCloudinary(cfg, excelBuffer, EXCEL_MIME, latestExcelId, true));
-      if (shouldArchive) {
-        const versionedExcelId = `${cfg.folder}/stock_register_${timestampSlug}.xlsx`;
-        uploads.push(uploadRawToCloudinary(cfg, excelBuffer, EXCEL_MIME, versionedExcelId, false));
-      } else {
-        uploads.push(Promise.resolve(null));
+      // Phase 1: Stage EVERY required file under a unique backupId publicId.
+      // Never touch latest_* pointers until ALL required files succeed and pass size verification.
+      const stagedJsonId = `${cfg.folder}/snapshot_${backupId}.json`;
+      recordCloudinaryUploadAttempt(false);
+      const stagedJsonRes = await uploadRawToCloudinary(
+        cfg,
+        jsonContent,
+        'application/json',
+        stagedJsonId,
+        false
+      );
+      if (!stagedJsonRes?.secure_url) {
+        throw new Error('Staged snapshot JSON upload missing secure_url');
       }
-    } else {
-      uploads.push(Promise.resolve(null), Promise.resolve(null));
-    }
+      if (
+        typeof stagedJsonRes.bytes === 'number' &&
+        stagedJsonRes.bytes > 0 &&
+        stagedJsonRes.bytes !== jsonBuf.byteLength
+      ) {
+        throw new Error(
+          `Snapshot JSON size mismatch (expected ${jsonBuf.byteLength}B, got ${stagedJsonRes.bytes}B)`
+        );
+      }
 
-    if (serialExcelBuffer && serialExcelBuffer.length > 0) {
-      const latestSerialExcelId = `${cfg.folder}/latest_serial_history.xlsx`;
-      uploads.push(uploadRawToCloudinary(cfg, serialExcelBuffer, EXCEL_MIME, latestSerialExcelId, true));
-      if (shouldArchive) {
-        const versionedSerialExcelId = `${cfg.folder}/serial_history_${timestampSlug}.xlsx`;
-        uploads.push(
-          uploadRawToCloudinary(cfg, serialExcelBuffer, EXCEL_MIME, versionedSerialExcelId, false)
+      let stagedExcelRes: any = null;
+      if (excelBuffer && excelBuffer.length > 0) {
+        const stagedExcelId = `${cfg.folder}/stock_register_${backupId}.xlsx`;
+        recordCloudinaryUploadAttempt(false);
+        stagedExcelRes = await uploadRawToCloudinary(
+          cfg,
+          excelBuffer,
+          EXCEL_MIME,
+          stagedExcelId,
+          false
+        );
+        if (!stagedExcelRes?.secure_url) {
+          throw new Error('Staged stock register Excel upload missing secure_url');
+        }
+        if (
+          typeof stagedExcelRes.bytes === 'number' &&
+          stagedExcelRes.bytes > 0 &&
+          stagedExcelRes.bytes !== excelBuffer.byteLength
+        ) {
+          throw new Error(
+            `Stock register Excel size mismatch (expected ${excelBuffer.byteLength}B, got ${stagedExcelRes.bytes}B)`
+          );
+        }
+      }
+
+      let stagedSerialExcelRes: any = null;
+      if (serialExcelBuffer && serialExcelBuffer.length > 0) {
+        const stagedSerialExcelId = `${cfg.folder}/serial_history_${backupId}.xlsx`;
+        recordCloudinaryUploadAttempt(false);
+        stagedSerialExcelRes = await uploadRawToCloudinary(
+          cfg,
+          serialExcelBuffer,
+          EXCEL_MIME,
+          stagedSerialExcelId,
+          false
+        );
+        if (!stagedSerialExcelRes?.secure_url) {
+          throw new Error('Staged serial history Excel upload missing secure_url');
+        }
+      }
+
+      // Phase 2: Build verified manifest & publish it FIRST before promoting latest_* pointers.
+      const manifest: BackupManifest = {
+        backupId,
+        createdAt: now,
+        kind: backupKind,
+        verified: true,
+        stats: snapshotPayload?.stats || undefined,
+        files: {
+          snapshotJson: {
+            publicId: stagedJsonRes.public_id || stagedJsonId,
+            secureUrl: stagedJsonRes.secure_url,
+            bytes: jsonBuf.byteLength,
+            sha256: jsonSha256,
+            format: 'json',
+            required: true,
+          },
+          ...(excelBuffer && excelBuffer.length > 0 && excelSha256 && stagedExcelRes?.secure_url
+            ? {
+                stockRegisterXlsx: {
+                  publicId: stagedExcelRes.public_id || `${cfg.folder}/stock_register_${backupId}.xlsx`,
+                  secureUrl: stagedExcelRes.secure_url,
+                  bytes: excelBuffer.byteLength,
+                  sha256: excelSha256,
+                  format: 'xlsx',
+                  required: true,
+                },
+              }
+            : {}),
+          ...(serialExcelBuffer &&
+          serialExcelBuffer.length > 0 &&
+          serialExcelSha256 &&
+          stagedSerialExcelRes?.secure_url
+            ? {
+                serialHistoryXlsx: {
+                  publicId:
+                    stagedSerialExcelRes.public_id || `${cfg.folder}/serial_history_${backupId}.xlsx`,
+                  secureUrl: stagedSerialExcelRes.secure_url,
+                  bytes: serialExcelBuffer.byteLength,
+                  sha256: serialExcelSha256,
+                  format: 'xlsx',
+                  required: false,
+                },
+              }
+            : {}),
+        },
+      };
+
+      const manifestId = `${cfg.folder}/manifest_${backupId}.json`;
+      recordCloudinaryUploadAttempt(false);
+      await uploadRawToCloudinary(cfg, JSON.stringify(manifest), 'application/json', manifestId, false);
+      recordCloudinaryUploadAttempt(false);
+      await uploadRawToCloudinary(
+        cfg,
+        JSON.stringify(manifest),
+        'application/json',
+        `${cfg.folder}/latest_manifest.json`,
+        true
+      );
+
+      // Phase 3: Only after ALL staged files + manifest verified, promote latest_* convenience pointers.
+      const latestPromotions: Array<Promise<any>> = [
+        uploadRawToCloudinary(cfg, jsonContent, 'application/json', `${cfg.folder}/latest_snapshot.json`, true),
+      ];
+      if (excelBuffer && excelBuffer.length > 0) {
+        latestPromotions.push(
+          uploadRawToCloudinary(cfg, excelBuffer, EXCEL_MIME, `${cfg.folder}/latest_stock_register.xlsx`, true)
         );
       } else {
-        uploads.push(Promise.resolve(null));
+        latestPromotions.push(Promise.resolve(null));
       }
-    } else {
-      uploads.push(Promise.resolve(null), Promise.resolve(null));
-    }
+      if (serialExcelBuffer && serialExcelBuffer.length > 0) {
+        latestPromotions.push(
+          uploadRawToCloudinary(
+            cfg,
+            serialExcelBuffer,
+            EXCEL_MIME,
+            `${cfg.folder}/latest_serial_history.xlsx`,
+            true
+          )
+        );
+      } else {
+        latestPromotions.push(Promise.resolve(null));
+      }
+      const [latestJsonRes, latestExcelRes, latestSerialExcelRes] = await Promise.all(latestPromotions);
 
-    const [
-      latestJsonRes,
-      versionedJsonRes,
-      latestExcelRes,
-      versionedExcelRes,
-      latestSerialExcelRes,
-      versionedSerialExcelRes,
-    ] = await Promise.all(uploads);
+      lastBackupAt = now;
+      lastBackupUrl = latestJsonRes?.secure_url || stagedJsonRes.secure_url || lastBackupUrl;
+      lastExcelUrl = latestExcelRes?.secure_url || stagedExcelRes?.secure_url || lastExcelUrl;
+      lastSerialExcelUrl =
+        latestSerialExcelRes?.secure_url || stagedSerialExcelRes?.secure_url || lastSerialExcelUrl;
+      lastBackupSource = 'cloudinary';
+      lastBackupError = null;
 
-    lastBackupAt = now;
-    lastBackupUrl = latestJsonRes?.secure_url || versionedJsonRes?.secure_url || lastBackupUrl;
-    lastExcelUrl = latestExcelRes?.secure_url || versionedExcelRes?.secure_url || lastExcelUrl;
-    lastSerialExcelUrl =
-      latestSerialExcelRes?.secure_url ||
-      versionedSerialExcelRes?.secure_url ||
-      lastSerialExcelUrl;
-    lastBackupSource = 'cloudinary';
-    lastBackupError = null;
-
-    recordCloudinaryBackupKind(options?.backupKind === 'auto' ? 'auto' : 'manual');
-    return {
-      success: true,
-      cloudinaryConfigured: true,
-      uploadedToCloudinary: true,
-      uploadedExcelToCloudinary: Boolean(latestExcelRes?.secure_url),
-      uploadedSerialExcelToCloudinary: Boolean(latestSerialExcelRes?.secure_url),
-      cloudName: cfg.cloudName,
-      secureUrl: versionedJsonRes?.secure_url || latestJsonRes?.secure_url,
-      latestUrl: latestJsonRes?.secure_url,
-      latestExcelUrl: latestExcelRes?.secure_url,
-      excelSecureUrl: versionedExcelRes?.secure_url || latestExcelRes?.secure_url,
-      latestSerialExcelUrl: latestSerialExcelRes?.secure_url,
-      serialExcelSecureUrl:
-        versionedSerialExcelRes?.secure_url || latestSerialExcelRes?.secure_url,
-      publicId: versionedJsonRes?.public_id || latestJsonRes?.public_id,
-      localBackupPath: localFiles.jsonPath,
-      localExcelPath: localFiles.excelPath,
-      localSerialExcelPath: localFiles.serialExcelPath,
-      timestamp: now,
-    };
-  } catch (err: any) {
-    const errMsg = err?.message || 'Cloudinary upload failed';
-    lastBackupError = errMsg;
-    lastBackupSource = 'local_disk';
-    console.warn('[Cloudinary] Cloud Space upload failed (local disk snapshot preserved):', errMsg);
+      recordCloudinaryBackupKind(backupKind);
+      return {
+        success: true,
+        backupId,
+        manifest,
+        cloudinaryConfigured: true,
+        uploadedToCloudinary: true,
+        uploadedExcelToCloudinary: Boolean(stagedExcelRes?.secure_url),
+        uploadedSerialExcelToCloudinary: Boolean(stagedSerialExcelRes?.secure_url),
+        cloudName: cfg.cloudName,
+        secureUrl: stagedJsonRes.secure_url,
+        latestUrl: latestJsonRes?.secure_url || stagedJsonRes.secure_url,
+        latestExcelUrl: latestExcelRes?.secure_url || stagedExcelRes?.secure_url,
+        excelSecureUrl: stagedExcelRes?.secure_url,
+        latestSerialExcelUrl: latestSerialExcelRes?.secure_url || stagedSerialExcelRes?.secure_url,
+        serialExcelSecureUrl: stagedSerialExcelRes?.secure_url,
+        publicId: stagedJsonRes.public_id || stagedJsonId,
+        localBackupPath: localFiles.jsonPath,
+        localExcelPath: localFiles.excelPath,
+        localSerialExcelPath: localFiles.serialExcelPath,
+        timestamp: now,
+      };
+    } catch (err: any) {
+      const errMsg = err?.message || 'Cloudinary upload failed';
+      lastBackupError = errMsg;
+      lastBackupSource = 'local_disk';
+      console.warn('[Cloudinary] Staged upload failed (previous latest backup left untouched):', errMsg);
       return {
         success: false,
+        backupId,
         cloudinaryConfigured: true,
         uploadedToCloudinary: false,
         uploadedExcelToCloudinary: false,

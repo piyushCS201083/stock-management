@@ -8,4 +8,5 @@ coverage/
 !.env.example
 data/database.json
 data/.runtime-db-cache.json
+data/branch-credentials.json
 data/backups/

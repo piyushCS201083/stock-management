@@ -1053,20 +1053,11 @@ export async function initDb(): Promise<{
           console.warn('[DBMS] Session signing secrets init warning:', e?.message || e)
         );
         console.log('[DBMS] Successfully connected to PostgreSQL database!');
-        void (async () => {
-          await ensureManufactured45TransferredOnceServer().catch((e) =>
-            console.warn('[DBMS] Startup manufactured vehicle factory stock transfer warning:', e?.message || e)
-          );
-          await ensureNegativeStockBatteryCleanedOnceServer().catch((e) =>
-            console.warn('[DBMS] Startup negative-stock battery cleanup warning:', e?.message || e)
-          );
-          await reconcileZeroStockAndExcessSerialsServer({ silentAudit: false }).catch((e) =>
-            console.warn('[DBMS] Startup serial reconciliation warning:', e?.message || e)
-          );
-          await purgeSerialLessStockServer({ silentAudit: false }).catch((e) =>
-            console.warn('[DBMS] Startup serial-less stock purge warning:', e?.message || e)
-          );
-        })();
+        // Safety guard: never run destructive stock/serial purges or negative-stock rewrites automatically on startup.
+        // Administrators can inspect discrepancies via the dry-run reconciliation report and approve explicitly.
+        void ensureManufactured45TransferredOnceServer().catch((e) =>
+          console.warn('[DBMS] Startup manufactured vehicle factory stock transfer warning:', e?.message || e)
+        );
         scheduleStartupCloudBackupIfNeeded();
         return { type: 'postgresql', ready: true };
       } finally {
@@ -1196,20 +1187,10 @@ export async function initDb(): Promise<{
               `[DBMS] Connected to Supabase HTTPS REST API (${candidate.mode}):`,
               supabaseUrl
             );
-            void (async () => {
-              await ensureManufactured45TransferredOnceServer().catch((e) =>
-                console.warn('[DBMS] Startup manufactured vehicle factory stock transfer warning:', e?.message || e)
-              );
-              await ensureNegativeStockBatteryCleanedOnceServer().catch((e) =>
-                console.warn('[DBMS] Startup negative-stock battery cleanup warning:', e?.message || e)
-              );
-              await reconcileZeroStockAndExcessSerialsServer({ silentAudit: false }).catch((e) =>
-                console.warn('[DBMS] Startup serial reconciliation warning:', e?.message || e)
-              );
-              await purgeSerialLessStockServer({ silentAudit: false }).catch((e) =>
-                console.warn('[DBMS] Startup serial-less stock purge warning:', e?.message || e)
-              );
-            })();
+            // Safety guard: never auto-purge inventory or serial histories at startup.
+            void ensureManufactured45TransferredOnceServer().catch((e) =>
+              console.warn('[DBMS] Startup manufactured vehicle factory stock transfer warning:', e?.message || e)
+            );
             scheduleStartupCloudBackupIfNeeded();
             return { type: 'supabase_rest', ready: true };
           } catch (seedErr: any) {
@@ -1321,17 +1302,9 @@ export async function initDb(): Promise<{
 
   readLocalFile();
   await syncEnvAdminPasscodeToDb();
+  // Safety guard: never auto-purge inventory or serial histories at startup.
   await ensureManufactured45TransferredOnceServer().catch((e) =>
     console.warn('[DBMS] Startup manufactured vehicle factory stock transfer warning:', e?.message || e)
-  );
-  await ensureNegativeStockBatteryCleanedOnceServer().catch((e) =>
-    console.warn('[DBMS] Startup negative-stock battery cleanup warning:', e?.message || e)
-  );
-  await reconcileZeroStockAndExcessSerialsServer({ silentAudit: false }).catch((e) =>
-    console.warn('[DBMS] Startup serial reconciliation warning:', e?.message || e)
-  );
-  await purgeSerialLessStockServer({ silentAudit: false }).catch((e) =>
-    console.warn('[DBMS] Startup serial-less stock purge warning:', e?.message || e)
   );
   console.log('[DBMS] Using Local Mode JSON file (dev only) at:', DATA_FILE);
   return { type: 'file_dbms', ready: true, error: supabaseLastError || undefined };
@@ -6531,76 +6504,158 @@ export async function triggerCloudSpaceBackupNow(
   records?: Record<string, DayRecord>,
   serials?: Record<string, BatterySerialItem>,
   reason = 'manual',
-  options?: { archiveVersioned?: boolean; backupKind?: 'auto' | 'manual' }
+  options?: { archiveVersioned?: boolean; backupKind?: 'auto' | 'manual'; lockAlreadyHeld?: boolean }
 ): Promise<
   CloudinaryBackupResult & {
     recordCount: number;
     serialCount: number;
+    timestampPersisted?: boolean;
   }
 > {
-  if ((records && Object.keys(records).length > 0) || (serials && Object.keys(serials).length > 0)) {
-    await backupPermanentCodebase(records, serials);
+  const mustAcquireLock = !options?.lockAlreadyHeld;
+  if (mustAcquireLock) {
+    const acquired = await acquireMonthlyBackupLock();
+    if (!acquired) {
+      return {
+        success: false,
+        cloudinaryConfigured: getCloudinaryConfig().configured,
+        uploadedToCloudinary: false,
+        uploadedExcelToCloudinary: false,
+        uploadedSerialExcelToCloudinary: false,
+        localBackupPath: '',
+        timestamp: new Date().toISOString(),
+        recordCount: 0,
+        serialCount: 0,
+        timestampPersisted: false,
+        error: 'Another backup is currently running across this or another server instance. Please try again in a minute.',
+      };
+    }
   }
-  const kind: 'auto' | 'manual' = options?.backupKind === 'auto' ? 'auto' : 'manual';
-  const snapshot = await exportFullDatabaseSnapshot(reason);
-  const excelBuffer = buildStockDatabaseExcelBuffer(snapshot.state);
-  const serialExcelBuffer = buildSerialHistoryExcelBuffer(snapshot.state);
-  const cloudRes = await uploadSnapshotToCloudSpace(snapshot, excelBuffer, {
-    archiveVersioned: options?.archiveVersioned ?? true,
-    serialExcelBuffer,
-    backupKind: kind,
-  });
 
-  // Only advance the persistent last-backup timestamp when the upload completely succeeded
-  const cfg = getCloudinaryConfig();
-  const fullySucceeded = cfg.configured
-    ? Boolean(cloudRes.success && cloudRes.uploadedToCloudinary)
-    : Boolean(cloudRes.success);
+  // Renew distributed lease periodically while large backups run
+  const renewTimer = setInterval(() => {
+    void renewMonthlyBackupLock();
+  }, Math.floor(BACKUP_LOCK_LEASE_MS / 3));
+  if (typeof renewTimer.unref === 'function') renewTimer.unref();
 
-  if (fullySucceeded) {
-    const meta = await readBackupScheduleMeta();
-    const nowIso = cloudRes.timestamp || new Date().toISOString();
-    const nextMeta: BackupScheduleMeta = {
-      ...meta,
-      lastFullBackupAt: nowIso,
-      lastAutoBackupAt: kind === 'auto' ? nowIso : meta.lastAutoBackupAt,
-      lastManualBackupAt: kind === 'manual' ? nowIso : meta.lastManualBackupAt,
-      lastBackupSource: cloudRes.uploadedToCloudinary ? 'cloudinary' : 'local_disk',
-      lastBackupError: null,
-      lastBackupRecordCount: snapshot.stats.records,
-      lastBackupSerialCount: snapshot.stats.serials,
-    };
-    await writeBackupScheduleMeta(nextMeta);
-  } else if (cloudRes.error) {
-    const meta = await readBackupScheduleMeta();
-    await writeBackupScheduleMeta({
-      ...meta,
-      lastBackupError: cloudRes.error,
+  try {
+    if ((records && Object.keys(records).length > 0) || (serials && Object.keys(serials).length > 0)) {
+      await backupPermanentCodebase(records, serials);
+    }
+    const kind: 'auto' | 'manual' = options?.backupKind === 'auto' ? 'auto' : 'manual';
+    const snapshot = await exportFullDatabaseSnapshot(reason);
+    const excelBuffer = buildStockDatabaseExcelBuffer(snapshot.state);
+    const serialExcelBuffer = buildSerialHistoryExcelBuffer(snapshot.state);
+    const cloudRes = await uploadSnapshotToCloudSpace(snapshot, excelBuffer, {
+      archiveVersioned: options?.archiveVersioned ?? true,
+      serialExcelBuffer,
+      backupKind: kind,
     });
-  }
 
-  return {
-    ...cloudRes,
-    recordCount: snapshot.stats.records,
-    serialCount: snapshot.stats.serials,
-  };
+    // Only advance the persistent last-backup timestamp when ALL required files uploaded & verified
+    const cfg = getCloudinaryConfig();
+    const fullySucceeded = cfg.configured
+      ? Boolean(cloudRes.success && cloudRes.uploadedToCloudinary)
+      : Boolean(cloudRes.success);
+
+    let timestampPersisted = false;
+    if (fullySucceeded) {
+      const meta = await readBackupScheduleMeta();
+      const nowIso = cloudRes.timestamp || new Date().toISOString();
+      const nextMeta: BackupScheduleMeta = {
+        ...meta,
+        lastFullBackupAt: nowIso,
+        lastAutoBackupAt: kind === 'auto' ? nowIso : meta.lastAutoBackupAt,
+        lastManualBackupAt: kind === 'manual' ? nowIso : meta.lastManualBackupAt,
+        lastBackupSource: cloudRes.uploadedToCloudinary ? 'cloudinary' : 'local_disk',
+        lastBackupError: null,
+        lastBackupRecordCount: snapshot.stats.records,
+        lastBackupSerialCount: snapshot.stats.serials,
+      };
+      // Retry durable metadata write up to 2 times and fail loudly if it cannot be persisted
+      let lastPersistErr: any = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await writeBackupScheduleMeta(nextMeta, { throwOnError: true });
+          timestampPersisted = true;
+          lastPersistErr = null;
+          break;
+        } catch (err: any) {
+          lastPersistErr = err;
+          await new Promise((r) => setTimeout(r, 300));
+        }
+      }
+      if (!timestampPersisted) {
+        return {
+          ...cloudRes,
+          success: false,
+          recordCount: snapshot.stats.records,
+          serialCount: snapshot.stats.serials,
+          timestampPersisted: false,
+          error: `Backup uploaded, but failed to durably persist schedule metadata: ${lastPersistErr?.message || lastPersistErr}`,
+        };
+      }
+    } else if (cloudRes.error) {
+      const meta = await readBackupScheduleMeta();
+      await writeBackupScheduleMeta({
+        ...meta,
+        lastBackupError: cloudRes.error,
+      }).catch(() => {});
+    }
+
+    return {
+      ...cloudRes,
+      recordCount: snapshot.stats.records,
+      serialCount: snapshot.stats.serials,
+      timestampPersisted,
+    };
+  } finally {
+    clearInterval(renewTimer);
+    if (mustAcquireLock) {
+      await releaseMonthlyBackupLock();
+    }
+  }
 }
 
 export async function restoreFullDatabaseSnapshot(
-  rawSnapshot: any
+  rawSnapshot: any,
+  options?: { dryRun?: boolean; mode?: 'merge' | 'replace' }
 ): Promise<{
   success: boolean;
+  dryRun: boolean;
+  mode: 'merge' | 'replace';
   restoredRecords: number;
   restoredSerials: number;
+  safetyBackupCreated?: boolean;
+  safetyBackupPath?: string;
+  preview?: {
+    records: number;
+    serials: number;
+    chargerLedgers: number;
+    chargerSerials: number;
+    vehicleLedgers: number;
+    vehicleSerials: number;
+    transfers: number;
+    hasCredentialsIncluded: boolean;
+  };
+  verifiedCounts?: {
+    records: number;
+    serials: number;
+    transfers: number;
+  };
   timestamp: string;
 }> {
   await assertRemoteDbReadyIfConfigured();
 
   const state = rawSnapshot?.state || rawSnapshot;
-  if (!state || typeof state !== 'object' || typeof state.records !== 'object') {
+  if (!state || typeof state !== 'object' || !state.records || typeof state.records !== 'object' || Array.isArray(state.records)) {
     throw new Error('Invalid snapshot payload: missing records map');
   }
+  if (state.serials !== undefined && (typeof state.serials !== 'object' || Array.isArray(state.serials))) {
+    throw new Error('Invalid snapshot payload: serials must be an object map');
+  }
 
+  const mode: 'merge' | 'replace' = options?.mode === 'replace' ? 'replace' : 'merge';
   const incomingRecords = state.records as Record<string, DayRecord>;
   const incomingSerials = (state.serials || {}) as Record<string, BatterySerialItem>;
   const incomingColumns = Array.isArray(state.columns) ? (state.columns as BatteryColumn[]) : undefined;
@@ -6635,6 +6690,46 @@ export async function restoreFullDatabaseSnapshot(
     ? (state.branchTransfers as BranchTransfer[])
     : undefined;
 
+  const preview = {
+    records: Object.keys(incomingRecords).length,
+    serials: Object.keys(incomingSerials).length,
+    chargerLedgers: incomingChargerLedgers ? Object.keys(incomingChargerLedgers).length : 0,
+    chargerSerials: incomingChargerSerials ? Object.keys(incomingChargerSerials).length : 0,
+    vehicleLedgers: incomingVehicleLedgers ? Object.keys(incomingVehicleLedgers).length : 0,
+    vehicleSerials: incomingVehicleSerials ? Object.keys(incomingVehicleSerials).length : 0,
+    transfers: incomingTransfers ? incomingTransfers.length : 0,
+    // Credentials are intentionally excluded from snapshots for security
+    hasCredentialsIncluded: Boolean(state.branchCredentials || state.adminCredentials),
+  };
+
+  if (options?.dryRun) {
+    return {
+      success: true,
+      dryRun: true,
+      mode,
+      restoredRecords: preview.records,
+      restoredSerials: preview.serials,
+      preview,
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  // Always capture a pre-restore safety snapshot on local disk before mutating live data
+  let safetyBackupCreated = false;
+  let safetyBackupPath: string | undefined;
+  try {
+    const preRestoreSnap = await exportFullDatabaseSnapshot('pre_restore_safety');
+    const localSafety = await uploadSnapshotToCloudSpace(
+      { ...preRestoreSnap, reason: 'pre_restore_safety' },
+      undefined,
+      { archiveVersioned: true, backupKind: 'manual' }
+    );
+    safetyBackupCreated = localSafety.success;
+    safetyBackupPath = localSafety.localBackupPath;
+  } catch (safetyErr: any) {
+    console.warn('[DBMS] Pre-restore safety snapshot warning:', safetyErr?.message || safetyErr);
+  }
+
   const assertRemoteMetaWrite = (res: { persistedToRemote: boolean; remoteError?: string }, label: string) => {
     if (isStrictRemoteRequired() && !res.persistedToRemote) {
       throw new RemoteDbUnavailableError(
@@ -6643,7 +6738,36 @@ export async function restoreFullDatabaseSnapshot(
     }
   };
 
-  await backupPermanentCodebase(incomingRecords, incomingSerials);
+  // For replace mode on direct PG, replace stock_records & battery_serials atomically in a transaction
+  if (mode === 'replace' && isPostgresConnected && pgPool) {
+    const client = await pgPool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('DELETE FROM stock_records');
+      await client.query('DELETE FROM battery_serials');
+      for (const [key, rec] of Object.entries(incomingRecords)) {
+        await client.query(
+          `INSERT INTO stock_records (date, data, updated_at) VALUES ($1, $2, NOW())`,
+          [key, JSON.stringify(rec)]
+        );
+      }
+      for (const [sn, item] of Object.entries(incomingSerials)) {
+        await client.query(
+          `INSERT INTO battery_serials (serial_no, data, updated_at) VALUES ($1, $2, NOW())`,
+          [sn, JSON.stringify(item)]
+        );
+      }
+      await client.query('COMMIT');
+    } catch (txErr) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw txErr;
+    } finally {
+      client.release();
+    }
+  } else {
+    await backupPermanentCodebase(incomingRecords, incomingSerials);
+  }
+
   if (incomingColumns && incomingColumns.length > 0) {
     assertRemoteMetaWrite(await saveColumnsWithStatus(incomingColumns), 'battery columns');
   }
@@ -6656,70 +6780,67 @@ export async function restoreFullDatabaseSnapshot(
   if (incomingTeam && incomingTeam.length > 0) {
     assertRemoteMetaWrite(await saveTeamMembersWithStatus(incomingTeam), 'team members');
   }
+  const applyMap = (existing: Record<string, any>, incoming: Record<string, any>) =>
+    mode === 'replace' ? incoming : { ...existing, ...incoming };
+
   if (incomingChargerLedgers) {
-    const currentChargerLedgers = await getAllChargerLedgers();
-    const mergedChargerLedgers = { ...currentChargerLedgers, ...incomingChargerLedgers };
+    const nextChargerLedgers = applyMap(await getAllChargerLedgers(), incomingChargerLedgers);
     assertRemoteMetaWrite(
-      await writeMetadataValue('charger_ledgers', mergedChargerLedgers, 'restoreChargerLedgers'),
+      await writeMetadataValue('charger_ledgers', nextChargerLedgers, 'restoreChargerLedgers'),
       'charger ledgers'
     );
     mirrorToLocalFile((local) => {
-      local.chargerLedgers = mergedChargerLedgers;
+      local.chargerLedgers = nextChargerLedgers;
     });
   }
   if (incomingChargerSerials) {
-    const currentChargerSerials = await getAllChargerSerials();
-    const mergedChargerSerials = { ...currentChargerSerials, ...incomingChargerSerials };
+    const nextChargerSerials = applyMap(await getAllChargerSerials(), incomingChargerSerials);
     assertRemoteMetaWrite(
-      await writeMetadataValue('charger_serials', mergedChargerSerials, 'restoreChargerSerials'),
+      await writeMetadataValue('charger_serials', nextChargerSerials, 'restoreChargerSerials'),
       'charger serials'
     );
     mirrorToLocalFile((local) => {
-      local.chargerSerials = mergedChargerSerials;
+      local.chargerSerials = nextChargerSerials;
     });
   }
   if (incomingVehicleLedgers) {
-    const currentVehicleLedgers = await getAllVehicleLedgers();
-    const mergedVehicleLedgers = { ...currentVehicleLedgers, ...incomingVehicleLedgers };
+    const nextVehicleLedgers = applyMap(await getAllVehicleLedgers(), incomingVehicleLedgers);
     assertRemoteMetaWrite(
-      await writeMetadataValue('vehicle_ledgers', mergedVehicleLedgers, 'restoreVehicleLedgers'),
+      await writeMetadataValue('vehicle_ledgers', nextVehicleLedgers, 'restoreVehicleLedgers'),
       'vehicle ledgers'
     );
     mirrorToLocalFile((local) => {
-      local.vehicleLedgers = mergedVehicleLedgers;
+      local.vehicleLedgers = nextVehicleLedgers;
     });
   }
   if (incomingVehicleSerials) {
-    const currentVehicleSerials = await getAllVehicleSerials();
-    const mergedVehicleSerials = { ...currentVehicleSerials, ...incomingVehicleSerials };
+    const nextVehicleSerials = applyMap(await getAllVehicleSerials(), incomingVehicleSerials);
     assertRemoteMetaWrite(
-      await writeMetadataValue('vehicle_serials', mergedVehicleSerials, 'restoreVehicleSerials'),
+      await writeMetadataValue('vehicle_serials', nextVehicleSerials, 'restoreVehicleSerials'),
       'vehicle serials'
     );
     mirrorToLocalFile((local) => {
-      local.vehicleSerials = mergedVehicleSerials;
+      local.vehicleSerials = nextVehicleSerials;
     });
   }
   if (incomingChargers) {
-    const currentChargers = await getChargerRecords();
-    const mergedChargers = { ...currentChargers, ...incomingChargers };
+    const nextChargers = applyMap(await getChargerRecords(), incomingChargers);
     assertRemoteMetaWrite(
-      await writeMetadataValue('charger_records', mergedChargers, 'restoreChargerRecords'),
+      await writeMetadataValue('charger_records', nextChargers, 'restoreChargerRecords'),
       'charger records'
     );
     mirrorToLocalFile((local) => {
-      local.chargerRecords = mergedChargers;
+      local.chargerRecords = nextChargers;
     });
   }
   if (incomingVehicles) {
-    const currentVehicles = await getVehicleRecords();
-    const mergedVehicles = { ...currentVehicles, ...incomingVehicles };
+    const nextVehicles = applyMap(await getVehicleRecords(), incomingVehicles);
     assertRemoteMetaWrite(
-      await writeMetadataValue('vehicle_records', mergedVehicles, 'restoreVehicleRecords'),
+      await writeMetadataValue('vehicle_records', nextVehicles, 'restoreVehicleRecords'),
       'vehicle records'
     );
     mirrorToLocalFile((local) => {
-      local.vehicleRecords = mergedVehicles;
+      local.vehicleRecords = nextVehicles;
     });
   }
   if (incomingTransfers) {
@@ -6736,23 +6857,23 @@ export async function restoreFullDatabaseSnapshot(
       assertRemoteMetaWrite(await saveComponentColumnsWithStatus(cat, cols), `${cat} columns`);
     }
     if (ledgers && typeof ledgers === 'object') {
-      const merged = { ...(await getAllComponentLedgers(cat)), ...ledgers };
+      const next = applyMap(await getAllComponentLedgers(cat), ledgers);
       assertRemoteMetaWrite(
-        await writeMetadataValue(cfg.ledgersKey, merged, `restore:${cfg.ledgersKey}`),
+        await writeMetadataValue(cfg.ledgersKey, next, `restore:${cfg.ledgersKey}`),
         `${cat} ledgers`
       );
       mirrorToLocalFile((local) => {
-        local[cfg.localLedgersField] = merged;
+        local[cfg.localLedgersField] = next;
       });
     }
     if (serialsMap && typeof serialsMap === 'object') {
-      const merged = { ...(await getAllComponentSerials(cat)), ...serialsMap };
+      const next = applyMap(await getAllComponentSerials(cat), serialsMap);
       assertRemoteMetaWrite(
-        await writeMetadataValue(cfg.serialsKey, merged, `restore:${cfg.serialsKey}`),
+        await writeMetadataValue(cfg.serialsKey, next, `restore:${cfg.serialsKey}`),
         `${cat} serials`
       );
       mirrorToLocalFile((local) => {
-        local[cfg.localSerialsField] = merged;
+        local[cfg.localSerialsField] = next;
       });
     }
   };
@@ -6762,27 +6883,38 @@ export async function restoreFullDatabaseSnapshot(
     restoreComponent('controller', state.controllerLedgers, state.controllerColumns, state.controllerSerials),
   ]);
   if (state.manufacturingLogs && typeof state.manufacturingLogs === 'object') {
-    const mergedMfg = { ...(await getAllManufacturingLogs()), ...state.manufacturingLogs };
+    const nextMfg = applyMap(await getAllManufacturingLogs(), state.manufacturingLogs);
     assertRemoteMetaWrite(
-      await writeMetadataValue('manufacturing_logs', mergedMfg, 'restore:manufacturing_logs'),
+      await writeMetadataValue('manufacturing_logs', nextMfg, 'restore:manufacturing_logs'),
       'manufacturing logs'
     );
     mirrorToLocalFile((local) => {
-      local.manufacturingLogs = mergedMfg;
+      local.manufacturingLogs = nextMfg;
     });
   }
 
-  await reconcileZeroStockAndExcessSerialsServer({ silentAudit: false }).catch((e) =>
-    console.warn('[DBMS] Post-restore serial reconcile warning:', e?.message || e)
-  );
-  await purgeSerialLessStockServer({ silentAudit: false }).catch((e) =>
-    console.warn('[DBMS] Post-restore serial-less stock purge warning:', e?.message || e)
-  );
+  // Note: Authentication records (branch_credentials, admin_credentials) are never overwritten or exposed by restore.
+  // Note: Do NOT auto-purge restored inventory — verify exact counts and let Admin run dry-run reconciliation if desired.
+  const [postRecords, postSerials, postTransfers] = await Promise.all([
+    getAllRecords(),
+    getAllSerials(),
+    getBranchTransfers(),
+  ]);
 
   return {
     success: true,
-    restoredRecords: Object.keys(incomingRecords).length,
-    restoredSerials: Object.keys(incomingSerials).length,
+    dryRun: false,
+    mode,
+    restoredRecords: preview.records,
+    restoredSerials: preview.serials,
+    safetyBackupCreated,
+    safetyBackupPath,
+    preview,
+    verifiedCounts: {
+      records: Object.keys(postRecords).length,
+      serials: Object.keys(postSerials).length,
+      transfers: postTransfers.length,
+    },
     timestamp: new Date().toISOString(),
   };
 }
@@ -9532,10 +9664,20 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
   categories?: StockCategoryId[];
   branchId?: string;
   silentAudit?: boolean;
+  confirmedByAdmin?: boolean;
 }): Promise<{
   removedCount: number;
   removed: Array<{ category: StockCategoryId; branchId: string; serialNo: string; modelId: string }>;
+  skippedReason?: string;
 }> {
+  // Safety guard: never automatically delete serial histories without explicit Admin approval.
+  if (options?.confirmedByAdmin !== true) {
+    return {
+      removedCount: 0,
+      removed: [],
+      skippedReason: 'requires_admin_confirmation',
+    };
+  }
   const targetCategories: StockCategoryId[] =
     options?.categories && options.categories.length > 0
       ? options.categories
@@ -9796,6 +9938,7 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
 export async function purgeSerialLessStockServer(options?: {
   categories?: StockCategoryId[];
   silentAudit?: boolean;
+  confirmedByAdmin?: boolean;
 }): Promise<{
   removedSyntheticSerials: Array<{ category: StockCategoryId; branchId: string; serialNo: string }>;
   purgedStockEntries: Array<{
@@ -9807,7 +9950,17 @@ export async function purgeSerialLessStockServer(options?: {
     purgedUnits: number;
   }>;
   cleanedTransferItems: number;
+  skippedReason?: string;
 }> {
+  // Safety guard: legitimate non-serialized stock must NEVER be purged without explicit Admin approval.
+  if (options?.confirmedByAdmin !== true) {
+    return {
+      removedSyntheticSerials: [],
+      purgedStockEntries: [],
+      cleanedTransferItems: 0,
+      skippedReason: 'requires_admin_confirmation',
+    };
+  }
   const targetCategories: StockCategoryId[] =
     options?.categories && options.categories.length > 0
       ? options.categories
@@ -14261,8 +14414,10 @@ async function readBackupScheduleMeta(): Promise<BackupScheduleMeta> {
   return cachedBackupMeta;
 }
 
-async function writeBackupScheduleMeta(meta: BackupScheduleMeta): Promise<void> {
-  cachedBackupMeta = meta;
+async function writeBackupScheduleMeta(
+  meta: BackupScheduleMeta,
+  options?: { throwOnError?: boolean }
+): Promise<void> {
   try {
     if (isPostgresConnected && pgPool) {
       await pgQueryWithRetry(
@@ -14271,11 +14426,12 @@ async function writeBackupScheduleMeta(meta: BackupScheduleMeta): Promise<void> 
          ON CONFLICT (key) DO UPDATE SET data = $1, updated_at = NOW()`,
         [JSON.stringify(meta)]
       );
+      cachedBackupMeta = meta;
       return;
     }
     if (isSupabaseReady && supabaseClient) {
       recordDbQuery(false);
-      await supabaseClient.from('battery_metadata').upsert(
+      const { error } = await supabaseClient.from('battery_metadata').upsert(
         {
           key: 'backup_meta',
           data: meta,
@@ -14283,13 +14439,47 @@ async function writeBackupScheduleMeta(meta: BackupScheduleMeta): Promise<void> 
         },
         { onConflict: 'key' }
       );
+      if (error) throw error;
+      cachedBackupMeta = meta;
       return;
     }
     mirrorToLocalFile((local: any) => {
       local.backupMeta = meta;
     });
+    cachedBackupMeta = meta;
   } catch (err: any) {
     console.warn('[CloudSpace] Could not persist backup_meta:', err?.message || err);
+    if (options?.throwOnError) {
+      throw err;
+    }
+  }
+}
+
+async function renewMonthlyBackupLock(): Promise<void> {
+  if (!isLocalBackupRunActive) return;
+  const nowMs = Date.now();
+  const expiresIso = new Date(nowMs + BACKUP_LOCK_LEASE_MS).toISOString();
+  try {
+    if (isPostgresConnected && pgPool) {
+      await pgQueryWithRetry(
+        `UPDATE battery_metadata
+         SET data = jsonb_set(data, '{lock,expiresAt}', to_jsonb($1::text), true),
+             updated_at = NOW()
+         WHERE key = 'backup_meta'
+           AND data->'lock'->>'ownerId' = $2`,
+        [expiresIso, BACKUP_INSTANCE_ID]
+      );
+      return;
+    }
+    const meta = await readBackupScheduleMeta();
+    if (meta.lock?.ownerId === BACKUP_INSTANCE_ID) {
+      await writeBackupScheduleMeta({
+        ...meta,
+        lock: { ...meta.lock, expiresAt: expiresIso },
+      });
+    }
+  } catch {
+    // Non-fatal; next tick retries renewal
   }
 }
 
@@ -14410,6 +14600,7 @@ export async function checkAndRunMonthlyBackupIfDue(): Promise<{
     const res = await triggerCloudSpaceBackupNow(undefined, undefined, 'monthly_auto_30d', {
       archiveVersioned: true,
       backupKind: 'auto',
+      lockAlreadyHeld: true,
     });
     if (res.success && res.uploadedToCloudinary) {
       await logAudit('AUTO_MONTHLY_CLOUD_BACKUP', {
@@ -14583,13 +14774,399 @@ export async function getSyncTombstonesSince(
 }
 
 // =========================================================================
-// Incremental Delta Sync Query (Single indexed round-trip per 60s fallback)
+// Database-Level Pagination Helpers (avoids loading entire tables on page requests)
 // =========================================================================
+
+export async function getRecordsPage(params: {
+  allowedBranchIds: string[];
+  isMaster: boolean;
+  branchId?: string;
+  since?: string;
+  search?: string;
+  page: number;
+  limit: number;
+}): Promise<{
+  data: Record<string, DayRecord>;
+  totalCount: number;
+  totalAuthorizedCount: number;
+  pagination: { page: number; limit: number; totalCount: number; totalPages: number; hasMore: boolean };
+}> {
+  await assertRemoteDbReadyIfConfigured();
+  const limit = Math.max(1, Math.min(200, Math.floor(params.limit || 25)));
+  const page = Math.max(1, Math.floor(params.page || 1));
+  const offset = (page - 1) * limit;
+  const search = (params.search || '').trim();
+  const sinceIso =
+    params.since && Number.isFinite(Date.parse(params.since))
+      ? new Date(Date.parse(params.since)).toISOString()
+      : null;
+
+  if (isPostgresConnected && pgPool) {
+    const conds: string[] = [];
+    const args: any[] = [];
+    if (!params.isMaster) {
+      args.push(params.allowedBranchIds);
+      conds.push(`COALESCE(data->>'branchId', '${DEFAULT_BRANCH_ID}') = ANY($${args.length}::text[])`);
+    }
+    if (params.branchId) {
+      args.push(params.branchId);
+      conds.push(`COALESCE(data->>'branchId', '${DEFAULT_BRANCH_ID}') = $${args.length}`);
+    }
+    if (sinceIso) {
+      args.push(sinceIso);
+      conds.push(`updated_at > $${args.length}`);
+    }
+    if (search) {
+      args.push(`%${search}%`);
+      conds.push(
+        `(date ILIKE $${args.length} OR COALESCE(data->>'notes','') ILIKE $${args.length} OR COALESCE(data->>'date','') ILIKE $${args.length})`
+      );
+    }
+    const whereClause = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
+    const authWhere = params.isMaster
+      ? ''
+      : `WHERE COALESCE(data->>'branchId', '${DEFAULT_BRANCH_ID}') = ANY($1::text[])`;
+
+    const [countRes, authCountRes, rowsRes] = await Promise.all([
+      pgQueryWithRetry(`SELECT COUNT(*)::int AS cnt FROM stock_records ${whereClause}`, args),
+      pgQueryWithRetry(
+        `SELECT COUNT(*)::int AS cnt FROM stock_records ${authWhere}`,
+        params.isMaster ? [] : [params.allowedBranchIds]
+      ),
+      pgQueryWithRetry(
+        `SELECT date, data FROM stock_records ${whereClause} ORDER BY updated_at DESC, date DESC LIMIT $${args.length + 1} OFFSET $${args.length + 2}`,
+        [...args, limit, offset]
+      ),
+    ]);
+    const totalCount = Number(countRes.rows[0]?.cnt || 0);
+    const totalAuthorizedCount = Number(authCountRes.rows[0]?.cnt || 0);
+    const data: Record<string, DayRecord> = {};
+    rowsRes.rows.forEach((row: any) => {
+      data[row.date] = typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
+    });
+    const totalPages = Math.max(1, Math.ceil(totalCount / limit));
+    return {
+      data,
+      totalCount,
+      totalAuthorizedCount,
+      pagination: { page, limit, totalCount, totalPages, hasMore: page < totalPages },
+    };
+  }
+
+  // Fallback for Supabase REST or local dev file: scope, filter, and slice cleanly
+  const all = await getAllRecords();
+  const branchSet = new Set(params.allowedBranchIds);
+  const authorized: Array<[string, DayRecord]> = Object.entries(all).filter(([k, r]) => {
+    const bId = r?.branchId || parseBatteryRecordKey(k).branchId || DEFAULT_BRANCH_ID;
+    return params.isMaster || branchSet.has(bId);
+  });
+  const searchLower = search.toLowerCase();
+  const sinceMs = sinceIso ? Date.parse(sinceIso) : 0;
+  const filtered = authorized
+    .filter(([k, r]) => {
+      const bId = r?.branchId || parseBatteryRecordKey(k).branchId || DEFAULT_BRANCH_ID;
+      if (params.branchId && bId !== params.branchId) return false;
+      if (sinceMs && Number.isFinite(Date.parse(r?.lastModified || '')) && Date.parse(r.lastModified!) <= sinceMs) {
+        return false;
+      }
+      if (searchLower) {
+        const hay = `${k} ${r?.date || ''} ${r?.notes || ''}`.toLowerCase();
+        if (!hay.includes(searchLower)) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => String(b[1]?.date || b[0]).localeCompare(String(a[1]?.date || a[0])));
+
+  const totalCount = filtered.length;
+  const data: Record<string, DayRecord> = {};
+  filtered.slice(offset, offset + limit).forEach(([k, r]) => {
+    data[k] = r;
+  });
+  const totalPages = Math.max(1, Math.ceil(totalCount / limit));
+  return {
+    data,
+    totalCount,
+    totalAuthorizedCount: authorized.length,
+    pagination: { page, limit, totalCount, totalPages, hasMore: page < totalPages },
+  };
+}
+
+export async function getSerialsPage(params: {
+  allowedBranchIds: string[];
+  isMaster: boolean;
+  branchId?: string;
+  status?: string;
+  since?: string;
+  search?: string;
+  page: number;
+  limit: number;
+}): Promise<{
+  data: Record<string, BatterySerialItem>;
+  totalCount: number;
+  aggregates: { totalAuthorizedSerials: number; byStatus: Record<string, number> };
+  pagination: { page: number; limit: number; totalCount: number; totalPages: number; hasMore: boolean };
+}> {
+  await assertRemoteDbReadyIfConfigured();
+  const limit = Math.max(1, Math.min(200, Math.floor(params.limit || 25)));
+  const page = Math.max(1, Math.floor(params.page || 1));
+  const offset = (page - 1) * limit;
+  const search = (params.search || '').trim();
+  const statusFilter = (params.status || '').trim().toLowerCase();
+  const sinceIso =
+    params.since && Number.isFinite(Date.parse(params.since))
+      ? new Date(Date.parse(params.since)).toISOString()
+      : null;
+
+  if (isPostgresConnected && pgPool) {
+    const conds: string[] = [];
+    const args: any[] = [];
+    if (!params.isMaster) {
+      args.push(params.allowedBranchIds);
+      conds.push(`COALESCE(data->>'branchId', '${DEFAULT_BRANCH_ID}') = ANY($${args.length}::text[])`);
+    }
+    if (params.branchId) {
+      args.push(params.branchId);
+      conds.push(`COALESCE(data->>'branchId', '${DEFAULT_BRANCH_ID}') = $${args.length}`);
+    }
+    if (statusFilter) {
+      args.push(statusFilter);
+      conds.push(`LOWER(COALESCE(data->>'status', 'unknown')) = $${args.length}`);
+    }
+    if (sinceIso) {
+      args.push(sinceIso);
+      conds.push(`updated_at > $${args.length}`);
+    }
+    if (search) {
+      args.push(`%${search}%`);
+      conds.push(
+        `(serial_no ILIKE $${args.length} OR COALESCE(data->>'modelName','') ILIKE $${args.length} OR COALESCE(data->>'batchNo','') ILIKE $${args.length} OR COALESCE(data->>'partyName','') ILIKE $${args.length})`
+      );
+    }
+    const whereClause = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
+    const authWhere = params.isMaster
+      ? ''
+      : `WHERE COALESCE(data->>'branchId', '${DEFAULT_BRANCH_ID}') = ANY($1::text[])`;
+
+    const [countRes, aggRes, rowsRes] = await Promise.all([
+      pgQueryWithRetry(`SELECT COUNT(*)::int AS cnt FROM battery_serials ${whereClause}`, args),
+      pgQueryWithRetry(
+        `SELECT LOWER(COALESCE(data->>'status', 'unknown')) AS st, COUNT(*)::int AS cnt
+         FROM battery_serials ${authWhere}
+         GROUP BY st`,
+        params.isMaster ? [] : [params.allowedBranchIds]
+      ),
+      pgQueryWithRetry(
+        `SELECT serial_no, data FROM battery_serials ${whereClause} ORDER BY updated_at DESC, serial_no ASC LIMIT $${args.length + 1} OFFSET $${args.length + 2}`,
+        [...args, limit, offset]
+      ),
+    ]);
+    const byStatus: Record<string, number> = {};
+    let totalAuthorizedSerials = 0;
+    aggRes.rows.forEach((r: any) => {
+      const c = Number(r.cnt || 0);
+      byStatus[String(r.st || 'unknown')] = c;
+      totalAuthorizedSerials += c;
+    });
+    const totalCount = Number(countRes.rows[0]?.cnt || 0);
+    const data: Record<string, BatterySerialItem> = {};
+    rowsRes.rows.forEach((r: any) => {
+      data[r.serial_no] = typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
+    });
+    const totalPages = Math.max(1, Math.ceil(totalCount / limit));
+    return {
+      data,
+      totalCount,
+      aggregates: { totalAuthorizedSerials, byStatus },
+      pagination: { page, limit, totalCount, totalPages, hasMore: page < totalPages },
+    };
+  }
+
+  const all = await getAllSerials();
+  const branchSet = new Set(params.allowedBranchIds);
+  const byStatus: Record<string, number> = {};
+  const authorized: Array<[string, BatterySerialItem]> = [];
+  Object.entries(all).forEach(([k, item]) => {
+    const bId = item?.branchId || DEFAULT_BRANCH_ID;
+    if (params.isMaster || branchSet.has(bId)) {
+      authorized.push([k, item]);
+      const st = String(item?.status || 'unknown').toLowerCase();
+      byStatus[st] = (byStatus[st] || 0) + 1;
+    }
+  });
+  const searchLower = search.toLowerCase();
+  const sinceMs = sinceIso ? Date.parse(sinceIso) : 0;
+  const filtered = authorized.filter(([k, s]) => {
+    const bId = s?.branchId || DEFAULT_BRANCH_ID;
+    if (params.branchId && bId !== params.branchId) return false;
+    if (statusFilter && String(s?.status || 'unknown').toLowerCase() !== statusFilter) return false;
+    const updatedAt = (s as { updatedAt?: string })?.updatedAt || '';
+    if (sinceMs && Number.isFinite(Date.parse(updatedAt)) && Date.parse(updatedAt) <= sinceMs) {
+      return false;
+    }
+    if (searchLower) {
+      const hay = `${k} ${s?.serialNo || ''} ${s?.modelName || ''} ${s?.batchNo || ''}`.toLowerCase();
+      if (!hay.includes(searchLower)) return false;
+    }
+    return true;
+  });
+  const totalCount = filtered.length;
+  const data: Record<string, BatterySerialItem> = {};
+  filtered.slice(offset, offset + limit).forEach(([k, s]) => {
+    data[k] = s;
+  });
+  const totalPages = Math.max(1, Math.ceil(totalCount / limit));
+  return {
+    data,
+    totalCount,
+    aggregates: { totalAuthorizedSerials: authorized.length, byStatus },
+    pagination: { page, limit, totalCount, totalPages, hasMore: page < totalPages },
+  };
+}
+
+// =========================================================================
+// Non-Destructive Dry-Run Reconciliation Report (Admin review required before any deletion)
+// =========================================================================
+
+export async function generateReconciliationDryRunReport(options?: {
+  categories?: StockCategoryId[];
+  branchId?: string;
+}): Promise<{
+  dryRun: true;
+  generatedAt: string;
+  summary: {
+    discrepanciesFound: number;
+    excessSerialSlots: number;
+    nonSerializedStockSlots: number;
+  };
+  discrepancies: Array<{
+    type: 'excess_active_serials' | 'stock_without_serials';
+    category: StockCategoryId;
+    branchId: string;
+    modelId: string;
+    closingQty: number;
+    activeSerialCount: number;
+    difference: number;
+    sampleSerials?: string[];
+  }>;
+}> {
+  await assertRemoteDbReadyIfConfigured();
+  const targetCategories: StockCategoryId[] =
+    options?.categories && options.categories.length > 0
+      ? options.categories
+      : ['battery', 'charger', 'vehicle', 'chassis', 'motor', 'controller'];
+  const branchFilter = options?.branchId?.trim();
+  const discrepancies: Array<{
+    type: 'excess_active_serials' | 'stock_without_serials';
+    category: StockCategoryId;
+    branchId: string;
+    modelId: string;
+    closingQty: number;
+    activeSerialCount: number;
+    difference: number;
+    sampleSerials?: string[];
+  }> = [];
+
+  for (const category of targetCategories) {
+    const [{ ledgersMap, columns }, serialsMap] = await Promise.all([
+      getCategoryLedgersAndColumnsServer(category),
+      category === 'battery'
+        ? getAllSerials()
+        : category === 'charger'
+        ? getAllChargerSerials()
+        : category === 'vehicle'
+        ? getAllVehicleSerials()
+        : getAllComponentSerials(category as FactoryComponentCategoryId),
+    ]);
+
+    const closingByBranch = computeLatestClosingStockByBranchServer(
+      ledgersMap,
+      columns,
+      category === 'battery'
+    );
+    const activeBySlot = new Map<string, string[]>();
+    Object.entries(serialsMap || {}).forEach(([key, item]) => {
+      if (!item || item.status === 'dispatched') return;
+      const bId = (
+        isFactoryComponentCategory(category) ? FACTORY_BRANCH_ID : item.branchId || DEFAULT_BRANCH_ID
+      ).trim();
+      if (branchFilter && bId !== branchFilter) return;
+      const colId = resolveSerialModelColumnForCapacity(item, columns, category);
+      const slot = `${bId}::${colId}`;
+      const list = activeBySlot.get(slot) || [];
+      list.push(item.serialNo || key);
+      activeBySlot.set(slot, list);
+    });
+
+    const allSlots = new Set<string>();
+    closingByBranch.forEach((cols, bId) => {
+      if (branchFilter && bId !== branchFilter) return;
+      Object.keys(cols).forEach((colId) => allSlots.add(`${bId}::${colId}`));
+    });
+    activeBySlot.forEach((_, slot) => allSlots.add(slot));
+
+    allSlots.forEach((slot) => {
+      const [branchId, modelId] = slot.split('::');
+      const closingQty = Math.max(0, Number(closingByBranch.get(branchId)?.[modelId] ?? 0));
+      const serialList = activeBySlot.get(slot) || [];
+      const activeSerialCount = serialList.length;
+      if (activeSerialCount > closingQty) {
+        discrepancies.push({
+          type: 'excess_active_serials',
+          category,
+          branchId,
+          modelId,
+          closingQty,
+          activeSerialCount,
+          difference: activeSerialCount - closingQty,
+          sampleSerials: serialList.slice(0, 10),
+        });
+      } else if (closingQty > activeSerialCount) {
+        discrepancies.push({
+          type: 'stock_without_serials',
+          category,
+          branchId,
+          modelId,
+          closingQty,
+          activeSerialCount,
+          difference: closingQty - activeSerialCount,
+        });
+      }
+    });
+  }
+
+  return {
+    dryRun: true,
+    generatedAt: new Date().toISOString(),
+    summary: {
+      discrepanciesFound: discrepancies.length,
+      excessSerialSlots: discrepancies.filter((d) => d.type === 'excess_active_serials').length,
+      nonSerializedStockSlots: discrepancies.filter((d) => d.type === 'stock_without_serials').length,
+    },
+    discrepancies,
+  };
+}
+
+// =========================================================================
+// Cursor-Based Incremental Delta Sync (zero missed updates past batch limits!)
+// =========================================================================
+
+export interface IncrementalSyncCursor {
+  recTs?: string;
+  recKey?: string;
+  serTs?: string;
+  serKey?: string;
+  tombTs?: string;
+  tombKey?: string;
+  metaDone?: boolean;
+}
 
 export interface IncrementalDeltaResult {
   serverTime: string;
+  checkpointAt?: string;
   since: string;
   hasChanges: boolean;
+  hasMore: boolean;
+  nextCursor?: IncrementalSyncCursor | null;
   resetEpoch?: string;
   resetDateIST?: string;
   changedMetaKeys: string[];
@@ -14621,6 +15198,10 @@ export interface IncrementalDeltaResult {
 
 export async function getIncrementalSyncDelta(params: {
   since: string;
+  cursor?: IncrementalSyncCursor | null;
+  recordBatchLimit?: number;
+  serialBatchLimit?: number;
+  tombstoneBatchLimit?: number;
   allowedBranchIds: string[];
   allowedCategories: StockCategoryId[];
   isMaster: boolean;
@@ -14628,10 +15209,21 @@ export async function getIncrementalSyncDelta(params: {
   await assertRemoteDbReadyIfConfigured();
   const serverTime = new Date().toISOString();
   const sinceMs = Date.parse(params.since);
-  // Subtract 2s safety overlap to handle minor clock skew between writes and commits
   const effectiveSinceIso = Number.isFinite(sinceMs)
     ? new Date(Math.max(0, sinceMs - 2000)).toISOString()
     : new Date(0).toISOString();
+
+  const recLimit = Math.max(10, Math.min(500, params.recordBatchLimit || 250));
+  const serLimit = Math.max(10, Math.min(1000, params.serialBatchLimit || 500));
+  const tombLimit = Math.max(10, Math.min(500, params.tombstoneBatchLimit || 200));
+
+  const cursor = params.cursor || {};
+  const recStartTs = cursor.recTs && Number.isFinite(Date.parse(cursor.recTs)) ? cursor.recTs : effectiveSinceIso;
+  const recStartKey = cursor.recKey || '';
+  const serStartTs = cursor.serTs && Number.isFinite(Date.parse(cursor.serTs)) ? cursor.serTs : effectiveSinceIso;
+  const serStartKey = cursor.serKey || '';
+  const tombStartTs = cursor.tombTs && Number.isFinite(Date.parse(cursor.tombTs)) ? cursor.tombTs : effectiveSinceIso;
+  const tombStartKey = cursor.tombKey || '';
 
   const branchSet = new Set(params.allowedBranchIds);
   const catSet = new Set(params.allowedCategories);
@@ -14646,6 +15238,8 @@ export async function getIncrementalSyncDelta(params: {
     serverTime,
     since: params.since,
     hasChanges: false,
+    hasMore: false,
+    nextCursor: null,
     resetEpoch: getResetEpoch(),
     resetDateIST: getResetDateIST(),
     changedMetaKeys: [],
@@ -14654,13 +15248,74 @@ export async function getIncrementalSyncDelta(params: {
     tombstones: [],
   };
 
-  // Query tombstones recorded since effectiveSinceIso
-  result.tombstones = await getSyncTombstonesSince(
-    effectiveSinceIso,
-    params.isMaster ? [] : params.allowedBranchIds,
-    params.allowedCategories
-  );
-  if (result.tombstones.length > 0) result.hasChanges = true;
+  const nextCursor: IncrementalSyncCursor = {
+    recTs: recStartTs,
+    recKey: recStartKey,
+    serTs: serStartTs,
+    serKey: serStartKey,
+    tombTs: tombStartTs,
+    tombKey: tombStartKey,
+    metaDone: true,
+  };
+  let hasMoreRecords = false;
+  let hasMoreSerials = false;
+  let hasMoreTombstones = false;
+
+  // 1. Durable cursor-paginated tombstones (PG table when migrated, else full persistent fallback)
+  if (isPostgresConnected && pgPool && tombstonesTableAvailable !== false) {
+    try {
+      recordDbQuery(true);
+      const tRes = await pgQueryWithRetry(
+        `SELECT entity_type, entity_key, branch_id, category, deleted_at
+         FROM sync_tombstones
+         WHERE (deleted_at > $1) OR (deleted_at = $1 AND entity_key > $2)
+         ORDER BY deleted_at ASC, entity_key ASC
+         LIMIT $3`,
+        [tombStartTs, tombStartKey, tombLimit + 1]
+      );
+      tombstonesTableAvailable = true;
+      const rows = tRes.rows || [];
+      hasMoreTombstones = rows.length > tombLimit;
+      const slice = hasMoreTombstones ? rows.slice(0, tombLimit) : rows;
+      slice.forEach((r: any) => {
+        const tsIso = r.deleted_at instanceof Date ? r.deleted_at.toISOString() : String(r.deleted_at);
+        nextCursor.tombTs = tsIso;
+        nextCursor.tombKey = String(r.entity_key);
+        const cat = r.category as StockCategoryId | undefined;
+        if (cat && !canCat(cat)) return;
+        if (!params.isMaster && r.branch_id && !canBranch(r.branch_id)) return;
+        result.tombstones.push({
+          entityType: r.entity_type,
+          entityKey: r.entity_key,
+          branchId: r.branch_id || undefined,
+          category: cat,
+          deletedAt: tsIso,
+        });
+        result.hasChanges = true;
+      });
+    } catch {
+      tombstonesTableAvailable = false;
+    }
+  }
+  if (tombstonesTableAvailable === false || !(isPostgresConnected && pgPool)) {
+    const allTombs = await getSyncTombstonesSince(
+      tombStartTs,
+      params.isMaster ? [] : params.allowedBranchIds,
+      params.allowedCategories
+    );
+    const ordered = allTombs
+      .sort((a, b) => a.deletedAt.localeCompare(b.deletedAt) || a.entityKey.localeCompare(b.entityKey))
+      .filter((t) => t.deletedAt > tombStartTs || (t.deletedAt === tombStartTs && t.entityKey > tombStartKey));
+    hasMoreTombstones = ordered.length > tombLimit;
+    const slice = hasMoreTombstones ? ordered.slice(0, tombLimit) : ordered;
+    result.tombstones = slice;
+    if (slice.length > 0) {
+      const last = slice[slice.length - 1];
+      nextCursor.tombTs = last.deletedAt;
+      nextCursor.tombKey = last.entityKey;
+      result.hasChanges = true;
+    }
+  }
 
   // Map metadata keys -> allowed category gate
   const META_CATEGORY_MAP: Record<string, StockCategoryId | 'any' | 'factory'> = {
@@ -14704,21 +15359,14 @@ export async function getIncrementalSyncDelta(params: {
       if (val.resetDateIST) result.resetDateIST = val.resetDateIST;
       return;
     }
-    if (key === 'columns' && Array.isArray(val)) {
-      result.columns = val;
-    } else if (key === 'team_members' && Array.isArray(val)) {
-      result.teamMembers = val;
-    } else if (key === 'charger_columns' && Array.isArray(val)) {
-      result.chargerColumns = val;
-    } else if (key === 'vehicle_columns' && Array.isArray(val)) {
-      result.vehicleColumns = val;
-    } else if (key === 'chassis_columns' && Array.isArray(val)) {
-      result.chassisColumns = val;
-    } else if (key === 'motor_columns' && Array.isArray(val)) {
-      result.motorColumns = val;
-    } else if (key === 'controller_columns' && Array.isArray(val)) {
-      result.controllerColumns = val;
-    } else if (key === 'branch_transfers' && Array.isArray(val)) {
+    if (key === 'columns' && Array.isArray(val)) result.columns = val;
+    else if (key === 'team_members' && Array.isArray(val)) result.teamMembers = val;
+    else if (key === 'charger_columns' && Array.isArray(val)) result.chargerColumns = val;
+    else if (key === 'vehicle_columns' && Array.isArray(val)) result.vehicleColumns = val;
+    else if (key === 'chassis_columns' && Array.isArray(val)) result.chassisColumns = val;
+    else if (key === 'motor_columns' && Array.isArray(val)) result.motorColumns = val;
+    else if (key === 'controller_columns' && Array.isArray(val)) result.controllerColumns = val;
+    else if (key === 'branch_transfers' && Array.isArray(val)) {
       result.transfers = val.filter(
         (t: any) =>
           (canBranch(t?.fromBranchId) || canBranch(t?.toBranchId)) &&
@@ -14727,7 +15375,6 @@ export async function getIncrementalSyncDelta(params: {
     } else if (key === 'manufacturing_logs' && typeof val === 'object') {
       result.manufacturingLogs = val;
     } else if (typeof val === 'object') {
-      // Filter map entries by branch & timestamp where present so we send minimal delta
       const filtered: Record<string, any> = {};
       Object.entries(val).forEach(([entryKey, item]: [string, any]) => {
         if (!item) return;
@@ -14742,7 +15389,6 @@ export async function getIncrementalSyncDelta(params: {
         filtered[entryKey] = item;
       });
       if (Object.keys(filtered).length === 0) return;
-
       if (key === 'charger_ledgers') result.chargerLedgers = filtered;
       else if (key === 'charger_serials') result.chargerSerials = filtered;
       else if (key === 'charger_records') result.chargerRecords = filtered;
@@ -14769,10 +15415,19 @@ export async function getIncrementalSyncDelta(params: {
         (async () => {
           recordDbQuery(true);
           const recRes = await pgQueryWithRetry(
-            'SELECT date, data FROM stock_records WHERE updated_at > $1 ORDER BY updated_at DESC LIMIT 250',
-            [effectiveSinceIso]
+            `SELECT date, data, updated_at FROM stock_records
+             WHERE (updated_at > $1) OR (updated_at = $1 AND date > $2)
+             ORDER BY updated_at ASC, date ASC
+             LIMIT $3`,
+            [recStartTs, recStartKey, recLimit + 1]
           );
-          recRes.rows.forEach((row: any) => {
+          const rows = recRes.rows || [];
+          hasMoreRecords = rows.length > recLimit;
+          const slice = hasMoreRecords ? rows.slice(0, recLimit) : rows;
+          slice.forEach((row: any) => {
+            const tsIso = row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at);
+            nextCursor.recTs = tsIso;
+            nextCursor.recKey = String(row.date);
             const parsed = typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
             const bId = parsed?.branchId || parseBatteryRecordKey(row.date).branchId;
             if (canBranch(bId)) {
@@ -14786,10 +15441,19 @@ export async function getIncrementalSyncDelta(params: {
         (async () => {
           recordDbQuery(true);
           const serRes = await pgQueryWithRetry(
-            'SELECT serial_no, data FROM battery_serials WHERE updated_at > $1 ORDER BY updated_at DESC LIMIT 500',
-            [effectiveSinceIso]
+            `SELECT serial_no, data, updated_at FROM battery_serials
+             WHERE (updated_at > $1) OR (updated_at = $1 AND serial_no > $2)
+             ORDER BY updated_at ASC, serial_no ASC
+             LIMIT $3`,
+            [serStartTs, serStartKey, serLimit + 1]
           );
-          serRes.rows.forEach((row: any) => {
+          const rows = serRes.rows || [];
+          hasMoreSerials = rows.length > serLimit;
+          const slice = hasMoreSerials ? rows.slice(0, serLimit) : rows;
+          slice.forEach((row: any) => {
+            const tsIso = row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at);
+            nextCursor.serTs = tsIso;
+            nextCursor.serKey = String(row.serial_no);
             const parsed = typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
             if (canBranch(parsed?.branchId)) {
               result.serials[row.serial_no] = parsed;
@@ -14800,28 +15464,33 @@ export async function getIncrementalSyncDelta(params: {
       );
     }
 
-    queries.push(
-      (async () => {
-        recordDbQuery(true);
-        const metaKeyRes = await pgQueryWithRetry(
-          'SELECT key, updated_at FROM battery_metadata WHERE updated_at > $1',
-          [effectiveSinceIso]
-        );
-        const keysToFetch = metaKeyRes.rows
-          .map((r: any) => String(r.key))
-          .filter((k) => isMetaKeyAllowed(k));
-        if (keysToFetch.length > 0) {
+    if (!cursor.metaDone) {
+      queries.push(
+        (async () => {
           recordDbQuery(true);
-          const metaDataRes = await pgQueryWithRetry(
-            'SELECT key, data FROM battery_metadata WHERE key = ANY($1::text[])',
-            [keysToFetch]
+          const metaKeyRes = await pgQueryWithRetry(
+            'SELECT key, updated_at FROM battery_metadata WHERE updated_at > $1',
+            [effectiveSinceIso]
           );
-          metaDataRes.rows.forEach((r: any) => applyChangedMeta(String(r.key), r.data));
-        }
-      })()
-    );
+          const keysToFetch = metaKeyRes.rows
+            .map((r: any) => String(r.key))
+            .filter((k) => isMetaKeyAllowed(k));
+          if (keysToFetch.length > 0) {
+            recordDbQuery(true);
+            const metaDataRes = await pgQueryWithRetry(
+              'SELECT key, data FROM battery_metadata WHERE key = ANY($1::text[])',
+              [keysToFetch]
+            );
+            metaDataRes.rows.forEach((r: any) => applyChangedMeta(String(r.key), r.data));
+          }
+        })()
+      );
+    }
 
     await Promise.all(queries);
+    result.hasMore = hasMoreRecords || hasMoreSerials || hasMoreTombstones;
+    result.nextCursor = result.hasMore ? nextCursor : null;
+    result.checkpointAt = result.hasMore ? undefined : serverTime;
     return result;
   }
 
@@ -14833,12 +15502,21 @@ export async function getIncrementalSyncDelta(params: {
           recordDbQuery(true);
           const { data, error } = await supabaseClient!
             .from('stock_records')
-            .select('date, data')
-            .gt('updated_at', effectiveSinceIso)
-            .order('updated_at', { ascending: false })
-            .limit(250);
+            .select('date, data, updated_at')
+            .gte('updated_at', recStartTs)
+            .order('updated_at', { ascending: true })
+            .order('date', { ascending: true })
+            .limit(recLimit + 1);
           if (error) throw error;
-          (data || []).forEach((row: any) => {
+          const rows = (data || []).filter((r: any) => {
+            const ts = String(r.updated_at || '');
+            return ts > recStartTs || (ts === recStartTs && String(r.date) > recStartKey);
+          });
+          hasMoreRecords = rows.length > recLimit;
+          const slice = hasMoreRecords ? rows.slice(0, recLimit) : rows;
+          slice.forEach((row: any) => {
+            nextCursor.recTs = String(row.updated_at);
+            nextCursor.recKey = String(row.date);
             const parsed = typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
             const bId = parsed?.branchId || parseBatteryRecordKey(row.date).branchId;
             if (canBranch(bId)) {
@@ -14853,12 +15531,21 @@ export async function getIncrementalSyncDelta(params: {
           recordDbQuery(true);
           const { data, error } = await supabaseClient!
             .from('battery_serials')
-            .select('serial_no, data')
-            .gt('updated_at', effectiveSinceIso)
-            .order('updated_at', { ascending: false })
-            .limit(500);
+            .select('serial_no, data, updated_at')
+            .gte('updated_at', serStartTs)
+            .order('updated_at', { ascending: true })
+            .order('serial_no', { ascending: true })
+            .limit(serLimit + 1);
           if (error) throw error;
-          (data || []).forEach((row: any) => {
+          const rows = (data || []).filter((r: any) => {
+            const ts = String(r.updated_at || '');
+            return ts > serStartTs || (ts === serStartTs && String(r.serial_no) > serStartKey);
+          });
+          hasMoreSerials = rows.length > serLimit;
+          const slice = hasMoreSerials ? rows.slice(0, serLimit) : rows;
+          slice.forEach((row: any) => {
+            nextCursor.serTs = String(row.updated_at);
+            nextCursor.serKey = String(row.serial_no);
             const parsed = typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
             if (canBranch(parsed?.branchId)) {
               result.serials[row.serial_no] = parsed;
@@ -14868,56 +15555,84 @@ export async function getIncrementalSyncDelta(params: {
         })()
       );
     }
-
-    queries.push(
-      (async () => {
-        recordDbQuery(true);
-        const { data: metaKeys, error: keysErr } = await supabaseClient!
-          .from('battery_metadata')
-          .select('key, updated_at')
-          .gt('updated_at', effectiveSinceIso);
-        if (keysErr) throw keysErr;
-        const keysToFetch = (metaKeys || [])
-          .map((r: any) => String(r.key))
-          .filter((k) => isMetaKeyAllowed(k));
-        if (keysToFetch.length > 0) {
+    if (!cursor.metaDone) {
+      queries.push(
+        (async () => {
           recordDbQuery(true);
-          const { data: metaRows, error: rowsErr } = await supabaseClient!
+          const { data: metaKeys, error: keysErr } = await supabaseClient!
             .from('battery_metadata')
-            .select('key, data')
-            .in('key', keysToFetch);
-          if (rowsErr) throw rowsErr;
-          (metaRows || []).forEach((r: any) => applyChangedMeta(String(r.key), r.data));
-        }
-      })()
-    );
-
+            .select('key, updated_at')
+            .gt('updated_at', effectiveSinceIso);
+          if (keysErr) throw keysErr;
+          const keysToFetch = (metaKeys || [])
+            .map((r: any) => String(r.key))
+            .filter((k) => isMetaKeyAllowed(k));
+          if (keysToFetch.length > 0) {
+            recordDbQuery(true);
+            const { data: metaRows, error: rowsErr } = await supabaseClient!
+              .from('battery_metadata')
+              .select('key, data')
+              .in('key', keysToFetch);
+            if (rowsErr) throw rowsErr;
+            (metaRows || []).forEach((r: any) => applyChangedMeta(String(r.key), r.data));
+          }
+        })()
+      );
+    }
     await Promise.all(queries);
+    result.hasMore = hasMoreRecords || hasMoreSerials || hasMoreTombstones;
+    result.nextCursor = result.hasMore ? nextCursor : null;
+    result.checkpointAt = result.hasMore ? undefined : serverTime;
     return result;
   }
 
-  // Local JSON fallback (dev mode)
+  // Local JSON fallback (supports cursor pagination for isolated automated testing!)
   const local = readLocalFile();
-  const minMs = Date.parse(effectiveSinceIso);
   if (canCat('battery')) {
-    Object.entries(local.records || {}).forEach(([k, r]: [string, any]) => {
-      if (!r || !canBranch(r.branchId || parseBatteryRecordKey(k).branchId)) return;
-      const ts = Date.parse(r.lastModified || '');
-      if (Number.isFinite(ts) && ts > minMs) {
-        result.records[k] = r;
+    const recEntries = Object.entries(local.records || {})
+      .map(([k, r]: [string, any]) => ({
+        key: k,
+        val: r,
+        ts: r?.lastModified && Number.isFinite(Date.parse(r.lastModified)) ? new Date(r.lastModified).toISOString() : '',
+      }))
+      .filter((e) => e.ts && (e.ts > recStartTs || (e.ts === recStartTs && e.key > recStartKey)))
+      .sort((a, b) => a.ts.localeCompare(b.ts) || a.key.localeCompare(b.key));
+    hasMoreRecords = recEntries.length > recLimit;
+    (hasMoreRecords ? recEntries.slice(0, recLimit) : recEntries).forEach((e) => {
+      nextCursor.recTs = e.ts;
+      nextCursor.recKey = e.key;
+      if (canBranch(e.val?.branchId || parseBatteryRecordKey(e.key).branchId)) {
+        result.records[e.key] = e.val;
         result.hasChanges = true;
       }
     });
-    Object.entries(local.serials || {}).forEach(([k, s]: [string, any]) => {
-      if (!s || !canBranch(s.branchId)) return;
-      const ts = Date.parse(s.updatedAt || s.lastModified || '');
-      if (Number.isFinite(ts) && ts > minMs) {
-        result.serials[k] = s;
+
+    const serEntries = Object.entries(local.serials || {})
+      .map(([k, s]: [string, any]) => ({
+        key: k,
+        val: s,
+        ts:
+          (s?.updatedAt || s?.lastModified) && Number.isFinite(Date.parse(s.updatedAt || s.lastModified))
+            ? new Date(s.updatedAt || s.lastModified).toISOString()
+            : '',
+      }))
+      .filter((e) => e.ts && (e.ts > serStartTs || (e.ts === serStartTs && e.key > serStartKey)))
+      .sort((a, b) => a.ts.localeCompare(b.ts) || a.key.localeCompare(b.key));
+    hasMoreSerials = serEntries.length > serLimit;
+    (hasMoreSerials ? serEntries.slice(0, serLimit) : serEntries).forEach((e) => {
+      nextCursor.serTs = e.ts;
+      nextCursor.serKey = e.key;
+      if (canBranch(e.val?.branchId)) {
+        result.serials[e.key] = e.val;
         result.hasChanges = true;
       }
     });
   }
+  result.hasMore = hasMoreRecords || hasMoreSerials || hasMoreTombstones;
+  result.nextCursor = result.hasMore ? nextCursor : null;
+  result.checkpointAt = result.hasMore ? undefined : serverTime;
   return result;
 }
+
 
 
