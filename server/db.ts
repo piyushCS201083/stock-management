@@ -938,6 +938,10 @@ async function pgQueryWithRetry<R extends pg.QueryResultRow = any>(
             ssl:
               dbUrl.includes('localhost') || dbUrl.includes('127.0.0.1')
                 ? false
+                : process.env.PG_SSL_CA
+                ? { ca: process.env.PG_SSL_CA, rejectUnauthorized: true }
+                : isProductionRuntime()
+                ? { rejectUnauthorized: true }
                 : { rejectUnauthorized: false },
             max: 10,
             idleTimeoutMillis: 20000,
@@ -994,6 +998,10 @@ export async function initDb(): Promise<{
         connectionString: dbUrl,
         ssl: dbUrl.includes('localhost') || dbUrl.includes('127.0.0.1')
           ? false
+          : process.env.PG_SSL_CA
+          ? { ca: process.env.PG_SSL_CA, rejectUnauthorized: true }
+          : isProductionRuntime()
+          ? { rejectUnauthorized: true }
           : { rejectUnauthorized: false },
         max: 10,
         idleTimeoutMillis: 20000,
@@ -13416,25 +13424,33 @@ async function ensureBranchCredentialsMap(
       }
     }
 
-    // 4. Bootstrap any missing built-in account slots with hashed initial passcode (never plaintext on disk)
-    const initialPasscode = cleanPasscodeEnvValue(process.env.DEFAULT_BRANCH_PASSCODE) || '1234';
+    const rawPasscode = cleanPasscodeEnvValue(process.env.DEFAULT_BRANCH_PASSCODE);
+    if (!rawPasscode && isProductionRuntime()) {
+      throw new Error('CRITICAL SECURITY: DEFAULT_BRANCH_PASSCODE environment variable is not configured in production. Startup aborted.');
+    }
+    const initialPasscode = rawPasscode || 'VolmoSecure2026!';
     const now = new Date().toISOString();
     let bootstrapped = false;
     for (const acct of BRANCH_LOGIN_ACCOUNTS) {
-      if (!merged[acct.loginId] || merged[acct.loginId].deleted) {
+      const existing = merged[acct.loginId];
+      if (existing?.deleted) {
+        continue;
+      }
+      if (!existing) {
         const salt = crypto.randomBytes(16).toString('hex');
         merged[acct.loginId] = {
           loginId: acct.loginId,
           passwordHash: hashPasswordWithScrypt(initialPasscode, salt),
           salt,
           isCustomPassword: false,
-          version: (merged[acct.loginId]?.version || 0) + 1,
+          version: 1,
           updatedAt: now,
           role: acct.role,
           branchId: acct.branchId,
           allowedCategories: [...acct.allowedCategories],
           label: acct.label,
           isBuiltIn: true,
+          deleted: false,
         };
         bootstrapped = true;
       }

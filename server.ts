@@ -183,6 +183,20 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
 
+app.set('trust proxy', 1);
+
+if (isProduction) {
+  const corsOriginEnv = process.env.CORS_ORIGIN;
+  if (!corsOriginEnv || corsOriginEnv.trim() === '*' || corsOriginEnv.trim() === '') {
+    throw new Error('CRITICAL SECURITY: CORS_ORIGIN environment variable must be explicitly configured and cannot be wildcard (*) or empty in production.');
+  }
+  const adminSecretEnv = process.env.ADMIN_SESSION_SECRET;
+  const branchSecretEnv = process.env.BRANCH_SESSION_SECRET;
+  if (!adminSecretEnv || !branchSecretEnv || adminSecretEnv.length < 32 || branchSecretEnv.length < 32) {
+    throw new Error('CRITICAL SECURITY: ADMIN_SESSION_SECRET and BRANCH_SESSION_SECRET must be configured with strong secrets (>=32 chars) in production.');
+  }
+}
+
 // Admin Session Signing Secret (uses env override or persistent DB-backed secret)
 const ADMIN_TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 const revokedTokenJtis = new Set<string>();
@@ -864,7 +878,7 @@ app.get('/api/db/status', async (req, res) => {
   res.json(db);
 });
 
-app.post('/api/db/test', async (req, res) => {
+app.post('/api/db/test', requireAdmin, async (req, res) => {
   try {
     const result = await initDb();
     const db = await pingRemoteDb(true);
@@ -2006,11 +2020,16 @@ app.get('/api/team', requireBranchAccess, async (req: express.Request & { branch
   }
 });
 
-app.post('/api/team', requireBranchAccess, async (req, res) => {
+app.post('/api/team', requireAdmin, async (req, res) => {
   try {
     const team = req.body;
     if (!Array.isArray(team)) {
       return res.status(400).json({ success: false, error: 'Team members must be an array' });
+    }
+    for (const m of team) {
+      if (!m || typeof m.id !== 'string' || typeof m.name !== 'string' || typeof m.role !== 'string') {
+        return res.status(400).json({ success: false, error: 'Invalid team member payload: id, name, and role are required.' });
+      }
     }
     const result = await saveTeamMembersWithStatus(team);
     const dbMeta = getDbResponseMeta();
@@ -4400,7 +4419,7 @@ app.post('/api/backup-permanent', requireAdmin, async (req, res) => {
 });
 
 // Cloudinary Cloud Space Backup & Snapshot Restore Routes
-app.get('/api/cloud/cloudinary/status', (req, res) => {
+app.get('/api/cloud/cloudinary/status', requireAdmin, (req, res) => {
   res.json({
     success: true,
     ...getCloudinaryStatus(),

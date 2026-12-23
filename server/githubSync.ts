@@ -70,6 +70,15 @@ export async function commitHashedCredentialsToGitHub(
   }
 
   const safePath = fileRelativePath.replace(/^\/+/, '');
+  if (safePath.toLowerCase().includes('credential') || safePath.includes('branch-credentials')) {
+    return {
+      configured: true,
+      synced: false,
+      repo: cfg.repo,
+      branch: cfg.branch,
+      message: 'Automatic synchronization of credential files to GitHub is permanently disabled for security.',
+    };
+  }
   if (!safePath || safePath.includes('..') || !/^[A-Za-z0-9_.\-/]+$/.test(safePath)) {
     return {
       configured: true,

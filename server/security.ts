@@ -104,7 +104,6 @@ export function createRateLimiter(options: RateLimitOptions) {
     }
 
     const clientIp = (
-      String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() ||
       req.ip ||
       req.socket.remoteAddress ||
       'unknown'
