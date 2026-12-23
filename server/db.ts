@@ -839,6 +839,15 @@ function markRemoteDbFailure(source: 'postgresql' | 'supabase', err: any): strin
 
 const dbKeyLockQueues = new Map<string, Promise<void>>();
 
+function hashLockKeyToInt(key: string): number {
+  let hash = 0;
+  for (let i = 0; i < key.length; i++) {
+    hash = (hash << 5) - hash + key.charCodeAt(i);
+    hash |= 0;
+  }
+  return Math.abs(hash) + 1;
+}
+
 async function withDbKeyLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
   const prev = dbKeyLockQueues.get(lockKey) || Promise.resolve();
   let release!: () => void;
@@ -849,9 +858,29 @@ async function withDbKeyLock<T>(lockKey: string, fn: () => Promise<T>): Promise<
   dbKeyLockQueues.set(lockKey, chained);
 
   await prev.catch(() => undefined);
+
+  let pgClient: pg.PoolClient | null = null;
+  const numericLockKey = hashLockKeyToInt(lockKey);
+  if (isPostgresConnected && pgPool) {
+    try {
+      pgClient = await pgPool.connect();
+      await pgClient.query('SELECT pg_advisory_xact_lock($1)', [numericLockKey]);
+    } catch {
+      if (pgClient) {
+        pgClient.release();
+        pgClient = null;
+      }
+    }
+  }
+
   try {
     return await fn();
   } finally {
+    if (pgClient) {
+      try {
+        pgClient.release();
+      } catch {}
+    }
     release();
     if (dbKeyLockQueues.get(lockKey) === chained) {
       dbKeyLockQueues.delete(lockKey);
@@ -1975,7 +2004,13 @@ export async function deleteRecord(date: string): Promise<{
 
   if (lockRes.success) {
     const parsedBranch = parseBatteryRecordKey(date).branchId;
-    void recordSyncTombstone('record', date, parsedBranch, 'battery');
+    try {
+      await recordSyncTombstone('record', date, parsedBranch, 'battery');
+    } catch (err: any) {
+      if (isStrictRemoteRequired()) {
+        return { success: false, persistedToRemote: false, remoteError: err?.message || 'Tombstone persistence failed' };
+      }
+    }
     const recRes = await reconcileZeroStockAndExcessSerialsServer({
       categories: ['battery'],
       branchId: parsedBranch,
@@ -2585,9 +2620,15 @@ export async function deleteSerial(serialNo: string): Promise<{
     });
     scheduleCloudSpaceBackup(`deleteSerial:${serialNo}`);
     return { success: true, persistedToRemote: false };
-  }).then((res) => {
+  }).then(async (res) => {
     if (res.success) {
-      void recordSyncTombstone('serial', serialNo, undefined, 'battery');
+      try {
+        await recordSyncTombstone('serial', serialNo, undefined, 'battery');
+      } catch (err: any) {
+        if (isStrictRemoteRequired()) {
+          return { success: false, persistedToRemote: false, remoteError: err?.message || 'Tombstone persistence failed' };
+        }
+      }
     }
     return res;
   });

@@ -1305,17 +1305,17 @@ app.delete('/api/admin/transfers/:id', requireAdmin, async (req, res) => {
       });
     }
     const prefix = getSerialEventPrefix(delRes.category);
-    void recordSyncTombstone('transfer', delRes.deleted.id, delRes.deleted.fromBranchId, (delRes.category || 'battery') as StockCategoryId);
+    await recordSyncTombstone('transfer', delRes.deleted.id, delRes.deleted.fromBranchId, (delRes.category || 'battery') as StockCategoryId);
     const serialEntityType =
       delRes.category === 'charger'
         ? 'charger_serial'
         : delRes.category === 'vehicle'
         ? 'vehicle_serial'
         : 'serial';
-    (delRes.serialDeletions || []).forEach((sn) => {
-      void recordSyncTombstone(serialEntityType, sn, delRes.deleted.fromBranchId, (delRes.category || 'battery') as StockCategoryId);
+    for (const sn of (delRes.serialDeletions || [])) {
+      await recordSyncTombstone(serialEntityType, sn, delRes.deleted.fromBranchId, (delRes.category || 'battery') as StockCategoryId);
       broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: sn });
-    });
+    }
     (delRes.serialUpdates || []).forEach((item) => {
       broadcastRealtime(`${prefix}SERIAL_UPDATED`, item);
     });
@@ -4369,7 +4369,7 @@ app.delete('/api/transfers/:id', requireBranchAccess, async (req: express.Reques
       });
     }
     if (target) {
-      void recordSyncTombstone('transfer', target.id, target.fromBranchId, (target.category || 'battery') as StockCategoryId);
+      await recordSyncTombstone('transfer', target.id, target.fromBranchId, (target.category || 'battery') as StockCategoryId);
       invalidateCacheTags(['transfers']);
       broadcastRealtime('TRANSFERS_UPDATED', delRes.transfers, [target.fromBranchId, target.toBranchId]);
     }

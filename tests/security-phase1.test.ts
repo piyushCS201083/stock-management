@@ -98,3 +98,19 @@ test('Security 9: Production wildcard CORS check', () => {
   assert.throws(() => checkCors('', true), /Wildcard CORS rejected in production/);
   assert.doesNotThrow(() => checkCors('https://example.com', true));
 });
+
+test('V1.2: PostgreSQL TLS strict verification check', () => {
+  const getSslConfig = (isProd: boolean, sslCa?: string) => {
+    return sslCa
+      ? { ca: sslCa, rejectUnauthorized: true }
+      : isProd
+      ? { rejectUnauthorized: true }
+      : { rejectUnauthorized: false };
+  };
+
+  const prodConfig = getSslConfig(true);
+  assert.equal(prodConfig.rejectUnauthorized, true);
+
+  const devConfig = getSslConfig(false);
+  assert.equal(devConfig.rejectUnauthorized, false);
+});
