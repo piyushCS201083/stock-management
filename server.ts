@@ -1305,15 +1305,31 @@ app.delete('/api/admin/transfers/:id', requireAdmin, async (req, res) => {
       });
     }
     const prefix = getSerialEventPrefix(delRes.category);
-    await recordSyncTombstone('transfer', delRes.deleted.id, delRes.deleted.fromBranchId, (delRes.category || 'battery') as StockCategoryId);
-    const serialEntityType =
+    const serialEntityType: Parameters<typeof recordSyncTombstone>[0] =
       delRes.category === 'charger'
         ? 'charger_serial'
         : delRes.category === 'vehicle'
         ? 'vehicle_serial'
+        : delRes.category === 'chassis'
+        ? 'chassis_serial'
+        : delRes.category === 'motor'
+        ? 'motor_serial'
+        : delRes.category === 'controller'
+        ? 'controller_serial'
         : 'serial';
     for (const sn of (delRes.serialDeletions || [])) {
-      await recordSyncTombstone(serialEntityType, sn, delRes.deleted.fromBranchId, (delRes.category || 'battery') as StockCategoryId);
+      try {
+        await recordSyncTombstone(serialEntityType, sn, delRes.deleted.fromBranchId, (delRes.category || 'battery') as StockCategoryId);
+      } catch (err: any) {
+        if (isStrictRemoteRequired()) {
+          return res.status(503).json({
+            success: false,
+            ...dbMeta,
+            persistedToRemote: false,
+            error: err?.message || 'Tombstone persistence failed',
+          });
+        }
+      }
       broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: sn });
     }
     (delRes.serialUpdates || []).forEach((item) => {
@@ -1930,7 +1946,6 @@ app.delete('/api/records/:date', requireBranchAccess, requireBranchCategory('bat
     if (delRes.success) {
       broadcastRealtime('RECORD_DELETED', { date: req.params.date }, [targetBranch]);
       (delRes.reconciledDeletedSerials || []).forEach((sn) => {
-        void recordSyncTombstone('serial', sn, targetBranch, 'battery');
         broadcastRealtime('SERIAL_DELETED', { serialNo: sn }, [targetBranch]);
       });
     }
@@ -2410,7 +2425,7 @@ app.delete('/api/serials/:serialNo', requireBranchAccess, requireBranchCategory(
     if (existing && !isBranchAllowed(req.branchAccess, bId)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch serial' });
     }
-    const delRes = await deleteSerial(req.params.serialNo);
+    const delRes = await deleteSerial(req.params.serialNo, bId);
     const dbMeta = getDbResponseMeta();
     if (isStrictRemoteRequired() && (!delRes.success || !delRes.persistedToRemote)) {
       return res.status(503).json({
@@ -2421,7 +2436,6 @@ app.delete('/api/serials/:serialNo', requireBranchAccess, requireBranchCategory(
       });
     }
     if (delRes.success) {
-      void recordSyncTombstone('serial', req.params.serialNo, bId, 'battery');
       broadcastRealtime('SERIAL_DELETED', { serialNo: req.params.serialNo }, [bId]);
     }
     res.json({
@@ -2539,10 +2553,8 @@ app.delete('/api/charger-records/:date', requireBranchAccess, requireBranchCateg
       });
     }
     if (delRes.success) {
-      void recordSyncTombstone('charger_record', req.params.date, targetBranch, 'charger');
       broadcastRealtime('CHARGER_RECORD_DELETED', { date: req.params.date }, [targetBranch]);
       (delRes.reconciledDeletedSerials || []).forEach((sn) => {
-        void recordSyncTombstone('charger_serial', sn, targetBranch, 'charger');
         broadcastRealtime('CHARGER_SERIAL_DELETED', { serialNo: sn }, [targetBranch]);
       });
     }
@@ -2758,7 +2770,6 @@ app.delete('/api/charger-serials/:serialNo', requireBranchAccess, requireBranchC
       });
     }
     if (delRes.success) {
-      void recordSyncTombstone('charger_serial', req.params.serialNo, bId, 'charger');
       broadcastRealtime('CHARGER_SERIAL_DELETED', { serialNo: req.params.serialNo }, [bId]);
     }
     res.json({
@@ -3146,10 +3157,8 @@ app.delete('/api/vehicle-records/:date', requireBranchAccess, requireBranchCateg
       });
     }
     if (delRes.success) {
-      void recordSyncTombstone('vehicle_record', req.params.date, targetBranch, 'vehicle');
       broadcastRealtime('VEHICLE_RECORD_DELETED', { date: req.params.date }, [targetBranch]);
       (delRes.reconciledDeletedSerials || []).forEach((sn) => {
-        void recordSyncTombstone('vehicle_serial', sn, targetBranch, 'vehicle');
         broadcastRealtime('VEHICLE_SERIAL_DELETED', { serialNo: sn }, [targetBranch]);
       });
     }
@@ -3365,7 +3374,6 @@ app.delete('/api/vehicle-serials/:serialNo', requireBranchAccess, requireBranchC
       });
     }
     if (delRes.success) {
-      void recordSyncTombstone('vehicle_serial', req.params.serialNo, bId, 'vehicle');
       broadcastRealtime('VEHICLE_SERIAL_DELETED', { serialNo: req.params.serialNo }, [bId]);
     }
     res.json({
@@ -3613,20 +3621,8 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           });
         }
         if (delRes.success) {
-          void recordSyncTombstone(
-            `${componentCategory}_record` as any,
-            req.params.date,
-            FACTORY_BRANCH_ID,
-            componentCategory
-          );
           broadcastRealtime(`${upperPrefix}_RECORD_DELETED`, { date: req.params.date }, [FACTORY_BRANCH_ID]);
           (delRes.reconciledDeletedSerials || []).forEach((sn) => {
-            void recordSyncTombstone(
-              `${componentCategory}_serial` as any,
-              sn,
-              FACTORY_BRANCH_ID,
-              componentCategory
-            );
             broadcastRealtime(`${upperPrefix}_SERIAL_DELETED`, { serialNo: sn }, [FACTORY_BRANCH_ID]);
           });
         }
@@ -3857,12 +3853,6 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           });
         }
         if (delRes.success) {
-          void recordSyncTombstone(
-            `${componentCategory}_serial` as any,
-            req.params.serialNo,
-            FACTORY_BRANCH_ID,
-            componentCategory
-          );
           broadcastRealtime(
             `${upperPrefix}_SERIAL_DELETED`,
             { serialNo: req.params.serialNo },
@@ -4369,7 +4359,6 @@ app.delete('/api/transfers/:id', requireBranchAccess, async (req: express.Reques
       });
     }
     if (target) {
-      await recordSyncTombstone('transfer', target.id, target.fromBranchId, (target.category || 'battery') as StockCategoryId);
       invalidateCacheTags(['transfers']);
       broadcastRealtime('TRANSFERS_UPDATED', delRes.transfers, [target.fromBranchId, target.toBranchId]);
     }

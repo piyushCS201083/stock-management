@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import pg from 'pg';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import {
@@ -837,18 +838,93 @@ function markRemoteDbFailure(source: 'postgresql' | 'supabase', err: any): strin
   return msg;
 }
 
+interface PgTxContext {
+  client: pg.PoolClient;
+  heldLocks: Set<string>;
+  savepointSeq: number;
+  aborted: boolean;
+}
+
+const pgTxStorage = new AsyncLocalStorage<PgTxContext>();
 const dbKeyLockQueues = new Map<string, Promise<void>>();
 
-function hashLockKeyToInt(key: string): number {
-  let hash = 0;
-  for (let i = 0; i < key.length; i++) {
-    hash = (hash << 5) - hash + key.charCodeAt(i);
-    hash |= 0;
+export function hashLockKeyToBigInt(key: string): string {
+  return crypto.createHash('sha256').update(String(key)).digest().readBigInt64BE(0).toString();
+}
+
+export function buildPgSslConfig(
+  dbUrl: string,
+  env: NodeJS.ProcessEnv = process.env
+): false | { rejectUnauthorized: boolean; ca?: string } {
+  const lower = String(dbUrl || '').toLowerCase();
+  if (lower.includes('localhost') || lower.includes('127.0.0.1') || lower.includes('[::1]')) {
+    return false;
   }
-  return Math.abs(hash) + 1;
+
+  const rawCa = env.PG_SSL_CA?.trim();
+  if (rawCa) {
+    let ca = rawCa.replace(/\\n/g, '\n');
+    if (!ca.includes('-----BEGIN') && fs.existsSync(rawCa)) {
+      ca = fs.readFileSync(rawCa, 'utf-8');
+    }
+    return { ca, rejectUnauthorized: true };
+  }
+
+  const isProd = Boolean(
+    env.RENDER === 'true' ||
+      env.RENDER_SERVICE_ID ||
+      env.NODE_ENV === 'production'
+  );
+  if (!isProd && env.PG_SSL_ALLOW_SELF_SIGNED === 'true') {
+    return { rejectUnauthorized: false };
+  }
+  return { rejectUnauthorized: true };
+}
+
+async function withPgSavepoint<T>(fn: () => Promise<T>): Promise<T> {
+  const ctx = pgTxStorage.getStore();
+  if (!ctx) {
+    return fn();
+  }
+  const spName = `sp_${++ctx.savepointSeq}`;
+  const prevAborted = ctx.aborted;
+  await ctx.client.query(`SAVEPOINT ${spName}`);
+  try {
+    const result = await fn();
+    await ctx.client.query(`RELEASE SAVEPOINT ${spName}`);
+    return result;
+  } catch (err) {
+    try {
+      await ctx.client.query(`ROLLBACK TO SAVEPOINT ${spName}`);
+      await ctx.client.query(`RELEASE SAVEPOINT ${spName}`);
+      ctx.aborted = prevAborted;
+    } catch {
+      ctx.aborted = true;
+    }
+    throw err;
+  }
 }
 
 async function withDbKeyLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
+  const activeCtx = pgTxStorage.getStore();
+
+  // Re-entrant acquisition of a lock already held in the current PostgreSQL transaction
+  if (activeCtx && activeCtx.heldLocks.has(lockKey)) {
+    return fn();
+  }
+
+  // Nested lock acquisition on a different key within the same PostgreSQL transaction:
+  // use a SAVEPOINT and acquire the advisory lock on the SAME transaction client.
+  if (activeCtx) {
+    const lockId64 = hashLockKeyToBigInt(lockKey);
+    return withPgSavepoint(async () => {
+      await activeCtx.client.query('SELECT pg_advisory_xact_lock($1::bigint)', [lockId64]);
+      activeCtx.heldLocks.add(lockKey);
+      return fn();
+    });
+  }
+
+  // Top-level acquisition: serialize in-process callers on the same key first
   const prev = dbKeyLockQueues.get(lockKey) || Promise.resolve();
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
@@ -859,28 +935,43 @@ async function withDbKeyLock<T>(lockKey: string, fn: () => Promise<T>): Promise<
 
   await prev.catch(() => undefined);
 
-  let pgClient: pg.PoolClient | null = null;
-  const numericLockKey = hashLockKeyToInt(lockKey);
-  if (isPostgresConnected && pgPool) {
-    try {
-      pgClient = await pgPool.connect();
-      await pgClient.query('SELECT pg_advisory_xact_lock($1)', [numericLockKey]);
-    } catch {
-      if (pgClient) {
-        pgClient.release();
-        pgClient = null;
-      }
-    }
-  }
-
   try {
-    return await fn();
-  } finally {
-    if (pgClient) {
-      try {
-        pgClient.release();
-      } catch {}
+    const hasTxPool = Boolean(
+      isPostgresConnected && pgPool && typeof (pgPool as any).connect === 'function'
+    );
+    if (!hasTxPool) {
+      return await fn();
     }
+
+    const client = await pgPool!.connect();
+    let began = false;
+    const ctx: PgTxContext = {
+      client,
+      heldLocks: new Set([lockKey]),
+      savepointSeq: 0,
+      aborted: false,
+    };
+    const lockId64 = hashLockKeyToBigInt(lockKey);
+    try {
+      await client.query('BEGIN');
+      began = true;
+      await client.query('SELECT pg_advisory_xact_lock($1::bigint)', [lockId64]);
+      const result = await pgTxStorage.run(ctx, fn);
+      if (ctx.aborted) {
+        await client.query('ROLLBACK');
+      } else {
+        await client.query('COMMIT');
+      }
+      return result;
+    } catch (err) {
+      if (began) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  } finally {
     release();
     if (dbKeyLockQueues.get(lockKey) === chained) {
       dbKeyLockQueues.delete(lockKey);
@@ -944,6 +1035,17 @@ async function pgQueryWithRetry<R extends pg.QueryResultRow = any>(
   text: string,
   params?: any[]
 ): Promise<pg.QueryResult<R>> {
+  const activeCtx = pgTxStorage.getStore();
+  if (activeCtx) {
+    recordDbQuery(false);
+    try {
+      return await activeCtx.client.query<R>(text, params);
+    } catch (err: any) {
+      activeCtx.aborted = true;
+      throw err;
+    }
+  }
+
   if (!pgPool) {
     throw new Error('PostgreSQL pool unavailable');
   }
@@ -964,14 +1066,7 @@ async function pgQueryWithRetry<R extends pg.QueryResultRow = any>(
           const oldPool = pgPool;
           const nextPool = new Pool({
             connectionString: dbUrl,
-            ssl:
-              dbUrl.includes('localhost') || dbUrl.includes('127.0.0.1')
-                ? false
-                : process.env.PG_SSL_CA
-                ? { ca: process.env.PG_SSL_CA, rejectUnauthorized: true }
-                : isProductionRuntime()
-                ? { rejectUnauthorized: true }
-                : { rejectUnauthorized: false },
+            ssl: buildPgSslConfig(dbUrl),
             max: 10,
             idleTimeoutMillis: 20000,
             connectionTimeoutMillis: 10000,
@@ -1025,13 +1120,7 @@ export async function initDb(): Promise<{
       console.log('[DBMS] Connecting to PostgreSQL (Supabase / Cloud)...');
       const pool = new Pool({
         connectionString: dbUrl,
-        ssl: dbUrl.includes('localhost') || dbUrl.includes('127.0.0.1')
-          ? false
-          : process.env.PG_SSL_CA
-          ? { ca: process.env.PG_SSL_CA, rejectUnauthorized: true }
-          : isProductionRuntime()
-          ? { rejectUnauthorized: true }
-          : { rejectUnauthorized: false },
+        ssl: buildPgSslConfig(dbUrl),
         max: 10,
         idleTimeoutMillis: 20000,
         connectionTimeoutMillis: 10000,
@@ -1842,15 +1931,17 @@ export async function saveRecordWithStatus(
         throw new Error('PostgreSQL write confirmation returned 0 rows');
       }
 
-      await pgQueryWithRetry('INSERT INTO audit_logs (action, details) VALUES ($1, $2)', [
-        'SAVE_RECORD',
-        JSON.stringify({
-          key: storageKey,
-          date: record.date,
-          branchId,
-          performedBy: updatedRecord.lastModifiedBy || 'system',
-        }),
-      ]).catch(() => {});
+      await withPgSavepoint(() =>
+        pgQueryWithRetry('INSERT INTO audit_logs (action, details) VALUES ($1, $2)', [
+          'SAVE_RECORD',
+          JSON.stringify({
+            key: storageKey,
+            date: record.date,
+            branchId,
+            performedBy: updatedRecord.lastModifiedBy || 'system',
+          }),
+        ])
+      ).catch(() => {});
 
       persistedToRemote = true;
       lastVerifiedAt = new Date().toISOString();
@@ -1949,73 +2040,116 @@ export async function deleteRecord(date: string): Promise<{
     return { success: false, persistedToRemote: false, remoteError: 'Valid record date is required' };
   }
 
-  const lockRes = await withDbKeyLock(`record:${date}`, async () => {
-    await assertRemoteDbReadyIfConfigured();
+  const parsedBranch = parseBatteryRecordKey(date).branchId;
+  let lockRes: {
+    success: boolean;
+    persistedToRemote: boolean;
+    remoteError?: string;
+    reconciledDeletedSerials?: string[];
+  };
 
-    if (isPostgresConnected && pgPool) {
-      try {
-        await pgQueryWithRetry('DELETE FROM stock_records WHERE date = $1', [date]);
-        lastVerifiedAt = new Date().toISOString();
-        supabaseLastError = '';
-        scheduleCloudSpaceBackup(`deleteRecord:${date}`);
-        return { success: true, persistedToRemote: true };
-      } catch (err: any) {
-        const remoteError = markRemoteDbFailure('postgresql', err);
-        console.error('[DBMS] PG deleteRecord error:', remoteError);
-        return { success: false, persistedToRemote: false, remoteError };
-      }
-    }
+  try {
+    lockRes = await withDbKeyLock(`record:${date}`, async () => {
+      await assertRemoteDbReadyIfConfigured();
 
-    if (isSupabaseReady && supabaseClient) {
-      try {
-        const { error } = await supabaseClient.from('stock_records').delete().eq('date', date);
-        if (!error) {
+      const persistTombstoneInsideTx = async () => {
+        try {
+          await recordSyncTombstone('record', date, parsedBranch, 'battery');
+        } catch (err: any) {
+          if (isStrictRemoteRequired()) {
+            throw new Error(err?.message || 'Tombstone persistence failed');
+          }
+        }
+      };
+
+      if (isPostgresConnected && pgPool) {
+        try {
+          await pgQueryWithRetry('DELETE FROM stock_records WHERE date = $1', [date]);
+          await persistTombstoneInsideTx();
           lastVerifiedAt = new Date().toISOString();
           supabaseLastError = '';
           scheduleCloudSpaceBackup(`deleteRecord:${date}`);
           return { success: true, persistedToRemote: true };
+        } catch (err: any) {
+          if (isStrictRemoteRequired() && /tombstone/i.test(String(err?.message || ''))) {
+            throw err;
+          }
+          const remoteError = markRemoteDbFailure('postgresql', err);
+          console.error('[DBMS] PG deleteRecord error:', remoteError);
+          if (pgTxStorage.getStore()) {
+            throw err;
+          }
+          return { success: false, persistedToRemote: false, remoteError };
         }
-        const remoteError = markRemoteDbFailure('supabase', error);
-        console.error('[DBMS] Supabase deleteRecord error:', remoteError);
-        return { success: false, persistedToRemote: false, remoteError };
-      } catch (err: any) {
-        const remoteError = markRemoteDbFailure('supabase', err);
-        console.error('[DBMS] Supabase deleteRecord exception:', remoteError);
-        return { success: false, persistedToRemote: false, remoteError };
       }
-    }
 
-    if (isStrictRemoteRequired()) {
-      return {
-        success: false,
-        persistedToRemote: false,
-        remoteError: supabaseLastError || 'Supabase database is disconnected.',
-      };
-    }
-
-    mirrorToLocalFile((local) => {
-      if (local.records[date]) {
-        delete local.records[date];
+      if (isSupabaseReady && supabaseClient) {
+        try {
+          const { error } = await supabaseClient.from('stock_records').delete().eq('date', date);
+          if (!error) {
+            await persistTombstoneInsideTx();
+            lastVerifiedAt = new Date().toISOString();
+            supabaseLastError = '';
+            scheduleCloudSpaceBackup(`deleteRecord:${date}`);
+            return { success: true, persistedToRemote: true };
+          }
+          const remoteError = markRemoteDbFailure('supabase', error);
+          console.error('[DBMS] Supabase deleteRecord error:', remoteError);
+          return { success: false, persistedToRemote: false, remoteError };
+        } catch (err: any) {
+          if (isStrictRemoteRequired() && /tombstone/i.test(String(err?.message || ''))) {
+            return { success: false, persistedToRemote: false, remoteError: err?.message || 'Tombstone persistence failed' };
+          }
+          const remoteError = markRemoteDbFailure('supabase', err);
+          console.error('[DBMS] Supabase deleteRecord exception:', remoteError);
+          return { success: false, persistedToRemote: false, remoteError };
+        }
       }
+
+      if (isStrictRemoteRequired()) {
+        return {
+          success: false,
+          persistedToRemote: false,
+          remoteError: supabaseLastError || 'Supabase database is disconnected.',
+        };
+      }
+
+      mirrorToLocalFile((local) => {
+        if (local.records[date]) {
+          delete local.records[date];
+        }
+      });
+      await persistTombstoneInsideTx();
+      scheduleCloudSpaceBackup(`deleteRecord:${date}`);
+      return { success: true, persistedToRemote: false };
     });
-    scheduleCloudSpaceBackup(`deleteRecord:${date}`);
-    return { success: true, persistedToRemote: false };
-  });
+  } catch (err: any) {
+    return {
+      success: false,
+      persistedToRemote: false,
+      remoteError: err?.message || 'Remote database delete failed',
+    };
+  }
 
   if (lockRes.success) {
-    const parsedBranch = parseBatteryRecordKey(date).branchId;
-    try {
-      await recordSyncTombstone('record', date, parsedBranch, 'battery');
-    } catch (err: any) {
-      if (isStrictRemoteRequired()) {
-        return { success: false, persistedToRemote: false, remoteError: err?.message || 'Tombstone persistence failed' };
-      }
-    }
     const recRes = await reconcileZeroStockAndExcessSerialsServer({
       categories: ['battery'],
       branchId: parsedBranch,
-    }).catch(() => ({ removedCount: 0, removed: [] as Array<{ serialNo: string }> }));
+    }).catch(() => ({ removedCount: 0, removed: [] as Array<{ serialNo: string; branchId?: string }> }));
     if (recRes.removed.length > 0) {
+      for (const r of recRes.removed) {
+        try {
+          await recordSyncTombstone('serial', r.serialNo, r.branchId || parsedBranch, 'battery');
+        } catch (err: any) {
+          if (isStrictRemoteRequired()) {
+            return {
+              success: false,
+              persistedToRemote: false,
+              remoteError: err?.message || 'Tombstone persistence failed',
+            };
+          }
+        }
+      }
       return {
         ...lockRes,
         reconciledDeletedSerials: recRes.removed.map((r) => r.serialNo),
@@ -2137,10 +2271,12 @@ export async function saveTeamMembers(team: TeamMember[]): Promise<TeamMember[]>
 export async function logAudit(action: string, details: any) {
   if (isPostgresConnected && pgPool) {
     try {
-      await pgQueryWithRetry('INSERT INTO audit_logs (action, details) VALUES ($1, $2)', [
-        action,
-        JSON.stringify(details),
-      ]);
+      await withPgSavepoint(() =>
+        pgQueryWithRetry('INSERT INTO audit_logs (action, details) VALUES ($1, $2)', [
+          action,
+          JSON.stringify(details),
+        ])
+      );
       return;
     } catch {
       // ignore if DB transiently fails during non-critical audit log
@@ -2482,31 +2618,57 @@ export async function bulkSaveSerialsWithStatus(
     let remoteError: string | undefined;
 
     if (isPostgresConnected && pgPool) {
-      const client = await pgPool.connect();
-      try {
-        await client.query('BEGIN');
-        for (const item of attributedItems) {
-          const pgRes = await client.query(
-            `INSERT INTO battery_serials (serial_no, data, updated_at)
-             VALUES ($1, $2, NOW())
-             ON CONFLICT (serial_no) DO UPDATE SET data = $2, updated_at = NOW()
-             RETURNING serial_no`,
-            [item.serialNo, JSON.stringify(item)]
-          );
-          if ((pgRes.rowCount || 0) < 1) {
-            throw new Error(`PostgreSQL bulkSaveSerials failed for ${item.serialNo}`);
-          }
+      const activeTx = pgTxStorage.getStore();
+      if (activeTx) {
+        try {
+          await withPgSavepoint(async () => {
+            for (const item of attributedItems) {
+              const pgRes = await activeTx.client.query(
+                `INSERT INTO battery_serials (serial_no, data, updated_at)
+                 VALUES ($1, $2, NOW())
+                 ON CONFLICT (serial_no) DO UPDATE SET data = $2, updated_at = NOW()
+                 RETURNING serial_no`,
+                [item.serialNo, JSON.stringify(item)]
+              );
+              if ((pgRes.rowCount || 0) < 1) {
+                throw new Error(`PostgreSQL bulkSaveSerials failed for ${item.serialNo}`);
+              }
+            }
+          });
+          persistedToRemote = true;
+          lastVerifiedAt = new Date().toISOString();
+          supabaseLastError = '';
+        } catch (err: any) {
+          remoteError = markRemoteDbFailure('postgresql', err);
+          console.error('[DBMS] PG bulkSaveSerials error:', remoteError);
         }
-        await client.query('COMMIT');
-        persistedToRemote = true;
-        lastVerifiedAt = new Date().toISOString();
-        supabaseLastError = '';
-      } catch (err: any) {
-        await client.query('ROLLBACK').catch(() => {});
-        remoteError = markRemoteDbFailure('postgresql', err);
-        console.error('[DBMS] PG bulkSaveSerials error:', remoteError);
-      } finally {
-        client.release();
+      } else {
+        const client = await pgPool.connect();
+        try {
+          await client.query('BEGIN');
+          for (const item of attributedItems) {
+            const pgRes = await client.query(
+              `INSERT INTO battery_serials (serial_no, data, updated_at)
+               VALUES ($1, $2, NOW())
+               ON CONFLICT (serial_no) DO UPDATE SET data = $2, updated_at = NOW()
+               RETURNING serial_no`,
+              [item.serialNo, JSON.stringify(item)]
+            );
+            if ((pgRes.rowCount || 0) < 1) {
+              throw new Error(`PostgreSQL bulkSaveSerials failed for ${item.serialNo}`);
+            }
+          }
+          await client.query('COMMIT');
+          persistedToRemote = true;
+          lastVerifiedAt = new Date().toISOString();
+          supabaseLastError = '';
+        } catch (err: any) {
+          await client.query('ROLLBACK').catch(() => {});
+          remoteError = markRemoteDbFailure('postgresql', err);
+          console.error('[DBMS] PG bulkSaveSerials error:', remoteError);
+        } finally {
+          client.release();
+        }
       }
     } else if (isSupabaseReady && supabaseClient) {
       try {
@@ -2557,7 +2719,10 @@ export async function bulkSaveSerials(
   return res.items;
 }
 
-export async function deleteSerial(serialNo: string): Promise<{
+export async function deleteSerial(
+  serialNo: string,
+  branchIdHint?: string
+): Promise<{
   success: boolean;
   persistedToRemote: boolean;
   remoteError?: string;
@@ -2566,72 +2731,101 @@ export async function deleteSerial(serialNo: string): Promise<{
     return { success: false, persistedToRemote: false, remoteError: 'Valid serialNo is required' };
   }
 
-  return withDbKeyLock(`serial:${serialNo.trim()}`, async () => {
-    await assertRemoteDbReadyIfConfigured();
+  try {
+    return await withDbKeyLock(`serial:${serialNo.trim()}`, async () => {
+      await assertRemoteDbReadyIfConfigured();
 
-    if (isPostgresConnected && pgPool) {
-      try {
-        await pgQueryWithRetry('DELETE FROM battery_serials WHERE serial_no = $1', [serialNo]);
-        lastVerifiedAt = new Date().toISOString();
-        supabaseLastError = '';
-        scheduleCloudSpaceBackup(`deleteSerial:${serialNo}`);
-        return { success: true, persistedToRemote: true };
-      } catch (err: any) {
-        const remoteError = markRemoteDbFailure('postgresql', err);
-        console.error('[DBMS] PG deleteSerial error:', remoteError);
-        return { success: false, persistedToRemote: false, remoteError };
+      let resolvedBranch = branchIdHint;
+      if (!resolvedBranch) {
+        try {
+          const existing = await getSerial(serialNo);
+          resolvedBranch = existing?.branchId || undefined;
+        } catch {
+          resolvedBranch = undefined;
+        }
       }
-    }
 
-    if (isSupabaseReady && supabaseClient) {
-      try {
-        const { error } = await supabaseClient
-          .from('battery_serials')
-          .delete()
-          .eq('serial_no', serialNo);
-        if (!error) {
+      const persistTombstoneInsideTx = async () => {
+        try {
+          await recordSyncTombstone('serial', serialNo, resolvedBranch, 'battery');
+        } catch (err: any) {
+          if (isStrictRemoteRequired()) {
+            throw new Error(err?.message || 'Tombstone persistence failed');
+          }
+        }
+      };
+
+      if (isPostgresConnected && pgPool) {
+        try {
+          await pgQueryWithRetry('DELETE FROM battery_serials WHERE serial_no = $1', [serialNo]);
+          await persistTombstoneInsideTx();
           lastVerifiedAt = new Date().toISOString();
           supabaseLastError = '';
           scheduleCloudSpaceBackup(`deleteSerial:${serialNo}`);
           return { success: true, persistedToRemote: true };
+        } catch (err: any) {
+          if (isStrictRemoteRequired() && /tombstone/i.test(String(err?.message || ''))) {
+            throw err;
+          }
+          const remoteError = markRemoteDbFailure('postgresql', err);
+          console.error('[DBMS] PG deleteSerial error:', remoteError);
+          if (pgTxStorage.getStore()) {
+            throw err;
+          }
+          return { success: false, persistedToRemote: false, remoteError };
         }
-        const remoteError = markRemoteDbFailure('supabase', error);
-        console.error('[DBMS] Supabase deleteSerial error:', remoteError);
-        return { success: false, persistedToRemote: false, remoteError };
-      } catch (err: any) {
-        const remoteError = markRemoteDbFailure('supabase', err);
-        console.error('[DBMS] Supabase deleteSerial exception:', remoteError);
-        return { success: false, persistedToRemote: false, remoteError };
       }
-    }
 
-    if (isStrictRemoteRequired()) {
-      return {
-        success: false,
-        persistedToRemote: false,
-        remoteError: supabaseLastError || 'Supabase database is disconnected.',
-      };
-    }
-
-    mirrorToLocalFile((local) => {
-      if (local.serials && local.serials[serialNo]) {
-        delete local.serials[serialNo];
+      if (isSupabaseReady && supabaseClient) {
+        try {
+          const { error } = await supabaseClient
+            .from('battery_serials')
+            .delete()
+            .eq('serial_no', serialNo);
+          if (!error) {
+            await persistTombstoneInsideTx();
+            lastVerifiedAt = new Date().toISOString();
+            supabaseLastError = '';
+            scheduleCloudSpaceBackup(`deleteSerial:${serialNo}`);
+            return { success: true, persistedToRemote: true };
+          }
+          const remoteError = markRemoteDbFailure('supabase', error);
+          console.error('[DBMS] Supabase deleteSerial error:', remoteError);
+          return { success: false, persistedToRemote: false, remoteError };
+        } catch (err: any) {
+          if (isStrictRemoteRequired() && /tombstone/i.test(String(err?.message || ''))) {
+            return { success: false, persistedToRemote: false, remoteError: err?.message || 'Tombstone persistence failed' };
+          }
+          const remoteError = markRemoteDbFailure('supabase', err);
+          console.error('[DBMS] Supabase deleteSerial exception:', remoteError);
+          return { success: false, persistedToRemote: false, remoteError };
+        }
       }
+
+      if (isStrictRemoteRequired()) {
+        return {
+          success: false,
+          persistedToRemote: false,
+          remoteError: supabaseLastError || 'Supabase database is disconnected.',
+        };
+      }
+
+      mirrorToLocalFile((local) => {
+        if (local.serials && local.serials[serialNo]) {
+          delete local.serials[serialNo];
+        }
+      });
+      await persistTombstoneInsideTx();
+      scheduleCloudSpaceBackup(`deleteSerial:${serialNo}`);
+      return { success: true, persistedToRemote: false };
     });
-    scheduleCloudSpaceBackup(`deleteSerial:${serialNo}`);
-    return { success: true, persistedToRemote: false };
-  }).then(async (res) => {
-    if (res.success) {
-      try {
-        await recordSyncTombstone('serial', serialNo, undefined, 'battery');
-      } catch (err: any) {
-        if (isStrictRemoteRequired()) {
-          return { success: false, persistedToRemote: false, remoteError: err?.message || 'Tombstone persistence failed' };
-        }
-      }
-    }
-    return res;
-  });
+  } catch (err: any) {
+    return {
+      success: false,
+      persistedToRemote: false,
+      remoteError: err?.message || 'Remote database delete failed',
+    };
+  }
 }
 
 // =========================================================================
@@ -2752,31 +2946,57 @@ async function writeMetadataBatch(
   let remoteError: string | undefined;
 
   if (isPostgresConnected && pgPool) {
-    const client = await pgPool.connect();
-    try {
-      await client.query('BEGIN');
-      for (const entry of entries) {
-        const pgRes = await client.query(
-          `INSERT INTO battery_metadata (key, data, updated_at)
-           VALUES ($1, $2, NOW())
-           ON CONFLICT (key) DO UPDATE SET data = $2, updated_at = NOW()
-           RETURNING key`,
-          [entry.key, JSON.stringify(entry.value)]
-        );
-        if ((pgRes.rowCount || 0) < 1) {
-          throw new Error(`PostgreSQL writeMetadataBatch(${entry.key}) returned 0 rows`);
-        }
+    const activeTx = pgTxStorage.getStore();
+    if (activeTx) {
+      try {
+        await withPgSavepoint(async () => {
+          for (const entry of entries) {
+            const pgRes = await activeTx.client.query(
+              `INSERT INTO battery_metadata (key, data, updated_at)
+               VALUES ($1, $2, NOW())
+               ON CONFLICT (key) DO UPDATE SET data = $2, updated_at = NOW()
+               RETURNING key`,
+              [entry.key, JSON.stringify(entry.value)]
+            );
+            if ((pgRes.rowCount || 0) < 1) {
+              throw new Error(`PostgreSQL writeMetadataBatch(${entry.key}) returned 0 rows`);
+            }
+          }
+        });
+        persistedToRemote = true;
+        lastVerifiedAt = new Date().toISOString();
+        supabaseLastError = '';
+      } catch (err: any) {
+        remoteError = markRemoteDbFailure('postgresql', err);
+        console.error(`[DBMS] PG writeMetadataBatch(${reason}) error:`, remoteError);
       }
-      await client.query('COMMIT');
-      persistedToRemote = true;
-      lastVerifiedAt = new Date().toISOString();
-      supabaseLastError = '';
-    } catch (err: any) {
-      await client.query('ROLLBACK').catch(() => {});
-      remoteError = markRemoteDbFailure('postgresql', err);
-      console.error(`[DBMS] PG writeMetadataBatch(${reason}) error:`, remoteError);
-    } finally {
-      client.release();
+    } else {
+      const client = await pgPool.connect();
+      try {
+        await client.query('BEGIN');
+        for (const entry of entries) {
+          const pgRes = await client.query(
+            `INSERT INTO battery_metadata (key, data, updated_at)
+             VALUES ($1, $2, NOW())
+             ON CONFLICT (key) DO UPDATE SET data = $2, updated_at = NOW()
+             RETURNING key`,
+            [entry.key, JSON.stringify(entry.value)]
+          );
+          if ((pgRes.rowCount || 0) < 1) {
+            throw new Error(`PostgreSQL writeMetadataBatch(${entry.key}) returned 0 rows`);
+          }
+        }
+        await client.query('COMMIT');
+        persistedToRemote = true;
+        lastVerifiedAt = new Date().toISOString();
+        supabaseLastError = '';
+      } catch (err: any) {
+        await client.query('ROLLBACK').catch(() => {});
+        remoteError = markRemoteDbFailure('postgresql', err);
+        console.error(`[DBMS] PG writeMetadataBatch(${reason}) error:`, remoteError);
+      } finally {
+        client.release();
+      }
     }
   } else if (isSupabaseReady && supabaseClient) {
     try {
@@ -3115,29 +3335,67 @@ export async function deleteChargerLedger(date: string): Promise<{
   if (typeof date !== 'string' || !date.trim()) {
     return { success: false, persistedToRemote: false, remoteError: 'Valid record date is required' };
   }
-  const lockRes = await withDbKeyLock('meta:charger_ledgers', async () => {
-    const all = await getAllChargerLedgers();
-    if (all[date]) {
-      delete all[date];
-    }
-    const writeRes = await writeMetadataValue('charger_ledgers', all, `deleteChargerLedger:${date}`);
-    if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
-      mirrorToLocalFile((local) => {
-        if (local.chargerLedgers && local.chargerLedgers[date]) {
-          delete local.chargerLedgers[date];
+  const parsedBranch = parseBatteryRecordKey(date).branchId;
+  let lockRes: {
+    success: boolean;
+    persistedToRemote: boolean;
+    remoteError?: string;
+    reconciledDeletedSerials?: string[];
+  };
+  try {
+    lockRes = await withDbKeyLock('meta:charger_ledgers', async () => {
+      const all = await getAllChargerLedgers();
+      const existed = Boolean(all[date]);
+      if (existed) {
+        delete all[date];
+      }
+      const writeRes = await writeMetadataValue('charger_ledgers', all, `deleteChargerLedger:${date}`);
+      const success = isStrictRemoteRequired() ? writeRes.persistedToRemote : true;
+      if (success && existed) {
+        try {
+          await recordSyncTombstone('charger_record', date, parsedBranch, 'charger');
+        } catch (err: any) {
+          if (isStrictRemoteRequired()) {
+            throw new Error(err?.message || 'Tombstone persistence failed');
+          }
         }
-      });
-    }
-    const success = isStrictRemoteRequired() ? writeRes.persistedToRemote : true;
-    return { success, persistedToRemote: writeRes.persistedToRemote, remoteError: writeRes.remoteError };
-  });
+      }
+      if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
+        mirrorToLocalFile((local) => {
+          if (local.chargerLedgers && local.chargerLedgers[date]) {
+            delete local.chargerLedgers[date];
+          }
+        });
+      }
+      return { success, persistedToRemote: writeRes.persistedToRemote, remoteError: writeRes.remoteError };
+    });
+  } catch (err: any) {
+    return {
+      success: false,
+      persistedToRemote: false,
+      remoteError: err?.message || 'Tombstone persistence failed',
+    };
+  }
 
   if (lockRes.success) {
     const recRes = await reconcileZeroStockAndExcessSerialsServer({
       categories: ['charger'],
-      branchId: parseBatteryRecordKey(date).branchId,
-    }).catch(() => ({ removedCount: 0, removed: [] as Array<{ serialNo: string }> }));
+      branchId: parsedBranch,
+    }).catch(() => ({ removedCount: 0, removed: [] as Array<{ serialNo: string; branchId?: string }> }));
     if (recRes.removed.length > 0) {
+      for (const r of recRes.removed) {
+        try {
+          await recordSyncTombstone('charger_serial', r.serialNo, r.branchId || parsedBranch, 'charger');
+        } catch (err: any) {
+          if (isStrictRemoteRequired()) {
+            return {
+              success: false,
+              persistedToRemote: false,
+              remoteError: err?.message || 'Tombstone persistence failed',
+            };
+          }
+        }
+      }
       return {
         ...lockRes,
         reconciledDeletedSerials: recRes.removed.map((r) => r.serialNo),
@@ -3300,22 +3558,40 @@ export async function deleteChargerSerial(serialNo: string): Promise<{
   if (typeof serialNo !== 'string' || !serialNo.trim()) {
     return { success: false, persistedToRemote: false, remoteError: 'Valid serialNo is required' };
   }
-  return withDbKeyLock('meta:charger_serials', async () => {
-    const existingAll = await getAllChargerSerials();
-    if (existingAll[serialNo]) {
-      delete existingAll[serialNo];
-    }
-    const res = await writeMetadataValue('charger_serials', existingAll, `deleteChargerSerial:${serialNo}`);
-    if (!isStrictRemoteRequired() || res.persistedToRemote) {
-      mirrorToLocalFile((local) => {
-        if (local.chargerSerials && local.chargerSerials[serialNo]) {
-          delete local.chargerSerials[serialNo];
+  try {
+    return await withDbKeyLock('meta:charger_serials', async () => {
+      const existingAll = await getAllChargerSerials();
+      const existingItem = existingAll[serialNo];
+      if (existingItem) {
+        delete existingAll[serialNo];
+      }
+      const res = await writeMetadataValue('charger_serials', existingAll, `deleteChargerSerial:${serialNo}`);
+      const success = isStrictRemoteRequired() ? res.persistedToRemote : true;
+      if (success && existingItem) {
+        try {
+          await recordSyncTombstone('charger_serial', serialNo, existingItem.branchId, 'charger');
+        } catch (err: any) {
+          if (isStrictRemoteRequired()) {
+            throw new Error(err?.message || 'Tombstone persistence failed');
+          }
         }
-      });
-    }
-    const success = isStrictRemoteRequired() ? res.persistedToRemote : true;
-    return { success, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
-  });
+      }
+      if (!isStrictRemoteRequired() || res.persistedToRemote) {
+        mirrorToLocalFile((local) => {
+          if (local.chargerSerials && local.chargerSerials[serialNo]) {
+            delete local.chargerSerials[serialNo];
+          }
+        });
+      }
+      return { success, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+    });
+  } catch (err: any) {
+    return {
+      success: false,
+      persistedToRemote: false,
+      remoteError: err?.message || 'Tombstone persistence failed',
+    };
+  }
 }
 
 export async function getVehicleColumns(): Promise<BatteryColumn[]> {
@@ -3625,29 +3901,67 @@ export async function deleteVehicleLedger(date: string): Promise<{
   if (typeof date !== 'string' || !date.trim()) {
     return { success: false, persistedToRemote: false, remoteError: 'Valid record date is required' };
   }
-  const lockRes = await withDbKeyLock('meta:vehicle_ledgers', async () => {
-    const all = await getAllVehicleLedgers();
-    if (all[date]) {
-      delete all[date];
-    }
-    const writeRes = await writeMetadataValue('vehicle_ledgers', all, `deleteVehicleLedger:${date}`);
-    if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
-      mirrorToLocalFile((local) => {
-        if (local.vehicleLedgers && local.vehicleLedgers[date]) {
-          delete local.vehicleLedgers[date];
+  const parsedBranch = parseBatteryRecordKey(date).branchId;
+  let lockRes: {
+    success: boolean;
+    persistedToRemote: boolean;
+    remoteError?: string;
+    reconciledDeletedSerials?: string[];
+  };
+  try {
+    lockRes = await withDbKeyLock('meta:vehicle_ledgers', async () => {
+      const all = await getAllVehicleLedgers();
+      const existed = Boolean(all[date]);
+      if (existed) {
+        delete all[date];
+      }
+      const writeRes = await writeMetadataValue('vehicle_ledgers', all, `deleteVehicleLedger:${date}`);
+      const success = isStrictRemoteRequired() ? writeRes.persistedToRemote : true;
+      if (success && existed) {
+        try {
+          await recordSyncTombstone('vehicle_record', date, parsedBranch, 'vehicle');
+        } catch (err: any) {
+          if (isStrictRemoteRequired()) {
+            throw new Error(err?.message || 'Tombstone persistence failed');
+          }
         }
-      });
-    }
-    const success = isStrictRemoteRequired() ? writeRes.persistedToRemote : true;
-    return { success, persistedToRemote: writeRes.persistedToRemote, remoteError: writeRes.remoteError };
-  });
+      }
+      if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
+        mirrorToLocalFile((local) => {
+          if (local.vehicleLedgers && local.vehicleLedgers[date]) {
+            delete local.vehicleLedgers[date];
+          }
+        });
+      }
+      return { success, persistedToRemote: writeRes.persistedToRemote, remoteError: writeRes.remoteError };
+    });
+  } catch (err: any) {
+    return {
+      success: false,
+      persistedToRemote: false,
+      remoteError: err?.message || 'Tombstone persistence failed',
+    };
+  }
 
   if (lockRes.success) {
     const recRes = await reconcileZeroStockAndExcessSerialsServer({
       categories: ['vehicle'],
-      branchId: parseBatteryRecordKey(date).branchId,
-    }).catch(() => ({ removedCount: 0, removed: [] as Array<{ serialNo: string }> }));
+      branchId: parsedBranch,
+    }).catch(() => ({ removedCount: 0, removed: [] as Array<{ serialNo: string; branchId?: string }> }));
     if (recRes.removed.length > 0) {
+      for (const r of recRes.removed) {
+        try {
+          await recordSyncTombstone('vehicle_serial', r.serialNo, r.branchId || parsedBranch, 'vehicle');
+        } catch (err: any) {
+          if (isStrictRemoteRequired()) {
+            return {
+              success: false,
+              persistedToRemote: false,
+              remoteError: err?.message || 'Tombstone persistence failed',
+            };
+          }
+        }
+      }
       return {
         ...lockRes,
         reconciledDeletedSerials: recRes.removed.map((r) => r.serialNo),
@@ -3845,29 +4159,48 @@ export async function deleteVehicleSerial(serialNo: string): Promise<{
     return { success: false, persistedToRemote: false, remoteError: 'Valid serialNo is required' };
   }
   const norm = serialNo.trim().toUpperCase();
-  return withDbKeyLock('meta:vehicle_serials', async () => {
-    const existingAll = await getAllVehicleSerials();
-    Object.keys(existingAll).forEach((k) => {
-      if (k === serialNo || k.trim().toUpperCase() === norm) {
-        delete existingAll[k];
-      }
-    });
-    const res = await writeMetadataValue('vehicle_serials', existingAll, `deleteVehicleSerial:${norm}`);
-    if (!isStrictRemoteRequired() || res.persistedToRemote) {
-      mirrorToLocalFile((local) => {
-        const vehSerials = local.vehicleSerials;
-        if (vehSerials) {
-          Object.keys(vehSerials).forEach((k) => {
-            if (k === serialNo || k.trim().toUpperCase() === norm) {
-              delete vehSerials[k];
-            }
-          });
+  try {
+    return await withDbKeyLock('meta:vehicle_serials', async () => {
+      const existingAll = await getAllVehicleSerials();
+      let deletedItem: BatterySerialItem | undefined;
+      Object.keys(existingAll).forEach((k) => {
+        if (k === serialNo || k.trim().toUpperCase() === norm) {
+          deletedItem = deletedItem || existingAll[k];
+          delete existingAll[k];
         }
       });
-    }
-    const success = isStrictRemoteRequired() ? res.persistedToRemote : true;
-    return { success, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
-  });
+      const res = await writeMetadataValue('vehicle_serials', existingAll, `deleteVehicleSerial:${norm}`);
+      const success = isStrictRemoteRequired() ? res.persistedToRemote : true;
+      if (success && deletedItem) {
+        try {
+          await recordSyncTombstone('vehicle_serial', norm, deletedItem.branchId, 'vehicle');
+        } catch (err: any) {
+          if (isStrictRemoteRequired()) {
+            throw new Error(err?.message || 'Tombstone persistence failed');
+          }
+        }
+      }
+      if (!isStrictRemoteRequired() || res.persistedToRemote) {
+        mirrorToLocalFile((local) => {
+          const vehSerials = local.vehicleSerials;
+          if (vehSerials) {
+            Object.keys(vehSerials).forEach((k) => {
+              if (k === serialNo || k.trim().toUpperCase() === norm) {
+                delete vehSerials[k];
+              }
+            });
+          }
+        });
+      }
+      return { success, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+    });
+  } catch (err: any) {
+    return {
+      success: false,
+      persistedToRemote: false,
+      remoteError: err?.message || 'Tombstone persistence failed',
+    };
+  }
 }
 
 // =========================================================================
@@ -4193,32 +4526,79 @@ export async function deleteComponentLedger(
     return { success: false, persistedToRemote: false, remoteError: 'Valid record date is required' };
   }
   const cfg = COMPONENT_META_KEYS[category];
-  const lockRes = await withDbKeyLock(`meta:${cfg.ledgersKey}`, async () => {
-    const all = await getAllComponentLedgers(category);
-    if (all[dateKey]) {
-      delete all[dateKey];
-    }
-    const writeRes = await writeMetadataValue(
-      cfg.ledgersKey,
-      all,
-      `deleteComponentLedger:${category}:${dateKey}`
-    );
-    if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
-      mirrorToLocalFile((local) => {
-        const map = local[cfg.localLedgersField];
-        if (map && map[dateKey]) delete map[dateKey];
-      });
-    }
-    const success = isStrictRemoteRequired() ? writeRes.persistedToRemote : true;
-    return { success, persistedToRemote: writeRes.persistedToRemote, remoteError: writeRes.remoteError };
-  });
+  let lockRes: {
+    success: boolean;
+    persistedToRemote: boolean;
+    remoteError?: string;
+    reconciledDeletedSerials?: string[];
+  };
+  try {
+    lockRes = await withDbKeyLock(`meta:${cfg.ledgersKey}`, async () => {
+      const all = await getAllComponentLedgers(category);
+      const existed = Boolean(all[dateKey]);
+      if (existed) {
+        delete all[dateKey];
+      }
+      const writeRes = await writeMetadataValue(
+        cfg.ledgersKey,
+        all,
+        `deleteComponentLedger:${category}:${dateKey}`
+      );
+      const success = isStrictRemoteRequired() ? writeRes.persistedToRemote : true;
+      if (success && existed) {
+        try {
+          await recordSyncTombstone(
+            `${category}_record` as SyncTombstoneEntry['entityType'],
+            dateKey,
+            FACTORY_BRANCH_ID,
+            category
+          );
+        } catch (err: any) {
+          if (isStrictRemoteRequired()) {
+            throw new Error(err?.message || 'Tombstone persistence failed');
+          }
+        }
+      }
+      if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
+        mirrorToLocalFile((local) => {
+          const map = local[cfg.localLedgersField];
+          if (map && map[dateKey]) delete map[dateKey];
+        });
+      }
+      return { success, persistedToRemote: writeRes.persistedToRemote, remoteError: writeRes.remoteError };
+    });
+  } catch (err: any) {
+    return {
+      success: false,
+      persistedToRemote: false,
+      remoteError: err?.message || 'Tombstone persistence failed',
+    };
+  }
 
   if (lockRes.success) {
     const recRes = await reconcileZeroStockAndExcessSerialsServer({
       categories: [category],
       branchId: FACTORY_BRANCH_ID,
-    }).catch(() => ({ removedCount: 0, removed: [] as Array<{ serialNo: string }> }));
+    }).catch(() => ({ removedCount: 0, removed: [] as Array<{ serialNo: string; branchId?: string }> }));
     if (recRes.removed.length > 0) {
+      for (const r of recRes.removed) {
+        try {
+          await recordSyncTombstone(
+            `${category}_serial` as SyncTombstoneEntry['entityType'],
+            r.serialNo,
+            r.branchId || FACTORY_BRANCH_ID,
+            category
+          );
+        } catch (err: any) {
+          if (isStrictRemoteRequired()) {
+            return {
+              success: false,
+              persistedToRemote: false,
+              remoteError: err?.message || 'Tombstone persistence failed',
+            };
+          }
+        }
+      }
       return {
         ...lockRes,
         reconciledDeletedSerials: recRes.removed.map((r) => r.serialNo),
@@ -4360,29 +4740,52 @@ export async function deleteComponentSerial(
     return { success: false, persistedToRemote: false, remoteError: 'Valid serialNo is required' };
   }
   const cfg = COMPONENT_META_KEYS[category];
-  return withDbKeyLock(`meta:${cfg.serialsKey}`, async () => {
-    const existingAll = await getAllComponentSerials(category);
-    const norm = serialNo.trim().toUpperCase();
-    if (existingAll[norm]) delete existingAll[norm];
-    if (existingAll[serialNo]) delete existingAll[serialNo];
+  try {
+    return await withDbKeyLock(`meta:${cfg.serialsKey}`, async () => {
+      const existingAll = await getAllComponentSerials(category);
+      const norm = serialNo.trim().toUpperCase();
+      const deletedItem = existingAll[norm] || existingAll[serialNo];
+      if (existingAll[norm]) delete existingAll[norm];
+      if (existingAll[serialNo]) delete existingAll[serialNo];
 
-    const res = await writeMetadataValue(
-      cfg.serialsKey,
-      existingAll,
-      `deleteComponentSerial:${category}:${norm}`
-    );
-    if (!isStrictRemoteRequired() || res.persistedToRemote) {
-      mirrorToLocalFile((local) => {
-        const map = local[cfg.localSerialsField];
-        if (map) {
-          delete map[norm];
-          delete map[serialNo];
+      const res = await writeMetadataValue(
+        cfg.serialsKey,
+        existingAll,
+        `deleteComponentSerial:${category}:${norm}`
+      );
+      const success = isStrictRemoteRequired() ? res.persistedToRemote : true;
+      if (success && deletedItem) {
+        try {
+          await recordSyncTombstone(
+            `${category}_serial` as SyncTombstoneEntry['entityType'],
+            norm,
+            deletedItem.branchId || FACTORY_BRANCH_ID,
+            category
+          );
+        } catch (err: any) {
+          if (isStrictRemoteRequired()) {
+            throw new Error(err?.message || 'Tombstone persistence failed');
+          }
         }
-      });
-    }
-    const success = isStrictRemoteRequired() ? res.persistedToRemote : true;
-    return { success, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
-  });
+      }
+      if (!isStrictRemoteRequired() || res.persistedToRemote) {
+        mirrorToLocalFile((local) => {
+          const map = local[cfg.localSerialsField];
+          if (map) {
+            delete map[norm];
+            delete map[serialNo];
+          }
+        });
+      }
+      return { success, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
+    });
+  } catch (err: any) {
+    return {
+      success: false,
+      persistedToRemote: false,
+      remoteError: err?.message || 'Tombstone persistence failed',
+    };
+  }
 }
 
 export async function getAllManufacturingLogs(): Promise<Record<string, ManufacturingRecord>> {
@@ -8412,15 +8815,41 @@ export async function discardBranchTransfers(
 export async function deleteBranchTransfer(
   transferId: string
 ): Promise<{ transfers: BranchTransfer[]; persistedToRemote: boolean; remoteError?: string }> {
-  return withDbKeyLock('meta:branch_transfers', async () => {
-    const existing = await getBranchTransfers();
-    const filtered = existing.filter((t) => t.id !== transferId);
-    const saveRes = await saveBranchTransfersList(filtered);
-    if (!isStrictRemoteRequired() || saveRes.persistedToRemote) {
-      await logAudit('DELETE_BRANCH_TRANSFER', { transferId });
-    }
-    return saveRes;
-  });
+  let fallbackExisting: BranchTransfer[] = [];
+  try {
+    return await withDbKeyLock('meta:branch_transfers', async () => {
+      const existing = await getBranchTransfers();
+      fallbackExisting = existing;
+      const target = existing.find((t) => t.id === transferId);
+      const filtered = existing.filter((t) => t.id !== transferId);
+      const saveRes = await saveBranchTransfersList(filtered);
+      const ok = !isStrictRemoteRequired() || saveRes.persistedToRemote;
+      if (ok && target) {
+        try {
+          await recordSyncTombstone(
+            'transfer',
+            target.id,
+            target.fromBranchId,
+            (target.category || 'battery') as StockCategoryId
+          );
+        } catch (err: any) {
+          if (isStrictRemoteRequired()) {
+            throw new Error(err?.message || 'Tombstone persistence failed');
+          }
+        }
+      }
+      if (ok) {
+        await logAudit('DELETE_BRANCH_TRANSFER', { transferId });
+      }
+      return saveRes;
+    });
+  } catch (err: any) {
+    return {
+      transfers: fallbackExisting,
+      persistedToRemote: false,
+      remoteError: err?.message || 'Tombstone persistence failed',
+    };
+  }
 }
 
 const VALID_ADMIN_STOCK_CATEGORIES: StockCategoryId[] = [
@@ -11651,6 +12080,7 @@ export async function adminDeleteBranchTransferWithUndo(transferId: string): Pro
   const cleanId = typeof transferId === 'string' ? transferId.trim() : '';
   if (!cleanId) throw new Error('Transfer ID is required');
 
+  return withDbKeyLock('meta:branch_transfers', async () => {
   const existing = await getBranchTransfers();
   const target = existing.find((t) => t.id === cleanId);
   if (!target) {
@@ -11866,6 +12296,7 @@ export async function adminDeleteBranchTransferWithUndo(transferId: string): Pro
     persistedToRemote,
     remoteError,
   };
+  });
 }
 
 export async function adminUpdateBranchTransfer(input: {
@@ -15272,13 +15703,15 @@ async function ensureTombstonesLoaded(): Promise<void> {
   try {
     if (isPostgresConnected && pgPool) {
       try {
-        const res = await pgQueryWithRetry(
-          `SELECT id, entity_type, entity_key, branch_id, category, deleted_at,
-                  to_char(deleted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
-           FROM sync_tombstones
-           ORDER BY deleted_at DESC, id DESC
-           LIMIT $1`,
-          [MAX_TOMBSTONES]
+        const res = await withPgSavepoint(() =>
+          pgQueryWithRetry(
+            `SELECT id, entity_type, entity_key, branch_id, category, deleted_at,
+                    to_char(deleted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
+             FROM sync_tombstones
+             ORDER BY deleted_at DESC, id DESC
+             LIMIT $1`,
+            [MAX_TOMBSTONES]
+          )
         );
         tombstonesTableAvailable = true;
         memoryTombstones = res.rows.map((r: any) => ({
@@ -15365,11 +15798,13 @@ export async function recordSyncTombstone(
 
   if (isPostgresConnected && pgPool && tombstonesTableAvailable !== false) {
     try {
-      const ins = await pgQueryWithRetry(
-        `INSERT INTO sync_tombstones (entity_type, entity_key, branch_id, category, deleted_at)
-         VALUES ($1, $2, $3, $4, $5)
-         RETURNING id, to_char(deleted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts`,
-        [entityType, entityKey, entry.branchId || null, category || null, entry.deletedAt]
+      const ins = await withPgSavepoint(() =>
+        pgQueryWithRetry(
+          `INSERT INTO sync_tombstones (entity_type, entity_key, branch_id, category, deleted_at)
+           VALUES ($1, $2, $3, $4, $5)
+           RETURNING id, to_char(deleted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts`,
+          [entityType, entityKey, entry.branchId || null, category || null, entry.deletedAt]
+        )
       );
       tombstonesTableAvailable = true;
       if (ins.rows?.[0]) {
@@ -15439,7 +15874,7 @@ export async function recordSyncTombstone(
     }
     if (isSupabaseReady && supabaseClient && tombstonesTableAvailable === false) {
       recordDbQuery(false);
-      await supabaseClient.from('battery_metadata').upsert(
+      const { error: metaErr } = await supabaseClient.from('battery_metadata').upsert(
         {
           key: 'sync_tombstones',
           data: { items: memoryTombstones.slice(0, 200) },
@@ -15447,6 +15882,9 @@ export async function recordSyncTombstone(
         },
         { onConflict: 'key' }
       );
+      if (metaErr && isStrictRemoteRequired()) {
+        throw metaErr;
+      }
       return;
     }
     if (!isPostgresConnected && !isSupabaseReady) {
@@ -16720,9 +17158,7 @@ async function withAtomicChargerBoxStore<T>(
 
     // Direct PostgreSQL: real ACID transaction + cross-instance advisory lock + FOR UPDATE row locks
     if (isPostgresConnected && pgPool) {
-      const client = await pgPool.connect();
-      try {
-        await client.query('BEGIN');
+      const runWithClient = async (client: pg.PoolClient) => {
         await client.query("SELECT pg_advisory_xact_lock(hashtext('volmo_charger_box_store'))");
         const metaKeys = [
           'charger_boxes',
@@ -16773,6 +17209,22 @@ async function withAtomicChargerBoxStore<T>(
             [entry.key, JSON.stringify(entry.value)]
           );
         }
+        return out;
+      };
+
+      const activeTx = pgTxStorage.getStore();
+      if (activeTx) {
+        const out = await withPgSavepoint(() => runWithClient(activeTx.client));
+        lastVerifiedAt = new Date().toISOString();
+        supabaseLastError = '';
+        scheduleCloudSpaceBackup(reason);
+        return { value: out.value, persistedToRemote: true };
+      }
+
+      const client = await pgPool.connect();
+      try {
+        await client.query('BEGIN');
+        const out = await runWithClient(client);
         await client.query('COMMIT');
         lastVerifiedAt = new Date().toISOString();
         supabaseLastError = '';
@@ -17884,6 +18336,33 @@ export function __setDbAdaptersForTesting(opts: {
   if (opts.resetRpcWarning) {
     hasWarnedMissingKeysetRpc = false;
   }
+}
+
+export async function __runWithDbKeyLockForTesting<T>(
+  lockKey: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Test lock helper is disabled in production.');
+  }
+  return withDbKeyLock(lockKey, fn);
+}
+
+export async function __pgQueryForTesting<R extends pg.QueryResultRow = any>(
+  text: string,
+  params?: any[]
+): Promise<pg.QueryResult<R>> {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Test query helper is disabled in production.');
+  }
+  return pgQueryWithRetry<R>(text, params);
+}
+
+export async function __withPgSavepointForTesting<T>(fn: () => Promise<T>): Promise<T> {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Test savepoint helper is disabled in production.');
+  }
+  return withPgSavepoint(fn);
 }
 
 

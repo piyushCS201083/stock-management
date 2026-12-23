@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRateLimiter } from '../server/security.ts';
 import { commitHashedCredentialsToGitHub } from '../server/githubSync.ts';
+import { buildPgSslConfig, hashLockKeyToBigInt } from '../server/db.ts';
 
 test('Security 1: Production startup rejects missing DEFAULT_BRANCH_PASSCODE', () => {
   const origRender = process.env.RENDER;
@@ -99,18 +100,48 @@ test('Security 9: Production wildcard CORS check', () => {
   assert.doesNotThrow(() => checkCors('https://example.com', true));
 });
 
-test('V1.2: PostgreSQL TLS strict verification check', () => {
-  const getSslConfig = (isProd: boolean, sslCa?: string) => {
-    return sslCa
-      ? { ca: sslCa, rejectUnauthorized: true }
-      : isProd
-      ? { rejectUnauthorized: true }
-      : { rejectUnauthorized: false };
-  };
+test('V1.2/V1.3: PostgreSQL TLS strict verification uses real buildPgSslConfig', () => {
+  const prodUrl = 'postgresql://user:pass@db.example.supabase.co:5432/postgres';
 
-  const prodConfig = getSslConfig(true);
-  assert.equal(prodConfig.rejectUnauthorized, true);
+  // Localhost disables SSL
+  assert.equal(buildPgSslConfig('postgresql://postgres@localhost:5432/stock', { NODE_ENV: 'production' }), false);
 
-  const devConfig = getSslConfig(false);
-  assert.equal(devConfig.rejectUnauthorized, false);
+  // Production always enforces rejectUnauthorized: true even if PG_SSL_ALLOW_SELF_SIGNED is set
+  const prodCfg = buildPgSslConfig(prodUrl, {
+    NODE_ENV: 'production',
+    PG_SSL_ALLOW_SELF_SIGNED: 'true',
+  });
+  assert.deepEqual(prodCfg, { rejectUnauthorized: true });
+
+  // Render production flag also enforces strict TLS
+  const renderCfg = buildPgSslConfig(prodUrl, {
+    RENDER: 'true',
+    PG_SSL_ALLOW_SELF_SIGNED: 'true',
+  });
+  assert.deepEqual(renderCfg, { rejectUnauthorized: true });
+
+  // Inline PEM PG_SSL_CA keeps rejectUnauthorized: true and normalizes escaped newlines
+  const caCfg = buildPgSslConfig(prodUrl, {
+    NODE_ENV: 'production',
+    PG_SSL_CA: '-----BEGIN CERTIFICATE-----\\nTESTCA\\n-----END CERTIFICATE-----',
+  });
+  assert.equal(typeof caCfg, 'object');
+  assert.equal((caCfg as any).rejectUnauthorized, true);
+  assert.equal((caCfg as any).ca, '-----BEGIN CERTIFICATE-----\nTESTCA\n-----END CERTIFICATE-----');
+
+  // Non-production allows self-signed only when explicitly opted in
+  assert.deepEqual(buildPgSslConfig(prodUrl, { NODE_ENV: 'development' }), { rejectUnauthorized: true });
+  assert.deepEqual(
+    buildPgSslConfig(prodUrl, { NODE_ENV: 'development', PG_SSL_ALLOW_SELF_SIGNED: 'true' }),
+    { rejectUnauthorized: false }
+  );
+
+  // Deterministic 64-bit signed bigint lock key hashing
+  const h1 = hashLockKeyToBigInt('record:2026-12-01');
+  const h2 = hashLockKeyToBigInt('record:2026-12-01');
+  const h3 = hashLockKeyToBigInt('record:2026-12-02');
+  assert.equal(h1, h2);
+  assert.notEqual(h1, h3);
+  const big = BigInt(h1);
+  assert.ok(big >= BigInt('-9223372036854775808') && big <= BigInt('9223372036854775807'));
 });
