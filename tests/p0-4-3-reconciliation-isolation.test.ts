@@ -1,0 +1,1270 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  __setDbAdaptersForTesting,
+  __setLocalDataFileForTesting,
+  __setReconciliationAdaptersForTesting,
+  ReconciliationAuditError,
+  ReconciliationConflictError,
+  ReconciliationRollbackError,
+  ReconciliationStaleReportError,
+  applyReconciliationWithReport,
+  approveAndApplyReconciliationCorrection,
+  generateReconciliationReport,
+  recordSyncTombstone,
+} from '../server/db.ts';
+import {
+  DEFAULT_BATTERY_COLUMNS,
+  DEFAULT_CHARGER_COLUMNS,
+  DEFAULT_CHASSIS_COLUMNS,
+  DEFAULT_CONTROLLER_COLUMNS,
+  DEFAULT_MOTOR_COLUMNS,
+  DEFAULT_VEHICLE_COLUMNS,
+} from '../src/types/stock.ts';
+
+function clone<T>(v: T): T {
+  return v === undefined || v === null ? v : JSON.parse(JSON.stringify(v));
+}
+
+function stableEquals(a: any, b: any): boolean {
+  const norm = (x: any): any => {
+    if (x === null || x === undefined) return null;
+    if (Array.isArray(x)) return x.map(norm);
+    if (typeof x === 'object') {
+      const out: Record<string, any> = {};
+      for (const k of Object.keys(x).sort()) {
+        if (x[k] !== undefined) out[k] = norm(x[k]);
+      }
+      return out;
+    }
+    return x;
+  };
+  return JSON.stringify(norm(a)) === JSON.stringify(norm(b));
+}
+
+function setupIsolatedEnv(initialOverride: Record<string, any> = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'volmo-p043-isolation-'));
+  const dbFile = path.join(dir, '.runtime-db-cache.json');
+  const prevEnv = {
+    DATABASE_URL: process.env.DATABASE_URL,
+    SUPABASE_DB_URL: process.env.SUPABASE_DB_URL,
+    POSTGRES_URL: process.env.POSTGRES_URL,
+    SUPABASE_URL: process.env.SUPABASE_URL,
+    SUPABASE_SECRET_KEY: process.env.SUPABASE_SECRET_KEY,
+    SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY,
+    SUPABASE_PUBLISHABLE_KEY: process.env.SUPABASE_PUBLISHABLE_KEY,
+    SUPABASE_ANON_KEY: process.env.SUPABASE_ANON_KEY,
+    RENDER: process.env.RENDER,
+    RENDER_SERVICE_ID: process.env.RENDER_SERVICE_ID,
+  };
+  for (const k of Object.keys(prevEnv)) delete process.env[k];
+
+  const baseState = {
+    records: {},
+    columns: DEFAULT_BATTERY_COLUMNS,
+    teamMembers: [],
+    serials: {},
+    chargerLedgers: {},
+    chargerColumns: DEFAULT_CHARGER_COLUMNS,
+    chargerSerials: {},
+    chargerBoxes: {},
+    chargerBoxTransactions: [],
+    vehicleLedgers: {},
+    vehicleColumns: DEFAULT_VEHICLE_COLUMNS,
+    vehicleSerials: {},
+    chassisLedgers: {},
+    chassisColumns: DEFAULT_CHASSIS_COLUMNS,
+    chassisSerials: {},
+    motorLedgers: {},
+    motorColumns: DEFAULT_MOTOR_COLUMNS,
+    motorSerials: {},
+    controllerLedgers: {},
+    controllerColumns: DEFAULT_CONTROLLER_COLUMNS,
+    controllerSerials: {},
+    manufacturingLogs: {},
+    chargerRecords: {},
+    vehicleRecords: {},
+    branchTransfers: [],
+    logs: [],
+    syncTombstones: [],
+    reconciliationCorrectionAudits: [],
+    ...clone(initialOverride),
+  };
+  fs.writeFileSync(dbFile, JSON.stringify(baseState, null, 2), 'utf-8');
+  __setReconciliationAdaptersForTesting({}, { clearReportCache: true });
+  __setLocalDataFileForTesting(dbFile, path.join(dir, 'nonexistent-legacy.json'));
+
+  return {
+    dir,
+    dbFile,
+    readFileJson: () => JSON.parse(fs.readFileSync(dbFile, 'utf-8')),
+    readFileRaw: () => fs.readFileSync(dbFile, 'utf-8'),
+    cleanup: () => {
+      __setReconciliationAdaptersForTesting({}, { clearReportCache: true });
+      __setLocalDataFileForTesting(null, null);
+      __setDbAdaptersForTesting({
+        pgPool: null,
+        isPostgresConnected: false,
+        supabaseClient: null,
+        isSupabaseReady: false,
+      });
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function makeSerial(overrides: Record<string, any> = {}) {
+  return {
+    serialNo: 'BAT-100',
+    modelId: '60x24_flat',
+    modelName: '60×24 FLAT',
+    branchId: 'chandravadni_naka',
+    status: 'in_stock',
+    inwardDate: '20-12-2026',
+    history: [
+      {
+        id: 'evt_in_1',
+        timestamp: '2026-12-20T10:00:00.000Z',
+        date: '20-12-2026',
+        type: 'in',
+        cause: 'inward',
+        branchId: 'chandravadni_naka',
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function makeBatteryDayRecord(overrides: Record<string, any> = {}) {
+  return {
+    date: '20-12-2026',
+    branchId: 'chandravadni_naka',
+    stock: { '60x24_flat': 0 },
+    inStock: { '60x24_flat': 0 },
+    inCause: {},
+    outStock: { '60x24_flat': 0 },
+    outCause: {},
+    ...overrides,
+  };
+}
+
+/**
+ * Simulates Supabase tables AND PostgreSQL transaction semantics for
+ * public.rpc_apply_reconciliation_bulk (for local automated verification only —
+ * NOT a substitute for live PostgreSQL/Supabase verification).
+ */
+function createSimulatedSupabaseWithAtomicRpc(opts: {
+  initialBatterySerials?: Record<string, any>;
+  initialStockRecords?: Record<string, any>;
+  initialMetadata?: Record<string, any>;
+  failRpcAt?: 'serial_update' | 'stock_upsert' | 'audit_insert' | 'tombstone_first' | 'tombstone_second' | 'missing_rpc';
+  onBeforeRpcCommit?: (payload: any, stores: any) => void;
+}) {
+  const serialStore = new Map<string, any>(Object.entries(clone(opts.initialBatterySerials || {})));
+  const stockStore = new Map<string, any>(Object.entries(clone(opts.initialStockRecords || {})));
+  const metaStore = new Map<string, any>(Object.entries(clone(opts.initialMetadata || {})));
+  const auditStore: any[] = [];
+  const tombstoneStore: any[] = [];
+  const rpcCalls: any[] = [];
+
+  const state = {
+    failRpcAt: opts.failRpcAt || null,
+    concurrentHookFired: false,
+  };
+
+  const client: any = {
+    rpc: async (fnName: string, args: any) => {
+      if (fnName !== 'rpc_apply_reconciliation_bulk') {
+        return { data: null, error: { code: '42883', message: `Unknown RPC ${fnName}` } };
+      }
+      const p = args?.p_payload;
+      rpcCalls.push(clone(p));
+
+      if (state.failRpcAt === 'missing_rpc') {
+        return {
+          data: null,
+          error: { code: 'PGRST202', message: 'Could not find the function public.rpc_apply_reconciliation_bulk' },
+        };
+      }
+
+      if (opts.onBeforeRpcCommit && !state.concurrentHookFired) {
+        state.concurrentHookFired = true;
+        opts.onBeforeRpcCommit(p, { serialStore, stockStore, metaStore, auditStore, tombstoneStore });
+      }
+
+      // Take transactional savepoint across ALL stores
+      const snapSerial = clone(Array.from(serialStore.entries()));
+      const snapStock = clone(Array.from(stockStore.entries()));
+      const snapMeta = clone(Array.from(metaStore.entries()));
+      const snapAudit = clone(auditStore);
+      const snapTomb = clone(tombstoneStore);
+
+      const rollback = () => {
+        serialStore.clear();
+        for (const [k, v] of snapSerial) serialStore.set(k, v);
+        stockStore.clear();
+        for (const [k, v] of snapStock) stockStore.set(k, v);
+        metaStore.clear();
+        for (const [k, v] of snapMeta) metaStore.set(k, v);
+        auditStore.length = 0;
+        auditStore.push(...snapAudit);
+        tombstoneStore.length = 0;
+        tombstoneStore.push(...snapTomb);
+      };
+
+      try {
+        const audit = p.auditRecord;
+        // 1. Idempotency check
+        if (
+          auditStore.some(
+            (a) => a.report_id === audit.reportId && a.discrepancy_id === audit.discrepancyId
+          )
+        ) {
+          return {
+            data: null,
+            error: {
+              code: '23505',
+              message: 'Duplicate reconciliation correction audit',
+              details: 'DUPLICATE_RECONCILIATION_CORRECTION',
+            },
+          };
+        }
+
+        // 2. Targeted row revalidation (matches SQL FOR UPDATE + IS DISTINCT FROM)
+        for (const u of p.batterySerialUpdates || []) {
+          if (!serialStore.has(u.serialNo) || !stableEquals(serialStore.get(u.serialNo), u.expectedData)) {
+            return {
+              data: null,
+              error: {
+                code: '40001',
+                message: `Stale or concurrently modified battery serial: ${u.serialNo}`,
+                details: 'CONFLICT_STALE_DATA',
+              },
+            };
+          }
+        }
+        for (const d of p.batterySerialDeletes || []) {
+          if (!serialStore.has(d.serialNo) || !stableEquals(serialStore.get(d.serialNo), d.expectedData)) {
+            return {
+              data: null,
+              error: {
+                code: '40001',
+                message: `Stale or concurrently modified battery serial before delete: ${d.serialNo}`,
+                details: 'CONFLICT_STALE_DATA',
+              },
+            };
+          }
+        }
+        for (const sr of p.stockRecordUpserts || []) {
+          const exists = stockStore.has(sr.date);
+          if (sr.expectedExists) {
+            if (!exists || !stableEquals(stockStore.get(sr.date), sr.expectedData)) {
+              return {
+                data: null,
+                error: { code: '40001', message: `Stale stock record: ${sr.date}`, details: 'CONFLICT_STALE_DATA' },
+              };
+            }
+          } else if (exists) {
+            return {
+              data: null,
+              error: { code: '40001', message: `Stock record inserted concurrently: ${sr.date}`, details: 'CONFLICT_STALE_DATA' },
+            };
+          }
+        }
+        for (const m of p.metadataUpserts || []) {
+          const exists = metaStore.has(m.key);
+          if (m.expectedExists) {
+            if (!exists || !stableEquals(metaStore.get(m.key), m.expectedData)) {
+              return {
+                data: null,
+                error: { code: '40001', message: `Stale metadata key: ${m.key}`, details: 'CONFLICT_STALE_DATA' },
+              };
+            }
+          } else if (exists) {
+            return {
+              data: null,
+              error: { code: '40001', message: `Metadata key inserted concurrently: ${m.key}`, details: 'CONFLICT_STALE_DATA' },
+            };
+          }
+        }
+
+        // 3. Apply targeted mutations
+        for (const u of p.batterySerialUpdates || []) {
+          if (state.failRpcAt === 'serial_update') {
+            throw { code: '53300', message: 'Simulated serial update failure inside RPC' };
+          }
+          serialStore.set(u.serialNo, clone(u.data));
+        }
+        for (const d of p.batterySerialDeletes || []) {
+          serialStore.delete(d.serialNo);
+        }
+        for (const sr of p.stockRecordUpserts || []) {
+          if (state.failRpcAt === 'stock_upsert') {
+            throw { code: '53300', message: 'Simulated stock_records upsert failure inside RPC' };
+          }
+          stockStore.set(sr.date, clone(sr.data));
+        }
+        for (const m of p.metadataUpserts || []) {
+          metaStore.set(m.key, clone(m.data));
+        }
+
+        // 4. Insert strict audit
+        if (state.failRpcAt === 'audit_insert') {
+          throw { code: '53300', message: 'Simulated audit insert failure inside RPC' };
+        }
+        auditStore.push({
+          correction_id: audit.correctionId,
+          report_id: audit.reportId,
+          discrepancy_id: audit.discrepancyId,
+        });
+
+        // 5. Insert tombstones
+        const tombs = p.tombstones || [];
+        for (let i = 0; i < tombs.length; i++) {
+          if (state.failRpcAt === 'tombstone_first' && i === 0) {
+            throw { code: '53300', message: 'Simulated tombstone insert failure inside RPC' };
+          }
+          if (state.failRpcAt === 'tombstone_second' && i === 1) {
+            throw { code: '53300', message: 'Simulated partial tombstone failure on 2nd row inside RPC' };
+          }
+          tombstoneStore.push(clone(tombs[i]));
+        }
+
+        return {
+          data: {
+            ok: true,
+            correctionId: audit.correctionId,
+            reportId: audit.reportId,
+            discrepancyId: audit.discrepancyId,
+            tombstonesInserted: tombs.length,
+          },
+          error: null,
+        };
+      } catch (err: any) {
+        rollback();
+        return { data: null, error: err };
+      }
+    },
+    from: (table: string) => {
+      const filters: Record<string, any> = {};
+      const builder: any = {
+        select: () => builder,
+        eq: (k: string, v: any) => {
+          filters[k] = v;
+          return builder;
+        },
+        in: (k: string, vals: any[]) => {
+          filters[`in:${k}`] = vals;
+          return builder;
+        },
+        order: () => builder,
+        range: () => builder,
+        limit: () => builder,
+        maybeSingle: async () => {
+          if (table === 'battery_serials' && filters.serial_no) {
+            const row = serialStore.get(filters.serial_no);
+            return { data: row ? { serial_no: filters.serial_no, data: clone(row) } : null, error: null };
+          }
+          if (table === 'battery_metadata' && filters.key) {
+            return {
+              data: metaStore.has(filters.key)
+                ? { key: filters.key, data: clone(metaStore.get(filters.key)) }
+                : null,
+              error: null,
+            };
+          }
+          return { data: null, error: null };
+        },
+        update: (payload: any) => ({
+          eq: async (k: string, v: any) => {
+            if (table === 'battery_serials' && k === 'serial_no') {
+              serialStore.set(v, clone(payload.data));
+            }
+            return { data: null, error: null };
+          },
+        }),
+        upsert: (payload: any) => {
+          const exec = async () => {
+            const rows = Array.isArray(payload) ? payload : [payload];
+            for (const row of rows) {
+              if (table === 'battery_serials') serialStore.set(row.serial_no, clone(row.data));
+              if (table === 'stock_records') stockStore.set(row.date, clone(row.data));
+              if (table === 'battery_metadata') metaStore.set(row.key, clone(row.data));
+            }
+            return { data: rows, error: null };
+          };
+          return {
+            select: () => exec(),
+            then: (res: any, rej: any) => exec().then(res, rej),
+          };
+        },
+        delete: () => ({
+          eq: async (k: string, v: any) => {
+            if (table === 'battery_serials' && k === 'serial_no') serialStore.delete(v);
+            if (table === 'battery_metadata' && k === 'key') metaStore.delete(v);
+            return { data: null, error: null };
+          },
+          in: async (k: string, vals: any[]) => {
+            if (table === 'battery_serials' && k === 'serial_no') {
+              for (const v of vals) serialStore.delete(v);
+            }
+            return { data: null, error: null };
+          },
+        }),
+        insert: async () => ({ data: null, error: { code: '53300', message: 'Simulated audit insert failure' } }),
+        then: (resolve: any, reject: any) => {
+          let result: any = { data: [], error: null };
+          if (table === 'battery_serials') {
+            result = {
+              data: Array.from(serialStore.entries()).map(([serial_no, data]) => ({ serial_no, data: clone(data) })),
+              error: null,
+            };
+          } else if (table === 'stock_records') {
+            result = {
+              data: Array.from(stockStore.entries()).map(([date, data]) => ({ date, data: clone(data) })),
+              error: null,
+            };
+          } else if (table === 'battery_metadata') {
+            result = filters.key
+              ? {
+                  data: metaStore.has(filters.key)
+                    ? [{ key: filters.key, data: clone(metaStore.get(filters.key)) }]
+                    : [],
+                  error: null,
+                }
+              : {
+                  data: Array.from(metaStore.entries()).map(([key, data]) => ({ key, data: clone(data) })),
+                  error: null,
+                };
+          } else if (table === 'reconciliation_correction_audits') {
+            result = { data: clone(auditStore), error: null };
+          }
+          return Promise.resolve(result).then(resolve, reject);
+        },
+      };
+      return builder;
+    },
+  };
+
+  return { client, serialStore, stockStore, metaStore, auditStore, tombstoneStore, rpcCalls, state };
+}
+
+// ---------------------------------------------------------------------------
+// 1. Concurrent inventory insertion during Supabase rollback (preserved!)
+// ---------------------------------------------------------------------------
+test('P0-4.3 #1 [SIMULATED SUPABASE RPC]: Concurrent inventory insertion during failed reconciliation is NEVER deleted', async () => {
+  const ctx = setupIsolatedEnv();
+  const concurrentSerial = makeSerial({ serialNo: 'BAT-CONC-NEW' });
+  const sb = createSimulatedSupabaseWithAtomicRpc({
+    initialBatterySerials: {
+      'BAT-EXCESS-1': makeSerial({ serialNo: 'BAT-EXCESS-1' }),
+    },
+    initialStockRecords: { '20-12-2026': makeBatteryDayRecord() },
+    failRpcAt: 'audit_insert',
+    onBeforeRpcCommit: (_payload, stores) => {
+      // Unrelated writer inserts a brand-new battery serial before RPC finishes
+      stores.serialStore.set('BAT-CONC-NEW', clone(concurrentSerial));
+    },
+  });
+
+  try {
+    __setDbAdaptersForTesting({ pgPool: null, isPostgresConnected: false, supabaseClient: sb.client, isSupabaseReady: true });
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    await assert.rejects(
+      () =>
+        applyReconciliationWithReport({
+          confirmedByAdmin: true,
+          categories: ['battery'],
+          reportId: report.reportId,
+          expectedSnapshotVersion: report.snapshotVersion,
+          requireSnapshotMatch: true,
+        }),
+      (err: any) => err instanceof ReconciliationAuditError
+    );
+    assert.deepEqual(sb.serialStore.get('BAT-CONC-NEW'), concurrentSerial);
+    assert.equal(sb.serialStore.has('BAT-EXCESS-1'), true);
+    assert.equal(sb.auditStore.length, 0);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 2. Concurrent inventory update during Supabase rollback (conflict rejected!)
+// ---------------------------------------------------------------------------
+test('P0-4.3 #2 [SIMULATED SUPABASE RPC]: Concurrent update to targeted serial causes 409 conflict without overwriting newer data', async () => {
+  const ctx = setupIsolatedEnv();
+  const sb = createSimulatedSupabaseWithAtomicRpc({
+    initialBatterySerials: {
+      'BAT-UPD-1': makeSerial({ serialNo: 'BAT-UPD-1' }),
+    },
+    initialStockRecords: { '20-12-2026': makeBatteryDayRecord() },
+    onBeforeRpcCommit: (_payload, stores) => {
+      const updated = { ...stores.serialStore.get('BAT-UPD-1'), remarks: 'Updated by concurrent operator' };
+      stores.serialStore.set('BAT-UPD-1', updated);
+    },
+  });
+
+  try {
+    __setDbAdaptersForTesting({ pgPool: null, isPostgresConnected: false, supabaseClient: sb.client, isSupabaseReady: true });
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    await assert.rejects(
+      () =>
+        applyReconciliationWithReport({
+          confirmedByAdmin: true,
+          categories: ['battery'],
+          reportId: report.reportId,
+          expectedSnapshotVersion: report.snapshotVersion,
+          requireSnapshotMatch: true,
+        }),
+      (err: any) => err instanceof ReconciliationStaleReportError && err.statusCode === 409
+    );
+    assert.equal(sb.serialStore.get('BAT-UPD-1').remarks, 'Updated by concurrent operator');
+    assert.equal(sb.auditStore.length, 0);
+    assert.equal(sb.tombstoneStore.length, 0);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3. Prevention of unrelated record deletion (individual rollback & bulk RPC)
+// ---------------------------------------------------------------------------
+test('P0-4.3 #3 [SIMULATED SUPABASE RPC]: Individual delete rollback refuses to clobber concurrently re-created serial', async () => {
+  const ctx = setupIsolatedEnv();
+  const orig = makeSerial({ serialNo: 'BAT-IND-DEL' });
+  const sb = createSimulatedSupabaseWithAtomicRpc({
+    initialBatterySerials: { 'BAT-IND-DEL': orig },
+    initialStockRecords: { '20-12-2026': makeBatteryDayRecord() },
+  });
+
+  try {
+    __setDbAdaptersForTesting({ pgPool: null, isPostgresConnected: false, supabaseClient: sb.client, isSupabaseReady: true });
+    __setReconciliationAdaptersForTesting({
+      afterCorrectionMutation: () => {
+        // Another instance re-creates BAT-IND-DEL with new history right before audit fails
+        sb.serialStore.set('BAT-IND-DEL', makeSerial({ serialNo: 'BAT-IND-DEL', remarks: 'Fresh inward by branch B' }));
+      },
+    });
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    const d = report.discrepancies.find((x) => x.serialNo === 'BAT-IND-DEL' && x.proposedCorrection?.action === 'remove_zero_stock_orphan_serial');
+    assert.ok(d && d.recordVersion);
+
+    await assert.rejects(
+      () =>
+        approveAndApplyReconciliationCorrection({
+          reportId: report.reportId!,
+          discrepancyId: d.id,
+          action: d.proposedCorrection!.action,
+          expectedRecordVersion: d.recordVersion!,
+          confirmedByAdmin: true,
+          adminUserId: 'admin_1',
+        }),
+      (err: any) => err instanceof ReconciliationRollbackError && err.statusCode === 500
+    );
+    assert.equal(sb.serialStore.get('BAT-IND-DEL').remarks, 'Fresh inward by branch B');
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 4. Prevention of unrelated record overwrite
+// ---------------------------------------------------------------------------
+test('P0-4.3 #4 [SIMULATED SUPABASE RPC]: Targeted RPC payload never includes untouched serials or stock rows', async () => {
+  const ctx = setupIsolatedEnv();
+  const healthy = makeSerial({ serialNo: 'BAT-HEALTHY-KEEP', modelId: '60x24_flat' });
+  const excess = makeSerial({
+    serialNo: 'BAT-EXCESS-DROP',
+    modelId: '60x24_flat',
+    inwardDate: '22-12-2026',
+    history: [
+      { id: 'e_new', timestamp: '2026-12-22T10:00:00.000Z', date: '22-12-2026', type: 'in', cause: 'inward', branchId: 'chandravadni_naka' },
+    ],
+  });
+  const sb = createSimulatedSupabaseWithAtomicRpc({
+    initialBatterySerials: {
+      'BAT-HEALTHY-KEEP': healthy,
+      'BAT-EXCESS-DROP': excess,
+    },
+    initialStockRecords: {
+      '20-12-2026': makeBatteryDayRecord({ stock: { '60x24_flat': 1 } }),
+    },
+  });
+
+  try {
+    __setDbAdaptersForTesting({ pgPool: null, isPostgresConnected: false, supabaseClient: sb.client, isSupabaseReady: true });
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    const res = await applyReconciliationWithReport({
+      confirmedByAdmin: true,
+      categories: ['battery'],
+      reportId: report.reportId,
+      expectedSnapshotVersion: report.snapshotVersion,
+      requireSnapshotMatch: true,
+    });
+    assert.ok(res.correctionAuditId);
+    assert.equal(sb.rpcCalls.length, 1);
+    const payload = sb.rpcCalls[0];
+    assert.deepEqual(payload.batterySerialDeletes.map((d: any) => d.serialNo), ['BAT-EXCESS-DROP']);
+    assert.equal(payload.batterySerialUpdates.length, 0);
+    assert.equal(payload.stockRecordUpserts.length, 0);
+    assert.deepEqual(sb.serialStore.get('BAT-HEALTHY-KEEP'), healthy);
+    assert.equal(sb.serialStore.has('BAT-EXCESS-DROP'), false);
+    assert.equal(sb.auditStore.length, 1);
+    assert.equal(sb.tombstoneStore.length, 1);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 5. Supabase audit success followed by tombstone failure (atomic rollback!)
+// ---------------------------------------------------------------------------
+test('P0-4.3 #5 [SIMULATED SUPABASE RPC]: Tombstone failure after audit insert rolls back inventory AND audit atomically', async () => {
+  const ctx = setupIsolatedEnv();
+  const orig = makeSerial({ serialNo: 'BAT-TOMB-FAIL' });
+  const sb = createSimulatedSupabaseWithAtomicRpc({
+    initialBatterySerials: { 'BAT-TOMB-FAIL': orig },
+    initialStockRecords: { '20-12-2026': makeBatteryDayRecord() },
+    failRpcAt: 'tombstone_first',
+  });
+
+  try {
+    __setDbAdaptersForTesting({ pgPool: null, isPostgresConnected: false, supabaseClient: sb.client, isSupabaseReady: true });
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    await assert.rejects(
+      () =>
+        applyReconciliationWithReport({
+          confirmedByAdmin: true,
+          categories: ['battery'],
+          reportId: report.reportId,
+          expectedSnapshotVersion: report.snapshotVersion,
+          requireSnapshotMatch: true,
+        }),
+      (err: any) => err instanceof ReconciliationAuditError && err.statusCode === 503
+    );
+    assert.deepEqual(sb.serialStore.get('BAT-TOMB-FAIL'), orig);
+    assert.equal(sb.auditStore.length, 0);
+    assert.equal(sb.tombstoneStore.length, 0);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 6. Partial tombstone insertion failure (2nd row fails -> 1st rolled back!)
+// ---------------------------------------------------------------------------
+test('P0-4.3 #6 [SIMULATED SUPABASE RPC]: Partial tombstone failure on 2nd row rolls back mutations, audit, and 1st tombstone', async () => {
+  const ctx = setupIsolatedEnv();
+  const sb = createSimulatedSupabaseWithAtomicRpc({
+    initialBatterySerials: {
+      'BAT-PART-1': makeSerial({ serialNo: 'BAT-PART-1' }),
+      'BAT-PART-2': makeSerial({ serialNo: 'BAT-PART-2' }),
+    },
+    initialStockRecords: { '20-12-2026': makeBatteryDayRecord() },
+    failRpcAt: 'tombstone_second',
+  });
+
+  try {
+    __setDbAdaptersForTesting({ pgPool: null, isPostgresConnected: false, supabaseClient: sb.client, isSupabaseReady: true });
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    await assert.rejects(
+      () =>
+        applyReconciliationWithReport({
+          confirmedByAdmin: true,
+          categories: ['battery'],
+          reportId: report.reportId,
+          expectedSnapshotVersion: report.snapshotVersion,
+          requireSnapshotMatch: true,
+        }),
+      (err: any) => err instanceof ReconciliationAuditError && err.statusCode === 503
+    );
+    assert.equal(sb.serialStore.size, 2);
+    assert.equal(sb.auditStore.length, 0);
+    assert.equal(sb.tombstoneStore.length, 0);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 7. Duplicate bulk correction submission (idempotent 409 rejection)
+// ---------------------------------------------------------------------------
+test('P0-4.3 #7 [SIMULATED SUPABASE RPC]: Duplicate bulk correction submission is rejected with 409 ReconciliationConflictError', async () => {
+  const ctx = setupIsolatedEnv();
+  const sb = createSimulatedSupabaseWithAtomicRpc({
+    initialBatterySerials: {
+      'BAT-DUP-1': makeSerial({ serialNo: 'BAT-DUP-1' }),
+    },
+    initialStockRecords: { '20-12-2026': makeBatteryDayRecord() },
+  });
+
+  try {
+    __setDbAdaptersForTesting({ pgPool: null, isPostgresConnected: false, supabaseClient: sb.client, isSupabaseReady: true });
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+
+    // Pre-seed same (report_id, discrepancy_id) to simulate replay of identical request
+    sb.auditStore.push({
+      correction_id: 'cor_prev',
+      report_id: report.reportId,
+      discrepancy_id: 'bulk_excess_serial_cleanup',
+    });
+
+    await assert.rejects(
+      () =>
+        applyReconciliationWithReport({
+          confirmedByAdmin: true,
+          categories: ['battery'],
+          reportId: report.reportId,
+          expectedSnapshotVersion: report.snapshotVersion,
+          requireSnapshotMatch: true,
+        }),
+      (err: any) => err instanceof ReconciliationConflictError && err.statusCode === 409
+    );
+    assert.equal(sb.serialStore.has('BAT-DUP-1'), true);
+    assert.equal(sb.auditStore.length, 1);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 8. Cross-instance correction conflict
+// ---------------------------------------------------------------------------
+test('P0-4.3 #8 [SIMULATED SUPABASE RPC]: Second concurrent instance submitting same report snapshot fails cleanly with 409', async () => {
+  const ctx = setupIsolatedEnv();
+  const sb = createSimulatedSupabaseWithAtomicRpc({
+    initialBatterySerials: {
+      'BAT-XINST-1': makeSerial({ serialNo: 'BAT-XINST-1' }),
+    },
+    initialStockRecords: { '20-12-2026': makeBatteryDayRecord() },
+  });
+
+  try {
+    __setDbAdaptersForTesting({ pgPool: null, isPostgresConnected: false, supabaseClient: sb.client, isSupabaseReady: true });
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+
+    const [r1, r2] = await Promise.allSettled([
+      applyReconciliationWithReport({
+        confirmedByAdmin: true,
+        categories: ['battery'],
+        reportId: report.reportId,
+        expectedSnapshotVersion: report.snapshotVersion,
+        requireSnapshotMatch: true,
+        adminUserId: 'instance_a',
+      }),
+      applyReconciliationWithReport({
+        confirmedByAdmin: true,
+        categories: ['battery'],
+        reportId: report.reportId,
+        expectedSnapshotVersion: report.snapshotVersion,
+        requireSnapshotMatch: true,
+        adminUserId: 'instance_b',
+      }),
+    ]);
+
+    const fulfilled = [r1, r2].filter((r) => r.status === 'fulfilled');
+    const rejected = [r1, r2].filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.ok(
+      rejected[0].reason instanceof ReconciliationConflictError ||
+        rejected[0].reason instanceof ReconciliationStaleReportError
+    );
+    assert.equal(sb.auditStore.length, 1);
+    assert.equal(sb.tombstoneStore.length, 1);
+    assert.equal(sb.serialStore.has('BAT-XINST-1'), false);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 9. Local reconciliation failure after partial mutation
+// ---------------------------------------------------------------------------
+test('P0-4.3 #9 [LOCAL JSON]: Failure mid-way through multi-category reconciliation restores original JSON cleanly', async () => {
+  const ctx = setupIsolatedEnv({
+    serials: { 'BAT-LOC-1': makeSerial({ serialNo: 'BAT-LOC-1' }) },
+    chargerSerials: { 'CHG-LOC-1': makeSerial({ serialNo: 'CHG-LOC-1', modelId: 'chg_60v', modelName: '60V Charger' }) },
+    records: { '20-12-2026': makeBatteryDayRecord() },
+  });
+  const beforeRaw = ctx.readFileRaw();
+
+  try {
+    const report = await generateReconciliationReport({ categories: ['battery', 'charger'] });
+    // Fail read of charger source AFTER battery reconcile? Trigger failure via failLocalSave at final commit
+    // AND verify partial intermediate file changes written by reconcile are completely rolled back!
+    __setReconciliationAdaptersForTesting({
+      failLocalSave: (phase) => (phase === 'apply' ? new Error('Disk full mid-reconciliation') : null),
+    });
+
+    await assert.rejects(
+      () =>
+        applyReconciliationWithReport({
+          confirmedByAdmin: true,
+          categories: ['battery', 'charger'],
+          reportId: report.reportId,
+          expectedSnapshotVersion: report.snapshotVersion,
+          requireSnapshotMatch: true,
+        }),
+      /Disk full mid-reconciliation/i
+    );
+    assert.deepEqual(ctx.readFileJson(), JSON.parse(beforeRaw));
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 10. Local purge failure after partial mutation
+// ---------------------------------------------------------------------------
+test('P0-4.3 #10 [LOCAL JSON]: Failure during purge phase after excess serial deletion restores original JSON cleanly', async () => {
+  const ctx = setupIsolatedEnv({
+    serials: {
+      'BAT-LOC-PURGE-1': makeSerial({ serialNo: 'BAT-LOC-PURGE-1' }),
+    },
+    records: {
+      '20-12-2026': makeBatteryDayRecord({ stock: { '60x24_flat': 0 }, inStock: { '60x24_flat': 0 } }),
+      '21-12-2026': makeBatteryDayRecord({ date: '21-12-2026', stock: { '60x24_flat': 0 }, inStock: { '60x24_flat': 0 } }),
+    },
+  });
+  const beforeJson = ctx.readFileJson();
+
+  try {
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    __setReconciliationAdaptersForTesting({
+      failTombstonePersist: () => new Error('Simulated tombstone write failure after purge'),
+    });
+
+    await assert.rejects(
+      () =>
+        applyReconciliationWithReport({
+          confirmedByAdmin: true,
+          categories: ['battery'],
+          purgeSerialLess: true,
+          reportId: report.reportId,
+          expectedSnapshotVersion: report.snapshotVersion,
+          requireSnapshotMatch: true,
+        }),
+      (err: any) => err instanceof ReconciliationAuditError
+    );
+    assert.deepEqual(ctx.readFileJson(), beforeJson);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 11. Local audit failure after successful mutation
+// ---------------------------------------------------------------------------
+test('P0-4.3 #11 [LOCAL JSON]: Audit persistence failure after reconcile + purge restores original stock, serials, and leaves zero tombstones', async () => {
+  const ctx = setupIsolatedEnv({
+    serials: { 'BAT-LOC-AUD-1': makeSerial({ serialNo: 'BAT-LOC-AUD-1' }) },
+    records: { '20-12-2026': makeBatteryDayRecord() },
+  });
+  const beforeJson = ctx.readFileJson();
+
+  try {
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    __setReconciliationAdaptersForTesting({
+      failAuditPersist: () => new Error('Audit write rejected'),
+    });
+
+    await assert.rejects(
+      () =>
+        applyReconciliationWithReport({
+          confirmedByAdmin: true,
+          categories: ['battery'],
+          reportId: report.reportId,
+          expectedSnapshotVersion: report.snapshotVersion,
+          requireSnapshotMatch: true,
+        }),
+      (err: any) => err instanceof ReconciliationAuditError && err.statusCode === 503
+    );
+    assert.deepEqual(ctx.readFileJson(), beforeJson);
+    assert.equal(ctx.readFileJson().syncTombstones.length, 0);
+    assert.equal(ctx.readFileJson().reconciliationCorrectionAudits.length, 0);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 12. Verified local rollback (corrupted read-back & failed rollback throw 500!)
+// ---------------------------------------------------------------------------
+test('P0-4.3 #12 [LOCAL JSON]: Unverifiable local rollback throws ReconciliationRollbackError instead of claiming clean rollback', async () => {
+  const ctx = setupIsolatedEnv({
+    serials: { 'BAT-LOC-VRB-1': makeSerial({ serialNo: 'BAT-LOC-VRB-1' }) },
+    records: { '20-12-2026': makeBatteryDayRecord() },
+  });
+
+  try {
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+
+    // A) Corrupted read-back after rollback
+    __setReconciliationAdaptersForTesting({
+      failAuditPersist: () => new Error('Audit failed'),
+      corruptLocalRollbackReadBack: true,
+    });
+    await assert.rejects(
+      () =>
+        applyReconciliationWithReport({
+          confirmedByAdmin: true,
+          categories: ['battery'],
+          reportId: report.reportId,
+          expectedSnapshotVersion: report.snapshotVersion,
+          requireSnapshotMatch: true,
+        }),
+      (err: any) =>
+        err instanceof ReconciliationRollbackError &&
+        err.statusCode === 500 &&
+        err.criticalIntegrityError === true &&
+        err.failedSteps.some((s: string) => /hash mismatches/i.test(s))
+    );
+
+    // B) Rollback write itself fails
+    __setReconciliationAdaptersForTesting({
+      failAuditPersist: () => new Error('Audit failed'),
+      failLocalSave: (phase) => (phase === 'rollback' ? new Error('Rollback EIO') : null),
+    });
+    await assert.rejects(
+      () =>
+        applyReconciliationWithReport({
+          confirmedByAdmin: true,
+          categories: ['battery'],
+          reportId: report.reportId,
+          expectedSnapshotVersion: report.snapshotVersion,
+          requireSnapshotMatch: true,
+        }),
+      (err: any) =>
+        err instanceof ReconciliationRollbackError &&
+        err.statusCode === 500 &&
+        err.failedSteps.some((s: string) => /Rollback EIO/i.test(s))
+    );
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 13. PostgreSQL nested helper transaction participation
+// ---------------------------------------------------------------------------
+test('P0-4.3 #13 [SIMULATED PG ADAPTER]: Every mutating query during bulk reconciliation + purge + audit + tombstones executes on the SAME transaction client', async () => {
+  const ctx = setupIsolatedEnv();
+  const serialRows = new Map<string, any>([['BAT-PG-TX-1', makeSerial({ serialNo: 'BAT-PG-TX-1' })]]);
+  const stockRows = new Map<string, any>([
+    ['20-12-2026', makeBatteryDayRecord({ stock: { '60x24_flat': 0 }, inStock: { '60x24_flat': 0 } })],
+  ]);
+  const txQueries: Array<{ sql: string; txActive: boolean }> = [];
+  let outsidePoolCallsDuringTx = 0;
+  let txCommitted = false;
+
+  const client = {
+    query: async (sql: string, params: any[] = []) => {
+      const q = sql.trim().replace(/\s+/g, ' ');
+      if (/^COMMIT/i.test(q)) {
+        txCommitted = true;
+        return { rows: [], rowCount: 0 };
+      }
+      if (/^(BEGIN|ROLLBACK|SAVEPOINT|RELEASE SAVEPOINT|SELECT pg_advisory_xact_lock)/i.test(q)) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (/SELECT 1 FROM public\.reconciliation_correction_audits/i.test(q)) return { rows: [], rowCount: 0 };
+      if (/INSERT INTO public\.reconciliation_correction_audits/i.test(q)) return { rows: [], rowCount: 1 };
+      if (/INSERT INTO sync_tombstones/i.test(q)) return { rows: [{ id: 1, cursor_ts: new Date().toISOString() }], rowCount: 1 };
+      if (/DELETE FROM battery_serials/i.test(q)) {
+        const list: string[] = params[0] || [];
+        let deleted = 0;
+        for (const sn of list) if (serialRows.delete(sn)) deleted++;
+        return { rows: [], rowCount: deleted };
+      }
+      if (/SELECT .* FROM battery_serials/i.test(q)) {
+        return {
+          rows: Array.from(serialRows.entries()).map(([serial_no, data]) => ({ serial_no, data: clone(data) })),
+          rowCount: serialRows.size,
+        };
+      }
+      if (/SELECT .* FROM stock_records/i.test(q)) {
+        return {
+          rows: Array.from(stockRows.entries()).map(([date, data]) => ({ date, data: clone(data) })),
+          rowCount: stockRows.size,
+        };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    release: () => {},
+  };
+
+  try {
+    __setDbAdaptersForTesting({
+      pgPool: {
+        query: async (sql: string, params?: any[]) => {
+          if (!txCommitted) outsidePoolCallsDuringTx++;
+          return client.query(sql, params);
+        },
+        connect: async () => client,
+      } as any,
+      isPostgresConnected: true,
+      supabaseClient: null,
+      isSupabaseReady: false,
+    });
+
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    outsidePoolCallsDuringTx = 0;
+    txCommitted = false;
+    __setReconciliationAdaptersForTesting({
+      onPgQuery: (sql, txActive) => txQueries.push({ sql: sql.trim().replace(/\s+/g, ' '), txActive }),
+    });
+
+    const res = await applyReconciliationWithReport({
+      confirmedByAdmin: true,
+      categories: ['battery'],
+      purgeSerialLess: true,
+      reportId: report.reportId,
+      expectedSnapshotVersion: report.snapshotVersion,
+      requireSnapshotMatch: true,
+    });
+
+    assert.ok(res.correctionAuditId);
+    assert.equal(txCommitted, true);
+    assert.equal(outsidePoolCallsDuringTx, 0, 'No query during bulk apply transaction should bypass the transaction client');
+    assert.ok(txQueries.length > 0 && txQueries.every((q) => q.txActive));
+    assert.ok(txQueries.some((q) => /DELETE FROM battery_serials/i.test(q.sql)));
+    assert.ok(txQueries.some((q) => /INSERT INTO public\.reconciliation_correction_audits/i.test(q.sql)));
+    assert.ok(txQueries.some((q) => /INSERT INTO sync_tombstones/i.test(q.sql)));
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 14. PostgreSQL rollback after tombstone failure + aborted-tx loud failure
+// ---------------------------------------------------------------------------
+test('P0-4.3 #14 [SIMULATED PG ADAPTER]: Tombstone failure rolls back serials + audit atomically and never leaves phantom memory state', async () => {
+  const ctx = setupIsolatedEnv();
+  const serialRows = new Map<string, any>([['BAT-PG-TOMB', makeSerial({ serialNo: 'BAT-PG-TOMB' })]]);
+  const stockRows = new Map<string, any>([['20-12-2026', makeBatteryDayRecord()]]);
+  const initialSerials = clone(Array.from(serialRows.entries()));
+  let txSnapshot: any[] | null = null;
+  const auditRows: any[] = [];
+  const txEvents: string[] = [];
+
+  const client = {
+    query: async (sql: string, params: any[] = []) => {
+      const q = sql.trim().replace(/\s+/g, ' ');
+      if (/^BEGIN/i.test(q)) {
+        txEvents.push('BEGIN');
+        txSnapshot = clone(Array.from(serialRows.entries()));
+        return { rows: [], rowCount: 0 };
+      }
+      if (/^COMMIT/i.test(q)) {
+        txEvents.push('COMMIT');
+        txSnapshot = null;
+        return { rows: [], rowCount: 0 };
+      }
+      if (/^ROLLBACK TO SAVEPOINT/i.test(q)) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (/^ROLLBACK/i.test(q)) {
+        txEvents.push('ROLLBACK');
+        if (txSnapshot) {
+          serialRows.clear();
+          for (const [k, v] of txSnapshot) serialRows.set(k, v);
+          txSnapshot = null;
+        }
+        auditRows.length = 0;
+        return { rows: [], rowCount: 0 };
+      }
+      if (/SAVEPOINT|RELEASE SAVEPOINT|pg_advisory_xact_lock/i.test(q)) return { rows: [], rowCount: 0 };
+      if (/SELECT 1 FROM public\.reconciliation_correction_audits/i.test(q)) return { rows: [], rowCount: 0 };
+      if (/INSERT INTO public\.reconciliation_correction_audits/i.test(q)) {
+        auditRows.push({ id: params[0] });
+        return { rows: [], rowCount: 1 };
+      }
+      if (/INSERT INTO sync_tombstones/i.test(q)) {
+        const e: any = new Error('Simulated tombstone insert failure in PG');
+        e.code = '53300';
+        throw e;
+      }
+      if (/DELETE FROM battery_serials/i.test(q)) {
+        const list: string[] = params[0] || [];
+        let deleted = 0;
+        for (const sn of list) if (serialRows.delete(sn)) deleted++;
+        return { rows: [], rowCount: deleted };
+      }
+      if (/SELECT .* FROM battery_serials/i.test(q)) {
+        return {
+          rows: Array.from(serialRows.entries()).map(([serial_no, data]) => ({ serial_no, data: clone(data) })),
+          rowCount: serialRows.size,
+        };
+      }
+      if (/SELECT .* FROM stock_records/i.test(q)) {
+        return {
+          rows: Array.from(stockRows.entries()).map(([date, data]) => ({ date, data: clone(data) })),
+          rowCount: stockRows.size,
+        };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    release: () => {},
+  };
+
+  try {
+    __setDbAdaptersForTesting({
+      pgPool: { query: client.query, connect: async () => client } as any,
+      isPostgresConnected: true,
+      supabaseClient: null,
+      isSupabaseReady: false,
+    });
+
+    // Also verify recordSyncTombstone throws strictly when called directly with strictErrors
+    await assert.rejects(() => recordSyncTombstone('serial', 'BAT-PG-TOMB', 'chandravadni_naka', 'battery', { strictErrors: true }));
+
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    txEvents.length = 0;
+
+    await assert.rejects(() =>
+      applyReconciliationWithReport({
+        confirmedByAdmin: true,
+        categories: ['battery'],
+        reportId: report.reportId,
+        expectedSnapshotVersion: report.snapshotVersion,
+        requireSnapshotMatch: true,
+      })
+    );
+
+    assert.deepEqual(Array.from(serialRows.entries()), initialSerials);
+    assert.equal(auditRows.length, 0);
+    assert.ok(txEvents.includes('ROLLBACK'));
+    assert.equal(txEvents.includes('COMMIT'), false);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 15. Supabase RPC transaction rollback across serial & stock failures
+// ---------------------------------------------------------------------------
+test('P0-4.3 #15 [SIMULATED SUPABASE RPC]: Failure during serial update, stock update, or missing RPC leaves all tables untouched', async () => {
+  const ctx = setupIsolatedEnv();
+  const initialSerials = {
+    'BAT-RPC-UPD': makeSerial({
+      serialNo: 'BAT-RPC-UPD',
+      status: 'in_stock',
+      history: [
+        { id: 'e1', timestamp: '2026-12-20T10:00:00.000Z', date: '20-12-2026', type: 'in', cause: 'inward', branchId: 'chandravadni_naka' },
+        { id: 'e2', timestamp: '2026-12-21T10:00:00.000Z', date: '21-12-2026', type: 'out', cause: 'sale', branchId: 'chandravadni_naka' },
+      ],
+    }),
+  };
+  const initialStock = {
+    '21-12-2026': makeBatteryDayRecord({
+      date: '21-12-2026',
+      stock: { '60x24_flat': 0 },
+      inStock: { '60x24_flat': 4 },
+      hasManualOpeningOverride: true,
+    }),
+  };
+
+  for (const mode of ['serial_update', 'stock_upsert', 'missing_rpc'] as const) {
+    const sb = createSimulatedSupabaseWithAtomicRpc({
+      initialBatterySerials: initialSerials,
+      initialStockRecords: initialStock,
+      failRpcAt: mode,
+    });
+    try {
+      __setDbAdaptersForTesting({ pgPool: null, isPostgresConnected: false, supabaseClient: sb.client, isSupabaseReady: true });
+      const report = await generateReconciliationReport({ categories: ['battery'] });
+      await assert.rejects(
+        () =>
+          applyReconciliationWithReport({
+            confirmedByAdmin: true,
+            categories: ['battery'],
+            purgeSerialLess: mode === 'stock_upsert',
+            reportId: report.reportId,
+            expectedSnapshotVersion: report.snapshotVersion,
+            requireSnapshotMatch: true,
+          }),
+        (err: any) => err instanceof ReconciliationAuditError && err.statusCode === 503
+      );
+      assert.deepEqual(Object.fromEntries(sb.serialStore.entries()), initialSerials);
+      assert.deepEqual(Object.fromEntries(sb.stockStore.entries()), initialStock);
+      assert.equal(sb.auditStore.length, 0);
+      assert.equal(sb.tombstoneStore.length, 0);
+    } finally {
+      __setReconciliationAdaptersForTesting({}, { clearReportCache: true });
+    }
+  }
+  ctx.cleanup();
+});
+
+// ---------------------------------------------------------------------------
+// 16. Backup scheduling only after confirmed commit
+// ---------------------------------------------------------------------------
+test('P0-4.3 #16: Backup scheduling fires ZERO times on failed transactions and ONCE after confirmed commit', async () => {
+  const ctx = setupIsolatedEnv({
+    serials: { 'BAT-BKP-1': makeSerial({ serialNo: 'BAT-BKP-1' }) },
+    records: { '20-12-2026': makeBatteryDayRecord() },
+  });
+  const backupCalls: string[] = [];
+
+  try {
+    // A) Failed local JSON apply -> 0 backup schedules
+    const reportFail = await generateReconciliationReport({ categories: ['battery'] });
+    __setReconciliationAdaptersForTesting({
+      failAuditPersist: () => new Error('Forced audit failure'),
+      onBackupScheduled: (r) => backupCalls.push(r),
+    });
+    await assert.rejects(() =>
+      applyReconciliationWithReport({
+        confirmedByAdmin: true,
+        categories: ['battery'],
+        reportId: reportFail.reportId,
+        expectedSnapshotVersion: reportFail.snapshotVersion,
+        requireSnapshotMatch: true,
+      })
+    );
+    assert.equal(backupCalls.length, 0);
+
+    // B) Failed Supabase RPC -> 0 backup schedules
+    const sbFail = createSimulatedSupabaseWithAtomicRpc({
+      initialBatterySerials: { 'BAT-BKP-SB': makeSerial({ serialNo: 'BAT-BKP-SB' }) },
+      initialStockRecords: { '20-12-2026': makeBatteryDayRecord() },
+      failRpcAt: 'audit_insert',
+    });
+    __setDbAdaptersForTesting({ pgPool: null, isPostgresConnected: false, supabaseClient: sbFail.client, isSupabaseReady: true });
+    __setReconciliationAdaptersForTesting({ onBackupScheduled: (r) => backupCalls.push(r) });
+    const sbFailRpt = await generateReconciliationReport({ categories: ['battery'] });
+    await assert.rejects(() =>
+      applyReconciliationWithReport({
+        confirmedByAdmin: true,
+        categories: ['battery'],
+        reportId: sbFailRpt.reportId,
+        expectedSnapshotVersion: sbFailRpt.snapshotVersion,
+        requireSnapshotMatch: true,
+      })
+    );
+    assert.equal(backupCalls.length, 0);
+
+    // C) Successful Supabase RPC commit -> EXACTLY 1 backup schedule
+    sbFail.state.failRpcAt = null;
+    await applyReconciliationWithReport({
+      confirmedByAdmin: true,
+      categories: ['battery'],
+      reportId: sbFailRpt.reportId,
+      expectedSnapshotVersion: sbFailRpt.snapshotVersion,
+      requireSnapshotMatch: true,
+    });
+    assert.equal(backupCalls.length, 1);
+    assert.match(backupCalls[0], /^reconcileSerials:1$/);
+  } finally {
+    ctx.cleanup();
+  }
+});

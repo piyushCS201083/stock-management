@@ -503,9 +503,9 @@ test('P0-4.2 #1 [SIMULATED PG ADAPTER]: Bulk audit failure inside applyReconcili
 });
 
 // ---------------------------------------------------------------------------
-// 2. [SIMULATED SUPABASE ADAPTER] Bulk audit failure triggers VERIFIED rollback
+// 2. [SIMULATED SUPABASE ADAPTER] Bulk audit failure triggers atomic RPC rollback
 // ---------------------------------------------------------------------------
-test('P0-4.2 #2 [SIMULATED SUPABASE ADAPTER]: Bulk audit failure restores and verifies original battery and charger metadata snapshot', async () => {
+test('P0-4.2 #2 [SIMULATED SUPABASE ADAPTER]: Bulk audit failure leaves original battery and charger metadata untouched via atomic RPC transaction', async () => {
   const ctx = setupIsolatedEnv();
   const initialBattery = {
     'BAT-SB-BULK-1': makeSerial({ serialNo: 'BAT-SB-BULK-1' }),
@@ -548,6 +548,12 @@ test('P0-4.2 #2 [SIMULATED SUPABASE ADAPTER]: Bulk audit failure restores and ve
     },
     failAuditInsert: true,
   });
+  sb.client.rpc = async (fnName: string) => {
+    if (fnName === 'rpc_apply_reconciliation_bulk') {
+      return { data: null, error: { code: '53300', message: 'Audit DB write rejected' } };
+    }
+    return { data: null, error: { code: '42883', message: 'Unknown RPC' } };
+  };
 
   try {
     __setDbAdaptersForTesting({
@@ -572,7 +578,7 @@ test('P0-4.2 #2 [SIMULATED SUPABASE ADAPTER]: Bulk audit failure restores and ve
       (err: any) => err instanceof ReconciliationAuditError && err.statusCode === 503
     );
 
-    // Every record restored identically, zero tombstones, zero audits, zero audit_logs fallback
+    // Every record untouched, zero tombstones, zero audits, zero audit_logs fallback
     assert.deepEqual(Object.fromEntries(sb.serialStore.entries()), initialBattery);
     assert.deepEqual(sb.metaStore.get('charger_serials'), initialChargerSerials);
     assert.equal(sb.auditStore.length, 0);
@@ -584,9 +590,9 @@ test('P0-4.2 #2 [SIMULATED SUPABASE ADAPTER]: Bulk audit failure restores and ve
 });
 
 // ---------------------------------------------------------------------------
-// 3. [SIMULATED SUPABASE ADAPTER] Bulk rollback failure throws critical error
+// 3. [SIMULATED SUPABASE ADAPTER] Missing bulk RPC fails closed with zero mutations
 // ---------------------------------------------------------------------------
-test('P0-4.2 #3 [SIMULATED SUPABASE ADAPTER]: Bulk compensating rollback failure throws ReconciliationRollbackError with recovery context', async () => {
+test('P0-4.2 #3 [SIMULATED SUPABASE ADAPTER]: Missing rpc_apply_reconciliation_bulk fails closed (503) without mutating any inventory rows', async () => {
   const ctx = setupIsolatedEnv();
   const initialBattery = {
     'BAT-SB-RBFAIL': makeSerial({ serialNo: 'BAT-SB-RBFAIL' }),
@@ -594,8 +600,11 @@ test('P0-4.2 #3 [SIMULATED SUPABASE ADAPTER]: Bulk compensating rollback failure
 
   const sb = createSimulatedSupabaseBulk({
     initialBatterySerials: initialBattery,
-    failAuditInsert: true,
-    failRollbackWrite: true,
+    failAuditInsert: false,
+  });
+  sb.client.rpc = async () => ({
+    data: null,
+    error: { code: 'PGRST202', message: 'Could not find the function public.rpc_apply_reconciliation_bulk' },
   });
 
   try {
@@ -619,17 +628,15 @@ test('P0-4.2 #3 [SIMULATED SUPABASE ADAPTER]: Bulk compensating rollback failure
           adminUserId: 'admin_sb_bulk',
         }),
       (err: any) => {
-        assert.ok(err instanceof ReconciliationRollbackError);
-        assert.equal(err.statusCode, 500);
-        assert.equal(err.criticalIntegrityError, true);
-        assert.ok(err.correctionId.startsWith('cor_bulk_'));
-        assert.equal(err.reportId, report.reportId);
-        assert.equal(err.discrepancyId, 'bulk_excess_serial_cleanup');
-        assert.ok(err.failedSteps.length >= 1);
-        assert.deepEqual(err.recoverySnapshot.batterySerials, initialBattery);
+        assert.ok(err instanceof ReconciliationAuditError);
+        assert.equal(err.statusCode, 503);
+        assert.match(err.message, /rpc_apply_reconciliation_bulk/i);
         return true;
       }
     );
+    assert.deepEqual(Object.fromEntries(sb.serialStore.entries()), initialBattery);
+    assert.equal(sb.auditStore.length, 0);
+    assert.equal(sb.tombstoneStore.length, 0);
   } finally {
     ctx.cleanup();
   }
