@@ -122,6 +122,13 @@ import {
   generateReconciliationDryRunReport,
   generateReconciliationReport,
   applyReconciliationWithReport,
+  approveAndApplyReconciliationCorrection,
+  getReconciliationCorrectionAudits,
+  ReconciliationReadError,
+  ReconciliationStaleReportError,
+  ReconciliationConflictError,
+  ReconciliationValidationError,
+  ReconciliationAuditError,
   getBackupScheduleStatus,
   getIncrementalSyncDelta,
   getRecordsPage,
@@ -1350,65 +1357,114 @@ app.delete('/api/admin/transfers/:id', requireAdmin, async (req: express.Request
   }
 });
 
+function sendReconciliationError(res: express.Response, err: any, fallbackMessage: string) {
+  if (err instanceof ReconciliationReadError) {
+    return res.status(503).json({
+      success: false,
+      status: 'failed',
+      code: err.code,
+      failedSources: err.failedSources,
+      ...getDbResponseMeta(),
+      error: err.message,
+    });
+  }
+  if (
+    err instanceof ReconciliationStaleReportError ||
+    err instanceof ReconciliationConflictError ||
+    err instanceof ReconciliationValidationError ||
+    err instanceof ReconciliationAuditError
+  ) {
+    return res.status(err.statusCode).json({
+      success: false,
+      code: err.code,
+      stale: err instanceof ReconciliationStaleReportError,
+      duplicate: err instanceof ReconciliationConflictError,
+      notCorrectable: err instanceof ReconciliationValidationError,
+      ...getDbResponseMeta(),
+      error: err.message,
+    });
+  }
+  const status =
+    typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600
+      ? err.statusCode
+      : 500;
+  return res.status(status).json({
+    success: false,
+    ...getDbResponseMeta(),
+    error: err?.message || fallbackMessage,
+  });
+}
+
 app.get('/api/admin/reconcile-serial-stock/dry-run', requireAdmin, async (req, res) => {
   try {
     const branchId = typeof req.query.branchId === 'string' ? req.query.branchId.trim() : undefined;
     const report = await generateReconciliationDryRunReport({ branchId });
     res.json({ success: true, ...report, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({
-      success: false,
-      ...getDbResponseMeta(),
-      error: err?.message || 'Dry-run reconciliation report failed',
-    });
+    sendReconciliationError(res, err, 'Dry-run reconciliation report failed');
   }
 });
 
-app.post('/api/admin/reconcile-serial-stock', requireAdmin, async (req, res) => {
-  try {
-    const confirmedByAdmin = req.body?.confirmedByAdmin === true;
-    if (!confirmedByAdmin) {
-      const report = await generateReconciliationDryRunReport({
-        branchId: typeof req.body?.branchId === 'string' ? req.body.branchId.trim() : undefined,
+// Legacy reconciliation endpoint hardened to route through P0-4.1 stale-report & strict audit checks
+app.post(
+  '/api/admin/reconcile-serial-stock',
+  requireAdmin,
+  async (req: express.Request & { admin?: AdminTokenClaims }, res) => {
+    try {
+      const confirmedByAdmin = req.body?.confirmedByAdmin === true;
+      const branchId = typeof req.body?.branchId === 'string' ? req.body.branchId.trim() || undefined : undefined;
+      if (!confirmedByAdmin) {
+        const report = await generateReconciliationReport({ branchId });
+        return res.json({
+          success: true,
+          requiresAdminConfirmation: true,
+          message:
+            'Dry-run report generated. No stock or serial records were changed. Pass confirmedByAdmin: true along with reportId and expectedSnapshotVersion after review to apply reconciliation.',
+          report,
+          ...getDbResponseMeta(),
+        });
+      }
+
+      const rawCats = Array.isArray(req.body?.categories)
+        ? req.body.categories.filter((c: unknown) => typeof c === 'string' && ALL_FACTORY_CATEGORIES.includes(c as StockCategoryId))
+        : undefined;
+      const outcome = await applyReconciliationWithReport({
+        confirmedByAdmin: true,
+        categories: rawCats && rawCats.length > 0 ? (rawCats as StockCategoryId[]) : undefined,
+        branchId,
+        purgeSerialLess: req.body?.purgeSerialLess === true,
+        reportId: typeof req.body?.reportId === 'string' ? req.body.reportId.trim() : undefined,
+        expectedSnapshotVersion:
+          typeof req.body?.expectedSnapshotVersion === 'string'
+            ? req.body.expectedSnapshotVersion.trim()
+            : undefined,
+        requireSnapshotMatch: true,
+        adminUserId: req.admin?.sub || 'admin',
+        approvedAt: typeof req.body?.approvedAt === 'string' ? req.body.approvedAt.trim() : undefined,
+        reason: typeof req.body?.reason === 'string' ? req.body.reason.trim() : undefined,
       });
-      return res.json({
+      const dbMeta = getDbResponseMeta();
+      broadcastRealtime('PERMANENT_SYNC_COMPLETE', {
+        reconciled: outcome.reconciled,
+        purged: outcome.purged,
+        correctionAuditId: outcome.correctionAuditId,
+      });
+      res.json({
         success: true,
-        requiresAdminConfirmation: true,
-        message: 'Dry-run report generated. No stock or serial records were deleted. Pass confirmedByAdmin: true after review to apply destructive changes.',
-        report,
-        ...getDbResponseMeta(),
+        correctionAuditId: outcome.correctionAuditId,
+        reconciled: outcome.reconciled,
+        purged: outcome.purged,
+        report: outcome.report,
+        ...dbMeta,
+        persistedToRemote: dbMeta.storage !== 'local_file',
       });
+    } catch (err: any) {
+      sendReconciliationError(res, err, 'Serial stock reconciliation failed');
     }
-    const reconcileRes = await reconcileZeroStockAndExcessSerialsServer({
-      silentAudit: false,
-      confirmedByAdmin: true,
-    });
-    const purgeRes = await purgeSerialLessStockServer({
-      silentAudit: false,
-      confirmedByAdmin: true,
-    });
-    const dbMeta = getDbResponseMeta();
-    broadcastRealtime('PERMANENT_SYNC_COMPLETE', {
-      reconciled: reconcileRes,
-      purged: purgeRes,
-    });
-    res.json({
-      success: true,
-      reconciled: reconcileRes,
-      purged: purgeRes,
-      ...dbMeta,
-      persistedToRemote: dbMeta.storage !== 'local_file',
-    });
-  } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({
-      success: false,
-      ...getDbResponseMeta(),
-      error: err?.message || 'Serial stock reconciliation failed',
-    });
   }
-});
+);
 
-// V1.4 P0-4: Comprehensive Serial-Stock Reconciliation Report & Safe Confirmed Apply
+// V1.4 P0-4 / P0-4.1: Comprehensive Serial-Stock Reconciliation Report & Safe Confirmed Apply
 const ALLOWED_RECON_TYPES = new Set([
   'all',
   'duplicate_serial',
@@ -1456,59 +1512,131 @@ app.get('/api/admin/reconciliation/report', requireAdmin, async (req, res) => {
     });
     res.json({ success: true, report, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({
-      success: false,
-      ...getDbResponseMeta(),
-      error: err?.message || 'Reconciliation report generation failed',
-    });
+    sendReconciliationError(res, err, 'Reconciliation report generation failed');
   }
 });
 
-app.post('/api/admin/reconciliation/apply', requireAdmin, async (req, res) => {
-  try {
-    const rawCats = Array.isArray(req.body?.categories)
-      ? req.body.categories.filter((c: unknown) => typeof c === 'string' && ALL_FACTORY_CATEGORIES.includes(c as StockCategoryId))
-      : undefined;
-    const branchId = typeof req.body?.branchId === 'string' ? req.body.branchId.trim() || undefined : undefined;
-    const confirmedByAdmin = req.body?.confirmedByAdmin === true;
-    const purgeSerialLess = req.body?.purgeSerialLess === true;
+app.post(
+  '/api/admin/reconciliation/apply',
+  requireAdmin,
+  async (req: express.Request & { admin?: AdminTokenClaims }, res) => {
+    try {
+      const rawCats = Array.isArray(req.body?.categories)
+        ? req.body.categories.filter((c: unknown) => typeof c === 'string' && ALL_FACTORY_CATEGORIES.includes(c as StockCategoryId))
+        : undefined;
+      const branchId = typeof req.body?.branchId === 'string' ? req.body.branchId.trim() || undefined : undefined;
+      const confirmedByAdmin = req.body?.confirmedByAdmin === true;
+      const purgeSerialLess = req.body?.purgeSerialLess === true;
 
-    const outcome = await applyReconciliationWithReport({
-      confirmedByAdmin,
-      categories: rawCats && rawCats.length > 0 ? (rawCats as StockCategoryId[]) : undefined,
-      branchId,
-      purgeSerialLess,
-    });
-
-    if (outcome.requiresAdminConfirmation) {
-      return res.json({
-        success: true,
-        requiresAdminConfirmation: true,
-        message: 'Dry-run report generated. No stock or serial records were changed. Pass confirmedByAdmin: true after review to apply reconciliation.',
-        report: outcome.report,
-        ...getDbResponseMeta(),
+      const outcome = await applyReconciliationWithReport({
+        confirmedByAdmin,
+        categories: rawCats && rawCats.length > 0 ? (rawCats as StockCategoryId[]) : undefined,
+        branchId,
+        purgeSerialLess,
+        reportId: typeof req.body?.reportId === 'string' ? req.body.reportId.trim() : undefined,
+        expectedSnapshotVersion:
+          typeof req.body?.expectedSnapshotVersion === 'string'
+            ? req.body.expectedSnapshotVersion.trim()
+            : undefined,
+        requireSnapshotMatch: confirmedByAdmin,
+        adminUserId: req.admin?.sub || 'admin',
+        approvedAt: typeof req.body?.approvedAt === 'string' ? req.body.approvedAt.trim() : undefined,
+        reason: typeof req.body?.reason === 'string' ? req.body.reason.trim() : undefined,
       });
-    }
 
-    const dbMeta = getDbResponseMeta();
-    broadcastRealtime('PERMANENT_SYNC_COMPLETE', {
-      reconciled: outcome.reconciled,
-      purged: outcome.purged,
-    });
-    res.json({
-      success: true,
-      reconciled: outcome.reconciled,
-      purged: outcome.purged,
-      report: outcome.report,
-      ...dbMeta,
-      persistedToRemote: dbMeta.storage !== 'local_file',
-    });
+      if (outcome.requiresAdminConfirmation) {
+        return res.json({
+          success: true,
+          requiresAdminConfirmation: true,
+          message:
+            'Dry-run report generated. No stock or serial records were changed. Pass confirmedByAdmin: true along with reportId and expectedSnapshotVersion after review to apply reconciliation.',
+          report: outcome.report,
+          ...getDbResponseMeta(),
+        });
+      }
+
+      const dbMeta = getDbResponseMeta();
+      broadcastRealtime('PERMANENT_SYNC_COMPLETE', {
+        reconciled: outcome.reconciled,
+        purged: outcome.purged,
+        correctionAuditId: outcome.correctionAuditId,
+      });
+      res.json({
+        success: true,
+        correctionAuditId: outcome.correctionAuditId,
+        reconciled: outcome.reconciled,
+        purged: outcome.purged,
+        report: outcome.report,
+        ...dbMeta,
+        persistedToRemote: dbMeta.storage !== 'local_file',
+      });
+    } catch (err: any) {
+      sendReconciliationError(res, err, 'Reconciliation apply failed');
+    }
+  }
+);
+
+app.post(
+  '/api/admin/reconciliation/correct',
+  requireAdmin,
+  async (req: express.Request & { admin?: AdminTokenClaims }, res) => {
+    try {
+      const outcome = await approveAndApplyReconciliationCorrection({
+        reportId: typeof req.body?.reportId === 'string' ? req.body.reportId.trim() : '',
+        discrepancyId: typeof req.body?.discrepancyId === 'string' ? req.body.discrepancyId.trim() : '',
+        action: typeof req.body?.action === 'string' ? req.body.action.trim() : '',
+        expectedRecordVersion:
+          typeof req.body?.expectedRecordVersion === 'string'
+            ? req.body.expectedRecordVersion.trim()
+            : '',
+        expectedSnapshotVersion:
+          typeof req.body?.expectedSnapshotVersion === 'string'
+            ? req.body.expectedSnapshotVersion.trim()
+            : undefined,
+        confirmedByAdmin: req.body?.confirmedByAdmin === true,
+        adminUserId: req.admin?.sub || 'admin',
+        approvedAt: typeof req.body?.approvedAt === 'string' ? req.body.approvedAt.trim() : undefined,
+        reason: typeof req.body?.reason === 'string' ? req.body.reason.trim() : undefined,
+      });
+
+      const prefix = getSerialEventPrefix(outcome.category);
+      if (outcome.removedSerialNo) {
+        broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: outcome.removedSerialNo });
+      } else if (outcome.updatedItem) {
+        broadcastRealtime(`${prefix}SERIAL_UPDATED`, outcome.updatedItem);
+      } else {
+        broadcastRealtime('PERMANENT_SYNC_COMPLETE', {
+          correctionAuditId: outcome.correctionAudit.correctionId,
+        });
+      }
+
+      const dbMeta = getDbResponseMeta();
+      res.json({
+        success: true,
+        correctionAudit: outcome.correctionAudit,
+        reportId: outcome.reportId,
+        discrepancyId: outcome.discrepancyId,
+        category: outcome.category,
+        serialNo: outcome.serialNo,
+        updatedItem: outcome.updatedItem,
+        removedSerialNo: outcome.removedSerialNo,
+        ...dbMeta,
+        persistedToRemote: outcome.persistedToRemote,
+      });
+    } catch (err: any) {
+      sendReconciliationError(res, err, 'Reconciliation correction failed');
+    }
+  }
+);
+
+app.get('/api/admin/reconciliation/audits', requireAdmin, async (req, res) => {
+  try {
+    const rawLimit = Number(req.query.limit);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(500, Math.floor(rawLimit)) : 100;
+    const audits = await getReconciliationCorrectionAudits(limit);
+    res.json({ success: true, audits, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({
-      success: false,
-      ...getDbResponseMeta(),
-      error: err?.message || 'Reconciliation apply failed',
-    });
+    sendReconciliationError(res, err, 'Failed to load reconciliation correction audits');
   }
 });
 

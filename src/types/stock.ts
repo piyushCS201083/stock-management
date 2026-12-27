@@ -941,6 +941,58 @@ export const RECONCILIATION_DISCREPANCY_LABELS: Record<ReconciliationDiscrepancy
 
 export type ReconciliationSeverity = 'critical' | 'warning' | 'info';
 
+export type ReconciliationActionability = 'correctable' | 'investigation_only';
+
+export type ReconciliationCorrectionState =
+  | 'detected'
+  | 'investigation_required'
+  | 'awaiting_approval'
+  | 'approved'
+  | 'successfully_corrected'
+  | 'rejected'
+  | 'stale_report'
+  | 'correction_failed';
+
+export type ReconciliationCorrectionAction =
+  | 'heal_serial_status_to_dispatched'
+  | 'heal_serial_status_to_active'
+  | 'remove_zero_stock_orphan_serial';
+
+export interface ReconciliationSourceError {
+  source: string;
+  reason: string;
+}
+
+export interface ReconciliationProposedCorrection {
+  action: ReconciliationCorrectionAction;
+  targetKey: string;
+  originalRecord: Record<string, any>;
+  proposedRecord: Record<string, any> | null;
+  reason: string;
+  expectedRecordVersion: string;
+  relatedTransactionRef: string | null;
+  requiresExplicitAdminApproval: true;
+}
+
+export interface ReconciliationCorrectionAuditRecord {
+  correctionId: string;
+  reportId: string;
+  discrepancyId: string;
+  category: StockCategoryId;
+  modelId: string;
+  modelName: string;
+  serialNo: string | null;
+  action: ReconciliationCorrectionAction | 'bulk_excess_serial_cleanup';
+  originalValues: Record<string, any>;
+  correctedValues: Record<string, any>;
+  adminUserId: string;
+  approvedAt: string;
+  correctedAt: string;
+  reason: string;
+  relatedTransactionRef: string | null;
+  snapshotVersion: string;
+}
+
 export interface ReconciliationReportFilter {
   categories?: StockCategoryId[];
   branchId?: string;
@@ -971,6 +1023,11 @@ export interface ReconciliationReportItem {
   activeSerialCount?: number;
   difference?: number;
   sampleSerials?: string[];
+  actionability?: ReconciliationActionability;
+  correctionState?: ReconciliationCorrectionState;
+  recordVersion?: string;
+  proposedCorrection?: ReconciliationProposedCorrection;
+  investigationReason?: string;
 }
 
 export interface ReconciliationSlotSummary {
@@ -1001,15 +1058,22 @@ export interface ReconciliationReportSummary {
   matchedSlots: number;
   criticalCount: number;
   warningCount: number;
+  correctableCount?: number;
+  investigationOnlyCount?: number;
 }
 
 export interface ReconciliationReport {
   dryRun: true;
+  reportId?: string;
+  snapshotVersion?: string;
+  status?: 'complete' | 'failed';
+  sourceErrors?: ReconciliationSourceError[];
   generatedAt: string;
   appliedFilters: ReconciliationReportFilter;
   summary: ReconciliationReportSummary;
   discrepancies: ReconciliationReportItem[];
   slotSummary: ReconciliationSlotSummary[];
 }
+
 
 

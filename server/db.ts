@@ -23,11 +23,17 @@ import type {
   ChargerBoxTransaction,
   DayRecord,
   ManufacturingRecord,
+  ReconciliationActionability,
+  ReconciliationCorrectionAction,
+  ReconciliationCorrectionAuditRecord,
+  ReconciliationCorrectionState,
   ReconciliationDiscrepancyType,
+  ReconciliationProposedCorrection,
   ReconciliationReport,
   ReconciliationReportFilter,
   ReconciliationReportItem,
   ReconciliationSlotSummary,
+  ReconciliationSourceError,
   StockCategoryId,
   StockTransactionEntry,
   TeamMember,
@@ -89,6 +95,7 @@ import {
   recordDbQuery,
   setTombstonesTracked,
 } from './diagnostics.ts';
+import { sanitizeDbErrorMessage } from './statusEndpoints.ts';
 
 const { Pool } = pg;
 
@@ -147,6 +154,7 @@ interface DatabaseState {
   adminCredentials?: AdminCredentialsRecord;
   branchCredentials?: Record<string, BranchCredentialRecord>;
   sessionSecrets?: { adminSecret: string; branchSecret: string; updatedAt?: string };
+  reconciliationCorrectionAudits?: ReconciliationCorrectionAuditRecord[];
   logs: any[];
 }
 
@@ -18150,16 +18158,20 @@ export async function generateReconciliationDryRunReport(options?: {
   }> = [];
 
   for (const category of targetCategories) {
-    const [{ ledgersMap, columns }, serialsMap] = await Promise.all([
-      getCategoryLedgersAndColumnsServer(category),
-      category === 'battery'
-        ? getAllSerials()
-        : category === 'charger'
-        ? getAllChargerSerials()
-        : category === 'vehicle'
-        ? getAllVehicleSerials()
-        : getAllComponentSerials(category as FactoryComponentCategoryId),
+    const failedSources: ReconciliationSourceError[] = [];
+    const [ledgersRes, serialsRes] = await Promise.all([
+      runMandatoryReconRead(`${category}_ledgers`, failedSources, () =>
+        getCategoryLedgersAndColumnsStrictForReconciliation(category, 'dry_run')
+      ),
+      runMandatoryReconRead(`${category}_serials`, failedSources, () =>
+        readCategorySerialsStrictForReconciliation(category)
+      ),
     ]);
+    if (failedSources.length > 0 || !ledgersRes.ok || !serialsRes.ok) {
+      throw new ReconciliationReadError(failedSources);
+    }
+    const { ledgersMap, columns } = ledgersRes.value;
+    const serialsMap = serialsRes.value;
 
     const closingByBranch = computeLatestClosingStockByBranchServer(
       ledgersMap,
@@ -18301,11 +18313,711 @@ function sortSerialHistoryChronologically(history: BatteryMovementEvent[]): Batt
   });
 }
 
+// =========================================================================
+// V1.4 P0-4.1: Strict Read Safety, Stale-Report Snapshots, Individual
+// Approval & Transactional Audit Persistence
+// =========================================================================
+
+export class ReconciliationReadError extends Error {
+  statusCode = 503;
+  code = 'RECONCILIATION_READ_FAILED';
+  failedSources: ReconciliationSourceError[];
+  constructor(failedSources: ReconciliationSourceError[], message?: string) {
+    const names = failedSources.map((s) => s.source).join(', ');
+    super(
+      message ||
+        `Reconciliation aborted because mandatory inventory source(s) could not be read: ${names}`
+    );
+    this.name = 'ReconciliationReadError';
+    this.failedSources = failedSources;
+  }
+}
+
+export class ReconciliationStaleReportError extends Error {
+  statusCode = 409;
+  code = 'RECONCILIATION_STALE_REPORT';
+  constructor(
+    message = 'Reconciliation report is stale because underlying inventory records have changed. Refresh and generate a new reconciliation report before retrying.'
+  ) {
+    super(message);
+    this.name = 'ReconciliationStaleReportError';
+  }
+}
+
+export class ReconciliationConflictError extends Error {
+  statusCode = 409;
+  code = 'RECONCILIATION_DUPLICATE_OR_CONFLICT';
+  constructor(message = 'This discrepancy correction has already been applied or conflicts with another update.') {
+    super(message);
+    this.name = 'ReconciliationConflictError';
+  }
+}
+
+export class ReconciliationValidationError extends Error {
+  statusCode = 422;
+  code = 'RECONCILIATION_NOT_CORRECTABLE';
+  constructor(message: string) {
+    super(message);
+    this.name = 'ReconciliationValidationError';
+  }
+}
+
+export class ReconciliationAuditError extends Error {
+  statusCode = 503;
+  code = 'RECONCILIATION_AUDIT_FAILED';
+  constructor(message = 'Correction aborted because the mandatory reconciliation audit record could not be persisted.') {
+    super(message);
+    this.name = 'ReconciliationAuditError';
+  }
+}
+
+export interface ReconciliationTestAdapters {
+  failReadSources?: Partial<Record<string, string | Error>>;
+  failAuditPersist?: boolean | ((audit: ReconciliationCorrectionAuditRecord) => Error | null);
+  beforeApplyWrite?: (ctx: {
+    reportId: string;
+    discrepancyId: string;
+    category: StockCategoryId;
+    serialNo: string | null;
+  }) => void | Promise<void>;
+  afterCorrectionMutation?: (ctx: {
+    reportId: string;
+    discrepancyId: string;
+  }) => void | Promise<void>;
+}
+
+let reconciliationTestAdapters: ReconciliationTestAdapters = {};
+
+function sanitizeReconSourceError(err: unknown): string {
+  const safe = sanitizeDbErrorMessage(err);
+  if (safe && safe !== 'Database connection unavailable') return safe;
+  const raw = err instanceof Error ? err.message : String(err || '');
+  const scrubbed = raw.replace(/postgres(?:ql)?:\/\/\S+/gi, '[db-url]').replace(/https?:\/\/\S+/gi, '[url]');
+  if (/not found|missing|corrupt|invalid json|parse/i.test(scrubbed)) {
+    return 'Inventory data file is missing or unreadable';
+  }
+  return safe || 'Inventory source read failed';
+}
+
+function stableCanonicalizeValue(value: any): any {
+  if (value === null || value === undefined) return null;
+  if (Array.isArray(value)) return value.map(stableCanonicalizeValue);
+  if (typeof value === 'object') {
+    const out: Record<string, any> = {};
+    for (const key of Object.keys(value).sort()) {
+      const v = value[key];
+      if (v !== undefined) out[key] = stableCanonicalizeValue(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function computeCanonicalHash(value: any): string {
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify(stableCanonicalizeValue(value)))
+    .digest('hex');
+}
+
+function computeSerialRecordVersionServer(params: {
+  category: StockCategoryId;
+  targetKey: string;
+  item: BatterySerialItem | null;
+  slotClosingQty: number;
+  touchingTransfers: BranchTransfer[];
+  touchingBoxes: ChargerBox[];
+}): string {
+  return computeCanonicalHash({
+    category: params.category,
+    targetKey: params.targetKey,
+    item: params.item,
+    slotClosingQty: params.slotClosingQty,
+    touchingTransfers: [...params.touchingTransfers]
+      .sort((a, b) => String(a?.id || '').localeCompare(String(b?.id || '')))
+      .map((t) => ({
+        id: t.id,
+        status: t.status,
+        fromBranchId: t.fromBranchId,
+        toBranchId: t.toBranchId,
+        items: (t.items || []).map((i) => ({
+          id: i.id,
+          modelId: i.modelId,
+          received: Boolean(i.received),
+          discarded: Boolean(i.discarded),
+          serialNos: [...(i.serialNos || [])].map((s) => String(s || '').trim().toUpperCase()).sort(),
+        })),
+      })),
+    touchingBoxes: [...params.touchingBoxes]
+      .sort((a, b) => String(a?.id || '').localeCompare(String(b?.id || '')))
+      .map((b) => ({
+        id: b.id,
+        status: b.status,
+        branchId: b.branchId,
+        serialNos: [...(b.serialNos || [])].map((s) => String(s || '').trim().toUpperCase()).sort(),
+      })),
+  });
+}
+
+function getTouchingTransfersForSerial(
+  transfers: BranchTransfer[],
+  category: StockCategoryId,
+  normSerial: string
+): BranchTransfer[] {
+  if (!normSerial) return [];
+  return transfers.filter((t) => {
+    if (!t || !Array.isArray(t.items)) return false;
+    const tCat: StockCategoryId = VALID_RECONCILIATION_CATEGORIES.includes(t.category as StockCategoryId)
+      ? (t.category as StockCategoryId)
+      : 'battery';
+    if (tCat !== category) return false;
+    return t.items.some((item) => {
+      const tokens = [
+        ...(Array.isArray(item?.serialNos) ? item.serialNos : []),
+        ...(Array.isArray(item?.serialDetails) ? item.serialDetails.map((d) => d?.serialNo || '') : []),
+      ];
+      return tokens.some((s) => String(s || '').trim().toUpperCase() === normSerial);
+    });
+  });
+}
+
+function getTouchingBoxesForSerial(
+  chargerBoxes: Record<string, ChargerBox>,
+  category: StockCategoryId,
+  normSerial: string,
+  itemBoxId?: string
+): ChargerBox[] {
+  if (category !== 'charger' || (!normSerial && !itemBoxId)) return [];
+  return Object.values(chargerBoxes || {}).filter((b) => {
+    if (!b) return false;
+    if (itemBoxId && b.id === itemBoxId) return true;
+    return (b.serialNos || []).some((s) => String(s || '').trim().toUpperCase() === normSerial);
+  });
+}
+
+function hasPendingTransferForSerial(
+  transfers: BranchTransfer[],
+  category: StockCategoryId,
+  normSerial: string
+): boolean {
+  return getTouchingTransfersForSerial(transfers, category, normSerial).some((t) =>
+    (t.items || []).some((item) => {
+      if (item?.received || item?.discarded) return false;
+      const tokens = [
+        ...(Array.isArray(item?.serialNos) ? item.serialNos : []),
+        ...(Array.isArray(item?.serialDetails) ? item.serialDetails.map((d) => d?.serialNo || '') : []),
+      ];
+      return tokens.some((s) => String(s || '').trim().toUpperCase() === normSerial);
+    })
+  );
+}
+
+function readLocalFileStrictForReconciliation(): DatabaseState {
+  const { sourceFile } = resolveLocalDataSourceFile();
+  if (!sourceFile) {
+    throw new Error('Local inventory database file is missing.');
+  }
+  const { parsed } = readLocalFileStrict(sourceFile);
+  return parsed;
+}
+
+async function runMandatoryReconRead<T>(
+  sourceName: string,
+  failedSources: ReconciliationSourceError[],
+  reader: () => Promise<T>
+): Promise<{ ok: true; value: T } | { ok: false }> {
+  const injected = reconciliationTestAdapters.failReadSources?.[sourceName];
+  if (injected) {
+    const err = injected instanceof Error ? injected : new Error(injected);
+    failedSources.push({
+      source: sourceName,
+      reason: sanitizeReconSourceError(err),
+    });
+    return { ok: false };
+  }
+  try {
+    const value = await reader();
+    return { ok: true, value };
+  } catch (err: any) {
+    failedSources.push({
+      source: sourceName,
+      reason: sanitizeReconSourceError(err),
+    });
+    return { ok: false };
+  }
+}
+
+async function readCategorySerialsStrictForReconciliation(
+  category: StockCategoryId
+): Promise<Record<string, BatterySerialItem>> {
+  await assertRemoteDbReadyIfConfigured();
+  if (isPostgresConnected || isSupabaseReady) {
+    if (category === 'battery') return getAllSerials();
+    if (category === 'charger') return getAllChargerSerials();
+    if (category === 'vehicle') return getAllVehicleSerials();
+    return getAllComponentSerials(category as FactoryComponentCategoryId);
+  }
+  if (isStrictRemoteRequired()) {
+    throw new RemoteDbUnavailableError('Database is disconnected.');
+  }
+  const local = readLocalFileStrictForReconciliation();
+  if (category === 'battery') return local.serials || {};
+  if (category === 'charger') return local.chargerSerials || {};
+  if (category === 'vehicle') return local.vehicleSerials || {};
+  const cfg = COMPONENT_META_KEYS[category as FactoryComponentCategoryId];
+  return (local[cfg.localSerialsField] as Record<string, BatterySerialItem>) || {};
+}
+
+async function readCategoryColumnsStrictForReconciliation(
+  category: StockCategoryId
+): Promise<BatteryColumn[]> {
+  await assertRemoteDbReadyIfConfigured();
+  if (isPostgresConnected || isSupabaseReady) {
+    if (category === 'battery') return getColumns();
+    if (category === 'charger') return getChargerColumns();
+    if (category === 'vehicle') return getVehicleColumns();
+    return getComponentColumns(category as FactoryComponentCategoryId);
+  }
+  if (isStrictRemoteRequired()) {
+    throw new RemoteDbUnavailableError('Database is disconnected.');
+  }
+  const local = readLocalFileStrictForReconciliation();
+  if (category === 'battery') {
+    const cols = Array.isArray(local.columns) && local.columns.length > 0 ? local.columns : DEFAULT_BATTERY_COLUMNS;
+    const filtered = cols.filter((c) => !isStandaloneBatteryColumn(c));
+    return filtered.length > 0 ? filtered : DEFAULT_BATTERY_COLUMNS;
+  }
+  if (category === 'charger') {
+    return Array.isArray(local.chargerColumns) && local.chargerColumns.length > 0
+      ? local.chargerColumns
+      : DEFAULT_CHARGER_COLUMNS;
+  }
+  if (category === 'vehicle') {
+    return Array.isArray(local.vehicleColumns) && local.vehicleColumns.length > 0
+      ? local.vehicleColumns
+      : DEFAULT_VEHICLE_COLUMNS;
+  }
+  const cfg = COMPONENT_META_KEYS[category as FactoryComponentCategoryId];
+  const cols = local[cfg.localColumnsField];
+  return Array.isArray(cols) && cols.length > 0 ? cols : cfg.defaultColumns;
+}
+
+async function readCategoryLedgersStrictForReconciliation(
+  category: StockCategoryId
+): Promise<Record<string, DayRecord>> {
+  await assertRemoteDbReadyIfConfigured();
+  if (isPostgresConnected || isSupabaseReady) {
+    if (category === 'battery') return getAllRecords();
+    if (category === 'charger') return getAllChargerLedgers();
+    if (category === 'vehicle') return getAllVehicleLedgers();
+    return getAllComponentLedgers(category as FactoryComponentCategoryId);
+  }
+  if (isStrictRemoteRequired()) {
+    throw new RemoteDbUnavailableError('Database is disconnected.');
+  }
+  const local = readLocalFileStrictForReconciliation();
+  const raw =
+    category === 'battery'
+      ? local.records
+      : category === 'charger'
+      ? local.chargerLedgers
+      : category === 'vehicle'
+      ? local.vehicleLedgers
+      : (local[COMPONENT_META_KEYS[category as FactoryComponentCategoryId].localLedgersField] as
+          | Record<string, DayRecord>
+          | undefined);
+  const normalized: Record<string, DayRecord> = {};
+  mergeNormalizedRecordMap(normalized, raw || {});
+  return normalized;
+}
+
+async function getCategoryLedgersAndColumnsStrictForReconciliation(
+  category: StockCategoryId,
+  _context?: string
+): Promise<{ ledgersMap: Record<string, DayRecord>; columns: BatteryColumn[] }> {
+  const [ledgersMap, columns] = await Promise.all([
+    readCategoryLedgersStrictForReconciliation(category),
+    readCategoryColumnsStrictForReconciliation(category),
+  ]);
+  return { ledgersMap, columns };
+}
+
+async function readBranchTransfersStrictForReconciliation(): Promise<BranchTransfer[]> {
+  await assertRemoteDbReadyIfConfigured();
+  if (isPostgresConnected || isSupabaseReady) {
+    return readRawBranchTransfers();
+  }
+  if (isStrictRemoteRequired()) {
+    throw new RemoteDbUnavailableError('Database is disconnected.');
+  }
+  const local = readLocalFileStrictForReconciliation();
+  return Array.isArray(local.branchTransfers) ? local.branchTransfers : [];
+}
+
+async function readChargerBoxesStrictForReconciliation(): Promise<Record<string, ChargerBox>> {
+  await assertRemoteDbReadyIfConfigured();
+  if (isPostgresConnected || isSupabaseReady) {
+    const remoteMap = await readMetadataMap<ChargerBox>('charger_boxes');
+    const clean: Record<string, ChargerBox> = {};
+    Object.entries(remoteMap || {}).forEach(([k, v]) => {
+      if (v && (v.id || v.boxCode)) clean[v.id || k] = v;
+    });
+    return clean;
+  }
+  if (isStrictRemoteRequired()) {
+    throw new RemoteDbUnavailableError('Database is disconnected.');
+  }
+  const local = readLocalFileStrictForReconciliation();
+  return local.chargerBoxes || {};
+}
+
+async function readChargerBoxTransactionsStrictForReconciliation(): Promise<ChargerBoxTransaction[]> {
+  await assertRemoteDbReadyIfConfigured();
+  if (isPostgresConnected || isSupabaseReady) {
+    return getChargerBoxTransactions();
+  }
+  if (isStrictRemoteRequired()) {
+    throw new RemoteDbUnavailableError('Database is disconnected.');
+  }
+  const local = readLocalFileStrictForReconciliation();
+  return Array.isArray(local.chargerBoxTransactions) ? local.chargerBoxTransactions : [];
+}
+
+async function readManufacturingLogsStrictForReconciliation(): Promise<Record<string, ManufacturingRecord>> {
+  await assertRemoteDbReadyIfConfigured();
+  if (isPostgresConnected || isSupabaseReady) {
+    const remoteMap = await readMetadataMap<ManufacturingRecord>('manufacturing_logs');
+    return remoteMap || {};
+  }
+  if (isStrictRemoteRequired()) {
+    throw new RemoteDbUnavailableError('Database is disconnected.');
+  }
+  const local = readLocalFileStrictForReconciliation();
+  return local.manufacturingLogs || {};
+}
+
+const MAX_CACHED_RECON_REPORTS = 100;
+interface CachedReconciliationSnapshot {
+  reportId: string;
+  generatedAt: string;
+  snapshotVersion: string;
+  categories: StockCategoryId[];
+  branchId?: string;
+  itemsById: Map<string, ReconciliationReportItem>;
+}
+const recentReconciliationReports = new Map<string, CachedReconciliationSnapshot>();
+
+function storeCachedReconciliationReport(snapshot: CachedReconciliationSnapshot): void {
+  if (recentReconciliationReports.has(snapshot.reportId)) {
+    recentReconciliationReports.delete(snapshot.reportId);
+  }
+  recentReconciliationReports.set(snapshot.reportId, snapshot);
+  while (recentReconciliationReports.size > MAX_CACHED_RECON_REPORTS) {
+    const oldestKey = recentReconciliationReports.keys().next().value;
+    if (!oldestKey) break;
+    recentReconciliationReports.delete(oldestKey);
+  }
+}
+
+function getCachedReconciliationReport(reportId: string): CachedReconciliationSnapshot | null {
+  return recentReconciliationReports.get(reportId) || null;
+}
+
+const ALLOWED_SAFE_CORRECTION_ACTIONS = new Set<ReconciliationCorrectionAction>([
+  'heal_serial_status_to_dispatched',
+  'heal_serial_status_to_active',
+  'remove_zero_stock_orphan_serial',
+]);
+
+async function checkDuplicateCorrectionAuditExists(
+  reportId: string,
+  discrepancyId: string
+): Promise<boolean> {
+  if (isPostgresConnected && pgPool) {
+    try {
+      const res = await pgQueryWithRetry(
+        `SELECT 1 FROM public.reconciliation_correction_audits
+         WHERE report_id = $1 AND discrepancy_id = $2 LIMIT 1`,
+        [reportId, discrepancyId]
+      );
+      return (res.rowCount || 0) > 0;
+    } catch (err: any) {
+      if (String(err?.code || '') === '42P01') {
+        throw new ReconciliationAuditError(
+          'Reconciliation correction audit table is missing. Apply migration 20261227000000_reconciliation_correction_audit.sql before applying corrections.'
+        );
+      }
+      throw new ReconciliationAuditError(
+        sanitizeDbErrorMessage(err) || 'Failed to verify existing reconciliation audit records.'
+      );
+    }
+  }
+
+  if (isSupabaseReady && supabaseClient) {
+    const { data, error } = await supabaseClient
+      .from('reconciliation_correction_audits')
+      .select('correction_id')
+      .eq('report_id', reportId)
+      .eq('discrepancy_id', discrepancyId)
+      .maybeSingle();
+    if (error) {
+      const code = String(error.code || '');
+      if (code === '42P01' || code === 'PGRST205') {
+        throw new ReconciliationAuditError(
+          'Reconciliation correction audit table is missing. Apply migration 20261227000000_reconciliation_correction_audit.sql before applying corrections.'
+        );
+      }
+      throw new ReconciliationAuditError(
+        sanitizeDbErrorMessage(error) || 'Failed to verify existing reconciliation audit records.'
+      );
+    }
+    return Boolean(data?.correction_id);
+  }
+
+  if (isStrictRemoteRequired()) {
+    throw new ReconciliationAuditError('Remote database is disconnected; audit verification cannot complete.');
+  }
+
+  const local = readLocalFileStrictForReconciliation();
+  const list = Array.isArray(local.reconciliationCorrectionAudits)
+    ? local.reconciliationCorrectionAudits
+    : [];
+  return list.some((a) => a && a.reportId === reportId && a.discrepancyId === discrepancyId);
+}
+
+async function insertRemoteReconciliationAuditStrict(
+  audit: ReconciliationCorrectionAuditRecord
+): Promise<void> {
+  const injectedFail = reconciliationTestAdapters.failAuditPersist;
+  if (injectedFail) {
+    const err =
+      typeof injectedFail === 'function'
+        ? injectedFail(audit)
+        : new Error('Simulated reconciliation audit persistence failure');
+    if (err) {
+      throw new ReconciliationAuditError(err.message || 'Audit persistence failed');
+    }
+  }
+
+  if (isPostgresConnected && pgPool) {
+    try {
+      await pgQueryWithRetry(
+        `INSERT INTO public.reconciliation_correction_audits (
+          correction_id, report_id, discrepancy_id, category, model_id, model_name,
+          serial_no, action, original_values, corrected_values, admin_user_id,
+          approved_at, corrected_at, reason, related_transaction_ref, snapshot_version
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11,$12,$13,$14,$15,$16)`,
+        [
+          audit.correctionId,
+          audit.reportId,
+          audit.discrepancyId,
+          audit.category,
+          audit.modelId,
+          audit.modelName,
+          audit.serialNo,
+          audit.action,
+          JSON.stringify(audit.originalValues),
+          JSON.stringify(audit.correctedValues),
+          audit.adminUserId,
+          audit.approvedAt,
+          audit.correctedAt,
+          audit.reason,
+          audit.relatedTransactionRef,
+          audit.snapshotVersion,
+        ]
+      );
+      return;
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      if (code === '23505') {
+        throw new ReconciliationConflictError(
+          'A correction audit already exists for this report discrepancy.'
+        );
+      }
+      if (code === '42P01') {
+        throw new ReconciliationAuditError(
+          'Reconciliation correction audit table is missing. Apply migration 20261227000000_reconciliation_correction_audit.sql before applying corrections.'
+        );
+      }
+      throw new ReconciliationAuditError(
+        sanitizeDbErrorMessage(err) || 'Failed to persist reconciliation correction audit.'
+      );
+    }
+  }
+
+  if (isSupabaseReady && supabaseClient) {
+    const { error } = await supabaseClient.from('reconciliation_correction_audits').insert({
+      correction_id: audit.correctionId,
+      report_id: audit.reportId,
+      discrepancy_id: audit.discrepancyId,
+      category: audit.category,
+      model_id: audit.modelId,
+      model_name: audit.modelName,
+      serial_no: audit.serialNo,
+      action: audit.action,
+      original_values: audit.originalValues,
+      corrected_values: audit.correctedValues,
+      admin_user_id: audit.adminUserId,
+      approved_at: audit.approvedAt,
+      corrected_at: audit.correctedAt,
+      reason: audit.reason,
+      related_transaction_ref: audit.relatedTransactionRef,
+      snapshot_version: audit.snapshotVersion,
+    });
+    if (error) {
+      const code = String(error.code || '');
+      if (code === '23505') {
+        throw new ReconciliationConflictError(
+          'A correction audit already exists for this report discrepancy.'
+        );
+      }
+      if (code === '42P01' || code === 'PGRST205') {
+        throw new ReconciliationAuditError(
+          'Reconciliation correction audit table is missing. Apply migration 20261227000000_reconciliation_correction_audit.sql before applying corrections.'
+        );
+      }
+      throw new ReconciliationAuditError(
+        sanitizeDbErrorMessage(error) || 'Failed to persist reconciliation correction audit.'
+      );
+    }
+    return;
+  }
+
+  throw new ReconciliationAuditError('No active remote database for reconciliation audit persistence.');
+}
+
+export async function getReconciliationCorrectionAudits(
+  limit = 100
+): Promise<ReconciliationCorrectionAuditRecord[]> {
+  const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+  await assertRemoteDbReadyIfConfigured();
+
+  if (isPostgresConnected && pgPool) {
+    const res = await pgQueryWithRetry(
+      `SELECT correction_id, report_id, discrepancy_id, category, model_id, model_name,
+              serial_no, action, original_values, corrected_values, admin_user_id,
+              approved_at, corrected_at, reason, related_transaction_ref, snapshot_version
+       FROM public.reconciliation_correction_audits
+       ORDER BY corrected_at DESC
+       LIMIT $1`,
+      [safeLimit]
+    );
+    return res.rows.map((r) => ({
+      correctionId: r.correction_id,
+      reportId: r.report_id,
+      discrepancyId: r.discrepancy_id,
+      category: r.category,
+      modelId: r.model_id,
+      modelName: r.model_name,
+      serialNo: r.serial_no || null,
+      action: r.action,
+      originalValues: typeof r.original_values === 'string' ? JSON.parse(r.original_values) : r.original_values,
+      correctedValues: typeof r.corrected_values === 'string' ? JSON.parse(r.corrected_values) : r.corrected_values,
+      adminUserId: r.admin_user_id,
+      approvedAt: r.approved_at instanceof Date ? r.approved_at.toISOString() : String(r.approved_at),
+      correctedAt: r.corrected_at instanceof Date ? r.corrected_at.toISOString() : String(r.corrected_at),
+      reason: r.reason,
+      relatedTransactionRef: r.related_transaction_ref || null,
+      snapshotVersion: r.snapshot_version,
+    }));
+  }
+
+  if (isSupabaseReady && supabaseClient) {
+    const { data, error } = await supabaseClient
+      .from('reconciliation_correction_audits')
+      .select(
+        'correction_id, report_id, discrepancy_id, category, model_id, model_name, serial_no, action, original_values, corrected_values, admin_user_id, approved_at, corrected_at, reason, related_transaction_ref, snapshot_version'
+      )
+      .order('corrected_at', { ascending: false })
+      .limit(safeLimit);
+    if (error) {
+      if (String(error.code || '') === '42P01' || String(error.code || '') === 'PGRST205') {
+        throw new ReconciliationAuditError(
+          'Reconciliation correction audit table is missing. Apply migration 20261227000000_reconciliation_correction_audit.sql.'
+        );
+      }
+      throw new ReconciliationAuditError(
+        sanitizeDbErrorMessage(error) || 'Failed to read reconciliation correction audits.'
+      );
+    }
+    return (data || []).map((r: any) => ({
+      correctionId: r.correction_id,
+      reportId: r.report_id,
+      discrepancyId: r.discrepancy_id,
+      category: r.category,
+      modelId: r.model_id,
+      modelName: r.model_name,
+      serialNo: r.serial_no || null,
+      action: r.action,
+      originalValues: typeof r.original_values === 'string' ? JSON.parse(r.original_values) : r.original_values,
+      correctedValues: typeof r.corrected_values === 'string' ? JSON.parse(r.corrected_values) : r.corrected_values,
+      adminUserId: r.admin_user_id,
+      approvedAt: String(r.approved_at),
+      correctedAt: String(r.corrected_at),
+      reason: r.reason,
+      relatedTransactionRef: r.related_transaction_ref || null,
+      snapshotVersion: r.snapshot_version,
+    }));
+  }
+
+  if (isStrictRemoteRequired()) {
+    throw new RemoteDbUnavailableError('Remote database is disconnected.');
+  }
+
+  const local = readLocalFileStrictForReconciliation();
+  const list = Array.isArray(local.reconciliationCorrectionAudits)
+    ? local.reconciliationCorrectionAudits
+    : [];
+  return [...list]
+    .sort((a, b) => Date.parse(b.correctedAt || '') - Date.parse(a.correctedAt || ''))
+    .slice(0, safeLimit);
+}
+
+function getCategoryLockKeysForReconciliation(category: StockCategoryId): {
+  ledgerLockKey: string;
+  serialLockKey: string;
+  serialMetaKey: string | null;
+  localSerialsField: 'serials' | 'chargerSerials' | 'vehicleSerials' | 'chassisSerials' | 'motorSerials' | 'controllerSerials';
+} {
+  if (category === 'battery') {
+    return {
+      ledgerLockKey: 'records:battery',
+      serialLockKey: 'serials:bulk',
+      serialMetaKey: null,
+      localSerialsField: 'serials',
+    };
+  }
+  if (category === 'charger') {
+    return {
+      ledgerLockKey: 'meta:charger_ledgers',
+      serialLockKey: 'meta:charger_serials',
+      serialMetaKey: 'charger_serials',
+      localSerialsField: 'chargerSerials',
+    };
+  }
+  if (category === 'vehicle') {
+    return {
+      ledgerLockKey: 'meta:vehicle_ledgers',
+      serialLockKey: 'meta:vehicle_serials',
+      serialMetaKey: 'vehicle_serials',
+      localSerialsField: 'vehicleSerials',
+    };
+  }
+  const cfg = COMPONENT_META_KEYS[category as FactoryComponentCategoryId];
+  return {
+    ledgerLockKey: `meta:${cfg.ledgersKey}`,
+    serialLockKey: `meta:${cfg.serialsKey}`,
+    serialMetaKey: cfg.serialsKey,
+    localSerialsField: cfg.localSerialsField,
+  };
+}
+
 export async function generateReconciliationReport(
   options?: ReconciliationReportFilter & { reconciledCountOverride?: number }
 ): Promise<ReconciliationReport> {
   await assertRemoteDbReadyIfConfigured();
   const detectedAt = new Date().toISOString();
+  const reportId = `rpt_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
 
   const targetCategories: StockCategoryId[] =
     options?.categories && options.categories.length > 0
@@ -18324,27 +19036,111 @@ export async function generateReconciliationReport(
 
   const discrepancies: ReconciliationReportItem[] = [];
   const slotSummary: ReconciliationSlotSummary[] = [];
+  const failedSources: ReconciliationSourceError[] = [];
   let seq = 0;
   let totalRecordsChecked = 0;
 
   const pushItem = (
-    item: Omit<ReconciliationReportItem, 'id' | 'detectedAt'>
+    item: Omit<ReconciliationReportItem, 'id' | 'detectedAt' | 'actionability' | 'correctionState'> & {
+      actionability?: ReconciliationActionability;
+      correctionState?: ReconciliationCorrectionState;
+    }
   ) => {
     seq += 1;
+    const isCorrectable = item.actionability === 'correctable' && Boolean(item.proposedCorrection);
+    const defaultInvestigationReason = !isCorrectable
+      ? item.investigationReason ||
+        (item.discrepancyType === 'duplicate_movement'
+          ? 'Automatic correction is unavailable for duplicate transaction/event IDs. Historical movement records must be reviewed manually.'
+          : item.discrepancyType === 'inconsistent_transfer_state'
+          ? 'Automatic correction is unavailable for inconsistent transfer states. Verify physical dispatch/receipt before adjusting transfer records.'
+          : item.discrepancyType === 'duplicate_serial'
+          ? 'Automatic correction is unavailable for duplicate or ambiguous serial ownership. Confirm which master record is authoritative.'
+          : item.discrepancyType === 'location_mismatch'
+          ? 'Automatic correction is unavailable for conflicting branch locations. Confirm physical stock location before updating records.'
+          : item.discrepancyType === 'invalid_location'
+          ? 'Automatic correction is unavailable for invalid branch references. Map to a valid branch manually.'
+          : item.discrepancyType === 'negative_stock'
+          ? 'Automatic correction is unavailable for negative closing stock. Inspect inward/outward ledger entries manually.'
+          : item.discrepancyType === 'missing_serial'
+          ? 'Automatic correction is unavailable for missing serial master records. Verify and enter the physical serial number manually.'
+          : item.discrepancyType === 'stock_quantity_mismatch'
+          ? 'Automatic correction is unavailable for ambiguous stock quantity mismatches. Confirm which units match physical inventory.'
+          : 'Automatic correction is unavailable for this discrepancy. Manual admin investigation is required.')
+      : undefined;
+
     discrepancies.push({
       ...item,
       id: `rec_${seq}_${item.discrepancyType}`,
       detectedAt,
+      actionability: isCorrectable ? 'correctable' : 'investigation_only',
+      correctionState: isCorrectable
+        ? item.correctionState || 'awaiting_approval'
+        : 'investigation_required',
+      ...(defaultInvestigationReason ? { investigationReason: defaultInvestigationReason } : {}),
     });
   };
 
-  // Load shared cross-category collections once
-  const [transfers, chargerBoxes, chargerBoxTransactions, manufacturingLogs] = await Promise.all([
-    readRawBranchTransfers().catch(() => [] as BranchTransfer[]),
-    getChargerBoxes().catch(() => ({} as Record<string, ChargerBox>)),
-    getChargerBoxTransactions().catch(() => [] as ChargerBoxTransaction[]),
-    getAllManufacturingLogs().catch(() => ({} as Record<string, ManufacturingRecord>)),
+  // Strict reads for all mandatory shared cross-category collections (ZERO silent fallbacks!)
+  const [transfersRes, chargerBoxesRes, chargerBoxTxRes, mfgLogsRes] = await Promise.all([
+    runMandatoryReconRead('branch_transfers', failedSources, () =>
+      readBranchTransfersStrictForReconciliation()
+    ),
+    runMandatoryReconRead('charger_boxes', failedSources, () =>
+      readChargerBoxesStrictForReconciliation()
+    ),
+    runMandatoryReconRead('charger_box_transactions', failedSources, () =>
+      readChargerBoxTransactionsStrictForReconciliation()
+    ),
+    runMandatoryReconRead('manufacturing_logs', failedSources, () =>
+      readManufacturingLogsStrictForReconciliation()
+    ),
   ]);
+
+  const snapshotInputs: Record<string, any> = {};
+  const categoryDataList: Array<{
+    category: StockCategoryId;
+    ledgersMap: Record<string, DayRecord>;
+    columns: BatteryColumn[];
+    serialsMap: Record<string, BatterySerialItem>;
+  }> = [];
+
+  for (const category of targetCategories) {
+    const [ledgersRes, columnsRes, serialsRes] = await Promise.all([
+      runMandatoryReconRead(`${category}_ledgers`, failedSources, () =>
+        readCategoryLedgersStrictForReconciliation(category)
+      ),
+      runMandatoryReconRead(`${category}_columns`, failedSources, () =>
+        readCategoryColumnsStrictForReconciliation(category)
+      ),
+      runMandatoryReconRead(`${category}_serials`, failedSources, () =>
+        readCategorySerialsStrictForReconciliation(category)
+      ),
+    ]);
+    if (ledgersRes.ok && columnsRes.ok && serialsRes.ok) {
+      categoryDataList.push({
+        category,
+        ledgersMap: ledgersRes.value,
+        columns: columnsRes.value,
+        serialsMap: serialsRes.value,
+      });
+    }
+  }
+
+  // Abort immediately if ANY mandatory inventory source failed to read!
+  if (failedSources.length > 0 || !transfersRes.ok || !chargerBoxesRes.ok || !chargerBoxTxRes.ok || !mfgLogsRes.ok) {
+    throw new ReconciliationReadError(failedSources);
+  }
+
+  const transfers = transfersRes.value;
+  const chargerBoxes = chargerBoxesRes.value;
+  const chargerBoxTransactions = chargerBoxTxRes.value;
+  const manufacturingLogs = mfgLogsRes.value;
+
+  snapshotInputs.branch_transfers = transfers;
+  snapshotInputs.charger_boxes = chargerBoxes;
+  snapshotInputs.charger_box_transactions = chargerBoxTransactions;
+  snapshotInputs.manufacturing_logs = manufacturingLogs;
 
   totalRecordsChecked +=
     transfers.length +
@@ -18360,17 +19156,10 @@ export async function generateReconciliationReport(
   // ---------------------------------------------------------------------
   // 1. Per-Category Ledger vs Serial Master vs History checks
   // ---------------------------------------------------------------------
-  for (const category of targetCategories) {
-    const [{ ledgersMap, columns }, serialsMap] = await Promise.all([
-      getCategoryLedgersAndColumnsServer(category),
-      category === 'battery'
-        ? getAllSerials()
-        : category === 'charger'
-        ? getAllChargerSerials()
-        : category === 'vehicle'
-        ? getAllVehicleSerials()
-        : getAllComponentSerials(category as FactoryComponentCategoryId),
-    ]);
+  for (const { category, ledgersMap, columns, serialsMap } of categoryDataList) {
+    snapshotInputs[`${category}_ledgers`] = ledgersMap;
+    snapshotInputs[`${category}_columns`] = columns;
+    snapshotInputs[`${category}_serials`] = serialsMap;
 
     columnsByCategory.set(category, columns);
     serialMapsByCategory.set(category, serialsMap || {});
@@ -18382,7 +19171,6 @@ export async function generateReconciliationReport(
     const serialEntries = Object.entries(serialsMap || {});
     totalRecordsChecked += ledgerEntries.length + serialEntries.length;
 
-    // Track latest record per branch for closing-stock & negative-stock checks
     const closingByBranch = computeLatestClosingStockByBranchServer(
       ledgersMap,
       columns,
@@ -18393,7 +19181,16 @@ export async function generateReconciliationReport(
       latestDateByBranch.set(bId, getLatestBranchLedgerDate(ledgersMap, bId));
     });
 
-    // 1A. Ledger checks: invalid locations, negative opening/inward/closing, duplicate transactions
+    // Precompute normalized duplicate counts for safe actionability classification
+    const normKeyCounts = new Map<string, number>();
+    for (const [key, item] of serialEntries) {
+      if (!item) continue;
+      const normSn = String(item.serialNo || key || '').trim().toUpperCase();
+      if (!normSn) continue;
+      normKeyCounts.set(normSn, (normKeyCounts.get(normSn) || 0) + 1);
+    }
+
+    // 1A. Ledger checks
     const seenSerialMovementsInLedger = new Map<string, { txId: string; date: string }>();
     for (const [recKey, rec] of ledgerEntries) {
       if (!rec || !rec.date) continue;
@@ -18433,7 +19230,6 @@ export async function generateReconciliationReport(
         });
       }
 
-      // Vehicle colourLedger negative checks & total mismatch on latest date
       if (category === 'vehicle' && rec.colourLedger && isPlainObject(rec.colourLedger)) {
         Object.entries(rec.colourLedger).forEach(([mId, colourMap]) => {
           if (!isPlainObject(colourMap)) return;
@@ -18491,7 +19287,6 @@ export async function generateReconciliationReport(
         });
       }
 
-      // Inspect transactions for duplicate IDs and duplicate same-day serial movements
       if (Array.isArray(rec.transactions)) {
         totalRecordsChecked += rec.transactions.length;
         for (const tx of rec.transactions) {
@@ -18550,7 +19345,6 @@ export async function generateReconciliationReport(
       }
     }
 
-    // Check negative closing balances on the latest branch ledger
     closingByBranch.forEach((cols, bId) => {
       const eventDate = latestDateByBranch.get(bId) || null;
       Object.entries(cols).forEach(([colId, closingQty]) => {
@@ -18575,12 +19369,12 @@ export async function generateReconciliationReport(
       });
     });
 
-    // 1B. Serial master checks: duplicates, invalid locations, placeholders, history/status mismatches, duplicate movements
+    // 1B. Serial master checks
     const keysByNormalizedSerial = new Map<string, Array<{ key: string; item: BatterySerialItem }>>();
     const activeByChassis = new Map<string, Array<{ key: string; item: BatterySerialItem }>>();
     const activeByMotor = new Map<string, Array<{ key: string; item: BatterySerialItem }>>();
     const activeByController = new Map<string, Array<{ key: string; item: BatterySerialItem }>>();
-    const activeBySlot = new Map<string, string[]>();
+    const activeBySlot = new Map<string, Array<{ key: string; normSn: string; item: BatterySerialItem }>>();
 
     for (const [key, item] of serialEntries) {
       if (!item) continue;
@@ -18600,6 +19394,11 @@ export async function generateReconciliationReport(
       const effectiveBranch = resolveSerialBranchIdServer(item, category);
       const colId = resolveSerialModelColumnForCapacity(item, columns, category);
       const modelName = item.modelName || resolveModelLabel(colId, columns, category);
+      const slotClosingQty = Number(closingByBranch.get(effectiveBranch)?.[colId] ?? 0);
+      const isDuplicateNorm = (normKeyCounts.get(normSn) || 0) > 1;
+      const touchingTransfers = getTouchingTransfersForSerial(transfers, category, normSn);
+      const touchingBoxes = getTouchingBoxesForSerial(chargerBoxes, category, normSn, item.boxId);
+      const hasPendingTrf = hasPendingTransferForSerial(transfers, category, normSn);
 
       if (!VALID_BRANCH_ID_SET.has(rawBranch)) {
         pushItem({
@@ -18651,12 +19450,14 @@ export async function generateReconciliationReport(
             description: `Active serial "${normSn}" appears to be a synthetic/placeholder token.`,
             relatedTransactionRef: key,
             eventDate: item.inwardDate || null,
+            investigationReason:
+              'Synthetic/placeholder tokens require manual verification before deletion to avoid hiding untracked stock.',
           });
         }
 
         const slot = `${effectiveBranch}::${colId}`;
         const slotList = activeBySlot.get(slot) || [];
-        slotList.push(normSn);
+        slotList.push({ key, normSn, item });
         activeBySlot.set(slot, slotList);
 
         if (category === 'vehicle') {
@@ -18681,12 +19482,13 @@ export async function generateReconciliationReport(
         }
       }
 
-      // Inspect serial movement history for duplicate event IDs & status mismatch
       if (Array.isArray(item.history) && item.history.length > 0) {
         const seenEvtIds = new Set<string>();
+        let hasDuplicateEvtId = false;
         for (const evt of item.history) {
           if (evt?.id) {
             if (seenEvtIds.has(evt.id)) {
+              hasDuplicateEvtId = true;
               pushItem({
                 discrepancyType: 'duplicate_movement',
                 severity: 'warning',
@@ -18713,7 +19515,24 @@ export async function generateReconciliationReport(
           const isOutEvt = latestEvt.type === 'out' || latestEvt.type === 'repair_out';
           const isInEvt =
             latestEvt.type === 'in' || latestEvt.type === 'repair_in' || latestEvt.type === 'service';
+          const recordVersion = computeSerialRecordVersionServer({
+            category,
+            targetKey: key,
+            item,
+            slotClosingQty,
+            touchingTransfers,
+            touchingBoxes,
+          });
           if (item.status !== 'dispatched' && isOutEvt) {
+            const canAutoPropose = !isDuplicateNorm && !hasDuplicateEvtId && !hasPendingTrf;
+            const proposedRecord: BatterySerialItem = {
+              ...item,
+              status: 'dispatched',
+              outwardDate: item.outwardDate || latestEvt.date,
+              outwardCause: item.outwardCause || latestEvt.cause,
+              outwardPartner: item.outwardPartner || latestEvt.partner || latestEvt.vehicleOrLocation,
+              outwardBy: item.outwardBy || latestEvt.performedBy,
+            };
             pushItem({
               discrepancyType: 'status_mismatch',
               severity: 'critical',
@@ -18726,10 +19545,44 @@ export async function generateReconciliationReport(
               currentStatus: item.status,
               expectedStatus: 'dispatched',
               description: `Serial "${normSn}" is marked "${item.status}", but its latest movement event (${latestEvt.date}) is "${latestEvt.type}".`,
-              relatedTransactionRef: latestEvt.id || null,
+              relatedTransactionRef: latestEvt.id || key,
               eventDate: latestEvt.date || null,
+              recordVersion,
+              actionability: canAutoPropose ? 'correctable' : 'investigation_only',
+              ...(canAutoPropose
+                ? {
+                    proposedCorrection: {
+                      action: 'heal_serial_status_to_dispatched' as ReconciliationCorrectionAction,
+                      targetKey: key,
+                      originalRecord: item,
+                      proposedRecord,
+                      reason: `Latest chronological movement (${latestEvt.date}: ${latestEvt.type}) confirms dispatch while preserving complete movement history.`,
+                      expectedRecordVersion: recordVersion,
+                      relatedTransactionRef: latestEvt.id || key,
+                      requiresExplicitAdminApproval: true as const,
+                    },
+                  }
+                : {
+                    investigationReason: isDuplicateNorm
+                      ? 'Duplicate normalized serial keys detected; resolve duplicate ownership before status correction.'
+                      : hasPendingTrf
+                      ? 'Serial is attached to an active pending transfer; resolve transfer state before changing status.'
+                      : 'Serial has duplicate movement event IDs; verify history integrity manually first.',
+                  }),
             });
           } else if (item.status === 'dispatched' && isInEvt) {
+            const targetActiveStatus: BatterySerialItem['status'] =
+              latestEvt.type === 'repair_in'
+                ? 'in_repair'
+                : latestEvt.type === 'service'
+                ? 'service_standby'
+                : 'in_stock';
+            const canAutoPropose =
+              !isDuplicateNorm && !hasDuplicateEvtId && !hasPendingTrf && VALID_BRANCH_ID_SET.has(effectiveBranch);
+            const proposedRecord: BatterySerialItem = {
+              ...item,
+              status: targetActiveStatus,
+            };
             pushItem({
               discrepancyType: 'status_mismatch',
               severity: 'critical',
@@ -18740,15 +19593,32 @@ export async function generateReconciliationReport(
               currentLocation: effectiveBranch,
               expectedLocation: latestEvt.branchId || effectiveBranch,
               currentStatus: 'dispatched',
-              expectedStatus:
-                latestEvt.type === 'repair_in'
-                  ? 'in_repair'
-                  : latestEvt.type === 'service'
-                  ? 'service_standby'
-                  : 'in_stock',
+              expectedStatus: targetActiveStatus,
               description: `Serial "${normSn}" is marked "dispatched", but its latest movement event (${latestEvt.date}) is "${latestEvt.type}".`,
-              relatedTransactionRef: latestEvt.id || null,
+              relatedTransactionRef: latestEvt.id || key,
               eventDate: latestEvt.date || null,
+              recordVersion,
+              actionability: canAutoPropose ? 'correctable' : 'investigation_only',
+              ...(canAutoPropose
+                ? {
+                    proposedCorrection: {
+                      action: 'heal_serial_status_to_active' as ReconciliationCorrectionAction,
+                      targetKey: key,
+                      originalRecord: item,
+                      proposedRecord,
+                      reason: `Latest chronological movement (${latestEvt.date}: ${latestEvt.type}) confirms return to "${targetActiveStatus}" while preserving complete movement history.`,
+                      expectedRecordVersion: recordVersion,
+                      relatedTransactionRef: latestEvt.id || key,
+                      requiresExplicitAdminApproval: true as const,
+                    },
+                  }
+                : {
+                    investigationReason: isDuplicateNorm
+                      ? 'Duplicate normalized serial keys detected; resolve duplicate ownership first.'
+                      : hasPendingTrf
+                      ? 'Serial is attached to an active pending transfer; resolve transfer state first.'
+                      : 'Serial history contains duplicate event IDs or invalid location; investigate manually first.',
+                  }),
             });
           }
         }
@@ -18769,6 +19639,7 @@ export async function generateReconciliationReport(
           description: `Serial "${normSn}" has status "in_repair" but modelId is "${item.modelId}" instead of "repair".`,
           relatedTransactionRef: key,
           eventDate: item.inwardDate || null,
+          investigationReason: 'Model reassignment between product and repair buckets requires manual review.',
         });
       } else if (item.status === 'service_standby' && String(item.modelId || '').toLowerCase() !== 'service') {
         pushItem({
@@ -18785,11 +19656,11 @@ export async function generateReconciliationReport(
           description: `Serial "${normSn}" has status "service_standby" but modelId is "${item.modelId}" instead of "service".`,
           relatedTransactionRef: key,
           eventDate: item.inwardDate || null,
+          investigationReason: 'Model reassignment between product and service buckets requires manual review.',
         });
       }
     }
 
-    // Report duplicate normalized serial keys within the category
     keysByNormalizedSerial.forEach((entries, normSn) => {
       if (entries.length > 1) {
         const branches = Array.from(
@@ -18814,7 +19685,6 @@ export async function generateReconciliationReport(
       }
     });
 
-    // Report active duplicate chassis/motor/controller tokens on vehicles
     if (category === 'vehicle') {
       const checkVehiclePart = (
         label: string,
@@ -18857,8 +19727,9 @@ export async function generateReconciliationReport(
       const [branchId, modelId] = slot.split('::');
       const rawClosing = Number(closingByBranch.get(branchId)?.[modelId] ?? 0);
       const closingQty = Math.max(0, rawClosing);
-      const serialList = activeBySlot.get(slot) || [];
-      const activeSerialCount = serialList.length;
+      const slotEntries = activeBySlot.get(slot) || [];
+      const serialList = slotEntries.map((e) => e.normSn);
+      const activeSerialCount = slotEntries.length;
       const modelName = resolveModelLabel(modelId, columns, category);
       const eventDate = latestDateByBranch.get(branchId) || null;
 
@@ -18904,6 +19775,47 @@ export async function generateReconciliationReport(
           difference: diff,
           status: 'excess_serials',
         });
+
+        let proposed: ReconciliationProposedCorrection | undefined;
+        let recordVersion: string | undefined;
+        let investigationReason: string | undefined;
+        if (closingQty === 0 && slotEntries.length === 1) {
+          const single = slotEntries[0];
+          const isDup = (normKeyCounts.get(single.normSn) || 0) > 1;
+          const touchingTransfers = getTouchingTransfersForSerial(transfers, category, single.normSn);
+          const touchingBoxes = getTouchingBoxesForSerial(chargerBoxes, category, single.normSn, single.item.boxId);
+          const pendingTrf = hasPendingTransferForSerial(transfers, category, single.normSn);
+          const hasBoxLink = touchingBoxes.length > 0;
+          recordVersion = computeSerialRecordVersionServer({
+            category,
+            targetKey: single.key,
+            item: single.item,
+            slotClosingQty: closingQty,
+            touchingTransfers,
+            touchingBoxes,
+          });
+          if (!isDup && !pendingTrf && !hasBoxLink) {
+            proposed = {
+              action: 'remove_zero_stock_orphan_serial',
+              targetKey: single.key,
+              originalRecord: single.item,
+              proposedRecord: null,
+              reason: `Slot closing stock is strictly 0 with a single unreferenced active serial "${single.normSn}". Approving removes it from active stock while archiving its complete movement history in the reconciliation audit table.`,
+              expectedRecordVersion: recordVersion,
+              relatedTransactionRef: eventDate ? `${branchId}::${eventDate}` : single.key,
+              requiresExplicitAdminApproval: true,
+            };
+          } else {
+            investigationReason = isDup
+              ? 'Serial has duplicate master keys; resolve duplicate ownership manually first.'
+              : pendingTrf
+              ? 'Serial is referenced by a pending branch transfer; resolve transfer before removal.'
+              : 'Serial is linked to a charger box; inspect box integrity before removal.';
+          }
+        } else if (closingQty === 0 && slotEntries.length > 1) {
+          investigationReason = `Multiple (${slotEntries.length}) active serials exist in a zero-stock slot; investigate manually before removing individual records.`;
+        }
+
         pushItem({
           discrepancyType: closingQty === 0 ? 'orphan_serial' : 'stock_quantity_mismatch',
           severity: closingQty === 0 ? 'critical' : 'warning',
@@ -18925,6 +19837,10 @@ export async function generateReconciliationReport(
           activeSerialCount,
           difference: diff,
           sampleSerials: serialList.slice(0, 10),
+          recordVersion,
+          actionability: proposed ? 'correctable' : 'investigation_only',
+          ...(proposed ? { proposedCorrection: proposed } : {}),
+          ...(investigationReason ? { investigationReason } : {}),
         });
       } else {
         const diff = closingQty - activeSerialCount;
@@ -18961,7 +19877,7 @@ export async function generateReconciliationReport(
   }
 
   // ---------------------------------------------------------------------
-  // 2. Inter-Branch Transfer Integrity Checks
+  // 2. Inter-Branch Transfer Integrity Checks (all investigation-only)
   // ---------------------------------------------------------------------
   const pendingTransfersByCatSerial = new Map<string, BranchTransfer[]>();
   const targetCatSet = new Set(targetCategories);
@@ -18976,7 +19892,6 @@ export async function generateReconciliationReport(
     const cols = columnsByCategory.get(cat) || [];
     const lookup = serialUpperLookupByCategory.get(cat) || new Map<string, BatterySerialItem>();
 
-    // Check transfer status vs item flags
     const totalItems = trf.items.length;
     const resolvedItems = trf.items.filter((i) => i?.received || i?.discarded).length;
     const expectedStatus: BranchTransfer['status'] =
@@ -19079,7 +19994,6 @@ export async function generateReconciliationReport(
             });
           }
         } else if (item.received && !item.discarded && master.status !== 'dispatched' && masterBranch === trf.fromBranchId && !isFactoryComponentCategory(cat)) {
-          // Only flag if no newer received transfer sent it back to fromBranchId
           const trfTs = Date.parse(item.receivedAt || trf.receivedAt || trf.createdAt || '') || 0;
           const hasNewerReturn = transfers.some((other) => {
             if (!other || other.id === trf.id || other.toBranchId !== trf.fromBranchId) return false;
@@ -19116,7 +20030,6 @@ export async function generateReconciliationReport(
     }
   }
 
-  // Flag serials simultaneously listed in multiple pending outgoing transfers
   pendingTransfersByCatSerial.forEach((trfList, key) => {
     if (trfList.length <= 1) return;
     const [catRaw, sn] = key.split('::');
@@ -19165,6 +20078,7 @@ export async function generateReconciliationReport(
             description: `Charger box "${box.boxCode}" has status "in_transit" without any matching pending transfer.`,
             relatedTransactionRef: box.activeTransferId || box.id,
             eventDate: box.lastTransferDate || box.inwardDate || null,
+            investigationReason: 'Charger box transit state requires verifying physical shipment and transfer logs.',
           });
         }
       }
@@ -19210,7 +20124,7 @@ export async function generateReconciliationReport(
   }
 
   // ---------------------------------------------------------------------
-  // 4. Manufacturing Log Cross-Checks (Vehicle + Chassis/Motor/Controller)
+  // 4. Manufacturing Log Cross-Checks
   // ---------------------------------------------------------------------
   if (targetCatSet.has('vehicle')) {
     const vehLookup = serialUpperLookupByCategory.get('vehicle') || new Map<string, BatterySerialItem>();
@@ -19237,8 +20151,25 @@ export async function generateReconciliationReport(
     });
   }
 
+  // Compute deterministic snapshotVersion across all authoritative inputs
+  const snapshotVersion = computeCanonicalHash(snapshotInputs);
+
+  // Cache report snapshot server-side for stale-report & individual-approval verification
+  const itemsById = new Map<string, ReconciliationReportItem>();
+  for (const item of discrepancies) {
+    itemsById.set(item.id, item);
+  }
+  storeCachedReconciliationReport({
+    reportId,
+    generatedAt: detectedAt,
+    snapshotVersion,
+    categories: targetCategories,
+    branchId: branchFilter || undefined,
+    itemsById,
+  });
+
   // ---------------------------------------------------------------------
-  // 5. Apply Report Filters (model, location, discrepancyType, status, date range)
+  // 5. Apply Report Filters
   // ---------------------------------------------------------------------
   const filteredDiscrepancies = discrepancies.filter((item) => {
     if (branchFilter) {
@@ -19275,9 +20206,14 @@ export async function generateReconciliationReport(
   const countByType = (t: ReconciliationDiscrepancyType) =>
     filteredDiscrepancies.filter((d) => d.discrepancyType === t).length;
   const matchedSlots = filteredSlots.filter((s) => s.status === 'matched').length;
+  const correctableCount = filteredDiscrepancies.filter((d) => d.actionability === 'correctable').length;
+  const investigationOnlyCount = filteredDiscrepancies.filter((d) => d.actionability !== 'correctable').length;
 
   return {
     dryRun: true,
+    reportId,
+    snapshotVersion,
+    status: 'complete',
     generatedAt: detectedAt,
     appliedFilters: {
       categories: targetCategories,
@@ -19308,10 +20244,526 @@ export async function generateReconciliationReport(
       matchedSlots,
       criticalCount: filteredDiscrepancies.filter((d) => d.severity === 'critical').length,
       warningCount: filteredDiscrepancies.filter((d) => d.severity === 'warning').length,
+      correctableCount,
+      investigationOnlyCount,
     },
     discrepancies: filteredDiscrepancies,
     slotSummary: filteredSlots,
   };
+}
+
+export async function approveAndApplyReconciliationCorrection(options: {
+  reportId: string;
+  discrepancyId: string;
+  action: string;
+  expectedRecordVersion: string;
+  expectedSnapshotVersion?: string;
+  confirmedByAdmin: boolean;
+  adminUserId: string;
+  approvedAt?: string;
+  reason?: string;
+}): Promise<{
+  correctionAudit: ReconciliationCorrectionAuditRecord;
+  reportId: string;
+  discrepancyId: string;
+  category: StockCategoryId;
+  serialNo: string | null;
+  updatedItem: BatterySerialItem | null;
+  removedSerialNo: string | null;
+  persistedToRemote: boolean;
+}> {
+  if (!options.adminUserId || !options.adminUserId.trim()) {
+    throw new ReconciliationValidationError('Authenticated admin user ID is required to approve corrections.');
+  }
+  if (options.confirmedByAdmin !== true) {
+    throw new ReconciliationValidationError('Explicit admin confirmation (confirmedByAdmin: true) is required.');
+  }
+  const reportId = String(options.reportId || '').trim();
+  const discrepancyId = String(options.discrepancyId || '').trim();
+  const action = String(options.action || '').trim() as ReconciliationCorrectionAction;
+  const expectedRecordVersion = String(options.expectedRecordVersion || '').trim();
+  const expectedSnapshotVersion = options.expectedSnapshotVersion
+    ? String(options.expectedSnapshotVersion).trim()
+    : undefined;
+
+  if (!reportId || !discrepancyId || !expectedRecordVersion) {
+    throw new ReconciliationValidationError(
+      'reportId, discrepancyId, and expectedRecordVersion are required.'
+    );
+  }
+  if (!ALLOWED_SAFE_CORRECTION_ACTIONS.has(action)) {
+    throw new ReconciliationValidationError(
+      `Correction action "${action || 'unknown'}" is not supported. Investigation-only or ambiguous discrepancies cannot be automatically corrected.`
+    );
+  }
+
+  const cachedReport = getCachedReconciliationReport(reportId);
+  if (!cachedReport) {
+    throw new ReconciliationStaleReportError(
+      `Reconciliation report "${reportId}" was not found or has expired. Generate a fresh reconciliation report before retrying.`
+    );
+  }
+  if (expectedSnapshotVersion && cachedReport.snapshotVersion !== expectedSnapshotVersion) {
+    throw new ReconciliationStaleReportError(
+      'Reconciliation snapshot version does not match the report. Generate a fresh reconciliation report before retrying.'
+    );
+  }
+
+  const targetItem = cachedReport.itemsById.get(discrepancyId);
+  if (!targetItem) {
+    throw new ReconciliationValidationError(
+      `Discrepancy "${discrepancyId}" does not exist in reconciliation report "${reportId}".`
+    );
+  }
+  if (targetItem.actionability !== 'correctable' || !targetItem.proposedCorrection) {
+    throw new ReconciliationValidationError(
+      targetItem.investigationReason ||
+        `Discrepancy "${discrepancyId}" (${targetItem.discrepancyType}) is investigation-only and cannot be automatically corrected.`
+    );
+  }
+  const proposed = targetItem.proposedCorrection;
+  if (proposed.action !== action) {
+    throw new ReconciliationValidationError(
+      `Requested action "${action}" does not match the approved proposed correction "${proposed.action}".`
+    );
+  }
+  if (proposed.expectedRecordVersion !== expectedRecordVersion) {
+    throw new ReconciliationStaleReportError(
+      'Expected record version does not match the reconciliation report. Generate a fresh report before retrying.'
+    );
+  }
+
+  const category = targetItem.category;
+  const catLocks = getCategoryLockKeysForReconciliation(category);
+  const normSerial = String(targetItem.serialNo || proposed.targetKey || '').trim().toUpperCase();
+  const lockKeys = [
+    'meta:branch_transfers',
+    ...(category === 'charger' ? ['atomic:charger_box_store'] : []),
+    catLocks.ledgerLockKey,
+    catLocks.serialLockKey,
+    `reconcile:target:${category}:${normSerial}`,
+  ];
+
+  const approvedAt =
+    options.approvedAt && !Number.isNaN(Date.parse(options.approvedAt))
+      ? new Date(options.approvedAt).toISOString()
+      : new Date().toISOString();
+
+  return withOrderedDbKeyLocks(lockKeys, async () => {
+    await assertRemoteDbReadyIfConfigured();
+
+    // 1. Duplicate correction prevention (persisted per reportId + discrepancyId)
+    const alreadyApplied = await checkDuplicateCorrectionAuditExists(reportId, discrepancyId);
+    if (alreadyApplied) {
+      throw new ReconciliationConflictError(
+        `Discrepancy "${discrepancyId}" from report "${reportId}" has already been corrected.`
+      );
+    }
+
+    // 2. Re-read authoritative affected records strictly inside the lock
+    const failedSources: ReconciliationSourceError[] = [];
+    const [ledgersRes, columnsRes, serialsRes, transfersRes, boxesRes] = await Promise.all([
+      runMandatoryReconRead(`${category}_ledgers`, failedSources, () =>
+        readCategoryLedgersStrictForReconciliation(category)
+      ),
+      runMandatoryReconRead(`${category}_columns`, failedSources, () =>
+        readCategoryColumnsStrictForReconciliation(category)
+      ),
+      runMandatoryReconRead(`${category}_serials`, failedSources, () =>
+        readCategorySerialsStrictForReconciliation(category)
+      ),
+      runMandatoryReconRead('branch_transfers', failedSources, () =>
+        readBranchTransfersStrictForReconciliation()
+      ),
+      runMandatoryReconRead('charger_boxes', failedSources, () =>
+        readChargerBoxesStrictForReconciliation()
+      ),
+    ]);
+    if (failedSources.length > 0 || !ledgersRes.ok || !columnsRes.ok || !serialsRes.ok || !transfersRes.ok || !boxesRes.ok) {
+      throw new ReconciliationReadError(failedSources);
+    }
+
+    const ledgersMap = ledgersRes.value;
+    const columns = columnsRes.value;
+    const serialsMap = serialsRes.value;
+    const transfers = transfersRes.value;
+    const chargerBoxes = boxesRes.value;
+
+    const currentItem = serialsMap[proposed.targetKey] || null;
+    if (!currentItem) {
+      throw new ReconciliationStaleReportError(
+        `Target serial "${proposed.targetKey}" no longer exists. Generate a fresh reconciliation report.`
+      );
+    }
+
+    // Recompute current closing stock & record version strictly from live state
+    const closingByBranch = computeLatestClosingStockByBranchServer(
+      ledgersMap,
+      columns,
+      category === 'battery'
+    );
+    const effectiveBranch = resolveSerialBranchIdServer(currentItem, category);
+    const colId = resolveSerialModelColumnForCapacity(currentItem, columns, category);
+    const currentClosingQty = Number(closingByBranch.get(effectiveBranch)?.[colId] ?? 0);
+    const touchingTransfers = getTouchingTransfersForSerial(transfers, category, normSerial);
+    const touchingBoxes = getTouchingBoxesForSerial(chargerBoxes, category, normSerial, currentItem.boxId);
+
+    const liveRecordVersion = computeSerialRecordVersionServer({
+      category,
+      targetKey: proposed.targetKey,
+      item: currentItem,
+      slotClosingQty: currentClosingQty,
+      touchingTransfers,
+      touchingBoxes,
+    });
+
+    if (liveRecordVersion !== expectedRecordVersion) {
+      throw new ReconciliationStaleReportError(
+        `Inventory record for "${normSerial}" has changed since report "${reportId}" was generated. Refresh and generate a fresh reconciliation report before retrying.`
+      );
+    }
+
+    // 3. Revalidate safety preconditions right before mutation
+    const normMatches = Object.entries(serialsMap).filter(
+      ([k, v]) => v && String(v.serialNo || k || '').trim().toUpperCase() === normSerial
+    );
+    if (normMatches.length > 1) {
+      throw new ReconciliationValidationError(
+        `Serial "${normSerial}" now has duplicate master keys; manual investigation is required.`
+      );
+    }
+    if (hasPendingTransferForSerial(transfers, category, normSerial)) {
+      throw new ReconciliationValidationError(
+        `Serial "${normSerial}" is referenced by an active pending transfer; manual investigation is required.`
+      );
+    }
+
+    let nextItem: BatterySerialItem | null = null;
+    let removedSerialNo: string | null = null;
+    let correctedValues: Record<string, any> = {};
+
+    if (action === 'heal_serial_status_to_dispatched') {
+      if (!Array.isArray(currentItem.history) || currentItem.history.length === 0) {
+        throw new ReconciliationValidationError('Serial history is empty; cannot infer dispatched status.');
+      }
+      const sorted = sortSerialHistoryChronologically(currentItem.history);
+      const latestEvt = sorted[sorted.length - 1];
+      if (!latestEvt || (latestEvt.type !== 'out' && latestEvt.type !== 'repair_out')) {
+        throw new ReconciliationStaleReportError('Serial history no longer ends with an outward event.');
+      }
+      nextItem = {
+        ...currentItem,
+        status: 'dispatched',
+        outwardDate: currentItem.outwardDate || latestEvt.date,
+        outwardCause: currentItem.outwardCause || latestEvt.cause,
+        outwardPartner: currentItem.outwardPartner || latestEvt.partner || latestEvt.vehicleOrLocation,
+        outwardBy: currentItem.outwardBy || latestEvt.performedBy,
+      };
+      correctedValues = { serial: nextItem, targetKey: proposed.targetKey };
+    } else if (action === 'heal_serial_status_to_active') {
+      if (!Array.isArray(currentItem.history) || currentItem.history.length === 0) {
+        throw new ReconciliationValidationError('Serial history is empty; cannot infer active status.');
+      }
+      const sorted = sortSerialHistoryChronologically(currentItem.history);
+      const latestEvt = sorted[sorted.length - 1];
+      if (
+        !latestEvt ||
+        (latestEvt.type !== 'in' && latestEvt.type !== 'repair_in' && latestEvt.type !== 'service')
+      ) {
+        throw new ReconciliationStaleReportError('Serial history no longer ends with an inward event.');
+      }
+      const targetActiveStatus: BatterySerialItem['status'] =
+        latestEvt.type === 'repair_in'
+          ? 'in_repair'
+          : latestEvt.type === 'service'
+          ? 'service_standby'
+          : 'in_stock';
+      nextItem = { ...currentItem, status: targetActiveStatus };
+      correctedValues = { serial: nextItem, targetKey: proposed.targetKey };
+    } else if (action === 'remove_zero_stock_orphan_serial') {
+      if (currentClosingQty !== 0) {
+        throw new ReconciliationStaleReportError(
+          `Slot closing stock is now ${currentClosingQty} instead of 0. Generate a fresh report.`
+        );
+      }
+      if (touchingBoxes.length > 0) {
+        throw new ReconciliationValidationError(
+          `Serial "${normSerial}" is linked to a charger box and cannot be removed automatically.`
+        );
+      }
+      removedSerialNo = currentItem.serialNo || proposed.targetKey;
+      correctedValues = {
+        removedActiveKey: proposed.targetKey,
+        removedSerialNo,
+        historyArchivedInAudit: true,
+      };
+    }
+
+    const correctedAt = new Date().toISOString();
+    const correctionAudit: ReconciliationCorrectionAuditRecord = {
+      correctionId: `cor_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`,
+      reportId,
+      discrepancyId,
+      category,
+      modelId: targetItem.modelId,
+      modelName: targetItem.modelName,
+      serialNo: currentItem.serialNo || normSerial || null,
+      action,
+      originalValues: {
+        serial: currentItem,
+        targetKey: proposed.targetKey,
+        slotClosingQty: currentClosingQty,
+      },
+      correctedValues,
+      adminUserId: options.adminUserId.trim(),
+      approvedAt,
+      correctedAt,
+      reason: String(options.reason || proposed.reason).trim(),
+      relatedTransactionRef: proposed.relatedTransactionRef || targetItem.relatedTransactionRef || null,
+      snapshotVersion: cachedReport.snapshotVersion,
+    };
+
+    if (reconciliationTestAdapters.beforeApplyWrite) {
+      await reconciliationTestAdapters.beforeApplyWrite({
+        reportId,
+        discrepancyId,
+        category,
+        serialNo: correctionAudit.serialNo,
+      });
+    }
+
+    let persistedToRemote = false;
+
+    // 4. Persist correction + strict audit with strongest available atomicity
+    if (isPostgresConnected && pgPool) {
+      // Runs inside the active BEGIN...COMMIT transaction opened by withOrderedDbKeyLocks!
+      // Any error thrown here sets ctx.aborted = true and triggers full ROLLBACK.
+      if (category === 'battery') {
+        if (nextItem) {
+          const upd = await pgQueryWithRetry(
+            `UPDATE battery_serials SET data = $2, updated_at = NOW() WHERE serial_no = $1`,
+            [proposed.targetKey, JSON.stringify(nextItem)]
+          );
+          if ((upd.rowCount || 0) !== 1) {
+            throw new ReconciliationStaleReportError('Battery serial row changed before update completed.');
+          }
+        } else {
+          const del = await pgQueryWithRetry(
+            `DELETE FROM battery_serials WHERE serial_no = $1`,
+            [proposed.targetKey]
+          );
+          if ((del.rowCount || 0) !== 1) {
+            throw new ReconciliationStaleReportError('Battery serial row changed before removal completed.');
+          }
+        }
+      } else {
+        const nextSerialsMap: Record<string, BatterySerialItem> = { ...serialsMap };
+        if (nextItem) nextSerialsMap[proposed.targetKey] = nextItem;
+        else delete nextSerialsMap[proposed.targetKey];
+        await pgQueryWithRetry(
+          `INSERT INTO battery_metadata (key, data, updated_at)
+           VALUES ($1, $2, NOW())
+           ON CONFLICT (key) DO UPDATE SET data = $2, updated_at = NOW()`,
+          [catLocks.serialMetaKey!, JSON.stringify(nextSerialsMap)]
+        );
+      }
+
+      if (reconciliationTestAdapters.afterCorrectionMutation) {
+        await reconciliationTestAdapters.afterCorrectionMutation({ reportId, discrepancyId });
+      }
+
+      // Mandatory strict audit insert inside SAME PostgreSQL transaction (NO fallback to audit_logs!)
+      await insertRemoteReconciliationAuditStrict(correctionAudit);
+
+      if (removedSerialNo) {
+        await recordSyncTombstone(
+          getSerialTombstoneEntityType(category),
+          category === 'vehicle' || isFactoryComponentCategory(category)
+            ? removedSerialNo.trim().toUpperCase()
+            : removedSerialNo,
+          effectiveBranch,
+          category
+        );
+      }
+
+      persistedToRemote = true;
+      lastVerifiedAt = new Date().toISOString();
+      supabaseLastError = '';
+    } else if (isSupabaseReady && supabaseClient) {
+      // Pre-check audit table availability & duplicate uniqueness BEFORE mutating Supabase
+      const dupCheck = await checkDuplicateCorrectionAuditExists(reportId, discrepancyId);
+      if (dupCheck) {
+        throw new ReconciliationConflictError(
+          `Discrepancy "${discrepancyId}" from report "${reportId}" has already been corrected.`
+        );
+      }
+
+      const origIso = new Date().toISOString();
+      const previousSerialsSnapshot = { ...serialsMap };
+
+      if (category === 'battery') {
+        if (nextItem) {
+          const { error } = await supabaseClient
+            .from('battery_serials')
+            .update({ data: nextItem, updated_at: origIso })
+            .eq('serial_no', proposed.targetKey);
+          if (error) {
+            markRemoteDbFailure('supabase', error);
+            throw new ReconciliationStaleReportError(
+              sanitizeDbErrorMessage(error) || 'Failed to update battery serial in Supabase.'
+            );
+          }
+        } else {
+          const { error } = await supabaseClient
+            .from('battery_serials')
+            .delete()
+            .eq('serial_no', proposed.targetKey);
+          if (error) {
+            markRemoteDbFailure('supabase', error);
+            throw new ReconciliationStaleReportError(
+              sanitizeDbErrorMessage(error) || 'Failed to remove battery serial in Supabase.'
+            );
+          }
+        }
+      } else {
+        const nextSerialsMap: Record<string, BatterySerialItem> = { ...serialsMap };
+        if (nextItem) nextSerialsMap[proposed.targetKey] = nextItem;
+        else delete nextSerialsMap[proposed.targetKey];
+        const { error } = await supabaseClient
+          .from('battery_metadata')
+          .upsert(
+            {
+              key: catLocks.serialMetaKey!,
+              data: nextSerialsMap,
+              updated_at: origIso,
+            },
+            { onConflict: 'key' }
+          );
+        if (error) {
+          markRemoteDbFailure('supabase', error);
+          throw new ReconciliationStaleReportError(
+            sanitizeDbErrorMessage(error) || `Failed to update ${category} serials in Supabase.`
+          );
+        }
+      }
+
+      if (reconciliationTestAdapters.afterCorrectionMutation) {
+        await reconciliationTestAdapters.afterCorrectionMutation({ reportId, discrepancyId });
+      }
+
+      // Strictly persist audit record; if it fails, execute compensating rollback of original data!
+      try {
+        await insertRemoteReconciliationAuditStrict(correctionAudit);
+      } catch (auditErr) {
+        if (category === 'battery') {
+          if (nextItem) {
+            await supabaseClient
+              .from('battery_serials')
+              .update({ data: currentItem, updated_at: new Date().toISOString() })
+              .eq('serial_no', proposed.targetKey);
+          } else {
+            await supabaseClient
+              .from('battery_serials')
+              .upsert(
+                { serial_no: proposed.targetKey, data: currentItem, updated_at: new Date().toISOString() },
+                { onConflict: 'serial_no' }
+              );
+          }
+        } else {
+          await supabaseClient
+            .from('battery_metadata')
+            .upsert(
+              {
+                key: catLocks.serialMetaKey!,
+                data: previousSerialsSnapshot,
+                updated_at: new Date().toISOString(),
+              },
+              { onConflict: 'key' }
+            );
+        }
+        throw auditErr;
+      }
+
+      if (removedSerialNo) {
+        await recordSyncTombstone(
+          getSerialTombstoneEntityType(category),
+          category === 'vehicle' || isFactoryComponentCategory(category)
+            ? removedSerialNo.trim().toUpperCase()
+            : removedSerialNo,
+          effectiveBranch,
+          category
+        );
+      }
+
+      persistedToRemote = true;
+      lastVerifiedAt = new Date().toISOString();
+      supabaseLastError = '';
+    } else {
+      if (isStrictRemoteRequired()) {
+        throw new RemoteDbUnavailableError('Remote database is disconnected.');
+      }
+
+      // Local JSON mode: single atomic temp-file + fsync + rename combining data update + audit record
+      const localState = readLocalFileStrictForReconciliation();
+      const targetMap = {
+        ...((localState[catLocks.localSerialsField] as Record<string, BatterySerialItem>) || {}),
+      };
+      if (nextItem) {
+        targetMap[proposed.targetKey] = nextItem;
+      } else {
+        delete targetMap[proposed.targetKey];
+      }
+      localState[catLocks.localSerialsField] = targetMap;
+
+      const existingAudits = Array.isArray(localState.reconciliationCorrectionAudits)
+        ? localState.reconciliationCorrectionAudits
+        : [];
+      if (existingAudits.some((a) => a && a.reportId === reportId && a.discrepancyId === discrepancyId)) {
+        throw new ReconciliationConflictError(
+          `Discrepancy "${discrepancyId}" from report "${reportId}" has already been corrected.`
+        );
+      }
+
+      // Test hook for audit failure simulation (throws BEFORE writing to disk so file stays untouched)
+      const injectedFail = reconciliationTestAdapters.failAuditPersist;
+      if (injectedFail) {
+        const err =
+          typeof injectedFail === 'function'
+            ? injectedFail(correctionAudit)
+            : new Error('Simulated local reconciliation audit persistence failure');
+        if (err) {
+          throw new ReconciliationAuditError(err.message || 'Audit persistence failed');
+        }
+      }
+
+      // Never truncate reconciliationCorrectionAudits!
+      localState.reconciliationCorrectionAudits = [correctionAudit, ...existingAudits];
+
+      writeJsonFileAtomically(getActiveDataFile(), JSON.stringify(localState, null, 2));
+
+      if (removedSerialNo) {
+        await recordSyncTombstone(
+          getSerialTombstoneEntityType(category),
+          category === 'vehicle' || isFactoryComponentCategory(category)
+            ? removedSerialNo.trim().toUpperCase()
+            : removedSerialNo,
+          effectiveBranch,
+          category
+        ).catch(() => {});
+      }
+    }
+
+    return {
+      correctionAudit,
+      reportId,
+      discrepancyId,
+      category,
+      serialNo: correctionAudit.serialNo,
+      updatedItem: nextItem,
+      removedSerialNo,
+      persistedToRemote,
+    };
+  });
 }
 
 export async function applyReconciliationWithReport(options: {
@@ -19319,8 +20771,15 @@ export async function applyReconciliationWithReport(options: {
   categories?: StockCategoryId[];
   branchId?: string;
   purgeSerialLess?: boolean;
+  reportId?: string;
+  expectedSnapshotVersion?: string;
+  requireSnapshotMatch?: boolean;
+  adminUserId?: string;
+  approvedAt?: string;
+  reason?: string;
 }): Promise<{
   requiresAdminConfirmation?: boolean;
+  correctionAuditId?: string;
   reconciled: {
     removedCount: number;
     removed: Array<{ category: StockCategoryId; branchId: string; serialNo: string; modelId: string }>;
@@ -19341,6 +20800,93 @@ export async function applyReconciliationWithReport(options: {
     };
   }
 
+  const mustVerifySnapshot =
+    Boolean(options.requireSnapshotMatch) ||
+    Boolean(options.reportId) ||
+    Boolean(options.expectedSnapshotVersion);
+
+  const reportId = options.reportId?.trim() || `rpt_direct_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  let verifiedSnapshotVersion = options.expectedSnapshotVersion?.trim() || '';
+
+  if (mustVerifySnapshot) {
+    if (!options.reportId?.trim() || !options.expectedSnapshotVersion?.trim()) {
+      throw new ReconciliationStaleReportError(
+        'Both reportId and expectedSnapshotVersion are required. Generate a fresh reconciliation report before applying changes.'
+      );
+    }
+    const cached = getCachedReconciliationReport(options.reportId.trim());
+    if (!cached) {
+      throw new ReconciliationStaleReportError(
+        `Reconciliation report "${options.reportId}" was not found or has expired. Generate a fresh report before retrying.`
+      );
+    }
+    if (cached.snapshotVersion !== options.expectedSnapshotVersion.trim()) {
+      throw new ReconciliationStaleReportError(
+        'Reconciliation report snapshot version mismatch. Generate a fresh report before retrying.'
+      );
+    }
+    const freshCheck = await generateReconciliationReport({
+      categories: options.categories,
+      branchId: options.branchId,
+    });
+    if (freshCheck.snapshotVersion !== options.expectedSnapshotVersion.trim()) {
+      throw new ReconciliationStaleReportError(
+        'Inventory changed since this reconciliation report was generated. Refresh and review the new report before retrying.'
+      );
+    }
+    verifiedSnapshotVersion = freshCheck.snapshotVersion;
+  }
+
+  // Preflight audit availability before mutating any inventory records so
+  // missing/unavailable audit storage can never leave un-audited stock mutations.
+  const injectedFailPreflight = reconciliationTestAdapters.failAuditPersist;
+  if (injectedFailPreflight && typeof injectedFailPreflight !== 'function') {
+    throw new ReconciliationAuditError('Reconciliation audit persistence failed (preflight).');
+  }
+  if (isPostgresConnected && pgPool) {
+    try {
+      await pgQueryWithRetry('SELECT 1 FROM public.reconciliation_correction_audits LIMIT 0', []);
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      if (code === '42P01') {
+        throw new ReconciliationAuditError(
+          'Reconciliation correction audit table is missing. Apply migration 20261227000000_reconciliation_correction_audit.sql before applying corrections.'
+        );
+      }
+      throw new ReconciliationAuditError(
+        sanitizeDbErrorMessage(err) || 'Reconciliation audit table is unavailable.'
+      );
+    }
+  } else if (isSupabaseReady && supabaseClient) {
+    const { error: preflightErr } = await supabaseClient
+      .from('reconciliation_correction_audits')
+      .select('correction_id')
+      .limit(0);
+    if (preflightErr) {
+      const code = String(preflightErr.code || '');
+      if (code === '42P01' || code === 'PGRST205') {
+        throw new ReconciliationAuditError(
+          'Reconciliation correction audit table is missing. Apply migration 20261227000000_reconciliation_correction_audit.sql before applying corrections.'
+        );
+      }
+      throw new ReconciliationAuditError(
+        sanitizeDbErrorMessage(preflightErr) || 'Reconciliation audit table is unavailable.'
+      );
+    }
+  }
+
+  let localSnapshotBeforeBulk: string | null = null;
+  const isLocalOnlyMode =
+    !(isPostgresConnected && pgPool) &&
+    !(isSupabaseReady && supabaseClient) &&
+    !isStrictRemoteRequired();
+  if (isLocalOnlyMode) {
+    const activeFile = getActiveDataFile();
+    if (fs.existsSync(activeFile)) {
+      localSnapshotBeforeBulk = fs.readFileSync(activeFile, 'utf-8');
+    }
+  }
+
   const reconciled = await reconcileZeroStockAndExcessSerialsServer({
     categories: options.categories,
     branchId: options.branchId,
@@ -19356,16 +20902,75 @@ export async function applyReconciliationWithReport(options: {
       })
     : undefined;
 
-  const purgedUnits = purged ? Math.max(0, Number((purged as any).removedSerialsCount || 0) + Number((purged as any).adjustedSlotsCount || 0)) : 0;
+  const purgedUnits = purged
+    ? Math.max(
+        0,
+        Number((purged as any).removedSerialsCount || 0) +
+          Number((purged as any).adjustedSlotsCount || 0)
+      )
+    : 0;
   const totalApplied = reconciled.removedCount + purgedUnits;
 
-  await logAudit('P04_RECONCILIATION_APPLIED', {
-    categories: options.categories || VALID_RECONCILIATION_CATEGORIES,
-    branchId: options.branchId || 'all',
-    removedExcessSerials: reconciled.removedCount,
-    purgeSerialLess: Boolean(options.purgeSerialLess),
-    totalApplied,
-  }).catch(() => {});
+  const auditRecord: ReconciliationCorrectionAuditRecord = {
+    correctionId: `cor_bulk_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`,
+    reportId,
+    discrepancyId: 'bulk_excess_serial_cleanup',
+    category: (options.categories && options.categories.length === 1
+      ? options.categories[0]
+      : 'battery') as StockCategoryId,
+    modelId: 'bulk',
+    modelName: 'Bulk Excess Serial Cleanup',
+    serialNo: null,
+    action: 'bulk_excess_serial_cleanup',
+    originalValues: {
+      categories: options.categories || VALID_RECONCILIATION_CATEGORIES,
+      branchId: options.branchId || 'all',
+      removedSerials: reconciled.removed,
+    },
+    correctedValues: {
+      removedExcessSerials: reconciled.removedCount,
+      purgeSerialLess: Boolean(options.purgeSerialLess),
+      totalApplied,
+    },
+    adminUserId: String(options.adminUserId || 'admin').trim(),
+    approvedAt: options.approvedAt || new Date().toISOString(),
+    correctedAt: new Date().toISOString(),
+    reason: String(options.reason || 'Admin-confirmed bulk excess/zero-stock serial reconciliation').trim(),
+    relatedTransactionRef: reportId,
+    snapshotVersion: verifiedSnapshotVersion || 'direct',
+  };
+
+  if (isPostgresConnected && pgPool) {
+    await insertRemoteReconciliationAuditStrict(auditRecord);
+  } else if (isSupabaseReady && supabaseClient) {
+    await insertRemoteReconciliationAuditStrict(auditRecord);
+  } else if (isLocalOnlyMode) {
+    try {
+      const injectedFail = reconciliationTestAdapters.failAuditPersist;
+      if (injectedFail) {
+        const err =
+          typeof injectedFail === 'function'
+            ? injectedFail(auditRecord)
+            : new Error('Simulated local bulk reconciliation audit persistence failure');
+        if (err) {
+          throw new ReconciliationAuditError(err.message || 'Audit persistence failed');
+        }
+      }
+      const localState = readLocalFileStrictForReconciliation();
+      const existingAudits = Array.isArray(localState.reconciliationCorrectionAudits)
+        ? localState.reconciliationCorrectionAudits
+        : [];
+      localState.reconciliationCorrectionAudits = [auditRecord, ...existingAudits];
+      writeJsonFileAtomically(getActiveDataFile(), JSON.stringify(localState, null, 2));
+    } catch (auditErr) {
+      if (localSnapshotBeforeBulk !== null) {
+        writeJsonFileAtomically(getActiveDataFile(), localSnapshotBeforeBulk);
+      }
+      throw auditErr;
+    }
+  } else {
+    throw new ReconciliationAuditError('Remote database disconnected; audit could not be persisted.');
+  }
 
   const report = await generateReconciliationReport({
     categories: options.categories,
@@ -19373,7 +20978,7 @@ export async function applyReconciliationWithReport(options: {
     reconciledCountOverride: totalApplied,
   });
 
-  return { reconciled, purged, report };
+  return { correctionAuditId: auditRecord.correctionId, reconciled, purged, report };
 }
 
 // =========================================================================
@@ -21460,6 +23065,31 @@ export function __setLocalDataFileForTesting(
       ? path.resolve(legacyFilePath)
       : null;
 }
+
+export function __setReconciliationAdaptersForTesting(
+  adapters: ReconciliationTestAdapters,
+  options?: { clearReportCache?: boolean }
+): void {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Test reconciliation adapters are disabled in production.');
+  }
+  reconciliationTestAdapters = { ...adapters };
+  if (options?.clearReportCache) {
+    recentReconciliationReports.clear();
+  }
+}
+
+export function __getCachedReconciliationReportForTesting(reportId: string): {
+  reportId: string;
+  snapshotVersion: string;
+} | null {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Test reconciliation helper is disabled in production.');
+  }
+  const found = getCachedReconciliationReport(reportId);
+  return found ? { reportId: found.reportId, snapshotVersion: found.snapshotVersion } : null;
+}
+
 
 
 

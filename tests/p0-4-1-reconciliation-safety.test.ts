@@ -1,0 +1,1369 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  __setDbAdaptersForTesting,
+  __setLocalDataFileForTesting,
+  __setReconciliationAdaptersForTesting,
+  __getCachedReconciliationReportForTesting,
+  ReconciliationAuditError,
+  ReconciliationConflictError,
+  ReconciliationReadError,
+  ReconciliationStaleReportError,
+  ReconciliationValidationError,
+  applyReconciliationWithReport,
+  approveAndApplyReconciliationCorrection,
+  generateReconciliationDryRunReport,
+  generateReconciliationReport,
+  getReconciliationCorrectionAudits,
+} from '../server/db.ts';
+import {
+  DEFAULT_BATTERY_COLUMNS,
+  DEFAULT_CHARGER_COLUMNS,
+  DEFAULT_CHASSIS_COLUMNS,
+  DEFAULT_CONTROLLER_COLUMNS,
+  DEFAULT_MOTOR_COLUMNS,
+  DEFAULT_VEHICLE_COLUMNS,
+} from '../src/types/stock.ts';
+
+function setupIsolatedLocalDb(stateOverrides: Record<string, any> = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'volmo-p041-recon-'));
+  const dbFile = path.join(dir, '.runtime-db-cache.json');
+  const prevEnv = {
+    DATABASE_URL: process.env.DATABASE_URL,
+    SUPABASE_DB_URL: process.env.SUPABASE_DB_URL,
+    POSTGRES_URL: process.env.POSTGRES_URL,
+    SUPABASE_URL: process.env.SUPABASE_URL,
+    SUPABASE_SECRET_KEY: process.env.SUPABASE_SECRET_KEY,
+    SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY,
+    SUPABASE_PUBLISHABLE_KEY: process.env.SUPABASE_PUBLISHABLE_KEY,
+    SUPABASE_ANON_KEY: process.env.SUPABASE_ANON_KEY,
+    RENDER: process.env.RENDER,
+    RENDER_SERVICE_ID: process.env.RENDER_SERVICE_ID,
+  };
+  for (const k of Object.keys(prevEnv)) delete process.env[k];
+
+  const baseState = {
+    records: {},
+    columns: DEFAULT_BATTERY_COLUMNS,
+    teamMembers: [],
+    serials: {},
+    chargerLedgers: {},
+    chargerColumns: DEFAULT_CHARGER_COLUMNS,
+    chargerSerials: {},
+    chargerBoxes: {},
+    chargerBoxTransactions: [],
+    vehicleLedgers: {},
+    vehicleColumns: DEFAULT_VEHICLE_COLUMNS,
+    vehicleSerials: {},
+    chassisLedgers: {},
+    chassisColumns: DEFAULT_CHASSIS_COLUMNS,
+    chassisSerials: {},
+    motorLedgers: {},
+    motorColumns: DEFAULT_MOTOR_COLUMNS,
+    motorSerials: {},
+    controllerLedgers: {},
+    controllerColumns: DEFAULT_CONTROLLER_COLUMNS,
+    controllerSerials: {},
+    manufacturingLogs: {},
+    chargerRecords: {},
+    vehicleRecords: {},
+    branchTransfers: [],
+    logs: [],
+    reconciliationCorrectionAudits: [],
+    ...stateOverrides,
+  };
+
+  const initialJson = JSON.stringify(baseState, null, 2);
+  fs.writeFileSync(dbFile, initialJson, 'utf-8');
+
+  __setReconciliationAdaptersForTesting({});
+  __setDbAdaptersForTesting({
+    pgPool: null,
+    isPostgresConnected: false,
+    supabaseClient: null,
+    isSupabaseReady: false,
+  });
+  __setLocalDataFileForTesting(dbFile, path.join(dir, 'nonexistent-legacy.json'));
+
+  return {
+    dir,
+    dbFile,
+    initialBytes: Buffer.from(initialJson, 'utf-8'),
+    readDb: () => JSON.parse(fs.readFileSync(dbFile, 'utf-8')),
+    writeDb: (next: Record<string, any>) => {
+      fs.writeFileSync(dbFile, JSON.stringify(next, null, 2), 'utf-8');
+    },
+    cleanup: () => {
+      __setReconciliationAdaptersForTesting({});
+      __setLocalDataFileForTesting(null, null);
+      __setDbAdaptersForTesting({
+        pgPool: null,
+        isPostgresConnected: false,
+        supabaseClient: null,
+        isSupabaseReady: false,
+      });
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function makeSerial(overrides: Record<string, any> = {}) {
+  return {
+    serialNo: 'BAT-100',
+    modelId: '60x24_flat',
+    modelName: '60×24 FLAT',
+    branchId: 'chandravadni_naka',
+    status: 'in_stock',
+    inwardDate: '20-12-2026',
+    history: [
+      {
+        id: 'evt_in_1',
+        timestamp: '2026-12-20T10:00:00.000Z',
+        date: '20-12-2026',
+        type: 'in',
+        cause: 'inward',
+        branchId: 'chandravadni_naka',
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function makeZeroClosingBatteryDay() {
+  return {
+    '2026-12-21': {
+      date: '2026-12-21',
+      opening: { '60x24_flat': 0 },
+      inward: { '60x24_flat': 0 },
+      outward: { '60x24_flat': 0 },
+      closing: { '60x24_flat': 0 },
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 1. Mandatory inventory source read failure
+// ---------------------------------------------------------------------------
+test('P0-4.1 #1: Mandatory inventory source read failure throws ReconciliationReadError', async () => {
+  const ctx = setupIsolatedLocalDb();
+  try {
+    __setReconciliationAdaptersForTesting({
+      failReadSources: {
+        branch_transfers: new Error('Simulated transfer store outage (secret=do-not-leak)'),
+      },
+    });
+    await assert.rejects(
+      () => generateReconciliationReport({ categories: ['battery'] }),
+      (err: any) => {
+        assert.ok(err instanceof ReconciliationReadError);
+        assert.equal(err.statusCode, 503);
+        assert.ok(err.failedSources.some((s: any) => s.source === 'branch_transfers'));
+        return true;
+      }
+    );
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 2. Partial reconciliation failure
+// ---------------------------------------------------------------------------
+test('P0-4.1 #2: Partial reconciliation failure (one category unreadable) fails the whole report', async () => {
+  const ctx = setupIsolatedLocalDb({
+    serials: { 'BAT-OK-1': makeSerial({ serialNo: 'BAT-OK-1' }) },
+  });
+  try {
+    __setReconciliationAdaptersForTesting({
+      failReadSources: {
+        charger_serials: new Error('Charger serial store unreadable'),
+      },
+    });
+    await assert.rejects(
+      () => generateReconciliationReport({ categories: ['battery', 'charger'] }),
+      (err: any) => {
+        assert.ok(err instanceof ReconciliationReadError);
+        assert.ok(err.failedSources.some((s: any) => s.source === 'charger_serials'));
+        return true;
+      }
+    );
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3. Failed read never produces an empty successful report
+// ---------------------------------------------------------------------------
+test('P0-4.1 #3: Corrupt local JSON file fails strictly instead of producing an empty report', async () => {
+  const ctx = setupIsolatedLocalDb();
+  try {
+    fs.writeFileSync(ctx.dbFile, '{not valid json!!!', 'utf-8');
+    await assert.rejects(
+      () => generateReconciliationReport({ categories: ['battery'] }),
+      (err: any) => {
+        assert.ok(err instanceof ReconciliationReadError);
+        assert.ok(err.failedSources.length >= 1);
+        return true;
+      }
+    );
+    await assert.rejects(
+      () => generateReconciliationDryRunReport({}),
+      (err: any) => err instanceof ReconciliationReadError
+    );
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 4. Stale reconciliation report rejection
+// ---------------------------------------------------------------------------
+test('P0-4.1 #4: Stale report ID or mismatched snapshot version is rejected', async () => {
+  const ctx = setupIsolatedLocalDb({
+    records: makeZeroClosingBatteryDay(),
+    serials: {
+      'BAT-ORPHAN-1': makeSerial({ serialNo: 'BAT-ORPHAN-1' }),
+    },
+  });
+  try {
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    assert.ok(report.reportId);
+    assert.ok(report.snapshotVersion);
+
+    const item = report.discrepancies.find((d) => d.actionability === 'correctable');
+    assert.ok(item && item.proposedCorrection && item.recordVersion);
+
+    // Unknown reportId
+    await assert.rejects(
+      () =>
+        approveAndApplyReconciliationCorrection({
+          reportId: 'rpt_nonexistent_999',
+          discrepancyId: item.id,
+          action: item.proposedCorrection!.action,
+          expectedRecordVersion: item.recordVersion!,
+          confirmedByAdmin: true,
+          adminUserId: 'admin_1',
+        }),
+      (err: any) => err instanceof ReconciliationStaleReportError && err.statusCode === 409
+    );
+
+    // Mismatched snapshot version
+    await assert.rejects(
+      () =>
+        approveAndApplyReconciliationCorrection({
+          reportId: report.reportId!,
+          discrepancyId: item.id,
+          action: item.proposedCorrection!.action,
+          expectedRecordVersion: item.recordVersion!,
+          expectedSnapshotVersion: 'sha256_wrong_snapshot',
+          confirmedByAdmin: true,
+          adminUserId: 'admin_1',
+        }),
+      (err: any) => err instanceof ReconciliationStaleReportError && err.statusCode === 409
+    );
+
+    // Bulk apply with requireSnapshotMatch rejects missing reportId / snapshot
+    await assert.rejects(
+      () =>
+        applyReconciliationWithReport({
+          confirmedByAdmin: true,
+          categories: ['battery'],
+          requireSnapshotMatch: true,
+        }),
+      (err: any) => err instanceof ReconciliationStaleReportError && err.statusCode === 409
+    );
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 5. Inventory modification between report and correction
+// ---------------------------------------------------------------------------
+test('P0-4.1 #5: Inventory modification between report and correction rejects with 409 stale error', async () => {
+  const ctx = setupIsolatedLocalDb({
+    records: makeZeroClosingBatteryDay(),
+    serials: {
+      'BAT-RACE-1': makeSerial({
+        serialNo: 'BAT-RACE-1',
+        status: 'in_stock',
+        history: [
+          {
+            id: 'evt_in',
+            timestamp: '2026-12-20T10:00:00.000Z',
+            date: '20-12-2026',
+            type: 'in',
+            cause: 'inward',
+            branchId: 'chandravadni_naka',
+          },
+          {
+            id: 'evt_out',
+            timestamp: '2026-12-21T12:00:00.000Z',
+            date: '21-12-2026',
+            type: 'out',
+            cause: 'sale',
+            branchId: 'chandravadni_naka',
+          },
+        ],
+      }),
+    },
+  });
+  try {
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    const statusItem = report.discrepancies.find(
+      (d) => d.serialNo === 'BAT-RACE-1' && d.discrepancyType === 'status_mismatch'
+    );
+    assert.ok(statusItem && statusItem.proposedCorrection && statusItem.recordVersion);
+
+    // Simulate concurrent modification right after report generation
+    const db = ctx.readDb();
+    db.serials['BAT-RACE-1'].remarks = 'Concurrent operator note';
+    ctx.writeDb(db);
+
+    await assert.rejects(
+      () =>
+        approveAndApplyReconciliationCorrection({
+          reportId: report.reportId!,
+          discrepancyId: statusItem.id,
+          action: statusItem.proposedCorrection!.action,
+          expectedRecordVersion: statusItem.recordVersion!,
+          expectedSnapshotVersion: report.snapshotVersion,
+          confirmedByAdmin: true,
+          adminUserId: 'admin_1',
+        }),
+      (err: any) => err instanceof ReconciliationStaleReportError && err.statusCode === 409
+    );
+
+    // Verify original concurrent update was NOT overwritten
+    const after = ctx.readDb();
+    assert.equal(after.serials['BAT-RACE-1'].remarks, 'Concurrent operator note');
+    assert.equal(after.serials['BAT-RACE-1'].status, 'in_stock');
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 6. Individual correction approval
+// ---------------------------------------------------------------------------
+test('P0-4.1 #6: Individual correction approval updates only the approved serial and leaves others untouched', async () => {
+  const ctx = setupIsolatedLocalDb({
+    records: {
+      '2026-12-21': {
+        date: '2026-12-21',
+        opening: { '60x24_flat': 0 },
+        inward: { '60x24_flat': 0 },
+        outward: { '60x24_flat': 0 },
+        closing: { '60x24_flat': 0 },
+      },
+    },
+    serials: {
+      'BAT-FIX-1': makeSerial({
+        serialNo: 'BAT-FIX-1',
+        status: 'in_stock',
+        history: [
+          {
+            id: 'e1',
+            timestamp: '2026-12-20T10:00:00.000Z',
+            date: '20-12-2026',
+            type: 'in',
+            cause: 'inward',
+            branchId: 'chandravadni_naka',
+          },
+          {
+            id: 'e2',
+            timestamp: '2026-12-21T10:00:00.000Z',
+            date: '21-12-2026',
+            type: 'out',
+            cause: 'sale',
+            branchId: 'chandravadni_naka',
+          },
+        ],
+      }),
+      'BAT-KEEP-2': makeSerial({
+        serialNo: 'BAT-KEEP-2',
+        status: 'in_stock',
+        history: [
+          {
+            id: 'e3',
+            timestamp: '2026-12-20T10:00:00.000Z',
+            date: '20-12-2026',
+            type: 'in',
+            cause: 'inward',
+            branchId: 'chandravadni_naka',
+          },
+          {
+            id: 'e4',
+            timestamp: '2026-12-21T10:00:00.000Z',
+            date: '21-12-2026',
+            type: 'out',
+            cause: 'sale',
+            branchId: 'chandravadni_naka',
+          },
+        ],
+      }),
+    },
+  });
+  try {
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    const item1 = report.discrepancies.find(
+      (d) => d.serialNo === 'BAT-FIX-1' && d.discrepancyType === 'status_mismatch'
+    );
+    assert.ok(item1 && item1.proposedCorrection && item1.recordVersion);
+    assert.equal(item1.actionability, 'correctable');
+    assert.equal(item1.correctionState, 'awaiting_approval');
+
+    const res = await approveAndApplyReconciliationCorrection({
+      reportId: report.reportId!,
+      discrepancyId: item1.id,
+      action: item1.proposedCorrection!.action,
+      expectedRecordVersion: item1.recordVersion!,
+      expectedSnapshotVersion: report.snapshotVersion,
+      confirmedByAdmin: true,
+      adminUserId: 'admin_verifier',
+      reason: 'Matched physical outward ledger',
+    });
+
+    assert.ok(res.correctionAudit.correctionId);
+    const db = ctx.readDb();
+    assert.equal(db.serials['BAT-FIX-1'].status, 'dispatched');
+    // Unapproved sibling serial must remain untouched
+    assert.equal(db.serials['BAT-KEEP-2'].status, 'in_stock');
+    // Original history preserved
+    assert.equal(db.serials['BAT-FIX-1'].history.length, 2);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 7. Unauthorized correction rejection + legacy endpoint hardening verification
+// ---------------------------------------------------------------------------
+test('P0-4.1 #7: Unauthorized correction rejected and legacy endpoint cannot bypass P0-4.1 guards', async () => {
+  const ctx = setupIsolatedLocalDb({
+    records: makeZeroClosingBatteryDay(),
+    serials: {
+      'BAT-AUTH-1': makeSerial({ serialNo: 'BAT-AUTH-1' }),
+    },
+  });
+  try {
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    const item = report.discrepancies.find((d) => d.actionability === 'correctable');
+    assert.ok(item && item.proposedCorrection && item.recordVersion);
+
+    await assert.rejects(
+      () =>
+        approveAndApplyReconciliationCorrection({
+          reportId: report.reportId!,
+          discrepancyId: item.id,
+          action: item.proposedCorrection!.action,
+          expectedRecordVersion: item.recordVersion!,
+          confirmedByAdmin: true,
+          adminUserId: '',
+        }),
+      (err: any) => err instanceof ReconciliationValidationError && err.statusCode === 422
+    );
+
+    await assert.rejects(
+      () =>
+        approveAndApplyReconciliationCorrection({
+          reportId: report.reportId!,
+          discrepancyId: item.id,
+          action: item.proposedCorrection!.action,
+          expectedRecordVersion: item.recordVersion!,
+          confirmedByAdmin: false,
+          adminUserId: 'admin_1',
+        }),
+      (err: any) => err instanceof ReconciliationValidationError && err.statusCode === 422
+    );
+
+    // Static contract check on server.ts ensuring legacy and new routes require admin & snapshot checks
+    const serverSrc = fs.readFileSync(path.resolve('server.ts'), 'utf-8');
+    const legacyMatch = serverSrc.match(/app\.post\(\s*'\/api\/admin\/reconcile-serial-stock'[\s\S]{0,1800}/);
+    assert.ok(legacyMatch, 'Legacy /api/admin/reconcile-serial-stock handler must exist');
+    assert.match(legacyMatch[0], /requireAdmin/);
+    assert.match(legacyMatch[0], /applyReconciliationWithReport/);
+    assert.match(legacyMatch[0], /requireSnapshotMatch:\s*true/);
+    assert.doesNotMatch(legacyMatch[0], /purgeSerialLessStockServer\(/);
+
+    const correctMatch = serverSrc.match(/app\.post\(\s*'\/api\/admin\/reconciliation\/correct'[\s\S]{0,1000}/);
+    assert.ok(correctMatch, '/api/admin/reconciliation/correct handler must exist');
+    assert.match(correctMatch[0], /requireAdmin/);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 8. Investigation-only discrepancy rejection
+// ---------------------------------------------------------------------------
+test('P0-4.1 #8: Investigation-only discrepancies (duplicate_movement, inconsistent_transfer_state, duplicate_serial) are rejected', async () => {
+  const ctx = setupIsolatedLocalDb({
+    records: makeZeroClosingBatteryDay(),
+    serials: {
+      'BAT-DUP-1': makeSerial({
+        serialNo: 'BAT-DUP-1',
+        history: [
+          {
+            id: 'dup_evt_1',
+            timestamp: '2026-12-20T10:00:00.000Z',
+            date: '20-12-2026',
+            type: 'in',
+            cause: 'inward',
+            branchId: 'chandravadni_naka',
+          },
+          {
+            id: 'dup_evt_1',
+            timestamp: '2026-12-20T11:00:00.000Z',
+            date: '20-12-2026',
+            type: 'out',
+            cause: 'sale',
+            branchId: 'chandravadni_naka',
+          },
+        ],
+      }),
+    },
+    branchTransfers: [
+      {
+        id: 'TRF-BROKEN-1',
+        fromBranchId: 'factory',
+        toBranchId: 'chandravadni_naka',
+        status: 'received',
+        items: [{ category: 'battery', modelId: '60x24_flat', modelName: '60×24 FLAT', qty: 1 }],
+        createdAt: '2026-12-20T10:00:00.000Z',
+        receivedAt: null,
+      },
+    ],
+  });
+  try {
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    const dupMov = report.discrepancies.find((d) => d.discrepancyType === 'duplicate_movement');
+    const badTrf = report.discrepancies.find((d) => d.discrepancyType === 'inconsistent_transfer_state');
+    assert.ok(dupMov);
+    assert.ok(badTrf);
+    assert.equal(dupMov.actionability, 'investigation_only');
+    assert.equal(dupMov.correctionState, 'investigation_required');
+    assert.ok(dupMov.investigationReason);
+    assert.equal(badTrf.actionability, 'investigation_only');
+    assert.equal(badTrf.correctionState, 'investigation_required');
+    assert.ok(badTrf.investigationReason);
+
+    await assert.rejects(
+      () =>
+        approveAndApplyReconciliationCorrection({
+          reportId: report.reportId!,
+          discrepancyId: dupMov.id,
+          action: 'heal_serial_status_to_dispatched',
+          expectedRecordVersion: dupMov.recordVersion || 'any',
+          confirmedByAdmin: true,
+          adminUserId: 'admin_1',
+        }),
+      (err: any) => err instanceof ReconciliationValidationError && err.statusCode === 422
+    );
+
+    await assert.rejects(
+      () =>
+        approveAndApplyReconciliationCorrection({
+          reportId: report.reportId!,
+          discrepancyId: badTrf.id,
+          action: 'remove_zero_stock_orphan_serial',
+          expectedRecordVersion: badTrf.recordVersion || 'any',
+          confirmedByAdmin: true,
+          adminUserId: 'admin_1',
+        }),
+      (err: any) => err instanceof ReconciliationValidationError && err.statusCode === 422
+    );
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 9. Duplicate correction prevention
+// ---------------------------------------------------------------------------
+test('P0-4.1 #9: Duplicate correction submission for the same report discrepancy is rejected with 409', async () => {
+  const ctx = setupIsolatedLocalDb({
+    records: makeZeroClosingBatteryDay(),
+    serials: {
+      'BAT-ONLY-ONCE': makeSerial({
+        serialNo: 'BAT-ONLY-ONCE',
+        status: 'in_stock',
+        history: [
+          {
+            id: 'e1',
+            timestamp: '2026-12-20T10:00:00.000Z',
+            date: '20-12-2026',
+            type: 'in',
+            cause: 'inward',
+            branchId: 'chandravadni_naka',
+          },
+          {
+            id: 'e2',
+            timestamp: '2026-12-21T10:00:00.000Z',
+            date: '21-12-2026',
+            type: 'out',
+            cause: 'sale',
+            branchId: 'chandravadni_naka',
+          },
+        ],
+      }),
+    },
+  });
+  try {
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    const item = report.discrepancies.find(
+      (d) => d.serialNo === 'BAT-ONLY-ONCE' && d.discrepancyType === 'status_mismatch'
+    );
+    assert.ok(item && item.proposedCorrection && item.recordVersion);
+
+    await approveAndApplyReconciliationCorrection({
+      reportId: report.reportId!,
+      discrepancyId: item.id,
+      action: item.proposedCorrection!.action,
+      expectedRecordVersion: item.recordVersion!,
+      confirmedByAdmin: true,
+      adminUserId: 'admin_1',
+    });
+
+    await assert.rejects(
+      () =>
+        approveAndApplyReconciliationCorrection({
+          reportId: report.reportId!,
+          discrepancyId: item.id,
+          action: item.proposedCorrection!.action,
+          expectedRecordVersion: item.recordVersion!,
+          confirmedByAdmin: true,
+          adminUserId: 'admin_1',
+        }),
+      (err: any) => err instanceof ReconciliationConflictError && err.statusCode === 409
+    );
+
+    const audits = await getReconciliationCorrectionAudits(50);
+    assert.equal(audits.filter((a) => a.discrepancyId === item.id).length, 1);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 10. Concurrent correction attempts
+// ---------------------------------------------------------------------------
+test('P0-4.1 #10: Concurrent correction attempts allow exactly one winner', async () => {
+  const ctx = setupIsolatedLocalDb({
+    records: makeZeroClosingBatteryDay(),
+    serials: {
+      'BAT-CONC-1': makeSerial({
+        serialNo: 'BAT-CONC-1',
+        status: 'in_stock',
+        history: [
+          {
+            id: 'e1',
+            timestamp: '2026-12-20T10:00:00.000Z',
+            date: '20-12-2026',
+            type: 'in',
+            cause: 'inward',
+            branchId: 'chandravadni_naka',
+          },
+          {
+            id: 'e2',
+            timestamp: '2026-12-21T10:00:00.000Z',
+            date: '21-12-2026',
+            type: 'out',
+            cause: 'sale',
+            branchId: 'chandravadni_naka',
+          },
+        ],
+      }),
+    },
+  });
+  try {
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    const item = report.discrepancies.find(
+      (d) => d.serialNo === 'BAT-CONC-1' && d.discrepancyType === 'status_mismatch'
+    );
+    assert.ok(item && item.proposedCorrection && item.recordVersion);
+
+    const payload = {
+      reportId: report.reportId!,
+      discrepancyId: item.id,
+      action: item.proposedCorrection!.action,
+      expectedRecordVersion: item.recordVersion!,
+      confirmedByAdmin: true,
+      adminUserId: 'admin_conc',
+    };
+
+    const results = await Promise.allSettled([
+      approveAndApplyReconciliationCorrection(payload),
+      approveAndApplyReconciliationCorrection(payload),
+    ]);
+
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter((r) => r.status === 'rejected') as PromiseRejectedResult[];
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.ok(
+      rejected[0].reason instanceof ReconciliationConflictError ||
+        rejected[0].reason instanceof ReconciliationStaleReportError
+    );
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 11. Audit persistence failure (including missing table — NO fallback to audit_logs)
+// ---------------------------------------------------------------------------
+test('P0-4.1 #11: Audit persistence failure aborts correction and never falls back to weaker audit storage', async () => {
+  const ctx = setupIsolatedLocalDb({
+    records: makeZeroClosingBatteryDay(),
+    serials: {
+      'BAT-AUDIT-FAIL': makeSerial({
+        serialNo: 'BAT-AUDIT-FAIL',
+        status: 'in_stock',
+        history: [
+          {
+            id: 'e1',
+            timestamp: '2026-12-20T10:00:00.000Z',
+            date: '20-12-2026',
+            type: 'in',
+            cause: 'inward',
+            branchId: 'chandravadni_naka',
+          },
+          {
+            id: 'e2',
+            timestamp: '2026-12-21T10:00:00.000Z',
+            date: '21-12-2026',
+            type: 'out',
+            cause: 'sale',
+            branchId: 'chandravadni_naka',
+          },
+        ],
+      }),
+    },
+  });
+  try {
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    const item = report.discrepancies.find(
+      (d) => d.serialNo === 'BAT-AUDIT-FAIL' && d.discrepancyType === 'status_mismatch'
+    );
+    assert.ok(item && item.proposedCorrection && item.recordVersion);
+
+    __setReconciliationAdaptersForTesting({
+      failAuditPersist: true,
+    });
+
+    await assert.rejects(
+      () =>
+        approveAndApplyReconciliationCorrection({
+          reportId: report.reportId!,
+          discrepancyId: item.id,
+          action: item.proposedCorrection!.action,
+          expectedRecordVersion: item.recordVersion!,
+          confirmedByAdmin: true,
+          adminUserId: 'admin_1',
+        }),
+      (err: any) => err instanceof ReconciliationAuditError && err.statusCode === 503
+    );
+
+    const db = ctx.readDb();
+    assert.equal(db.reconciliationCorrectionAudits.length, 0);
+    assert.equal(db.logs.length, 0);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 12. Correction rollback after audit failure (single + bulk paths)
+// ---------------------------------------------------------------------------
+test('P0-4.1 #12: Local correction and bulk apply roll back completely after audit failure', async () => {
+  const ctx = setupIsolatedLocalDb({
+    records: makeZeroClosingBatteryDay(),
+    serials: {
+      'BAT-RB-1': makeSerial({ serialNo: 'BAT-RB-1' }),
+    },
+  });
+  try {
+    const before = fs.readFileSync(ctx.dbFile, 'utf-8');
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    const item = report.discrepancies.find((d) => d.actionability === 'correctable');
+    assert.ok(item && item.proposedCorrection && item.recordVersion);
+
+    __setReconciliationAdaptersForTesting({
+      failAuditPersist: () => new Error('Disk full while writing audit'),
+    });
+
+    await assert.rejects(
+      () =>
+        approveAndApplyReconciliationCorrection({
+          reportId: report.reportId!,
+          discrepancyId: item.id,
+          action: item.proposedCorrection!.action,
+          expectedRecordVersion: item.recordVersion!,
+          confirmedByAdmin: true,
+          adminUserId: 'admin_1',
+        }),
+      (err: any) => err instanceof ReconciliationAuditError
+    );
+    assert.equal(fs.readFileSync(ctx.dbFile, 'utf-8'), before);
+
+    await assert.rejects(
+      () =>
+        applyReconciliationWithReport({
+          confirmedByAdmin: true,
+          categories: ['battery'],
+          reportId: report.reportId,
+          expectedSnapshotVersion: report.snapshotVersion,
+          requireSnapshotMatch: true,
+        }),
+      (err: any) => err instanceof ReconciliationAuditError
+    );
+    assert.equal(fs.readFileSync(ctx.dbFile, 'utf-8'), before);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 13. Successful correction audit completeness
+// ---------------------------------------------------------------------------
+test('P0-4.1 #13: Successful correction writes complete audit record with all required fields', async () => {
+  const ctx = setupIsolatedLocalDb({
+    records: makeZeroClosingBatteryDay(),
+    serials: {
+      'BAT-COMP-1': makeSerial({ serialNo: 'BAT-COMP-1' }),
+    },
+  });
+  try {
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    const item = report.discrepancies.find((d) => d.actionability === 'correctable');
+    assert.ok(item && item.proposedCorrection && item.recordVersion);
+
+    const res = await approveAndApplyReconciliationCorrection({
+      reportId: report.reportId!,
+      discrepancyId: item.id,
+      action: item.proposedCorrection!.action,
+      expectedRecordVersion: item.recordVersion!,
+      expectedSnapshotVersion: report.snapshotVersion,
+      confirmedByAdmin: true,
+      adminUserId: 'admin_audit_check',
+      approvedAt: '2026-12-27T04:00:00.000Z',
+      reason: 'Confirmed zero-stock orphan cleanup',
+    });
+
+    const a = res.correctionAudit;
+    assert.ok(a.correctionId.startsWith('cor_'));
+    assert.equal(a.reportId, report.reportId);
+    assert.equal(a.discrepancyId, item.id);
+    assert.equal(a.category, 'battery');
+    assert.equal(a.serialNo, 'BAT-COMP-1');
+    assert.equal(a.action, 'remove_zero_stock_orphan_serial');
+    assert.ok(a.originalValues && typeof a.originalValues === 'object');
+    assert.ok(a.correctedValues && typeof a.correctedValues === 'object');
+    assert.equal(a.adminUserId, 'admin_audit_check');
+    assert.equal(a.approvedAt, '2026-12-27T04:00:00.000Z');
+    assert.ok(!Number.isNaN(Date.parse(a.correctedAt)));
+    assert.equal(a.reason, 'Confirmed zero-stock orphan cleanup');
+    assert.equal(a.snapshotVersion, report.snapshotVersion);
+
+    const listed = await getReconciliationCorrectionAudits(10);
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].correctionId, a.correctionId);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 14. Reconciliation after successful correction
+// ---------------------------------------------------------------------------
+test('P0-4.1 #14: Fresh reconciliation report after successful correction clears the resolved discrepancy', async () => {
+  const ctx = setupIsolatedLocalDb({
+    records: makeZeroClosingBatteryDay(),
+    serials: {
+      'BAT-CLEAR-1': makeSerial({
+        serialNo: 'BAT-CLEAR-1',
+        status: 'in_stock',
+        history: [
+          {
+            id: 'e1',
+            timestamp: '2026-12-20T10:00:00.000Z',
+            date: '20-12-2026',
+            type: 'in',
+            cause: 'inward',
+            branchId: 'chandravadni_naka',
+          },
+          {
+            id: 'e2',
+            timestamp: '2026-12-21T10:00:00.000Z',
+            date: '21-12-2026',
+            type: 'out',
+            cause: 'sale',
+            branchId: 'chandravadni_naka',
+          },
+        ],
+      }),
+    },
+  });
+  try {
+    const before = await generateReconciliationReport({ categories: ['battery'] });
+    const item = before.discrepancies.find(
+      (d) => d.serialNo === 'BAT-CLEAR-1' && d.discrepancyType === 'status_mismatch'
+    );
+    assert.ok(item && item.proposedCorrection && item.recordVersion);
+
+    await approveAndApplyReconciliationCorrection({
+      reportId: before.reportId!,
+      discrepancyId: item.id,
+      action: item.proposedCorrection!.action,
+      expectedRecordVersion: item.recordVersion!,
+      confirmedByAdmin: true,
+      adminUserId: 'admin_1',
+    });
+
+    const after = await generateReconciliationReport({ categories: ['battery'] });
+    assert.equal(after.status, 'complete');
+    assert.notEqual(after.snapshotVersion, before.snapshotVersion);
+    assert.equal(after.summary.statusMismatches, 0);
+    assert.equal(
+      after.discrepancies.some((d) => d.serialNo === 'BAT-CLEAR-1' && d.discrepancyType === 'status_mismatch'),
+      false
+    );
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 15. Local JSON atomic correction (unbounded audit array + history preserved)
+// ---------------------------------------------------------------------------
+test('P0-4.1 #15: Local JSON correction keeps reconciliationCorrectionAudits unbounded beyond 100-entry logs cap', async () => {
+  const existingLogs = Array.from({ length: 100 }, (_, i) => ({
+    id: `log_${i}`,
+    timestamp: '2026-12-20T00:00:00.000Z',
+    action: 'existing',
+    details: 'cap test',
+  }));
+  const existingAudits = Array.from({ length: 105 }, (_, i) => ({
+    correctionId: `cor_old_${i}`,
+    reportId: 'rpt_old',
+    discrepancyId: `disc_old_${i}`,
+    category: 'battery',
+    modelId: '60x24_flat',
+    modelName: '60×24 FLAT',
+    serialNo: `OLD-${i}`,
+    action: 'remove_zero_stock_orphan_serial',
+    originalValues: {},
+    correctedValues: {},
+    adminUserId: 'admin_old',
+    approvedAt: '2026-12-20T00:00:00.000Z',
+    correctedAt: '2026-12-20T00:00:00.000Z',
+    reason: 'seeded',
+    relatedTransactionRef: null,
+    snapshotVersion: 'snap_old',
+  }));
+  const ctx = setupIsolatedLocalDb({
+    records: makeZeroClosingBatteryDay(),
+    logs: existingLogs,
+    reconciliationCorrectionAudits: existingAudits,
+    serials: {
+      'BAT-UNBOUND-1': makeSerial({ serialNo: 'BAT-UNBOUND-1' }),
+    },
+  });
+  try {
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    assert.ok(__getCachedReconciliationReportForTesting(report.reportId!));
+    const item = report.discrepancies.find((d) => d.actionability === 'correctable');
+    assert.ok(item && item.proposedCorrection && item.recordVersion);
+
+    await approveAndApplyReconciliationCorrection({
+      reportId: report.reportId!,
+      discrepancyId: item.id,
+      action: item.proposedCorrection!.action,
+      expectedRecordVersion: item.recordVersion!,
+      confirmedByAdmin: true,
+      adminUserId: 'admin_1',
+    });
+
+    const after = ctx.readDb();
+    assert.equal(after.reconciliationCorrectionAudits.length, 106);
+    assert.equal(after.serials['BAT-UNBOUND-1'], undefined);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 16. SIMULATED PostgreSQL correction transaction compatibility (NOT live PG)
+// ---------------------------------------------------------------------------
+test('P0-4.1 #16 [SIMULATED PG ADAPTER]: Transaction commits on success and rolls back fully on missing audit table (42P01)', async () => {
+  const ctx = setupIsolatedLocalDb();
+  let simulateMissingAuditTable = false;
+  let simulateDuplicateAudit = false;
+  const txLog: string[] = [];
+
+  const serialRows = new Map<string, any>([
+    [
+      'BAT-PG-1',
+      makeSerial({
+        serialNo: 'BAT-PG-1',
+        status: 'in_stock',
+        history: [
+          {
+            id: 'pg_e1',
+            timestamp: '2026-12-20T10:00:00.000Z',
+            date: '20-12-2026',
+            type: 'in',
+            cause: 'inward',
+            branchId: 'chandravadni_naka',
+          },
+          {
+            id: 'pg_e2',
+            timestamp: '2026-12-21T10:00:00.000Z',
+            date: '21-12-2026',
+            type: 'out',
+            cause: 'sale',
+            branchId: 'chandravadni_naka',
+          },
+        ],
+      }),
+    ],
+  ]);
+  let snapshotSerialRows: Map<string, any> | null = null;
+  const auditRows: any[] = [];
+  let auditLogsFallbackInserts = 0;
+
+  const fakeClient = {
+    query: async (sql: string, params: any[] = []) => {
+      const q = sql.trim().replace(/\s+/g, ' ');
+      if (/^BEGIN/i.test(q)) {
+        txLog.push('BEGIN');
+        snapshotSerialRows = new Map(JSON.parse(JSON.stringify(Array.from(serialRows.entries()))));
+        return { rows: [], rowCount: 0 };
+      }
+      if (/^COMMIT/i.test(q)) {
+        txLog.push('COMMIT');
+        snapshotSerialRows = null;
+        return { rows: [], rowCount: 0 };
+      }
+      if (/^ROLLBACK/i.test(q)) {
+        txLog.push('ROLLBACK');
+        if (snapshotSerialRows) {
+          serialRows.clear();
+          for (const [k, v] of snapshotSerialRows.entries()) serialRows.set(k, v);
+          snapshotSerialRows = null;
+        }
+        return { rows: [], rowCount: 0 };
+      }
+      if (/pg_advisory_xact_lock/i.test(q)) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (/INSERT INTO audit_logs/i.test(q)) {
+        auditLogsFallbackInserts++;
+        return { rows: [], rowCount: 1 };
+      }
+      if (/FROM public\.reconciliation_correction_audits/i.test(q)) {
+        if (simulateMissingAuditTable) {
+          const e: any = new Error('relation "public.reconciliation_correction_audits" does not exist');
+          e.code = '42P01';
+          throw e;
+        }
+        const [repId, discId] = params;
+        const found = auditRows.filter((r) => r.report_id === repId && r.discrepancy_id === discId);
+        return { rows: found, rowCount: found.length };
+      }
+      if (/INSERT INTO public\.reconciliation_correction_audits/i.test(q)) {
+        if (simulateMissingAuditTable) {
+          const e: any = new Error('relation "public.reconciliation_correction_audits" does not exist');
+          e.code = '42P01';
+          throw e;
+        }
+        if (simulateDuplicateAudit) {
+          const e: any = new Error('duplicate key value violates unique constraint');
+          e.code = '23505';
+          throw e;
+        }
+        auditRows.push({ report_id: params[1], discrepancy_id: params[2], correction_id: params[0] });
+        return { rows: [], rowCount: 1 };
+      }
+      if (/FROM battery_serials/i.test(q)) {
+        return {
+          rows: Array.from(serialRows.entries()).map(([serial_no, data]) => ({ serial_no, data })),
+          rowCount: serialRows.size,
+        };
+      }
+      if (/UPDATE battery_serials/i.test(q)) {
+        const [sn, dataJson] = params;
+        if (!serialRows.has(sn)) return { rows: [], rowCount: 0 };
+        serialRows.set(sn, JSON.parse(dataJson));
+        return { rows: [], rowCount: 1 };
+      }
+      if (/FROM battery_records/i.test(q)) {
+        return {
+          rows: [{ date: '2026-12-21', data: makeZeroClosingBatteryDay()['2026-12-21'] }],
+          rowCount: 1,
+        };
+      }
+      if (/FROM battery_metadata/i.test(q)) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (/FROM branch_transfers/i.test(q)) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (/FROM charger_boxes/i.test(q) || /FROM charger_box_transactions/i.test(q)) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (/FROM manufacturing_logs/i.test(q)) {
+        return { rows: [], rowCount: 0 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    release: () => {},
+  };
+
+  const fakePool: any = {
+    query: fakeClient.query,
+    connect: async () => fakeClient,
+  };
+
+  try {
+    __setDbAdaptersForTesting({
+      pgPool: fakePool,
+      isPostgresConnected: true,
+      supabaseClient: null,
+      isSupabaseReady: false,
+    });
+
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    const item = report.discrepancies.find(
+      (d) => d.serialNo === 'BAT-PG-1' && d.discrepancyType === 'status_mismatch'
+    );
+    assert.ok(item && item.proposedCorrection && item.recordVersion);
+
+    // Phase A: Missing audit table -> MUST fail with 503, ROLLBACK, and ZERO fallback to audit_logs
+    simulateMissingAuditTable = true;
+    await assert.rejects(
+      () =>
+        approveAndApplyReconciliationCorrection({
+          reportId: report.reportId!,
+          discrepancyId: item.id,
+          action: item.proposedCorrection!.action,
+          expectedRecordVersion: item.recordVersion!,
+          confirmedByAdmin: true,
+          adminUserId: 'admin_pg',
+        }),
+      (err: any) => err instanceof ReconciliationAuditError && err.statusCode === 503
+    );
+    assert.equal(auditLogsFallbackInserts, 0);
+    assert.equal(serialRows.get('BAT-PG-1').status, 'in_stock');
+
+    // Phase B: Duplicate unique constraint 23505 -> 409 Conflict & ROLLBACK
+    simulateMissingAuditTable = false;
+    simulateDuplicateAudit = true;
+    await assert.rejects(
+      () =>
+        approveAndApplyReconciliationCorrection({
+          reportId: report.reportId!,
+          discrepancyId: item.id,
+          action: item.proposedCorrection!.action,
+          expectedRecordVersion: item.recordVersion!,
+          confirmedByAdmin: true,
+          adminUserId: 'admin_pg',
+        }),
+      (err: any) => err instanceof ReconciliationConflictError && err.statusCode === 409
+    );
+    assert.equal(serialRows.get('BAT-PG-1').status, 'in_stock');
+
+    // Phase C: Success -> COMMIT + audit inserted
+    simulateDuplicateAudit = false;
+    const ok = await approveAndApplyReconciliationCorrection({
+      reportId: report.reportId!,
+      discrepancyId: item.id,
+      action: item.proposedCorrection!.action,
+      expectedRecordVersion: item.recordVersion!,
+      confirmedByAdmin: true,
+      adminUserId: 'admin_pg',
+    });
+    assert.equal(ok.persistedToRemote, true);
+    assert.equal(serialRows.get('BAT-PG-1').status, 'dispatched');
+    assert.equal(auditRows.length, 1);
+    assert.equal(auditLogsFallbackInserts, 0);
+    assert.ok(txLog.includes('BEGIN') && txLog.includes('COMMIT') && txLog.includes('ROLLBACK'));
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 17. SIMULATED Supabase correction compatibility (compensating rollback)
+// ---------------------------------------------------------------------------
+test('P0-4.1 #17 [SIMULATED SUPABASE ADAPTER]: Audit failure (PGRST205 / insert error) triggers compensating rollback with NO audit_logs fallback', async () => {
+  const ctx = setupIsolatedLocalDb();
+  let failAuditInsert = true;
+  let auditLogsTouched = false;
+  const serialStore = new Map<string, any>([
+    [
+      'BAT-SB-1',
+      makeSerial({
+        serialNo: 'BAT-SB-1',
+        status: 'in_stock',
+        history: [
+          {
+            id: 'sb_e1',
+            timestamp: '2026-12-20T10:00:00.000Z',
+            date: '20-12-2026',
+            type: 'in',
+            cause: 'inward',
+            branchId: 'chandravadni_naka',
+          },
+          {
+            id: 'sb_e2',
+            timestamp: '2026-12-21T10:00:00.000Z',
+            date: '21-12-2026',
+            type: 'out',
+            cause: 'sale',
+            branchId: 'chandravadni_naka',
+          },
+        ],
+      }),
+    ],
+  ]);
+  const auditStore: any[] = [];
+
+  const fakeSupabase: any = {
+    from: (table: string) => {
+      if (table === 'audit_logs') {
+        auditLogsTouched = true;
+      }
+      const makeQuery = () => {
+        const filters: Record<string, any> = {};
+        const builder: any = {
+          select: () => builder,
+          eq: (k: string, v: any) => {
+            filters[k] = v;
+            return builder;
+          },
+          order: () => builder,
+          range: () => builder,
+          limit: () => builder,
+          maybeSingle: async () => {
+            if (table === 'reconciliation_correction_audits') {
+              return { data: null, error: null };
+            }
+            return { data: null, error: null };
+          },
+          update: (payload: any) => ({
+            eq: async (k: string, v: any) => {
+              if (table === 'battery_serials' && k === 'serial_no') {
+                serialStore.set(v, JSON.parse(JSON.stringify(payload.data)));
+              }
+              return { data: null, error: null };
+            },
+          }),
+          upsert: async (payload: any) => {
+            if (table === 'battery_serials') {
+              serialStore.set(payload.serial_no, JSON.parse(JSON.stringify(payload.data)));
+            }
+            return { data: null, error: null };
+          },
+          delete: () => ({
+            eq: async (k: string, v: any) => {
+              if (table === 'battery_serials' && k === 'serial_no') serialStore.delete(v);
+              return { data: null, error: null };
+            },
+          }),
+          insert: async (payload: any) => {
+            if (table === 'reconciliation_correction_audits') {
+              if (failAuditInsert) {
+                return { data: null, error: { code: 'PGRST205', message: 'table not found' } };
+              }
+              auditStore.push(payload);
+              return { data: [payload], error: null };
+            }
+            return { data: null, error: null };
+          },
+          then: (resolve: any, reject: any) => {
+            let result: any = { data: [], error: null };
+            if (table === 'battery_serials') {
+              result = {
+                data: Array.from(serialStore.entries()).map(([serial_no, data]) => ({ serial_no, data })),
+                error: null,
+              };
+            } else if (table === 'battery_records') {
+              result = {
+                data: [{ date: '2026-12-21', data: makeZeroClosingBatteryDay()['2026-12-21'] }],
+                error: null,
+              };
+            } else if (table === 'reconciliation_correction_audits') {
+              const matched = auditStore.filter(
+                (a) =>
+                  (!filters.report_id || a.report_id === filters.report_id) &&
+                  (!filters.discrepancy_id || a.discrepancy_id === filters.discrepancy_id)
+              );
+              result = { data: matched, error: null };
+            }
+            return Promise.resolve(result).then(resolve, reject);
+          },
+        };
+        return builder;
+      };
+      return makeQuery();
+    },
+  };
+
+  try {
+    __setDbAdaptersForTesting({
+      pgPool: null,
+      isPostgresConnected: false,
+      supabaseClient: fakeSupabase,
+      isSupabaseReady: true,
+    });
+
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    const item = report.discrepancies.find(
+      (d) => d.serialNo === 'BAT-SB-1' && d.discrepancyType === 'status_mismatch'
+    );
+    assert.ok(item && item.proposedCorrection && item.recordVersion);
+
+    // Fail on missing audit table -> compensating rollback restores original status
+    await assert.rejects(
+      () =>
+        approveAndApplyReconciliationCorrection({
+          reportId: report.reportId!,
+          discrepancyId: item.id,
+          action: item.proposedCorrection!.action,
+          expectedRecordVersion: item.recordVersion!,
+          confirmedByAdmin: true,
+          adminUserId: 'admin_sb',
+        }),
+      (err: any) => err instanceof ReconciliationAuditError && err.statusCode === 503
+    );
+    assert.equal(serialStore.get('BAT-SB-1').status, 'in_stock');
+    assert.equal(auditLogsTouched, false);
+
+    // Now succeed
+    failAuditInsert = false;
+    const ok = await approveAndApplyReconciliationCorrection({
+      reportId: report.reportId!,
+      discrepancyId: item.id,
+      action: item.proposedCorrection!.action,
+      expectedRecordVersion: item.recordVersion!,
+      confirmedByAdmin: true,
+      adminUserId: 'admin_sb',
+    });
+    assert.equal(ok.persistedToRemote, true);
+    assert.equal(serialStore.get('BAT-SB-1').status, 'dispatched');
+    assert.equal(auditStore.length, 1);
+    assert.equal(auditLogsTouched, false);
+  } finally {
+    ctx.cleanup();
+  }
+});

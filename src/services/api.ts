@@ -13,8 +13,11 @@ import {
   DEFAULT_BRANCH_ID,
   FACTORY_BRANCH_ID,
   ManufacturingRecord,
+  ReconciliationCorrectionAction,
+  ReconciliationCorrectionAuditRecord,
   ReconciliationReport,
   ReconciliationReportFilter,
+  ReconciliationSourceError,
   StockCategoryId,
   TeamMember,
   getBatteryRecordKey,
@@ -6796,6 +6799,9 @@ export async function apiFetchReconciliationReport(
   filters?: ReconciliationReportFilter
 ): Promise<{
   success: boolean;
+  status?: 'complete' | 'failed';
+  failedSources?: ReconciliationSourceError[];
+  httpStatus?: number;
   report?: ReconciliationReport;
   error?: string;
   unauthorized?: boolean;
@@ -6821,14 +6827,29 @@ export async function apiFetchReconciliationReport(
     });
     const json = await safeParseJsonResponse(res);
     if (res.status === 401) {
-      return { success: false, unauthorized: true, error: json?.error || 'Session expired' };
+      return { success: false, httpStatus: 401, unauthorized: true, error: json?.error || 'Session expired' };
     }
     if (!res.ok || !json?.success) {
-      return { success: false, error: json?.error || `HTTP ${res.status}` };
+      return {
+        success: false,
+        status: 'failed',
+        httpStatus: res.status,
+        failedSources: Array.isArray(json?.failedSources) ? json.failedSources : undefined,
+        error: json?.error || `HTTP ${res.status}`,
+      };
     }
-    return { success: true, report: json.report };
+    return {
+      success: true,
+      status: json.report?.status || 'complete',
+      httpStatus: res.status,
+      report: json.report,
+    };
   } catch (err: any) {
-    return { success: false, error: err?.message || 'Failed to load reconciliation report' };
+    return {
+      success: false,
+      status: 'failed',
+      error: err?.message || 'Failed to load reconciliation report',
+    };
   }
 }
 
@@ -6839,10 +6860,16 @@ export async function apiApplyReconciliation(
     categories?: StockCategoryId[];
     branchId?: string;
     purgeSerialLess?: boolean;
+    reportId?: string;
+    expectedSnapshotVersion?: string;
+    reason?: string;
   }
 ): Promise<{
   success: boolean;
   requiresAdminConfirmation?: boolean;
+  correctionAuditId?: string;
+  stale?: boolean;
+  httpStatus?: number;
   reconciled?: {
     removedCount: number;
     removed: Array<{ category: StockCategoryId; branchId: string; serialNo: string; modelId: string }>;
@@ -6861,19 +6888,113 @@ export async function apiApplyReconciliation(
     });
     const json = await safeParseJsonResponse(res);
     if (res.status === 401) {
-      return { success: false, unauthorized: true, error: json?.error || 'Session expired' };
+      return { success: false, httpStatus: 401, unauthorized: true, error: json?.error || 'Session expired' };
     }
     if (!res.ok || !json?.success) {
-      return { success: false, error: json?.error || `HTTP ${res.status}` };
+      return {
+        success: false,
+        httpStatus: res.status,
+        stale: Boolean(json?.stale) || res.status === 409,
+        error: json?.error || `HTTP ${res.status}`,
+      };
     }
     return {
       success: true,
+      httpStatus: res.status,
       requiresAdminConfirmation: Boolean(json.requiresAdminConfirmation),
+      correctionAuditId: typeof json.correctionAuditId === 'string' ? json.correctionAuditId : undefined,
       reconciled: json.reconciled,
       report: json.report,
     };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Failed to apply reconciliation' };
+  }
+}
+
+export async function apiApproveReconciliationCorrection(
+  adminToken: string,
+  payload: {
+    reportId: string;
+    discrepancyId: string;
+    action: ReconciliationCorrectionAction;
+    expectedRecordVersion: string;
+    expectedSnapshotVersion?: string;
+    confirmedByAdmin: boolean;
+    reason?: string;
+  }
+): Promise<{
+  success: boolean;
+  correctionAudit?: ReconciliationCorrectionAuditRecord;
+  removedSerialNo?: string | null;
+  httpStatus?: number;
+  stale?: boolean;
+  duplicate?: boolean;
+  notCorrectable?: boolean;
+  unauthorized?: boolean;
+  error?: string;
+}> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/admin/reconciliation/correct`, {
+      method: 'POST',
+      headers: buildAdminHeaders(adminToken, true),
+      body: JSON.stringify(payload),
+    });
+    const json = await safeParseJsonResponse(res);
+    if (res.status === 401) {
+      return { success: false, httpStatus: 401, unauthorized: true, error: json?.error || 'Session expired' };
+    }
+    if (!res.ok || !json?.success) {
+      return {
+        success: false,
+        httpStatus: res.status,
+        stale: Boolean(json?.stale),
+        duplicate: Boolean(json?.duplicate),
+        notCorrectable: Boolean(json?.notCorrectable) || res.status === 422,
+        error: json?.error || `HTTP ${res.status}`,
+      };
+    }
+    return {
+      success: true,
+      httpStatus: res.status,
+      correctionAudit: json.correctionAudit,
+      removedSerialNo: json.removedSerialNo ?? null,
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Failed to apply reconciliation correction' };
+  }
+}
+
+export async function apiFetchReconciliationAudits(
+  adminToken: string,
+  limit = 100
+): Promise<{
+  success: boolean;
+  audits?: ReconciliationCorrectionAuditRecord[];
+  httpStatus?: number;
+  unauthorized?: boolean;
+  error?: string;
+}> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/admin/reconciliation/audits?limit=${Math.max(1, Math.min(500, Math.floor(limit)))}`, {
+      cache: 'no-store',
+      headers: buildAdminHeaders(adminToken),
+    });
+    const json = await safeParseJsonResponse(res);
+    if (res.status === 401) {
+      return { success: false, httpStatus: 401, unauthorized: true, error: json?.error || 'Session expired' };
+    }
+    if (!res.ok || !json?.success) {
+      return { success: false, httpStatus: res.status, error: json?.error || `HTTP ${res.status}` };
+    }
+    return {
+      success: true,
+      httpStatus: res.status,
+      audits: Array.isArray(json.audits) ? json.audits : [],
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Failed to load reconciliation audits' };
   }
 }
 

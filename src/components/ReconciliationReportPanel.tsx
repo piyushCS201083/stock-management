@@ -2,24 +2,36 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Download,
   RefreshCw,
   RotateCcw,
   Search,
   ShieldAlert,
   ShieldCheck,
+  XCircle,
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import {
   ALL_FACTORY_CATEGORIES,
   BRANCHES,
   RECONCILIATION_DISCREPANCY_LABELS,
+  ReconciliationCorrectionAuditRecord,
+  ReconciliationCorrectionState,
   ReconciliationDiscrepancyType,
   ReconciliationReport,
+  ReconciliationReportItem,
+  ReconciliationSourceError,
   StockCategoryId,
   getCategoryMeta,
 } from '../types/stock';
-import { apiApplyReconciliation, apiFetchReconciliationReport } from '../services/api';
+import {
+  apiApplyReconciliation,
+  apiApproveReconciliationCorrection,
+  apiFetchReconciliationAudits,
+  apiFetchReconciliationReport,
+} from '../services/api';
 
 interface ReconciliationReportPanelProps {
   adminToken: string;
@@ -41,6 +53,44 @@ const DISCREPANCY_TYPES: ReconciliationDiscrepancyType[] = [
   'stock_quantity_mismatch',
 ];
 
+const CORRECTION_STATE_META: Record<
+  ReconciliationCorrectionState,
+  { label: string; className: string }
+> = {
+  detected: {
+    label: 'Detected',
+    className: 'bg-slate-50 text-slate-700 border-slate-200',
+  },
+  investigation_required: {
+    label: 'Investigation Required',
+    className: 'bg-purple-50 text-purple-800 border-purple-200',
+  },
+  awaiting_approval: {
+    label: 'Awaiting Approval',
+    className: 'bg-amber-50 text-amber-800 border-amber-200',
+  },
+  approved: {
+    label: 'Approved',
+    className: 'bg-sky-50 text-sky-800 border-sky-200',
+  },
+  successfully_corrected: {
+    label: 'Successfully Corrected',
+    className: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  },
+  rejected: {
+    label: 'Rejected',
+    className: 'bg-slate-100 text-slate-700 border-slate-300',
+  },
+  stale_report: {
+    label: 'Stale Report',
+    className: 'bg-orange-50 text-orange-800 border-orange-300',
+  },
+  correction_failed: {
+    label: 'Correction Failed',
+    className: 'bg-rose-50 text-rose-800 border-rose-300',
+  },
+};
+
 function getBranchName(branchId?: string | null): string {
   if (!branchId) return '—';
   const match = BRANCHES.find((b) => b.id === branchId);
@@ -53,6 +103,11 @@ function getSeverityStyle(severity: 'critical' | 'warning' | 'info'): string {
   return 'bg-slate-50 text-slate-700 border-slate-200';
 }
 
+function formatJsonValue(value: Record<string, any> | null | undefined): string {
+  if (!value) return 'Record will be removed from active serial master';
+  return JSON.stringify(value, null, 2);
+}
+
 export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps> = ({
   adminToken,
   onDataReload,
@@ -62,7 +117,14 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
   const [report, setReport] = useState<ReconciliationReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<'discrepancies' | 'slots'>('discrepancies');
+  const [failedSources, setFailedSources] = useState<ReconciliationSourceError[]>([]);
+  const [staleReportDetected, setStaleReportDetected] = useState(false);
+  const [viewMode, setViewMode] = useState<'discrepancies' | 'slots' | 'audits'>('discrepancies');
+
+  // Audit history
+  const [audits, setAudits] = useState<ReconciliationCorrectionAuditRecord[]>([]);
+  const [auditsLoading, setAuditsLoading] = useState(false);
+  const [auditsError, setAuditsError] = useState<string | null>(null);
 
   // Filter controls
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
@@ -73,14 +135,40 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
   const [dateFrom, setDateFrom] = useState<string>('');
   const [dateTo, setDateTo] = useState<string>('');
 
-  // Confirmed reconciliation action state
+  // Individual review / approval state
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [itemStates, setItemStates] = useState<Record<string, ReconciliationCorrectionState>>({});
+  const [itemErrors, setItemErrors] = useState<Record<string, string>>({});
+  const [itemAuditIds, setItemAuditIds] = useState<Record<string, string>>({});
+  const [itemReasons, setItemReasons] = useState<Record<string, string>>({});
+  const [submittingIds, setSubmittingIds] = useState<Record<string, boolean>>({});
+
+  // Bulk confirmed reconciliation action state
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [applying, setApplying] = useState(false);
-  const [applyBanner, setApplyBanner] = useState<string | null>(null);
+  const [applyBanner, setApplyBanner] = useState<{ message: string; auditId?: string } | null>(null);
+
+  const loadAudits = useCallback(async () => {
+    setAuditsLoading(true);
+    setAuditsError(null);
+    const res = await apiFetchReconciliationAudits(adminToken, 100);
+    setAuditsLoading(false);
+    if (res.unauthorized) {
+      onUnauthorized?.();
+      return;
+    }
+    if (!res.success || !res.audits) {
+      setAuditsError(res.error || 'Failed to load reconciliation audit history');
+      return;
+    }
+    setAudits(res.audits);
+  }, [adminToken, onUnauthorized]);
 
   const loadReport = useCallback(async () => {
     setLoading(true);
     setError(null);
+    setFailedSources([]);
+    setStaleReportDetected(false);
     const res = await apiFetchReconciliationReport(adminToken, {
       categories: categoryFilter !== 'all' ? [categoryFilter as StockCategoryId] : undefined,
       branchId: branchFilter || undefined,
@@ -95,11 +183,17 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
       onUnauthorized?.();
       return;
     }
-    if (!res.success || !res.report) {
+    if (!res.success || !res.report || res.status === 'failed' || res.report.status === 'failed') {
+      setReport(null);
+      setFailedSources(res.failedSources || res.report?.sourceErrors || []);
       setError(res.error || 'Failed to generate reconciliation report');
       return;
     }
     setReport(res.report);
+    setItemStates({});
+    setItemErrors({});
+    setItemAuditIds({});
+    setExpandedId(null);
   }, [
     adminToken,
     categoryFilter,
@@ -116,6 +210,12 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
     loadReport();
   }, [loadReport]);
 
+  useEffect(() => {
+    if (viewMode === 'audits') {
+      loadAudits();
+    }
+  }, [viewMode, loadAudits]);
+
   const handleResetFilters = () => {
     setCategoryFilter('all');
     setBranchFilter('');
@@ -129,7 +229,11 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
   const handleExportExcel = () => {
     if (!report) return;
     const rows = report.discrepancies.map((item) => ({
+      'Report ID': report.reportId || '—',
+      'Snapshot Version': report.snapshotVersion || '—',
       'Discrepancy Type': RECONCILIATION_DISCREPANCY_LABELS[item.discrepancyType] || item.discrepancyType,
+      Actionability: item.actionability === 'correctable' ? 'Correctable' : 'Investigation Only',
+      State: getItemState(item),
       Severity: item.severity.toUpperCase(),
       Category: getCategoryMeta(item.category).label,
       'Model / Product': item.modelName,
@@ -140,6 +244,7 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
       'Current Status': item.currentStatus || '—',
       'Expected Status': item.expectedStatus || '—',
       Description: item.description,
+      'Investigation Reason': item.investigationReason || '—',
       'Transaction Ref': item.relatedTransactionRef || '—',
       'Event Date': item.eventDate || '—',
       'Detected At': item.detectedAt,
@@ -161,7 +266,93 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
     onShowToast('Downloaded reconciliation report (.xlsx)');
   };
 
+  const getItemState = (item: ReconciliationReportItem): ReconciliationCorrectionState => {
+    if (itemStates[item.id]) return itemStates[item.id];
+    if (item.correctionState) return item.correctionState;
+    if (item.actionability === 'correctable') return 'awaiting_approval';
+    if (item.actionability === 'investigation_only') return 'investigation_required';
+    return 'detected';
+  };
+
+  const handleRejectItem = (item: ReconciliationReportItem) => {
+    setItemStates((prev) => ({ ...prev, [item.id]: 'rejected' }));
+    setItemErrors((prev) => {
+      const next = { ...prev };
+      delete next[item.id];
+      return next;
+    });
+    onShowToast(`Marked discrepancy for ${item.serialNo || item.modelName} as rejected (no changes applied).`);
+  };
+
+  const handleApproveItem = async (item: ReconciliationReportItem) => {
+    if (!report?.reportId || !item.proposedCorrection || !item.recordVersion) {
+      setItemErrors((prev) => ({
+        ...prev,
+        [item.id]: 'Missing report or record version metadata. Refresh the report first.',
+      }));
+      return;
+    }
+    if (submittingIds[item.id] || staleReportDetected) return;
+
+    setSubmittingIds((prev) => ({ ...prev, [item.id]: true }));
+    setItemStates((prev) => ({ ...prev, [item.id]: 'approved' }));
+    setItemErrors((prev) => {
+      const next = { ...prev };
+      delete next[item.id];
+      return next;
+    });
+
+    const res = await apiApproveReconciliationCorrection(adminToken, {
+      reportId: report.reportId,
+      discrepancyId: item.id,
+      action: item.proposedCorrection.action,
+      expectedRecordVersion: item.recordVersion,
+      expectedSnapshotVersion: report.snapshotVersion,
+      confirmedByAdmin: true,
+      reason: itemReasons[item.id]?.trim() || item.proposedCorrection.reason,
+    });
+
+    setSubmittingIds((prev) => ({ ...prev, [item.id]: false }));
+
+    if (res.unauthorized) {
+      onUnauthorized?.();
+      return;
+    }
+
+    if (!res.success || !res.correctionAudit) {
+      const nextState: ReconciliationCorrectionState = res.stale
+        ? 'stale_report'
+        : 'correction_failed';
+      setItemStates((prev) => ({ ...prev, [item.id]: nextState }));
+      setItemErrors((prev) => ({
+        ...prev,
+        [item.id]: res.error || 'Correction failed',
+      }));
+      if (res.stale) {
+        setStaleReportDetected(true);
+      }
+      return;
+    }
+
+    const auditId = res.correctionAudit.correctionId;
+    setItemStates((prev) => ({ ...prev, [item.id]: 'successfully_corrected' }));
+    setItemAuditIds((prev) => ({ ...prev, [item.id]: auditId }));
+    const msg = `Corrected ${item.serialNo || item.modelName} (Audit: ${auditId}). Refreshing report...`;
+    setApplyBanner({ message: msg, auditId });
+    onShowToast(msg);
+    onDataReload();
+    await loadReport();
+    if (viewMode === 'audits') {
+      await loadAudits();
+    }
+  };
+
   const handleApplyReconciliation = async () => {
+    if (!report?.reportId || !report?.snapshotVersion) {
+      setError('A fresh reconciliation report with snapshot version is required before applying changes.');
+      setConfirmOpen(false);
+      return;
+    }
     setApplying(true);
     setError(null);
     setApplyBanner(null);
@@ -171,6 +362,9 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
       categories,
       branchId: branchFilter || undefined,
       purgeSerialLess: false,
+      reportId: report.reportId,
+      expectedSnapshotVersion: report.snapshotVersion,
+      reason: 'Admin-confirmed bulk excess/zero-stock serial reconciliation',
     });
     setApplying(false);
     setConfirmOpen(false);
@@ -179,16 +373,20 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
       return;
     }
     if (!res.success || !res.report) {
+      if (res.stale) {
+        setStaleReportDetected(true);
+      }
       setError(res.error || 'Reconciliation failed');
       return;
     }
     setReport(res.report);
+    setStaleReportDetected(false);
     const removed = res.reconciled?.removedCount || 0;
     const msg =
       removed > 0
-        ? `Reconciled ${removed} excess/zero-stock serial record(s) with audit trail.`
+        ? `Reconciled ${removed} excess/zero-stock serial record(s) with strict audit trail.`
         : 'Reconciliation check complete. No excess or status-drift serials needed removal.';
-    setApplyBanner(msg);
+    setApplyBanner({ message: msg, auditId: res.correctionAuditId });
     onShowToast(msg);
     onDataReload();
   };
@@ -197,12 +395,12 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
   const secondaryCounts = useMemo(() => {
     if (!summary) return [];
     return [
+      { label: 'Correctable', value: summary.correctableCount ?? 0 },
+      { label: 'Investigation Only', value: summary.investigationOnlyCount ?? 0 },
       { label: 'Orphan Serials', value: summary.orphanSerials },
       { label: 'Negative Stock', value: summary.negativeStock },
-      { label: 'Invalid Locations', value: summary.invalidLocations },
       { label: 'Duplicate Movements', value: summary.duplicateMovements },
       { label: 'Transfer State Issues', value: summary.inconsistentTransferStates },
-      { label: 'Status Mismatches', value: summary.statusMismatches },
     ];
   }, [summary]);
 
@@ -217,8 +415,16 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
           <div>
             <h3 className="text-sm font-bold text-slate-900">Serial-Stock Reconciliation & Integrity</h3>
             <p className="text-xs text-slate-600 mt-0.5">
-              Compares physical ledgers, serial master records, branch transfers, charger boxes, and manufacturing logs across all 6 categories. Read-only by default.
+              Compares physical ledgers, serial master records, branch transfers, charger boxes, and manufacturing logs across all 6 categories. Corrections require explicit individual approval and strict audit persistence.
             </p>
+            {report?.reportId && (
+              <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-slate-500">
+                <span>Report: {report.reportId}</span>
+                {report.snapshotVersion && (
+                  <span>Snapshot: {report.snapshotVersion.slice(0, 12)}</span>
+                )}
+              </div>
+            )}
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -243,7 +449,17 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
           <button
             type="button"
             onClick={() => setConfirmOpen(true)}
-            disabled={loading || applying || !report || (summary?.orphanSerials === 0 && summary?.stockQuantityMismatches === 0 && summary?.statusMismatches === 0)}
+            disabled={
+              loading ||
+              applying ||
+              !report ||
+              staleReportDetected ||
+              !report.reportId ||
+              !report.snapshotVersion ||
+              (summary?.orphanSerials === 0 &&
+                summary?.stockQuantityMismatches === 0 &&
+                summary?.statusMismatches === 0)
+            }
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
           >
             <ShieldAlert className="w-3.5 h-3.5" />
@@ -252,17 +468,40 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
         </div>
       </div>
 
-      {/* Confirmation bar for explicit admin reconciliation */}
+      {/* Stale Report Warning Banner */}
+      {staleReportDetected && (
+        <div className="bg-orange-50 border border-orange-300 rounded-lg p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-orange-950">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-orange-700 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-bold">Report Is Stale — Refresh Required</div>
+              <p className="text-orange-900 mt-0.5">
+                Underlying inventory records changed since this report was generated. Further corrections are blocked until you generate a fresh reconciliation report.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={loadReport}
+            disabled={loading}
+            className="px-3 py-1.5 rounded-lg bg-orange-700 text-white font-semibold hover:bg-orange-800 disabled:opacity-60 cursor-pointer shrink-0"
+          >
+            Refresh Report
+          </button>
+        </div>
+      )}
+
+      {/* Confirmation bar for explicit admin bulk reconciliation */}
       {confirmOpen && (
         <div className="bg-amber-50 border border-amber-300 rounded-lg p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
           <div className="flex items-start gap-2.5 text-amber-950">
             <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
             <div>
-              <div className="font-bold">Confirm Serial Reconciliation</div>
+              <div className="font-bold">Confirm Bulk Serial Reconciliation</div>
               <p className="text-amber-900 mt-0.5">
-                This runs the audited server reconciliation to heal status-drift serials and remove excess/zero-stock serial entries
+                This runs the snapshot-verified, audited server reconciliation for status-drift and excess/zero-stock serial entries
                 {categoryFilter !== 'all' ? ` in ${getCategoryMeta(categoryFilter as StockCategoryId).label}` : ' across all 6 categories'}
-                {branchFilter ? ` at ${getBranchName(branchFilter)}` : ''}. Physical closing stock quantities are never deleted.
+                {branchFilter ? ` at ${getBranchName(branchFilter)}` : ''}. Physical closing stock quantities are never deleted. Investigation-only issues are untouched.
               </p>
             </div>
           </div>
@@ -288,16 +527,37 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
       )}
 
       {applyBanner && (
-        <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-3 text-xs text-emerald-900 flex items-center gap-2">
-          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-          <span>{applyBanner}</span>
+        <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-3 text-xs text-emerald-900 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>{applyBanner.message}</span>
+          </div>
+          {applyBanner.auditId && (
+            <span className="font-mono text-[11px] bg-white border border-emerald-200 px-2 py-0.5 rounded text-emerald-800">
+              Audit Ref: {applyBanner.auditId}
+            </span>
+          )}
         </div>
       )}
 
       {error && (
-        <div className="bg-rose-50 border border-rose-200 rounded-lg p-3 text-xs text-rose-900 flex items-center gap-2">
-          <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
-          <span>{error}</span>
+        <div className="bg-rose-50 border border-rose-200 rounded-lg p-3.5 text-xs text-rose-900 space-y-2">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <div className="font-bold">Reconciliation Unavailable / Failed</div>
+              <p>{error}</p>
+            </div>
+          </div>
+          {failedSources.length > 0 && (
+            <ul className="pl-6 list-disc space-y-0.5 text-[11px] text-rose-800 font-mono">
+              {failedSources.map((src) => (
+                <li key={src.source}>
+                  {src.source}: {src.reason}
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       )}
 
@@ -339,7 +599,7 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
             </div>
           </div>
 
-          <div className="grid grid-cols-3 md:grid-cols-6 gap-2 text-[11px]">
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2 text-[11px]">
             {secondaryCounts.map((c) => (
               <div key={c.label} className="bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5 flex items-center justify-between gap-2">
                 <span className="text-slate-600 truncate">{c.label}</span>
@@ -456,14 +716,75 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
             >
               Stock vs Serials ({report?.slotSummary.length ?? 0})
             </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('audits')}
+              className={`px-2.5 py-1 rounded-md text-xs font-semibold cursor-pointer ${
+                viewMode === 'audits' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+              }`}
+            >
+              Correction Audits
+            </button>
           </div>
         </div>
       </div>
 
-      {/* Main Table */}
+      {/* Main Content */}
       <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-        {loading && !report ? (
+        {viewMode === 'audits' ? (
+          auditsLoading ? (
+            <div className="p-8 text-center text-xs text-slate-500">Loading reconciliation correction audits...</div>
+          ) : auditsError ? (
+            <div className="p-6 text-xs text-rose-800 bg-rose-50 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{auditsError}</span>
+            </div>
+          ) : audits.length === 0 ? (
+            <div className="p-8 text-center text-xs text-slate-500">No reconciliation corrections have been applied yet.</div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold text-slate-600 uppercase tracking-wider">
+                    <th className="px-3 py-2.5 whitespace-nowrap">Audit ID</th>
+                    <th className="px-3 py-2.5 whitespace-nowrap">Report ID</th>
+                    <th className="px-3 py-2.5 whitespace-nowrap">Category</th>
+                    <th className="px-3 py-2.5 whitespace-nowrap">Serial / Target</th>
+                    <th className="px-3 py-2.5 whitespace-nowrap">Action</th>
+                    <th className="px-3 py-2.5 whitespace-nowrap">Admin</th>
+                    <th className="px-3 py-2.5 min-w-[200px]">Reason</th>
+                    <th className="px-3 py-2.5 whitespace-nowrap">Corrected At</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {audits.map((a) => (
+                    <tr key={a.correctionId} className="hover:bg-slate-50/70 align-top">
+                      <td className="px-3 py-2 font-mono text-[11px] text-slate-800 whitespace-nowrap">{a.correctionId}</td>
+                      <td className="px-3 py-2 font-mono text-[11px] text-slate-600 whitespace-nowrap">{a.reportId}</td>
+                      <td className="px-3 py-2 text-slate-700 whitespace-nowrap">{getCategoryMeta(a.category).label}</td>
+                      <td className="px-3 py-2 font-mono text-[11px] text-slate-800 whitespace-nowrap">{a.serialNo || a.modelName}</td>
+                      <td className="px-3 py-2 font-mono text-[11px] text-slate-700 whitespace-nowrap">{a.action}</td>
+                      <td className="px-3 py-2 text-slate-700 whitespace-nowrap">{a.adminUserId}</td>
+                      <td className="px-3 py-2 text-slate-600">{a.reason}</td>
+                      <td className="px-3 py-2 text-slate-500 whitespace-nowrap tabular-nums">
+                        {new Date(a.correctedAt).toLocaleString()}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
+        ) : loading && !report ? (
           <div className="p-8 text-center text-xs text-slate-500">Scanning ledgers, serials, transfers, charger boxes, and manufacturing logs...</div>
+        ) : error && !report ? (
+          <div className="p-8 text-center space-y-2">
+            <XCircle className="w-6 h-6 text-rose-600 mx-auto" />
+            <div className="text-sm font-bold text-slate-900">Report could not be generated</div>
+            <p className="text-xs text-slate-600 max-w-lg mx-auto">
+              Mandatory inventory data sources failed to load, so reconciliation results are unavailable. Do not treat this as an empty inventory.
+            </p>
+          </div>
         ) : viewMode === 'discrepancies' ? (
           !report || report.discrepancies.length === 0 ? (
             <div className="p-8 text-center space-y-1.5">
@@ -481,38 +802,155 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
                     <th className="px-3 py-2.5 whitespace-nowrap">Model / Product</th>
                     <th className="px-3 py-2.5 whitespace-nowrap">Category</th>
                     <th className="px-3 py-2.5 whitespace-nowrap">Serial No.</th>
-                    <th className="px-3 py-2.5 whitespace-nowrap">Current Loc</th>
-                    <th className="px-3 py-2.5 whitespace-nowrap">Expected Loc</th>
-                    <th className="px-3 py-2.5 whitespace-nowrap">Current Status</th>
-                    <th className="px-3 py-2.5 whitespace-nowrap">Expected Status</th>
+                    <th className="px-3 py-2.5 whitespace-nowrap">State</th>
                     <th className="px-3 py-2.5 whitespace-nowrap">Discrepancy</th>
-                    <th className="px-3 py-2.5 min-w-[260px]">Description</th>
-                    <th className="px-3 py-2.5 whitespace-nowrap">Tx Ref</th>
-                    <th className="px-3 py-2.5 whitespace-nowrap">Detected At</th>
+                    <th className="px-3 py-2.5 min-w-[240px]">Description</th>
+                    <th className="px-3 py-2.5 whitespace-nowrap">Loc (Cur → Exp)</th>
+                    <th className="px-3 py-2.5 whitespace-nowrap">Status (Cur → Exp)</th>
+                    <th className="px-3 py-2.5 whitespace-nowrap text-right">Review</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {report.discrepancies.map((item) => (
-                    <tr key={item.id} className="hover:bg-slate-50/70 align-top">
-                      <td className="px-3 py-2 font-semibold text-slate-900 whitespace-nowrap">{item.modelName}</td>
-                      <td className="px-3 py-2 text-slate-700 whitespace-nowrap">{getCategoryMeta(item.category).label}</td>
-                      <td className="px-3 py-2 font-mono text-[11px] text-slate-800 whitespace-nowrap">{item.serialNo || '—'}</td>
-                      <td className="px-3 py-2 text-slate-700 whitespace-nowrap">{getBranchName(item.currentLocation)}</td>
-                      <td className="px-3 py-2 text-slate-700 whitespace-nowrap">{getBranchName(item.expectedLocation)}</td>
-                      <td className="px-3 py-2 font-mono text-[11px] text-slate-700 whitespace-nowrap">{item.currentStatus || '—'}</td>
-                      <td className="px-3 py-2 font-mono text-[11px] text-slate-700 whitespace-nowrap">{item.expectedStatus || '—'}</td>
-                      <td className="px-3 py-2 whitespace-nowrap">
-                        <span className={`inline-block px-2 py-0.5 border rounded text-[11px] font-semibold ${getSeverityStyle(item.severity)}`}>
-                          {RECONCILIATION_DISCREPANCY_LABELS[item.discrepancyType]}
-                        </span>
-                      </td>
-                      <td className="px-3 py-2 text-slate-700 leading-relaxed">{item.description}</td>
-                      <td className="px-3 py-2 font-mono text-[11px] text-slate-600 whitespace-nowrap">{item.relatedTransactionRef || '—'}</td>
-                      <td className="px-3 py-2 text-slate-500 whitespace-nowrap tabular-nums">
-                        {new Date(item.detectedAt).toLocaleString()}
-                      </td>
-                    </tr>
-                  ))}
+                  {report.discrepancies.map((item) => {
+                    const state = getItemState(item);
+                    const stateMeta = CORRECTION_STATE_META[state];
+                    const isExpanded = expandedId === item.id;
+                    const isCorrectable = item.actionability === 'correctable' && Boolean(item.proposedCorrection);
+                    const isBusy = Boolean(submittingIds[item.id]);
+                    const itemErr = itemErrors[item.id];
+                    const itemAuditId = itemAuditIds[item.id];
+
+                    return (
+                      <React.Fragment key={item.id}>
+                        <tr className="hover:bg-slate-50/70 align-top">
+                          <td className="px-3 py-2 font-semibold text-slate-900 whitespace-nowrap">{item.modelName}</td>
+                          <td className="px-3 py-2 text-slate-700 whitespace-nowrap">{getCategoryMeta(item.category).label}</td>
+                          <td className="px-3 py-2 font-mono text-[11px] text-slate-800 whitespace-nowrap">{item.serialNo || '—'}</td>
+                          <td className="px-3 py-2 whitespace-nowrap">
+                            <span className={`inline-block px-2 py-0.5 border rounded text-[11px] font-semibold ${stateMeta.className}`}>
+                              {stateMeta.label}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 whitespace-nowrap">
+                            <span className={`inline-block px-2 py-0.5 border rounded text-[11px] font-semibold ${getSeverityStyle(item.severity)}`}>
+                              {RECONCILIATION_DISCREPANCY_LABELS[item.discrepancyType]}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 text-slate-700 leading-relaxed">{item.description}</td>
+                          <td className="px-3 py-2 text-slate-700 whitespace-nowrap text-[11px]">
+                            {getBranchName(item.currentLocation)} → {getBranchName(item.expectedLocation)}
+                          </td>
+                          <td className="px-3 py-2 font-mono text-[11px] text-slate-700 whitespace-nowrap">
+                            {item.currentStatus || '—'} → {item.expectedStatus || '—'}
+                          </td>
+                          <td className="px-3 py-2 whitespace-nowrap text-right">
+                            <button
+                              type="button"
+                              onClick={() => setExpandedId(isExpanded ? null : item.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 bg-white text-slate-700 text-[11px] font-semibold hover:bg-slate-50 cursor-pointer"
+                            >
+                              <span>{isCorrectable ? 'Review' : 'Details'}</span>
+                              {isExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                            </button>
+                          </td>
+                        </tr>
+                        {isExpanded && (
+                          <tr className="bg-slate-50/90">
+                            <td colSpan={9} className="px-4 py-3.5 text-xs space-y-3 border-t border-slate-200">
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 font-mono">
+                                <span>Discrepancy ID: {item.id}</span>
+                                <span>Tx Ref: {item.relatedTransactionRef || '—'}</span>
+                                <span>Detected: {new Date(item.detectedAt).toLocaleString()}</span>
+                                {item.recordVersion && <span>Version: {item.recordVersion.slice(0, 12)}</span>}
+                              </div>
+
+                              {isCorrectable && item.proposedCorrection ? (
+                                <div className="space-y-3">
+                                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                    <div className="bg-white border border-slate-200 rounded-lg p-3 space-y-1">
+                                      <div className="text-[11px] font-bold text-slate-600 uppercase">Original Record</div>
+                                      <pre className="text-[11px] font-mono text-slate-700 whitespace-pre-wrap break-words max-h-48 overflow-auto">
+                                        {formatJsonValue(item.proposedCorrection.originalRecord)}
+                                      </pre>
+                                    </div>
+                                    <div className="bg-emerald-50/50 border border-emerald-200 rounded-lg p-3 space-y-1">
+                                      <div className="text-[11px] font-bold text-emerald-800 uppercase">Proposed Correction ({item.proposedCorrection.action})</div>
+                                      <pre className="text-[11px] font-mono text-emerald-900 whitespace-pre-wrap break-words max-h-48 overflow-auto">
+                                        {formatJsonValue(item.proposedCorrection.proposedRecord)}
+                                      </pre>
+                                    </div>
+                                  </div>
+
+                                  <div className="bg-white border border-slate-200 rounded-lg p-3 space-y-2">
+                                    <div className="text-[11px] font-semibold text-slate-700">
+                                      Reason: <span className="font-normal text-slate-600">{item.proposedCorrection.reason}</span>
+                                    </div>
+                                    <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5">
+                                      Requires explicit authorized admin approval. Transaction history is preserved and a strict audit record is persisted atomically.
+                                    </div>
+                                    <input
+                                      type="text"
+                                      value={itemReasons[item.id] || ''}
+                                      onChange={(e) => setItemReasons((prev) => ({ ...prev, [item.id]: e.target.value }))}
+                                      placeholder="Optional admin approval note / reason..."
+                                      disabled={isBusy || state === 'successfully_corrected'}
+                                      className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-slate-500"
+                                    />
+                                    <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRejectItem(item)}
+                                        disabled={isBusy || state === 'successfully_corrected' || state === 'rejected'}
+                                        className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                                      >
+                                        Reject
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleApproveItem(item)}
+                                        disabled={
+                                          isBusy ||
+                                          staleReportDetected ||
+                                          state === 'successfully_corrected' ||
+                                          state === 'stale_report'
+                                        }
+                                        className="px-3 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-semibold hover:bg-emerald-800 disabled:opacity-40 cursor-pointer"
+                                      >
+                                        {isBusy ? 'Applying Correction...' : 'Approve & Apply Correction'}
+                                      </button>
+                                    </div>
+                                  </div>
+                                </div>
+                              ) : (
+                                <div className="bg-purple-50 border border-purple-200 rounded-lg p-3 text-purple-950 space-y-1">
+                                  <div className="font-bold text-[11px] uppercase tracking-wide">
+                                    Investigation Required — Automatic Correction Unavailable
+                                  </div>
+                                  <p className="text-xs text-purple-900">
+                                    {item.investigationReason ||
+                                      'This discrepancy involves ambiguous ownership, historical movement state, or conflicting records and must be investigated manually.'}
+                                  </p>
+                                </div>
+                              )}
+
+                              {itemErr && (
+                                <div className="bg-rose-50 border border-rose-200 rounded p-2.5 text-xs text-rose-900 flex items-center gap-2">
+                                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                                  <span>{itemErr}</span>
+                                </div>
+                              )}
+
+                              {itemAuditId && (
+                                <div className="bg-emerald-50 border border-emerald-200 rounded p-2.5 text-xs text-emerald-900 font-mono">
+                                  Successfully corrected. Audit ID: {itemAuditId}
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -570,12 +1008,12 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
       </div>
 
       {report && (
-        <div className="text-[11px] text-slate-500 flex items-center justify-between">
+        <div className="text-[11px] text-slate-500 flex flex-wrap items-center justify-between gap-2">
           <span>
             Last scanned: {new Date(report.generatedAt).toLocaleString()}
           </span>
           <span>
-            Critical: {report.summary.criticalCount} · Warning: {report.summary.warningCount} · Matched Slots: {report.summary.matchedSlots}
+            Critical: {report.summary.criticalCount} · Warning: {report.summary.warningCount} · Correctable: {report.summary.correctableCount ?? 0} · Investigation Only: {report.summary.investigationOnlyCount ?? 0} · Matched Slots: {report.summary.matchedSlots}
           </span>
         </div>
       )}
