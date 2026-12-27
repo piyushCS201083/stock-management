@@ -1429,3 +1429,148 @@ test('V1.3.1-6 (F): Strict remote tombstone failure rolls back transfer deletion
     teardown();
   }
 });
+
+test('V1.3.1-7 (Task 2.1): adminDeleteBranchTransferWithUndo runs confirmed category-scoped reconciliation and rolls back atomically on tombstone failure', async () => {
+  const { pool, teardown } = setupPool();
+  try {
+    const syncStart = new Date(Date.now() - 1000).toISOString();
+    const date = '26-12-2026';
+    const nowIso = '2026-12-26T06:00:00.000Z';
+
+    // Seed destination branch (morar) battery stock = 1 from a received transfer,
+    // and an unrelated zero-stock charger serial that MUST NOT be reconciled.
+    await saveRecordWithStatus({
+      date,
+      branchId: 'morar',
+      stock: { m1: 0 },
+      inStock: { m1: 1 },
+      outStock: {},
+      transactions: [],
+      lastModified: nowIso,
+    } as any);
+    await saveChargerLedgerWithStatus({
+      date,
+      branchId: 'morar',
+      stock: { c1: 0 },
+      inStock: {},
+      outStock: {},
+      transactions: [],
+      lastModified: nowIso,
+    } as any);
+
+    // Unrelated zero-stock charger serial (different category -> must remain untouched)
+    const chgMap = {
+      'CHG-UNREL-1': {
+        serialNo: 'CHG-UNREL-1',
+        modelId: 'c1',
+        modelName: 'Chg 1',
+        branchId: 'morar',
+        status: 'in_stock',
+        inwardDate: date,
+        history: [{ id: 'cu1', type: 'in', date, branchId: 'morar', timestamp: nowIso }],
+      },
+    };
+    pool.battery_metadata.set('charger_serials', chgMap);
+
+    // Eligible excess battery serial at morar (kept after undo of receive, or excess once stock drops 1 -> 0)
+    pool.battery_serials.set('BAT-RECON-TX', {
+      serialNo: 'BAT-RECON-TX',
+      modelId: 'm1',
+      modelName: 'Bat 1',
+      branchId: 'morar',
+      status: 'in_stock',
+      inwardDate: date,
+      history: [{ id: 'br1', type: 'in', date, branchId: 'morar', timestamp: nowIso }],
+    });
+
+    // Received discard-return transfer so sender-undo is skipped and destination stock drops 1 -> 0
+    pool.battery_metadata.set('branch_transfers', [
+      {
+        id: 'trf-recon-1',
+        date,
+        fromBranchId: 'chandravadni_naka',
+        fromBranchName: 'chandravadni_naka',
+        toBranchId: 'morar',
+        toBranchName: 'morar',
+        category: 'battery',
+        status: 'received',
+        isDiscardReturn: true,
+        items: [
+          {
+            id: 'ri-1',
+            modelId: 'm1',
+            modelName: 'Bat 1',
+            quantity: 1,
+            serialNos: [],
+            received: true,
+            receivedAt: nowIso,
+          },
+        ],
+      },
+    ]);
+
+    // 1. Ordinary caller WITHOUT confirmedByAdmin MUST remain guarded
+    const guarded = await reconcileZeroStockAndExcessSerialsServer({
+      categories: ['charger'],
+    });
+    assert.equal(guarded.removedCount, 0);
+    assert.equal(guarded.skippedReason, 'requires_admin_confirmation');
+    assert.ok(pool.battery_metadata.get('charger_serials')['CHG-UNREL-1'], 'unconfirmed caller must not delete serial');
+
+    // 2. Strict-remote failure ONLY on the reconciled serial tombstone MUST roll back the entire PG tx
+    //    (including the transfer deletion AND its already-written transfer tombstone AND ledger reversal)
+    pool.failOnSql = (sql, params) => {
+      if (/^INSERT INTO sync_tombstones/i.test(sql) && params?.[0] === 'serial') {
+        return new Error('Simulated reconciliation serial tombstone failure');
+      }
+      return null;
+    };
+    const failedRes = await adminDeleteBranchTransferWithUndo('trf-recon-1');
+    assert.equal(failedRes.persistedToRemote, false);
+    assert.deepEqual(failedRes.serialDeletions, []);
+    assert.deepEqual(failedRes.updatedRecords, []);
+    assert.ok(pool.battery_serials.has('BAT-RECON-TX'), 'reconciled serial must roll back');
+    assert.equal((pool.battery_metadata.get('branch_transfers') || []).length, 1, 'transfer delete must roll back');
+    assert.equal(pool.sync_tombstones.length, 0, 'transfer tombstone written before reconciliation failure must roll back');
+    const morarAfterFail = pool.stock_records.get(`morar::${date}`);
+    assert.equal(morarAfterFail?.inStock?.m1, 1, 'ledger reversal must roll back');
+
+    // 3. Normal execution: reconciliation actually runs, deletes ONLY battery excess serial, preserves charger serial,
+    //    and emits exactly 1 serial tombstone + 1 separate transfer tombstone
+    pool.failOnSql = undefined;
+    const okRes = await adminDeleteBranchTransferWithUndo('trf-recon-1');
+    assert.equal(okRes.persistedToRemote, true);
+    assert.deepEqual(okRes.serialDeletions, ['BAT-RECON-TX']);
+    assert.equal(pool.battery_serials.has('BAT-RECON-TX'), false, 'excess battery serial must be deleted by reconciliation');
+    assert.ok(pool.battery_metadata.get('charger_serials')['CHG-UNREL-1'], 'unrelated category serial must NOT be reconciled');
+    assert.equal((pool.battery_metadata.get('branch_transfers') || []).length, 0);
+
+    const delivered = await getSyncTombstonesSince(
+      syncStart,
+      ['chandravadni_naka', 'morar'],
+      ['battery', 'charger']
+    );
+    const serialHits = delivered.filter(
+      (t) => t.entityType === 'serial' && t.entityKey === 'BAT-RECON-TX'
+    );
+    assert.equal(serialHits.length, 1, 'reconciled serial must receive exactly 1 serial tombstone');
+    assert.equal(serialHits[0].category, 'battery');
+    assert.equal(serialHits[0].branchId, 'morar');
+
+    const transferHits = delivered.filter(
+      (t) => t.entityType === 'transfer' && t.entityKey === 'trf-recon-1'
+    );
+    assert.equal(transferHits.length, 1, 'transfer must receive exactly 1 separate transfer tombstone');
+    assert.equal(transferHits[0].category, 'battery');
+    assert.equal(transferHits[0].branchId, 'chandravadni_naka');
+
+    assert.equal(
+      delivered.filter((t) => t.entityKey === 'CHG-UNREL-1').length,
+      0,
+      'unrelated category must not emit any tombstone'
+    );
+    assert.equal(pool.checkedOutCount, 0);
+  } finally {
+    teardown();
+  }
+});

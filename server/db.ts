@@ -12325,6 +12325,7 @@ export async function adminDeleteBranchTransferWithUndo(transferId: string): Pro
   try {
     reconciled = await reconcileZeroStockAndExcessSerialsServer({
       categories: [category],
+      confirmedByAdmin: true,
     });
   } catch (err: any) {
     if (isStrictRemoteRequired()) {
