@@ -124,7 +124,6 @@ import {
   getIncrementalSyncDelta,
   getRecordsPage,
   getSerialsPage,
-  recordSyncTombstone,
   getChargerBoxes,
   getChargerBoxSummaries,
   getNextChargerBoxCode,
@@ -1305,31 +1304,11 @@ app.delete('/api/admin/transfers/:id', requireAdmin, async (req, res) => {
       });
     }
     const prefix = getSerialEventPrefix(delRes.category);
-    const serialEntityType: Parameters<typeof recordSyncTombstone>[0] =
-      delRes.category === 'charger'
-        ? 'charger_serial'
-        : delRes.category === 'vehicle'
-        ? 'vehicle_serial'
-        : delRes.category === 'chassis'
-        ? 'chassis_serial'
-        : delRes.category === 'motor'
-        ? 'motor_serial'
-        : delRes.category === 'controller'
-        ? 'controller_serial'
-        : 'serial';
+    const seenDeletedSerials = new Set<string>();
     for (const sn of (delRes.serialDeletions || [])) {
-      try {
-        await recordSyncTombstone(serialEntityType, sn, delRes.deleted.fromBranchId, (delRes.category || 'battery') as StockCategoryId);
-      } catch (err: any) {
-        if (isStrictRemoteRequired()) {
-          return res.status(503).json({
-            success: false,
-            ...dbMeta,
-            persistedToRemote: false,
-            error: err?.message || 'Tombstone persistence failed',
-          });
-        }
-      }
+      const normSn = typeof sn === 'string' ? sn.trim().toUpperCase() : '';
+      if (!normSn || seenDeletedSerials.has(normSn)) continue;
+      seenDeletedSerials.add(normSn);
       broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: sn });
     }
     (delRes.serialUpdates || []).forEach((item) => {

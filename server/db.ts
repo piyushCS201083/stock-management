@@ -2134,28 +2134,25 @@ export async function deleteRecord(date: string): Promise<{
   }
 
   if (lockRes.success) {
-    const recRes = await reconcileZeroStockAndExcessSerialsServer({
-      categories: ['battery'],
-      branchId: parsedBranch,
-    }).catch(() => ({ removedCount: 0, removed: [] as Array<{ serialNo: string; branchId?: string }> }));
-    if (recRes.removed.length > 0) {
-      for (const r of recRes.removed) {
-        try {
-          await recordSyncTombstone('serial', r.serialNo, r.branchId || parsedBranch, 'battery');
-        } catch (err: any) {
-          if (isStrictRemoteRequired()) {
-            return {
-              success: false,
-              persistedToRemote: false,
-              remoteError: err?.message || 'Tombstone persistence failed',
-            };
-          }
-        }
+    try {
+      const recRes = await reconcileZeroStockAndExcessSerialsServer({
+        categories: ['battery'],
+        branchId: parsedBranch,
+      });
+      if (recRes.removed.length > 0) {
+        return {
+          ...lockRes,
+          reconciledDeletedSerials: recRes.removed.map((r) => r.serialNo),
+        };
       }
-      return {
-        ...lockRes,
-        reconciledDeletedSerials: recRes.removed.map((r) => r.serialNo),
-      };
+    } catch (err: any) {
+      if (isStrictRemoteRequired()) {
+        return {
+          success: false,
+          persistedToRemote: false,
+          remoteError: err?.message || 'Tombstone persistence failed',
+        };
+      }
     }
   }
   return lockRes;
@@ -2747,11 +2744,13 @@ export async function deleteSerial(
         }
       }
 
+      let tombstoneErrorThrown = false;
       const persistTombstoneInsideTx = async () => {
         try {
           await recordSyncTombstone('serial', serialNo, resolvedBranch, 'battery');
         } catch (err: any) {
           if (isStrictRemoteRequired()) {
+            tombstoneErrorThrown = true;
             throw new Error(err?.message || 'Tombstone persistence failed');
           }
         }
@@ -2759,14 +2758,16 @@ export async function deleteSerial(
 
       if (isPostgresConnected && pgPool) {
         try {
-          await pgQueryWithRetry('DELETE FROM battery_serials WHERE serial_no = $1', [serialNo]);
-          await persistTombstoneInsideTx();
+          const delRes = await pgQueryWithRetry('DELETE FROM battery_serials WHERE serial_no = $1', [serialNo]);
+          if ((delRes.rowCount ?? 0) > 0) {
+            await persistTombstoneInsideTx();
+          }
           lastVerifiedAt = new Date().toISOString();
           supabaseLastError = '';
           scheduleCloudSpaceBackup(`deleteSerial:${serialNo}`);
           return { success: true, persistedToRemote: true };
         } catch (err: any) {
-          if (isStrictRemoteRequired() && /tombstone/i.test(String(err?.message || ''))) {
+          if (isStrictRemoteRequired() && (tombstoneErrorThrown || /tombstone/i.test(String(err?.message || '')))) {
             throw err;
           }
           const remoteError = markRemoteDbFailure('postgresql', err);
@@ -2795,7 +2796,7 @@ export async function deleteSerial(
           console.error('[DBMS] Supabase deleteSerial error:', remoteError);
           return { success: false, persistedToRemote: false, remoteError };
         } catch (err: any) {
-          if (isStrictRemoteRequired() && /tombstone/i.test(String(err?.message || ''))) {
+          if (isStrictRemoteRequired() && (tombstoneErrorThrown || /tombstone/i.test(String(err?.message || '')))) {
             return { success: false, persistedToRemote: false, remoteError: err?.message || 'Tombstone persistence failed' };
           }
           const remoteError = markRemoteDbFailure('supabase', err);
@@ -3380,28 +3381,25 @@ export async function deleteChargerLedger(date: string): Promise<{
   }
 
   if (lockRes.success) {
-    const recRes = await reconcileZeroStockAndExcessSerialsServer({
-      categories: ['charger'],
-      branchId: parsedBranch,
-    }).catch(() => ({ removedCount: 0, removed: [] as Array<{ serialNo: string; branchId?: string }> }));
-    if (recRes.removed.length > 0) {
-      for (const r of recRes.removed) {
-        try {
-          await recordSyncTombstone('charger_serial', r.serialNo, r.branchId || parsedBranch, 'charger');
-        } catch (err: any) {
-          if (isStrictRemoteRequired()) {
-            return {
-              success: false,
-              persistedToRemote: false,
-              remoteError: err?.message || 'Tombstone persistence failed',
-            };
-          }
-        }
+    try {
+      const recRes = await reconcileZeroStockAndExcessSerialsServer({
+        categories: ['charger'],
+        branchId: parsedBranch,
+      });
+      if (recRes.removed.length > 0) {
+        return {
+          ...lockRes,
+          reconciledDeletedSerials: recRes.removed.map((r) => r.serialNo),
+        };
       }
-      return {
-        ...lockRes,
-        reconciledDeletedSerials: recRes.removed.map((r) => r.serialNo),
-      };
+    } catch (err: any) {
+      if (isStrictRemoteRequired()) {
+        return {
+          success: false,
+          persistedToRemote: false,
+          remoteError: err?.message || 'Tombstone persistence failed',
+        };
+      }
     }
   }
   return lockRes;
@@ -3946,28 +3944,25 @@ export async function deleteVehicleLedger(date: string): Promise<{
   }
 
   if (lockRes.success) {
-    const recRes = await reconcileZeroStockAndExcessSerialsServer({
-      categories: ['vehicle'],
-      branchId: parsedBranch,
-    }).catch(() => ({ removedCount: 0, removed: [] as Array<{ serialNo: string; branchId?: string }> }));
-    if (recRes.removed.length > 0) {
-      for (const r of recRes.removed) {
-        try {
-          await recordSyncTombstone('vehicle_serial', r.serialNo, r.branchId || parsedBranch, 'vehicle');
-        } catch (err: any) {
-          if (isStrictRemoteRequired()) {
-            return {
-              success: false,
-              persistedToRemote: false,
-              remoteError: err?.message || 'Tombstone persistence failed',
-            };
-          }
-        }
+    try {
+      const recRes = await reconcileZeroStockAndExcessSerialsServer({
+        categories: ['vehicle'],
+        branchId: parsedBranch,
+      });
+      if (recRes.removed.length > 0) {
+        return {
+          ...lockRes,
+          reconciledDeletedSerials: recRes.removed.map((r) => r.serialNo),
+        };
       }
-      return {
-        ...lockRes,
-        reconciledDeletedSerials: recRes.removed.map((r) => r.serialNo),
-      };
+    } catch (err: any) {
+      if (isStrictRemoteRequired()) {
+        return {
+          success: false,
+          persistedToRemote: false,
+          remoteError: err?.message || 'Tombstone persistence failed',
+        };
+      }
     }
   }
   return lockRes;
@@ -4578,33 +4573,25 @@ export async function deleteComponentLedger(
   }
 
   if (lockRes.success) {
-    const recRes = await reconcileZeroStockAndExcessSerialsServer({
-      categories: [category],
-      branchId: FACTORY_BRANCH_ID,
-    }).catch(() => ({ removedCount: 0, removed: [] as Array<{ serialNo: string; branchId?: string }> }));
-    if (recRes.removed.length > 0) {
-      for (const r of recRes.removed) {
-        try {
-          await recordSyncTombstone(
-            `${category}_serial` as SyncTombstoneEntry['entityType'],
-            r.serialNo,
-            r.branchId || FACTORY_BRANCH_ID,
-            category
-          );
-        } catch (err: any) {
-          if (isStrictRemoteRequired()) {
-            return {
-              success: false,
-              persistedToRemote: false,
-              remoteError: err?.message || 'Tombstone persistence failed',
-            };
-          }
-        }
+    try {
+      const recRes = await reconcileZeroStockAndExcessSerialsServer({
+        categories: [category],
+        branchId: FACTORY_BRANCH_ID,
+      });
+      if (recRes.removed.length > 0) {
+        return {
+          ...lockRes,
+          reconciledDeletedSerials: recRes.removed.map((r) => r.serialNo),
+        };
       }
-      return {
-        ...lockRes,
-        reconciledDeletedSerials: recRes.removed.map((r) => r.serialNo),
-      };
+    } catch (err: any) {
+      if (isStrictRemoteRequired()) {
+        return {
+          success: false,
+          persistedToRemote: false,
+          remoteError: err?.message || 'Tombstone persistence failed',
+        };
+      }
     }
   }
   return lockRes;
@@ -10080,7 +10067,7 @@ async function removeSerialMovementEventForUndo(
   const nextHistory = history.filter((_, i) => i !== idx);
   if (nextHistory.length === 0) {
     let delRes: { success: boolean; persistedToRemote: boolean; remoteError?: string };
-    if (category === 'battery') delRes = await deleteSerial(existing.serialNo);
+    if (category === 'battery') delRes = await deleteSerial(existing.serialNo, existing.branchId);
     else if (category === 'charger') delRes = await deleteChargerSerial(existing.serialNo);
     else if (category === 'vehicle') delRes = await deleteVehicleSerial(existing.serialNo);
     else {
@@ -10089,8 +10076,9 @@ async function removeSerialMovementEventForUndo(
         : 'chassis';
       delRes = await deleteComponentSerial(compCat, existing.serialNo);
     }
+    const actuallyDeleted = delRes.success && (!isStrictRemoteRequired() || delRes.persistedToRemote);
     return {
-      deletedSerialNo: existing.serialNo,
+      deletedSerialNo: actuallyDeleted ? existing.serialNo : undefined,
       persistedToRemote: delRes.persistedToRemote,
       remoteError: delRes.remoteError,
     };
@@ -10846,6 +10834,9 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
           remaining,
           `reconcileSerials:${category}:${keysToRemove.length}`
         );
+        if (isStrictRemoteRequired() && !writeRes.persistedToRemote) {
+          throw new Error(writeRes.remoteError || `Failed to persist reconciled ${category} serials`);
+        }
         if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
           mirrorToLocalFile((local) => {
             if (category === 'charger') local.chargerSerials = remaining;
@@ -10856,6 +10847,27 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
               local[field] = remaining;
             }
           });
+        }
+      }
+
+      if (removedMeta.length > 0) {
+        const entityType = getSerialTombstoneEntityType(category);
+        const seenKeys = new Set<string>();
+        for (const r of removedMeta) {
+          const tombstoneKey =
+            category === 'vehicle' || isFactoryComponentCategory(category)
+              ? r.serialNo.trim().toUpperCase()
+              : r.serialNo;
+          const dedupeKey = tombstoneKey.trim().toUpperCase();
+          if (!dedupeKey || seenKeys.has(dedupeKey)) continue;
+          seenKeys.add(dedupeKey);
+          try {
+            await recordSyncTombstone(entityType, tombstoneKey, r.branchId, category);
+          } catch (err: any) {
+            if (isStrictRemoteRequired()) {
+              throw new Error(err?.message || 'Tombstone persistence failed');
+            }
+          }
         }
       }
 
@@ -12098,6 +12110,8 @@ export async function adminDeleteBranchTransferWithUndo(transferId: string): Pro
   const updatedMap = new Map<string, DayRecord>();
   const serialUpdatesMap = new Map<string, BatterySerialItem>();
   const serialDeletionsSet = new Set<string>();
+  const processedReceiveSerials = new Set<string>();
+  const processedSendSerials = new Set<string>();
   let allRemoteOk = true;
   let firstError: string | undefined;
 
@@ -12196,6 +12210,9 @@ export async function adminDeleteBranchTransferWithUndo(transferId: string): Pro
       });
 
       for (const sn of item.serialNos || []) {
+        const normSn = typeof sn === 'string' ? sn.trim().toUpperCase() : '';
+        if (!normSn || processedReceiveSerials.has(normSn)) continue;
+        processedReceiveSerials.add(normSn);
         const sRes = await removeSerialMovementEventForUndo(category, sn, {
           date: receiverDate,
           branchId: target.toBranchId,
@@ -12208,7 +12225,7 @@ export async function adminDeleteBranchTransferWithUndo(transferId: string): Pro
         if (sRes.deletedSerialNo) {
           serialDeletionsSet.add(sRes.deletedSerialNo);
           serialUpdatesMap.delete(sRes.deletedSerialNo);
-        } else if (sRes.updatedItem) {
+        } else if (sRes.updatedItem && !serialDeletionsSet.has(sRes.updatedItem.serialNo)) {
           serialUpdatesMap.set(sRes.updatedItem.serialNo, sRes.updatedItem);
         }
       }
@@ -12244,6 +12261,9 @@ export async function adminDeleteBranchTransferWithUndo(transferId: string): Pro
       });
 
       for (const sn of item.serialNos || []) {
+        const normSn = typeof sn === 'string' ? sn.trim().toUpperCase() : '';
+        if (!normSn || processedSendSerials.has(normSn)) continue;
+        processedSendSerials.add(normSn);
         const sRes = await removeSerialMovementEventForUndo(category, sn, {
           date: target.date,
           branchId: target.fromBranchId,
@@ -12256,17 +12276,74 @@ export async function adminDeleteBranchTransferWithUndo(transferId: string): Pro
         if (sRes.deletedSerialNo) {
           serialDeletionsSet.add(sRes.deletedSerialNo);
           serialUpdatesMap.delete(sRes.deletedSerialNo);
-        } else if (sRes.updatedItem) {
+        } else if (sRes.updatedItem && !serialDeletionsSet.has(sRes.updatedItem.serialNo)) {
           serialUpdatesMap.set(sRes.updatedItem.serialNo, sRes.updatedItem);
         }
       }
     }
   }
 
+  if (isStrictRemoteRequired() && !allRemoteOk) {
+    const activeTx = pgTxStorage.getStore();
+    if (activeTx) {
+      activeTx.aborted = true;
+    }
+    return {
+      deleted: target,
+      category,
+      transfers: existing,
+      updatedRecords: [],
+      serialUpdates: [],
+      serialDeletions: [],
+      persistedToRemote: false,
+      remoteError: firstError || 'Remote database delete failed',
+    };
+  }
+
   const delTransferRes = await deleteBranchTransfer(cleanId);
-  const reconciled = await reconcileZeroStockAndExcessSerialsServer({
-    categories: [category],
-  }).catch(() => ({ removedCount: 0, removed: [] }));
+  if (isStrictRemoteRequired() && !delTransferRes.persistedToRemote) {
+    const activeTx = pgTxStorage.getStore();
+    if (activeTx) {
+      activeTx.aborted = true;
+    }
+    return {
+      deleted: target,
+      category,
+      transfers: existing,
+      updatedRecords: [],
+      serialUpdates: [],
+      serialDeletions: [],
+      persistedToRemote: false,
+      remoteError: delTransferRes.remoteError || firstError || 'Tombstone persistence failed',
+    };
+  }
+
+  let reconciled: {
+    removedCount: number;
+    removed: Array<{ category: StockCategoryId; branchId: string; serialNo: string; modelId: string }>;
+  } = { removedCount: 0, removed: [] };
+  try {
+    reconciled = await reconcileZeroStockAndExcessSerialsServer({
+      categories: [category],
+    });
+  } catch (err: any) {
+    if (isStrictRemoteRequired()) {
+      const activeTx = pgTxStorage.getStore();
+      if (activeTx) {
+        activeTx.aborted = true;
+      }
+      return {
+        deleted: target,
+        category,
+        transfers: existing,
+        updatedRecords: [],
+        serialUpdates: [],
+        serialDeletions: [],
+        persistedToRemote: false,
+        remoteError: err?.message || 'Tombstone persistence failed',
+      };
+    }
+  }
   reconciled.removed.forEach((r) => {
     serialDeletionsSet.add(r.serialNo);
     serialUpdatesMap.delete(r.serialNo);
@@ -15779,6 +15856,17 @@ async function ensureTombstonesLoaded(): Promise<void> {
   } catch {
     // Non-fatal: continue with loaded state
   }
+}
+
+function getSerialTombstoneEntityType(
+  category: StockCategoryId
+): SyncTombstoneEntry['entityType'] {
+  if (category === 'charger') return 'charger_serial';
+  if (category === 'vehicle') return 'vehicle_serial';
+  if (category === 'chassis') return 'chassis_serial';
+  if (category === 'motor') return 'motor_serial';
+  if (category === 'controller') return 'controller_serial';
+  return 'serial';
 }
 
 export async function recordSyncTombstone(

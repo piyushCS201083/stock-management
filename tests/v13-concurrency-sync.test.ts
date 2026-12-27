@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {
   __setDbAdaptersForTesting,
   __runWithDbKeyLockForTesting,
@@ -16,6 +17,8 @@ import {
   deleteComponentLedger,
   deleteComponentSerial,
   deleteBranchTransfer,
+  adminDeleteBranchTransferWithUndo,
+  reconcileZeroStockAndExcessSerialsServer,
   saveRecordWithStatus,
   saveSerialWithStatus,
   bulkSaveSerialsWithStatus,
@@ -1021,6 +1024,406 @@ test('V1.3.1-2: Outer savepoint rollback restores heldLocks even when inner nest
       assert.equal(lockQueryCountFor(idB), 2);
     });
 
+    assert.equal(pool.checkedOutCount, 0);
+  } finally {
+    teardown();
+  }
+});
+
+test('V1.3.1-3 (A/B/E): Transfer deletion emits exactly one serial tombstone per deleted serial plus one transfer tombstone across all six categories', async () => {
+  const { pool, teardown } = setupPool();
+  try {
+    const syncStart = new Date(Date.now() - 1000).toISOString();
+    const cases = [
+      { category: 'battery', entityType: 'serial', serialNo: 'BAT-TD-1', fromBranchId: 'chandravadni_naka', toBranchId: 'morar', modelId: 'm1', modelName: 'Bat 1', transferId: 'trf-bat-1' },
+      { category: 'charger', entityType: 'charger_serial', serialNo: 'CHG-TD-1', fromBranchId: 'chandravadni_naka', toBranchId: 'morar', modelId: 'c1', modelName: 'Chg 1', transferId: 'trf-chg-1' },
+      { category: 'vehicle', entityType: 'vehicle_serial', serialNo: 'VEH-TD-1', fromBranchId: 'chandravadni_naka', toBranchId: 'morar', modelId: 'v1', modelName: 'Veh 1', transferId: 'trf-veh-1' },
+      { category: 'chassis', entityType: 'chassis_serial', serialNo: 'CHS-TD-1', fromBranchId: 'vehicle_factory', toBranchId: 'chandravadni_naka', modelId: 'ch1', modelName: 'Chs 1', transferId: 'trf-chs-1' },
+      { category: 'motor', entityType: 'motor_serial', serialNo: 'MTR-TD-1', fromBranchId: 'vehicle_factory', toBranchId: 'chandravadni_naka', modelId: 'mt1', modelName: 'Mtr 1', transferId: 'trf-mtr-1' },
+      { category: 'controller', entityType: 'controller_serial', serialNo: 'CTL-TD-1', fromBranchId: 'vehicle_factory', toBranchId: 'chandravadni_naka', modelId: 'ct1', modelName: 'Ctl 1', transferId: 'trf-ctl-1' },
+    ] as const;
+
+    const nowIso = new Date().toISOString();
+    const date = '24-12-2026';
+
+    for (const c of cases) {
+      const serialItem: any = {
+        serialNo: c.serialNo,
+        modelId: c.modelId,
+        modelName: c.modelName,
+        branchId: c.fromBranchId,
+        status: 'dispatched',
+        inwardDate: date,
+        outwardDate: date,
+        history: [
+          { id: `ev-${c.serialNo}`, type: 'out', date, branchId: c.fromBranchId, timestamp: nowIso },
+        ],
+      };
+      if (c.category === 'battery') {
+        pool.battery_serials.set(c.serialNo, serialItem);
+      } else {
+        const metaKey = `${c.category}_serials`;
+        const map = pool.battery_metadata.get(metaKey) || {};
+        map[c.serialNo] = serialItem;
+        pool.battery_metadata.set(metaKey, map);
+      }
+
+      const ledger: any = {
+        date,
+        branchId: c.fromBranchId,
+        stock: { [c.modelId]: 1 },
+        inStock: { [c.modelId]: 0 },
+        outStock: { [c.modelId]: -1 },
+        transactions: [],
+        lastModified: nowIso,
+      };
+      if (c.category === 'battery') await saveRecordWithStatus(ledger);
+      else if (c.category === 'charger') await saveChargerLedgerWithStatus(ledger);
+      else if (c.category === 'vehicle') await saveVehicleLedgerWithStatus(ledger);
+      else await saveComponentLedgerWithStatus(c.category, ledger);
+    }
+
+    pool.battery_metadata.set(
+      'branch_transfers',
+      cases.map((c) => ({
+        id: c.transferId,
+        date,
+        fromBranchId: c.fromBranchId,
+        fromBranchName: c.fromBranchId,
+        toBranchId: c.toBranchId,
+        toBranchName: c.toBranchId,
+        category: c.category,
+        status: 'pending',
+        items: [
+          {
+            id: `item-${c.transferId}`,
+            modelId: c.modelId,
+            modelName: c.modelName,
+            quantity: 1,
+            serialNos: [c.serialNo],
+            received: false,
+          },
+        ],
+      }))
+    );
+
+    for (const c of cases) {
+      const delRes = await adminDeleteBranchTransferWithUndo(c.transferId);
+      assert.equal(delRes.persistedToRemote, true, `${c.category} transfer deletion must persist`);
+      assert.deepEqual(delRes.serialDeletions, [c.serialNo], `${c.category} serial must appear once in serialDeletions`);
+    }
+
+    const delivered = await getSyncTombstonesSince(
+      syncStart,
+      ['chandravadni_naka', 'vehicle_factory', 'morar'],
+      ['battery', 'charger', 'vehicle', 'chassis', 'motor', 'controller']
+    );
+
+    for (const c of cases) {
+      const serialMatches = delivered.filter(
+        (t) => t.entityType === c.entityType && t.entityKey === c.serialNo
+      );
+      assert.equal(serialMatches.length, 1, `expected exactly 1 ${c.entityType} tombstone for ${c.serialNo}`);
+      assert.equal(serialMatches[0].category, c.category);
+      assert.equal(serialMatches[0].branchId, c.fromBranchId);
+
+      const transferMatches = delivered.filter(
+        (t) => t.entityType === 'transfer' && t.entityKey === c.transferId
+      );
+      assert.equal(transferMatches.length, 1, `expected exactly 1 transfer tombstone for ${c.transferId}`);
+      assert.equal(transferMatches[0].category, c.category);
+      assert.equal(transferMatches[0].branchId, c.fromBranchId);
+    }
+
+    // Verify server.ts DELETE /api/admin/transfers/:id route no longer issues a second serial recordSyncTombstone()
+    const serverSrc = fs.readFileSync('server.ts', 'utf-8');
+    const routeStart = serverSrc.indexOf("app.delete('/api/admin/transfers/:id'");
+    const routeEnd = serverSrc.indexOf("app.get('/api/admin/reconcile-serial-stock/dry-run'", routeStart);
+    assert.ok(routeStart > 0 && routeEnd > routeStart);
+    const routeBody = serverSrc.slice(routeStart, routeEnd);
+    assert.equal(routeBody.includes('recordSyncTombstone('), false, 'API route must not write duplicate serial tombstones');
+
+    // Calling deleteSerial a second time on an already-deleted battery serial must not emit a duplicate tombstone
+    const secondDel = await deleteSerial('BAT-TD-1', 'chandravadni_naka');
+    assert.equal(secondDel.success, true);
+    const batTombstones = pool.sync_tombstones.filter(
+      (t) => t.entity_type === 'serial' && t.entity_key === 'BAT-TD-1'
+    );
+    assert.equal(batTombstones.length, 1);
+    assert.equal(pool.checkedOutCount, 0);
+  } finally {
+    teardown();
+  }
+});
+
+test('V1.3.1-4 (C/G): Retained serials are updated without tombstones and duplicate serial references do not double-undo or double-tombstone', async () => {
+  const { pool, teardown } = setupPool();
+  try {
+    const syncStart = new Date(Date.now() - 1000).toISOString();
+    const date = '25-12-2026';
+    const nowIso = new Date().toISOString();
+
+    await saveRecordWithStatus({
+      date,
+      branchId: 'chandravadni_naka',
+      stock: { m1: 2 },
+      inStock: { m1: 0 },
+      outStock: { m1: -2 },
+      transactions: [],
+      lastModified: nowIso,
+    } as any);
+
+    // Retained serial with prior 'in' + transfer 'out' (and listed twice in the transfer item!)
+    pool.battery_serials.set('BAT-KEEP-1', {
+      serialNo: 'BAT-KEEP-1',
+      modelId: 'm1',
+      modelName: 'Bat 1',
+      branchId: 'chandravadni_naka',
+      status: 'dispatched',
+      inwardDate: date,
+      history: [
+        { id: 'ev-in-1', type: 'in', date, branchId: 'chandravadni_naka', timestamp: nowIso },
+        { id: 'ev-out-1', type: 'out', date, branchId: 'chandravadni_naka', timestamp: nowIso },
+      ],
+    });
+
+    // Single-event serial duplicated across two items in the same transfer
+    pool.battery_serials.set('BAT-DUP-1', {
+      serialNo: 'BAT-DUP-1',
+      modelId: 'm1',
+      modelName: 'Bat 1',
+      branchId: 'chandravadni_naka',
+      status: 'dispatched',
+      inwardDate: date,
+      history: [
+        { id: 'ev-out-2', type: 'out', date, branchId: 'chandravadni_naka', timestamp: nowIso },
+      ],
+    });
+
+    pool.battery_metadata.set('branch_transfers', [
+      {
+        id: 'trf-dup-1',
+        date,
+        fromBranchId: 'chandravadni_naka',
+        fromBranchName: 'chandravadni_naka',
+        toBranchId: 'morar',
+        toBranchName: 'morar',
+        category: 'battery',
+        status: 'pending',
+        items: [
+          {
+            id: 'it-1',
+            modelId: 'm1',
+            modelName: 'Bat 1',
+            quantity: 1,
+            serialNos: ['BAT-KEEP-1', 'bat-keep-1', 'BAT-DUP-1'],
+            received: false,
+          },
+          {
+            id: 'it-2',
+            modelId: 'm1',
+            modelName: 'Bat 1',
+            quantity: 1,
+            serialNos: ['bat-dup-1', 'BAT-DUP-1'],
+            received: false,
+          },
+        ],
+      },
+    ]);
+
+    const res = await adminDeleteBranchTransferWithUndo('trf-dup-1');
+    assert.equal(res.persistedToRemote, true);
+    assert.deepEqual(res.serialDeletions, ['BAT-DUP-1']);
+    assert.equal(res.serialUpdates.length, 1);
+    assert.equal(res.serialUpdates[0].serialNo, 'BAT-KEEP-1');
+    assert.equal(res.serialUpdates[0].history.length, 1, 'duplicate ref must only remove one movement event');
+    assert.equal(res.serialUpdates[0].history[0].type, 'in');
+
+    assert.ok(pool.battery_serials.has('BAT-KEEP-1'), 'retained serial must remain in DB');
+    assert.equal(pool.battery_serials.has('BAT-DUP-1'), false, 'single-event serial must be deleted');
+
+    const delivered = await getSyncTombstonesSince(syncStart, ['chandravadni_naka', 'morar'], ['battery']);
+    assert.equal(
+      delivered.filter((t) => t.entityType === 'serial' && t.entityKey === 'BAT-KEEP-1').length,
+      0,
+      'retained serial must NOT receive a tombstone'
+    );
+    assert.equal(
+      delivered.filter((t) => t.entityType === 'serial' && t.entityKey === 'BAT-DUP-1').length,
+      1,
+      'duplicate serial ref must produce exactly 1 serial tombstone'
+    );
+    assert.equal(
+      delivered.filter((t) => t.entityType === 'transfer' && t.entityKey === 'trf-dup-1').length,
+      1,
+      'transfer itself must receive exactly 1 transfer tombstone'
+    );
+    assert.equal(pool.checkedOutCount, 0);
+  } finally {
+    teardown();
+  }
+});
+
+test('V1.3.1-5 (D): Reconciliation-driven serial deletions emit exactly one tombstone per deleted serial with exact entity type and branch', async () => {
+  const { pool, teardown } = setupPool();
+  try {
+    const syncStart = new Date(Date.now() - 1000).toISOString();
+    const date = '26-12-2026';
+    const nowIso = new Date().toISOString();
+
+    // Seed zero closing stock ledgers for battery, charger, vehicle, and chassis
+    await saveRecordWithStatus({ date, branchId: 'chandravadni_naka', stock: { m1: 0 }, inStock: {}, outStock: {}, lastModified: nowIso } as any);
+    await saveChargerLedgerWithStatus({ date, branchId: 'chandravadni_naka', stock: { c1: 0 }, inStock: {}, outStock: {}, lastModified: nowIso } as any);
+    await saveVehicleLedgerWithStatus({ date, branchId: 'chandravadni_naka', stock: { v1: 0 }, inStock: {}, outStock: {}, lastModified: nowIso } as any);
+    await saveComponentLedgerWithStatus('chassis', { date, branchId: 'vehicle_factory', stock: { ch1: 0 }, inStock: {}, outStock: {}, lastModified: nowIso } as any);
+
+    await saveSerialWithStatus({
+      serialNo: 'BAT-REC-1', modelId: 'm1', modelName: 'Bat 1', branchId: 'chandravadni_naka',
+      status: 'in_stock', inwardDate: date, history: [{ id: 'r1', type: 'in', date, branchId: 'chandravadni_naka', timestamp: nowIso }],
+    } as any);
+    await saveChargerSerialWithStatus({
+      serialNo: 'CHG-REC-1', modelId: 'c1', modelName: 'Chg 1', branchId: 'chandravadni_naka',
+      status: 'in_stock', inwardDate: date, history: [{ id: 'r2', type: 'in', date, branchId: 'chandravadni_naka', timestamp: nowIso }],
+    } as any);
+    await saveVehicleSerialWithStatus({
+      serialNo: 'VEH-REC-1', modelId: 'v1', modelName: 'Veh 1', branchId: 'chandravadni_naka',
+      status: 'in_stock', inwardDate: date, history: [{ id: 'r3', type: 'in', date, branchId: 'chandravadni_naka', timestamp: nowIso }],
+    } as any);
+    await saveComponentSerialWithStatus('chassis', {
+      serialNo: 'CHS-REC-1', modelId: 'ch1', modelName: 'Chs 1', branchId: 'vehicle_factory',
+      status: 'in_stock', inwardDate: date, history: [{ id: 'r4', type: 'in', date, branchId: 'vehicle_factory', timestamp: nowIso }],
+    } as any);
+
+    const rec = await reconcileZeroStockAndExcessSerialsServer({
+      categories: ['battery', 'charger', 'vehicle', 'chassis'],
+      confirmedByAdmin: true,
+      silentAudit: true,
+    });
+    assert.equal(rec.removedCount, 4);
+
+    const delivered = await getSyncTombstonesSince(
+      syncStart,
+      ['chandravadni_naka', 'vehicle_factory'],
+      ['battery', 'charger', 'vehicle', 'chassis']
+    );
+    const expected = [
+      { entityType: 'serial', entityKey: 'BAT-REC-1', category: 'battery', branchId: 'chandravadni_naka' },
+      { entityType: 'charger_serial', entityKey: 'CHG-REC-1', category: 'charger', branchId: 'chandravadni_naka' },
+      { entityType: 'vehicle_serial', entityKey: 'VEH-REC-1', category: 'vehicle', branchId: 'chandravadni_naka' },
+      { entityType: 'chassis_serial', entityKey: 'CHS-REC-1', category: 'chassis', branchId: 'vehicle_factory' },
+    ];
+    for (const exp of expected) {
+      const hits = delivered.filter((t) => t.entityType === exp.entityType && t.entityKey === exp.entityKey);
+      assert.equal(hits.length, 1, `expected exactly 1 tombstone for ${exp.entityType}:${exp.entityKey}`);
+      assert.equal(hits[0].category, exp.category);
+      assert.equal(hits[0].branchId, exp.branchId);
+    }
+    assert.equal(pool.checkedOutCount, 0);
+  } finally {
+    teardown();
+  }
+});
+
+test('V1.3.1-6 (F): Strict remote tombstone failure rolls back transfer deletion, serial deletion, and reconciliation atomically', async () => {
+  const { pool, teardown } = setupPool();
+  try {
+    const date = '26-12-2026';
+    const nowIso = new Date().toISOString();
+
+    await saveRecordWithStatus({
+      date,
+      branchId: 'chandravadni_naka',
+      stock: { m1: 1 },
+      inStock: { m1: 0 },
+      outStock: { m1: -1 },
+      transactions: [],
+      lastModified: nowIso,
+    } as any);
+    pool.battery_serials.set('BAT-FAIL-1', {
+      serialNo: 'BAT-FAIL-1',
+      modelId: 'm1',
+      modelName: 'Bat 1',
+      branchId: 'chandravadni_naka',
+      status: 'dispatched',
+      inwardDate: date,
+      history: [{ id: 'f1', type: 'out', date, branchId: 'chandravadni_naka', timestamp: nowIso }],
+    });
+    pool.battery_metadata.set('branch_transfers', [
+      {
+        id: 'trf-fail-1',
+        date,
+        fromBranchId: 'chandravadni_naka',
+        fromBranchName: 'chandravadni_naka',
+        toBranchId: 'morar',
+        toBranchName: 'morar',
+        category: 'battery',
+        status: 'pending',
+        items: [{ id: 'fi1', modelId: 'm1', modelName: 'Bat 1', quantity: 1, serialNos: ['BAT-FAIL-1'], received: false }],
+      },
+    ]);
+
+    // Case 1: serial tombstone fails inside transfer deletion -> entire outer PG tx rolls back
+    pool.failOnSql = (sql, params) => {
+      if (/^INSERT INTO sync_tombstones/i.test(sql) && params?.[0] === 'serial') {
+        return new Error('Simulated serial tombstone outage');
+      }
+      return null;
+    };
+    const failRes1 = await adminDeleteBranchTransferWithUndo('trf-fail-1');
+    assert.equal(failRes1.persistedToRemote, false);
+    assert.deepEqual(failRes1.serialDeletions, []);
+    assert.ok(pool.battery_serials.has('BAT-FAIL-1'), 'serial must be rolled back');
+    assert.equal((pool.battery_metadata.get('branch_transfers') || []).length, 1, 'transfer must NOT be deleted');
+    assert.equal(pool.sync_tombstones.length, 0, 'no tombstones may persist on failure');
+
+    // Case 2: transfer tombstone fails AFTER serial tombstone succeeded -> entire outer PG tx rolls back
+    pool.failOnSql = (sql, params) => {
+      if (/^INSERT INTO sync_tombstones/i.test(sql) && params?.[0] === 'transfer') {
+        return new Error('Simulated transfer tombstone outage');
+      }
+      return null;
+    };
+    const failRes2 = await adminDeleteBranchTransferWithUndo('trf-fail-1');
+    assert.equal(failRes2.persistedToRemote, false);
+    assert.deepEqual(failRes2.serialDeletions, []);
+    assert.ok(pool.battery_serials.has('BAT-FAIL-1'), 'serial delete must roll back when transfer tombstone fails');
+    assert.equal((pool.battery_metadata.get('branch_transfers') || []).length, 1, 'transfer delete must roll back');
+    assert.equal(pool.sync_tombstones.length, 0, 'earlier serial tombstone must roll back with outer tx');
+
+    // Case 3: reconciliation tombstone fails -> rejects and rolls back DELETE
+    await saveRecordWithStatus({
+      date,
+      branchId: 'chandravadni_naka',
+      stock: { m1: 0 },
+      inStock: {},
+      outStock: {},
+      lastModified: new Date().toISOString(),
+    } as any);
+    await saveSerialWithStatus({
+      serialNo: 'BAT-REC-FAIL',
+      modelId: 'm1',
+      modelName: 'Bat 1',
+      branchId: 'chandravadni_naka',
+      status: 'in_stock',
+      inwardDate: date,
+      history: [{ id: 'rf1', type: 'in', date, branchId: 'chandravadni_naka', timestamp: nowIso }],
+    } as any);
+    pool.failOnSql = (sql) => {
+      if (/^INSERT INTO sync_tombstones/i.test(sql)) {
+        return new Error('Simulated reconcile tombstone outage');
+      }
+      return null;
+    };
+    await assert.rejects(
+      reconcileZeroStockAndExcessSerialsServer({
+        categories: ['battery'],
+        confirmedByAdmin: true,
+        silentAudit: true,
+      }),
+      /Simulated reconcile tombstone outage/
+    );
+    assert.ok(pool.battery_serials.has('BAT-REC-FAIL'), 'reconciled serial delete must roll back on tombstone failure');
+    assert.equal(pool.sync_tombstones.length, 0);
     assert.equal(pool.checkedOutCount, 0);
   } finally {
     teardown();
