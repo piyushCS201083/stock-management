@@ -1382,3 +1382,437 @@ test('P0-3 Local I: Normal local database persistence continues working with ato
   }
 });
 
+// =========================================================================
+// V1.4 P0-3 Final Preflight — Pre-Restore Local Database Safety Verification
+// =========================================================================
+
+function setupTempLegacyLocalDbEnv() {
+  const backupEnv = setupTempBackupEnv();
+  const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'volmo-p03-preflight-'));
+  const activeFile = path.join(dbDir, '.runtime-db-cache.json');
+  const legacyFile = path.join(dbDir, 'database.json');
+  const prevEnv = {
+    NODE_ENV: process.env.NODE_ENV,
+    DATABASE_URL: process.env.DATABASE_URL,
+    SUPABASE_DB_URL: process.env.SUPABASE_DB_URL,
+    POSTGRES_URL: process.env.POSTGRES_URL,
+    SUPABASE_URL: process.env.SUPABASE_URL,
+    SUPABASE_SECRET_KEY: process.env.SUPABASE_SECRET_KEY,
+    SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY,
+    SUPABASE_PUBLISHABLE_KEY: process.env.SUPABASE_PUBLISHABLE_KEY,
+    SUPABASE_ANON_KEY: process.env.SUPABASE_ANON_KEY,
+    RENDER: process.env.RENDER,
+    RENDER_SERVICE_ID: process.env.RENDER_SERVICE_ID,
+  };
+  for (const key of Object.keys(prevEnv)) {
+    if (key !== 'NODE_ENV') delete process.env[key];
+  }
+
+  __setDbAdaptersForTesting({
+    pgPool: null,
+    isPostgresConnected: false,
+    supabaseClient: null,
+    isSupabaseReady: false,
+  });
+  __setLocalDataFileForTesting(activeFile, legacyFile);
+
+  return {
+    dbDir,
+    activeFile,
+    legacyFile,
+    backupDir: backupEnv.dir,
+    cleanup: () => {
+      __setLocalDataFileForTesting(null, null);
+      resetAdapters();
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      fs.rmSync(dbDir, { recursive: true, force: true });
+      backupEnv.cleanup();
+    },
+  };
+}
+
+test('P0-3 Preflight 1: Corrupted active local DB aborts with 503 before safety export/upload and preserves bytes byte-for-byte', async () => {
+  const env = setupTempLegacyLocalDbEnv();
+  const corruptedBytes = Buffer.from('{ "records": { broken', 'utf-8');
+  fs.writeFileSync(env.activeFile, corruptedBytes);
+
+  let exportCalls = 0;
+  let uploadCalls = 0;
+  let verifyCalls = 0;
+
+  try {
+    __setRestoreAdaptersForTesting({
+      exportPreRestoreSnapshot: async () => {
+        exportCalls += 1;
+        throw new Error('exportPreRestoreSnapshot MUST NOT be called when active local DB is corrupted');
+      },
+      uploadSafetyBackup: async (...args) => {
+        uploadCalls += 1;
+        return uploadSnapshotToCloudSpace(...args);
+      },
+      verifySafetyBackup: async (...args) => {
+        verifyCalls += 1;
+        return verifyBackupIntegrity(...args);
+      },
+    });
+
+    await assert.rejects(
+      () => restoreFullDatabaseSnapshot(buildFull25Snapshot('NOPE_CORRUPT'), { mode: 'replace' }),
+      (err: any) => err?.statusCode === 503 && /preflight validation/i.test(String(err?.message))
+    );
+
+    assert.equal(exportCalls, 0, 'Safety export must never be reached for corrupted local DB');
+    assert.equal(uploadCalls, 0, 'Cloudinary/safety upload must never be reached for corrupted local DB');
+    assert.equal(verifyCalls, 0, 'Safety verification must never be reached for corrupted local DB');
+    assert.ok(fs.readFileSync(env.activeFile).equals(corruptedBytes), 'Corrupted bytes must remain byte-for-byte unchanged');
+    assert.deepEqual(listTempFiles(env.dbDir), []);
+    assert.deepEqual(fs.readdirSync(env.backupDir), [], 'No safety backup file should be written on preflight abort');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P0-3 Preflight 2: Invalid JSON root types (array, string, null, number) abort with 503 before export/upload and preserve bytes', async () => {
+  const env = setupTempLegacyLocalDbEnv();
+  const invalidRoots = ['[]', '"hello"', 'null', '123'];
+
+  try {
+    for (const raw of invalidRoots) {
+      const rawBytes = Buffer.from(raw, 'utf-8');
+      fs.writeFileSync(env.activeFile, rawBytes);
+      let exportCalls = 0;
+      let uploadCalls = 0;
+
+      __setRestoreAdaptersForTesting({
+        exportPreRestoreSnapshot: async () => {
+          exportCalls += 1;
+          throw new Error('must not export');
+        },
+        uploadSafetyBackup: async (...args) => {
+          uploadCalls += 1;
+          return uploadSnapshotToCloudSpace(...args);
+        },
+      });
+
+      await assert.rejects(
+        () => restoreFullDatabaseSnapshot(buildFull25Snapshot('NOPE_ROOT'), { mode: 'replace' }),
+        (err: any) => err?.statusCode === 503 && /not a valid JSON object|plain JSON object/i.test(String(err?.message)),
+        `Root payload ${raw} must be rejected`
+      );
+
+      assert.equal(exportCalls, 0, `Root ${raw}: export must not run`);
+      assert.equal(uploadCalls, 0, `Root ${raw}: upload must not run`);
+      assert.ok(fs.readFileSync(env.activeFile).equals(rawBytes), `Root ${raw}: bytes must stay intact`);
+      assert.deepEqual(listTempFiles(env.dbDir), []);
+    }
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P0-3 Preflight 3: Structurally invalid local DB states abort with 503 before export/upload and preserve bytes', async () => {
+  const env = setupTempLegacyLocalDbEnv();
+  const invalidStates: Array<{ label: string; payload: unknown }> = [
+    { label: 'missing records', payload: {} },
+    { label: 'records is array', payload: { records: [] } },
+    { label: 'invalid record entry', payload: { records: { k: 'bad' } } },
+    { label: 'serials is array', payload: { records: {}, serials: [] } },
+    { label: 'invalid serial entry', payload: { records: {}, serials: { s1: 42 } } },
+    { label: 'branchTransfers is object', payload: { records: {}, branchTransfers: {} } },
+    { label: 'chargerBoxes is array', payload: { records: {}, chargerBoxes: [] } },
+    { label: 'logs is object', payload: { records: {}, logs: {} } },
+  ];
+
+  try {
+    for (const item of invalidStates) {
+      const rawBytes = Buffer.from(JSON.stringify(item.payload, null, 2), 'utf-8');
+      fs.writeFileSync(env.activeFile, rawBytes);
+      let exportCalls = 0;
+      let uploadCalls = 0;
+
+      __setRestoreAdaptersForTesting({
+        exportPreRestoreSnapshot: async () => {
+          exportCalls += 1;
+          throw new Error('must not export');
+        },
+        uploadSafetyBackup: async (...args) => {
+          uploadCalls += 1;
+          return uploadSnapshotToCloudSpace(...args);
+        },
+      });
+
+      await assert.rejects(
+        () => restoreFullDatabaseSnapshot(buildFull25Snapshot('NOPE_STRUCT'), { mode: 'replace' }),
+        (err: any) => err?.statusCode === 503 && /preflight validation/i.test(String(err?.message)),
+        `${item.label} must be rejected`
+      );
+
+      assert.equal(exportCalls, 0, `${item.label}: export must not run`);
+      assert.equal(uploadCalls, 0, `${item.label}: upload must not run`);
+      assert.ok(fs.readFileSync(env.activeFile).equals(rawBytes), `${item.label}: bytes must stay intact`);
+      assert.deepEqual(listTempFiles(env.dbDir), []);
+    }
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P0-3 Preflight 4: Valid active local DB exports directly from preflight-validated state without calling readLocalFile fallback', async () => {
+  const env = setupTempLegacyLocalDbEnv();
+  const seedState = {
+    ...buildFull25Snapshot('ACTIVE_SAFE').state,
+    adminCredentials: { hash: 'admin-hash-keep', salt: 'salt-1', adminLabel: 'Admin', claimedAt: '2026-01-01T00:00:00.000Z' },
+    resetEpoch: 'epoch-preflight-1',
+  };
+  fs.writeFileSync(env.activeFile, JSON.stringify(seedState, null, 2), 'utf-8');
+
+  let capturedSafetyPayload: any = null;
+  let readLocalFileFallbackHit = false;
+
+  try {
+    __setRestoreAdaptersForTesting({
+      atomicFsOps: {
+        readFileSync: ((p: fs.PathLike, enc?: any) => {
+          const stack = new Error().stack || '';
+          if (/\breadLocalFile\b/.test(stack) && !stack.includes('readLocalFileStrict')) {
+            readLocalFileFallbackHit = true;
+          }
+          return fs.readFileSync(p, enc);
+        }) as typeof fs.readFileSync,
+      },
+      uploadSafetyBackup: async (payload, ...rest) => {
+        capturedSafetyPayload = structuredClone(payload);
+        return uploadSnapshotToCloudSpace(payload, ...rest);
+      },
+    });
+
+    const res = await restoreFullDatabaseSnapshot(buildFull25Snapshot('ACTIVE_NEW'), { mode: 'replace' });
+    assert.equal(res.success, true);
+    assert.equal(readLocalFileFallbackHit, false, 'Restore must never fall back to readLocalFile()');
+    assert.ok(capturedSafetyPayload?.state?.records?.['27-12-2026_ACTIVE_SAFE'], 'Safety backup must contain validated pre-restore active record');
+
+    const onDisk = JSON.parse(fs.readFileSync(env.activeFile, 'utf-8'));
+    assert.ok(onDisk.records['27-12-2026_ACTIVE_NEW']);
+    assert.equal(onDisk.adminCredentials.hash, 'admin-hash-keep');
+    assert.equal(onDisk.resetEpoch, 'epoch-preflight-1');
+    assert.deepEqual(listTempFiles(env.dbDir), []);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P0-3 Preflight 5: Active file missing with valid legacy file selects and exports legacy state, writes active file, and leaves legacy file untouched', async () => {
+  const env = setupTempLegacyLocalDbEnv();
+  const legacyState = buildFull25Snapshot('LEGACY_SRC').state;
+  const legacyBytes = Buffer.from(JSON.stringify(legacyState, null, 2), 'utf-8');
+  fs.writeFileSync(env.legacyFile, legacyBytes);
+  assert.equal(fs.existsSync(env.activeFile), false);
+
+  let capturedSafetyPayload: any = null;
+
+  try {
+    __setRestoreAdaptersForTesting({
+      uploadSafetyBackup: async (payload, ...rest) => {
+        capturedSafetyPayload = structuredClone(payload);
+        return uploadSnapshotToCloudSpace(payload, ...rest);
+      },
+    });
+
+    const res = await restoreFullDatabaseSnapshot(buildFull25Snapshot('LEGACY_NEW'), { mode: 'replace' });
+    assert.equal(res.success, true);
+    assert.ok(capturedSafetyPayload?.state?.records?.['27-12-2026_LEGACY_SRC'], 'Safety backup must capture legacy database state');
+    assert.ok(fs.existsSync(env.activeFile), 'Active file must be atomically created on successful restore');
+
+    const activeOnDisk = JSON.parse(fs.readFileSync(env.activeFile, 'utf-8'));
+    assert.ok(activeOnDisk.records['27-12-2026_LEGACY_NEW']);
+    assert.ok(fs.readFileSync(env.legacyFile).equals(legacyBytes), 'Legacy file must remain byte-for-byte untouched');
+    assert.deepEqual(listTempFiles(env.dbDir), []);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P0-3 Preflight 6: Active file missing with corrupted legacy file aborts with 503 before export/upload, leaves legacy untouched, and does not create active file', async () => {
+  const env = setupTempLegacyLocalDbEnv();
+  const corruptedLegacy = Buffer.from('{ "records": { broken', 'utf-8');
+  fs.writeFileSync(env.legacyFile, corruptedLegacy);
+  assert.equal(fs.existsSync(env.activeFile), false);
+
+  let exportCalls = 0;
+  let uploadCalls = 0;
+
+  try {
+    __setRestoreAdaptersForTesting({
+      exportPreRestoreSnapshot: async () => {
+        exportCalls += 1;
+        throw new Error('must not export');
+      },
+      uploadSafetyBackup: async (...args) => {
+        uploadCalls += 1;
+        return uploadSnapshotToCloudSpace(...args);
+      },
+    });
+
+    await assert.rejects(
+      () => restoreFullDatabaseSnapshot(buildFull25Snapshot('NOPE_LEGACY'), { mode: 'replace' }),
+      (err: any) => err?.statusCode === 503 && /preflight validation/i.test(String(err?.message))
+    );
+
+    assert.equal(exportCalls, 0);
+    assert.equal(uploadCalls, 0);
+    assert.equal(fs.existsSync(env.activeFile), false, 'Active file must not be created when legacy preflight fails');
+    assert.ok(fs.readFileSync(env.legacyFile).equals(corruptedLegacy), 'Corrupted legacy file must remain byte-for-byte unchanged');
+    assert.deepEqual(listTempFiles(env.dbDir), []);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P0-3 Preflight 7: Active missing with valid legacy file removes newly created active file on post-rename verify failure and leaves legacy file untouched', async () => {
+  const env = setupTempLegacyLocalDbEnv();
+  const legacyBytes = Buffer.from(JSON.stringify(buildFull25Snapshot('LEGACY_KEEP').state, null, 2), 'utf-8');
+  fs.writeFileSync(env.legacyFile, legacyBytes);
+
+  try {
+    __setRestoreAdaptersForTesting({
+      postRestoreVerifyHook: async () => {
+        throw new Error('simulated legacy post-rename failure');
+      },
+    });
+
+    await assert.rejects(
+      () => restoreFullDatabaseSnapshot(buildFull25Snapshot('LEGACY_ROLLBACK'), { mode: 'replace' }),
+      /removed invalid newly created active database file.*legacy database file remains untouched/i
+    );
+
+    assert.equal(fs.existsSync(env.activeFile), false, 'Newly created invalid active file must be unlinked on rollback');
+    assert.ok(fs.readFileSync(env.legacyFile).equals(legacyBytes), 'Legacy file must remain byte-for-byte untouched');
+    assert.deepEqual(listTempFiles(env.dbDir), []);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P0-3 Preflight 8: Both active and legacy files missing initializes fresh state in memory only, exports it in safety backup, and creates active file only after safety backup', async () => {
+  const env = setupTempLegacyLocalDbEnv();
+  assert.equal(fs.existsSync(env.activeFile), false);
+  assert.equal(fs.existsSync(env.legacyFile), false);
+
+  let capturedSafetyPayload: any = null;
+  let activeExistedDuringUpload = true;
+
+  try {
+    __setRestoreAdaptersForTesting({
+      uploadSafetyBackup: async (payload, ...rest) => {
+        activeExistedDuringUpload = fs.existsSync(env.activeFile);
+        capturedSafetyPayload = structuredClone(payload);
+        return uploadSnapshotToCloudSpace(payload, ...rest);
+      },
+    });
+
+    const res = await restoreFullDatabaseSnapshot(buildFull25Snapshot('FIRST_INIT'), { mode: 'replace' });
+    assert.equal(res.success, true);
+    assert.equal(activeExistedDuringUpload, false, 'Active file must NOT be written to disk before safety backup completes');
+    assert.equal(capturedSafetyPayload?.version, 1);
+    assert.equal(typeof capturedSafetyPayload?.state?.records, 'object');
+    assert.equal(Array.isArray(capturedSafetyPayload?.state?.records), false);
+
+    assert.equal(fs.existsSync(env.activeFile), true, 'Active file must be atomically created after safety backup');
+    assert.equal(fs.existsSync(env.legacyFile), false, 'Legacy file must remain absent');
+    const onDisk = JSON.parse(fs.readFileSync(env.activeFile, 'utf-8'));
+    assert.ok(onDisk.records['27-12-2026_FIRST_INIT']);
+    assert.deepEqual(listTempFiles(env.dbDir), []);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P0-3 Preflight 9: Both active and legacy files missing removes newly created active file on post-rename verify failure', async () => {
+  const env = setupTempLegacyLocalDbEnv();
+
+  try {
+    __setRestoreAdaptersForTesting({
+      postRestoreVerifyHook: async () => {
+        throw new Error('simulated first-init verify failure');
+      },
+    });
+
+    await assert.rejects(
+      () => restoreFullDatabaseSnapshot(buildFull25Snapshot('INIT_ROLLBACK'), { mode: 'replace' }),
+      /removed invalid newly created database file/i
+    );
+
+    assert.equal(fs.existsSync(env.activeFile), false, 'Invalid newly created active file must be removed');
+    assert.equal(fs.existsSync(env.legacyFile), false);
+    assert.deepEqual(listTempFiles(env.dbDir), []);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P0-3 Preflight 10: Strict remote mode required rejects local JSON restore with 503 before export/upload and leaves active/legacy files unchanged', async () => {
+  const env = setupTempLegacyLocalDbEnv();
+  const activeBytes = Buffer.from('{ "records": { broken', 'utf-8');
+  fs.writeFileSync(env.activeFile, activeBytes);
+  process.env.RENDER = 'true';
+
+  let exportCalls = 0;
+  let uploadCalls = 0;
+
+  try {
+    __setRestoreAdaptersForTesting({
+      exportPreRestoreSnapshot: async () => {
+        exportCalls += 1;
+        throw new Error('must not export');
+      },
+      uploadSafetyBackup: async (...args) => {
+        uploadCalls += 1;
+        return uploadSnapshotToCloudSpace(...args);
+      },
+    });
+
+    await assert.rejects(
+      () => restoreFullDatabaseSnapshot(buildFull25Snapshot('NOPE_STRICT'), { mode: 'replace' }),
+      (err: any) =>
+        (err?.statusCode === 503 || err?.name === 'RemoteDbUnavailableError') &&
+        /not configured|strict remote database mode is required/i.test(String(err?.message))
+    );
+
+    assert.equal(exportCalls, 0);
+    assert.equal(uploadCalls, 0);
+    assert.ok(fs.readFileSync(env.activeFile).equals(activeBytes));
+    assert.deepEqual(listTempFiles(env.dbDir), []);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('P0-3 Preflight 11: Remote PostgreSQL mode skips local JSON preflight even when active local file is corrupted', async () => {
+  const env = setupTempLegacyLocalDbEnv();
+  const corruptedBytes = Buffer.from('{ "records": { broken', 'utf-8');
+  fs.writeFileSync(env.activeFile, corruptedBytes);
+
+  const pool = new TransactionalRestoreMockPgPool();
+  seedExcludedAndLiveState(pool, 'PG_OLD');
+  __setDbAdaptersForTesting({
+    pgPool: pool,
+    isPostgresConnected: true,
+    supabaseClient: null,
+    isSupabaseReady: false,
+  });
+
+  try {
+    const res = await restoreFullDatabaseSnapshot(buildFull25Snapshot('PG_NEW'), { mode: 'replace' });
+    assert.equal(res.success, true);
+    assert.equal(res.atomicity, 'postgresql_transaction');
+    assert.ok(pool.stock_records.has('27-12-2026_PG_NEW'));
+    assert.ok(fs.readFileSync(env.activeFile).equals(corruptedBytes), 'PG mode must not inspect or rewrite local file during preflight');
+  } finally {
+    env.cleanup();
+  }
+});
+
+

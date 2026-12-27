@@ -301,9 +301,14 @@ const LEGACY_DATA_FILE = path.join(DATA_DIR, 'database.json');
 const BRANCH_CREDENTIALS_FILE = path.join(DATA_DIR, 'branch-credentials.json');
 
 let dataFileOverride: string | null = null;
+let legacyDataFileOverride: string | null = null;
 
 function getActiveDataFile(): string {
   return dataFileOverride || DATA_FILE;
+}
+
+function getActiveLegacyDataFile(): string {
+  return legacyDataFileOverride || LEGACY_DATA_FILE;
 }
 
 // Ensure data directory exists
@@ -395,15 +400,118 @@ export function hasRemoteDbEnvConfigured(): boolean {
   );
 }
 
+function resolveLocalDataSourceFile(
+  fsOps: Pick<AtomicFileFsOps, 'existsSync'> = DEFAULT_ATOMIC_FS_OPS
+): { activeFile: string; sourceFile: string | null; isLegacy: boolean } {
+  const activeFile = getActiveDataFile();
+  if (fsOps.existsSync(activeFile)) {
+    return { activeFile, sourceFile: activeFile, isLegacy: false };
+  }
+  const legacyFile = getActiveLegacyDataFile();
+  const canUseLegacy = Boolean(legacyDataFileOverride) || !dataFileOverride;
+  if (canUseLegacy && !hasRemoteDbEnvConfigured() && fsOps.existsSync(legacyFile)) {
+    return { activeFile, sourceFile: legacyFile, isLegacy: true };
+  }
+  return { activeFile, sourceFile: null, isLegacy: false };
+}
+
+function buildFreshLocalDatabaseState(): DatabaseState {
+  const todayIST = getIndianTodayDateServer();
+  const now = new Date().toISOString();
+  const freshRecords: Record<string, DayRecord> = {};
+  const freshChargerLedgers: Record<string, DayRecord> = {};
+  const freshVehicleLedgers: Record<string, DayRecord> = {};
+  for (const branch of BRANCHES) {
+    freshRecords[getBatteryRecordKey(branch.id, todayIST)] = buildEmptyServerDayRecord(
+      todayIST,
+      branch.id,
+      DEFAULT_BATTERY_COLUMNS,
+      '1970-01-01T00:00:00.000Z',
+      true,
+      true
+    );
+    freshChargerLedgers[getBatteryRecordKey(branch.id, todayIST)] = buildEmptyServerDayRecord(
+      todayIST,
+      branch.id,
+      DEFAULT_CHARGER_COLUMNS,
+      '1970-01-01T00:00:00.000Z',
+      true
+    );
+    freshVehicleLedgers[getBatteryRecordKey(branch.id, todayIST)] = buildEmptyServerDayRecord(
+      todayIST,
+      branch.id,
+      DEFAULT_VEHICLE_COLUMNS,
+      '1970-01-01T00:00:00.000Z',
+      true
+    );
+  }
+  const resetEpoch = currentResetEpoch || now;
+  const resetDateIST = currentResetDateIST || todayIST;
+
+  return {
+    records: freshRecords,
+    columns: DEFAULT_BATTERY_COLUMNS,
+    teamMembers: DEFAULT_TEAM_MEMBERS,
+    serials: {},
+    chargerLedgers: freshChargerLedgers,
+    chargerColumns: DEFAULT_CHARGER_COLUMNS,
+    chargerSerials: {},
+    vehicleLedgers: freshVehicleLedgers,
+    vehicleColumns: DEFAULT_VEHICLE_COLUMNS,
+    vehicleSerials: {},
+    chassisLedgers: {
+      [getBatteryRecordKey(FACTORY_BRANCH_ID, todayIST)]: buildEmptyServerDayRecord(
+        todayIST,
+        FACTORY_BRANCH_ID,
+        DEFAULT_CHASSIS_COLUMNS,
+        '1970-01-01T00:00:00.000Z',
+        true
+      ),
+    },
+    chassisColumns: DEFAULT_CHASSIS_COLUMNS,
+    chassisSerials: {},
+    motorLedgers: {
+      [getBatteryRecordKey(FACTORY_BRANCH_ID, todayIST)]: buildEmptyServerDayRecord(
+        todayIST,
+        FACTORY_BRANCH_ID,
+        DEFAULT_MOTOR_COLUMNS,
+        '1970-01-01T00:00:00.000Z',
+        true
+      ),
+    },
+    motorColumns: DEFAULT_MOTOR_COLUMNS,
+    motorSerials: {},
+    controllerLedgers: {
+      [getBatteryRecordKey(FACTORY_BRANCH_ID, todayIST)]: buildEmptyServerDayRecord(
+        todayIST,
+        FACTORY_BRANCH_ID,
+        DEFAULT_CONTROLLER_COLUMNS,
+        '1970-01-01T00:00:00.000Z',
+        true
+      ),
+    },
+    controllerColumns: DEFAULT_CONTROLLER_COLUMNS,
+    controllerSerials: {},
+    manufacturingLogs: {},
+    chargerRecords: {},
+    vehicleRecords: {},
+    branchTransfers: [],
+    resetEpoch,
+    resetDateIST,
+    logs: [
+      {
+        action: 'INITIALIZED_FRESH',
+        timestamp: now,
+        details: `Initialized clean stock register starting ${todayIST}`,
+      },
+    ],
+  };
+}
+
 // Persistent local file storage (used ONLY when no remote Supabase/PostgreSQL env is configured)
 function readLocalFile(): DatabaseState {
   try {
-    const activeDataFile = getActiveDataFile();
-    const sourceFile = fs.existsSync(activeDataFile)
-      ? activeDataFile
-      : !dataFileOverride && !hasRemoteDbEnvConfigured() && fs.existsSync(LEGACY_DATA_FILE)
-      ? LEGACY_DATA_FILE
-      : null;
+    const { sourceFile } = resolveLocalDataSourceFile();
     if (sourceFile) {
       const raw = fs.readFileSync(sourceFile, 'utf-8');
       const parsed = JSON.parse(raw);
@@ -531,96 +639,9 @@ function readLocalFile(): DatabaseState {
     console.error('[DBMS] Error reading local database file:', err);
   }
 
-  const todayIST = getIndianTodayDateServer();
-  const now = new Date().toISOString();
-  const freshRecords: Record<string, DayRecord> = {};
-  const freshChargerLedgers: Record<string, DayRecord> = {};
-  const freshVehicleLedgers: Record<string, DayRecord> = {};
-  for (const branch of BRANCHES) {
-    freshRecords[getBatteryRecordKey(branch.id, todayIST)] = buildEmptyServerDayRecord(
-      todayIST,
-      branch.id,
-      DEFAULT_BATTERY_COLUMNS,
-      '1970-01-01T00:00:00.000Z',
-      true,
-      true
-    );
-    freshChargerLedgers[getBatteryRecordKey(branch.id, todayIST)] = buildEmptyServerDayRecord(
-      todayIST,
-      branch.id,
-      DEFAULT_CHARGER_COLUMNS,
-      '1970-01-01T00:00:00.000Z',
-      true
-    );
-    freshVehicleLedgers[getBatteryRecordKey(branch.id, todayIST)] = buildEmptyServerDayRecord(
-      todayIST,
-      branch.id,
-      DEFAULT_VEHICLE_COLUMNS,
-      '1970-01-01T00:00:00.000Z',
-      true
-    );
-  }
-  currentResetEpoch = currentResetEpoch || now;
-  currentResetDateIST = currentResetDateIST || todayIST;
-
-  const initialState: DatabaseState = {
-    records: freshRecords,
-    columns: DEFAULT_BATTERY_COLUMNS,
-    teamMembers: DEFAULT_TEAM_MEMBERS,
-    serials: {},
-    chargerLedgers: freshChargerLedgers,
-    chargerColumns: DEFAULT_CHARGER_COLUMNS,
-    chargerSerials: {},
-    vehicleLedgers: freshVehicleLedgers,
-    vehicleColumns: DEFAULT_VEHICLE_COLUMNS,
-    vehicleSerials: {},
-    chassisLedgers: {
-      [getBatteryRecordKey(FACTORY_BRANCH_ID, todayIST)]: buildEmptyServerDayRecord(
-        todayIST,
-        FACTORY_BRANCH_ID,
-        DEFAULT_CHASSIS_COLUMNS,
-        '1970-01-01T00:00:00.000Z',
-        true
-      ),
-    },
-    chassisColumns: DEFAULT_CHASSIS_COLUMNS,
-    chassisSerials: {},
-    motorLedgers: {
-      [getBatteryRecordKey(FACTORY_BRANCH_ID, todayIST)]: buildEmptyServerDayRecord(
-        todayIST,
-        FACTORY_BRANCH_ID,
-        DEFAULT_MOTOR_COLUMNS,
-        '1970-01-01T00:00:00.000Z',
-        true
-      ),
-    },
-    motorColumns: DEFAULT_MOTOR_COLUMNS,
-    motorSerials: {},
-    controllerLedgers: {
-      [getBatteryRecordKey(FACTORY_BRANCH_ID, todayIST)]: buildEmptyServerDayRecord(
-        todayIST,
-        FACTORY_BRANCH_ID,
-        DEFAULT_CONTROLLER_COLUMNS,
-        '1970-01-01T00:00:00.000Z',
-        true
-      ),
-    },
-    controllerColumns: DEFAULT_CONTROLLER_COLUMNS,
-    controllerSerials: {},
-    manufacturingLogs: {},
-    chargerRecords: {},
-    vehicleRecords: {},
-    branchTransfers: [],
-    resetEpoch: currentResetEpoch,
-    resetDateIST: currentResetDateIST,
-    logs: [
-      {
-        action: 'INITIALIZED_FRESH',
-        timestamp: now,
-        details: `Initialized clean stock register starting ${todayIST}`,
-      },
-    ],
-  };
+  const initialState = buildFreshLocalDatabaseState();
+  currentResetEpoch = currentResetEpoch || initialState.resetEpoch || new Date().toISOString();
+  currentResetDateIST = currentResetDateIST || initialState.resetDateIST || getIndianTodayDateServer();
 
   writeLocalFile(initialState);
   return initialState;
@@ -7903,10 +7924,206 @@ export async function restoreFullDatabaseSnapshot(
         }
       }
 
+      // 1B. STRICT LOCAL DATABASE PREFLIGHT (inside restore-wide lock, BEFORE safety export/upload).
+      // Prevents exportFullDatabaseSnapshot() -> getters -> readLocalFile() from silently overwriting
+      // a corrupted local database file with a fresh empty database.
+      const isLocalJsonMode = !usePgTx && (!isSupabaseReady || !supabaseClient);
+      const localFsOps: AtomicFileFsOps = {
+        ...DEFAULT_ATOMIC_FS_OPS,
+        ...(restoreTestAdapters.atomicFsOps || {}),
+      };
+      let preflightLocal: {
+        targetPath: string;
+        sourceFile: string | null;
+        isLegacy: boolean;
+        previousRawBytes: Buffer | null;
+        previousLocal: DatabaseState;
+      } | null = null;
+
+      const validateLocalDatabaseState = (parsed: any, label: string): DatabaseState => {
+        if (!isPlainObject(parsed)) {
+          throw createHttpError(`Local database file "${label}" root must be a plain JSON object`, 503);
+        }
+        if (!('records' in parsed) || !isPlainObject(parsed.records)) {
+          throw createHttpError(`Local database file "${label}" is missing a valid records object map`, 503);
+        }
+        for (const [key, val] of Object.entries(parsed.records)) {
+          if (!isPlainObject(val)) {
+            throw createHttpError(
+              `Local database file "${label}" contains invalid record entry at "${key}"`,
+              503
+            );
+          }
+        }
+        if (parsed.serials !== undefined && !isPlainObject(parsed.serials)) {
+          throw createHttpError(`Local database file "${label}" has invalid serials field (expected object map)`, 503);
+        }
+        if (isPlainObject(parsed.serials)) {
+          for (const [key, val] of Object.entries(parsed.serials)) {
+            if (!isPlainObject(val)) {
+              throw createHttpError(
+                `Local database file "${label}" contains invalid serial entry at "${key}"`,
+                503
+              );
+            }
+          }
+        }
+        for (const spec of RESTORE_METADATA_SPECS) {
+          const val = parsed[spec.stateField];
+          if (val === undefined) continue;
+          if (spec.kind === 'array' && !Array.isArray(val)) {
+            throw createHttpError(
+              `Local database file "${label}" has invalid ${String(spec.stateField)} field (expected array)`,
+              503
+            );
+          }
+          if (spec.kind === 'map' && !isPlainObject(val)) {
+            throw createHttpError(
+              `Local database file "${label}" has invalid ${String(spec.stateField)} field (expected object map)`,
+              503
+            );
+          }
+        }
+        if (parsed.logs !== undefined && !Array.isArray(parsed.logs)) {
+          throw createHttpError(`Local database file "${label}" has invalid logs field (expected array)`, 503);
+        }
+        return parsed as DatabaseState;
+      };
+
+      const buildDatabaseSnapshotFromLocalState = (localState: DatabaseState, reason: string) => {
+        const records = isPlainObject(localState.records) ? localState.records : {};
+        const serials = isPlainObject(localState.serials) ? localState.serials : {};
+        const chargerLedgers = isPlainObject(localState.chargerLedgers) ? localState.chargerLedgers : {};
+        const chargerSerials = isPlainObject(localState.chargerSerials) ? localState.chargerSerials : {};
+        const chargerBoxes = isPlainObject(localState.chargerBoxes) ? localState.chargerBoxes : {};
+        const chargerBoxTransactions = Array.isArray(localState.chargerBoxTransactions)
+          ? localState.chargerBoxTransactions
+          : [];
+        const vehicleLedgers = isPlainObject(localState.vehicleLedgers) ? localState.vehicleLedgers : {};
+        const vehicleSerials = isPlainObject(localState.vehicleSerials) ? localState.vehicleSerials : {};
+        const chassisLedgers = isPlainObject(localState.chassisLedgers) ? localState.chassisLedgers : {};
+        const chassisSerials = isPlainObject(localState.chassisSerials) ? localState.chassisSerials : {};
+        const motorLedgers = isPlainObject(localState.motorLedgers) ? localState.motorLedgers : {};
+        const motorSerials = isPlainObject(localState.motorSerials) ? localState.motorSerials : {};
+        const controllerLedgers = isPlainObject(localState.controllerLedgers) ? localState.controllerLedgers : {};
+        const controllerSerials = isPlainObject(localState.controllerSerials) ? localState.controllerSerials : {};
+        const manufacturingLogs = isPlainObject(localState.manufacturingLogs) ? localState.manufacturingLogs : {};
+        const chargerRecords = isPlainObject(localState.chargerRecords) ? localState.chargerRecords : {};
+        const vehicleRecords = isPlainObject(localState.vehicleRecords) ? localState.vehicleRecords : {};
+        const branchTransfers = Array.isArray(localState.branchTransfers) ? localState.branchTransfers : [];
+
+        return {
+          version: 1,
+          app: 'battery-stock-register',
+          reason,
+          exportedAt: new Date().toISOString(),
+          stats: {
+            records: Object.keys(records).length,
+            serials: Object.keys(serials).length,
+            chargerLedgers: Object.keys(chargerLedgers).length,
+            chargerSerials: Object.keys(chargerSerials).length,
+            chargerBoxes: Object.keys(chargerBoxes).length,
+            chargerBoxTransactions: chargerBoxTransactions.length,
+            vehicleLedgers: Object.keys(vehicleLedgers).length,
+            vehicleSerials: Object.keys(vehicleSerials).length,
+            chassisLedgers: Object.keys(chassisLedgers).length,
+            motorLedgers: Object.keys(motorLedgers).length,
+            controllerLedgers: Object.keys(controllerLedgers).length,
+            manufacturingLogs: Object.keys(manufacturingLogs).length,
+            chargers: Object.keys(chargerRecords).length,
+            vehicles: Object.keys(vehicleRecords).length,
+            transfers: branchTransfers.length,
+          },
+          state: {
+            records,
+            columns: Array.isArray(localState.columns) ? localState.columns : DEFAULT_BATTERY_COLUMNS,
+            teamMembers: Array.isArray(localState.teamMembers) ? localState.teamMembers : DEFAULT_TEAM_MEMBERS,
+            serials,
+            chargerLedgers,
+            chargerColumns: Array.isArray(localState.chargerColumns)
+              ? localState.chargerColumns
+              : DEFAULT_CHARGER_COLUMNS,
+            chargerSerials,
+            chargerBoxes,
+            chargerBoxTransactions,
+            vehicleLedgers,
+            vehicleColumns: Array.isArray(localState.vehicleColumns)
+              ? localState.vehicleColumns
+              : DEFAULT_VEHICLE_COLUMNS,
+            vehicleSerials,
+            chassisLedgers,
+            chassisColumns: Array.isArray(localState.chassisColumns)
+              ? localState.chassisColumns
+              : DEFAULT_CHASSIS_COLUMNS,
+            chassisSerials,
+            motorLedgers,
+            motorColumns: Array.isArray(localState.motorColumns)
+              ? localState.motorColumns
+              : DEFAULT_MOTOR_COLUMNS,
+            motorSerials,
+            controllerLedgers,
+            controllerColumns: Array.isArray(localState.controllerColumns)
+              ? localState.controllerColumns
+              : DEFAULT_CONTROLLER_COLUMNS,
+            controllerSerials,
+            manufacturingLogs,
+            chargerRecords,
+            vehicleRecords,
+            branchTransfers,
+          },
+        };
+      };
+
+      if (isLocalJsonMode) {
+        if (isStrictRemoteRequired()) {
+          throw createHttpError(
+            'Local JSON restore is disabled when strict remote database mode is required',
+            503
+          );
+        }
+
+        const { activeFile, sourceFile, isLegacy } = resolveLocalDataSourceFile(localFsOps);
+        if (sourceFile !== null) {
+          try {
+            const loaded = readLocalFileStrict(sourceFile, localFsOps);
+            const validatedLocal = validateLocalDatabaseState(
+              loaded.parsed,
+              isLegacy ? 'legacy local database' : 'active local database'
+            );
+            preflightLocal = {
+              targetPath: activeFile,
+              sourceFile,
+              isLegacy,
+              // Never overwrite legacy file on rollback; only restore active file bytes when active file existed.
+              previousRawBytes: isLegacy ? null : loaded.rawBytes,
+              previousLocal: validatedLocal,
+            };
+          } catch (preflightErr: any) {
+            throw createHttpError(
+              `Restore aborted: existing local database failed preflight validation (${preflightErr?.message || preflightErr})`,
+              503
+            );
+          }
+        } else {
+          // Case E: Neither active nor legacy file exists — build fresh state in memory ONLY (do not write yet).
+          preflightLocal = {
+            targetPath: activeFile,
+            sourceFile: null,
+            isLegacy: false,
+            previousRawBytes: null,
+            previousLocal: buildFreshLocalDatabaseState(),
+          };
+        }
+      }
+
       // 2. Mandatory pre-restore safety backup (export -> upload -> read back -> verify SHA-256 & stats).
+      // In local JSON mode, ALWAYS export from the already-validated preflight state so getters cannot
+      // reach readLocalFile() and silently overwrite an existing file.
       // Abort restore immediately if ANY step fails.
       const preRestoreSnap = await (restoreTestAdapters.exportPreRestoreSnapshot
         ? restoreTestAdapters.exportPreRestoreSnapshot()
+        : isLocalJsonMode && preflightLocal
+        ? buildDatabaseSnapshotFromLocalState(preflightLocal.previousLocal, 'pre_restore_safety')
         : exportFullDatabaseSnapshot('pre_restore_safety'));
 
       if (!isPlainObject(preRestoreSnap) || !isPlainObject(preRestoreSnap.state) || !isPlainObject(preRestoreSnap.state.records)) {
@@ -8231,44 +8448,14 @@ export async function restoreFullDatabaseSnapshot(
         existingMeta
       );
 
-      // Local JSON file mode: strictly atomic temp-file + fsync + close + rename + dir-fsync + read-back verification.
-      // Never swallows write errors and never silently initializes an empty database on verification failure.
-      if (!isSupabaseReady || !supabaseClient) {
-        if (isStrictRemoteRequired()) {
-          throw createHttpError(
-            'Local JSON restore is disabled when strict remote database mode is required',
-            503
-          );
-        }
-
-        const targetPath = getActiveDataFile();
-        const fsOps: AtomicFileFsOps = {
-          ...DEFAULT_ATOMIC_FS_OPS,
-          ...(restoreTestAdapters.atomicFsOps || {}),
-        };
-
-        let previousRawBytes: Buffer | null = null;
-        let previousLocal: DatabaseState;
-        if (fsOps.existsSync(targetPath)) {
-          try {
-            const loaded = readLocalFileStrict(targetPath, fsOps);
-            previousRawBytes = loaded.rawBytes;
-            previousLocal = loaded.parsed;
-          } catch (readErr: any) {
-            throw createHttpError(
-              `Restore aborted: existing local database file could not be safely read (${readErr?.message || readErr})`,
-              503
-            );
-          }
-        } else {
-          previousLocal = {
-            records: {},
-            columns: DEFAULT_BATTERY_COLUMNS,
-            teamMembers: DEFAULT_TEAM_MEMBERS,
-            serials: {},
-            logs: [],
-          };
-        }
+      // Local JSON file mode: reuse strictly preflight-validated state, then perform atomic
+      // temp-file + fsync + close + rename + dir-fsync + strict post-rename read-back verification.
+      // Never swallows write errors and never silently initializes an empty database on failure.
+      if (isLocalJsonMode && preflightLocal) {
+        const targetPath = preflightLocal.targetPath;
+        const fsOps = localFsOps;
+        const previousRawBytes = preflightLocal.previousRawBytes;
+        const previousLocal = preflightLocal.previousLocal;
 
         const nextLocal: DatabaseState = {
           ...structuredClone(previousLocal),
@@ -8349,8 +8536,10 @@ export async function restoreFullDatabaseSnapshot(
             await restoreTestAdapters.postRestoreVerifyHook();
           }
         } catch (verifyErr: any) {
-          // Real post-rename rollback using preserved pre-restore bytes, verified by read-back
-          let rollbackNote = 'No prior local database file existed before restore.';
+          // Real post-rename rollback using preserved pre-restore bytes, verified by read-back.
+          // If no active file existed before restore (legacy or first-time init), remove the invalid new active file
+          // so the legacy file (or clean missing state) remains authoritative.
+          let rollbackNote = 'No prior active local database file existed before restore.';
           if (previousRawBytes !== null) {
             try {
               writeJsonFileAtomically(targetPath, previousRawBytes.toString('utf-8'), fsOps);
@@ -8361,6 +8550,17 @@ export async function restoreFullDatabaseSnapshot(
               rollbackNote = 'Original database file was atomically restored and byte-verified from pre-restore state.';
             } catch (rbErr: any) {
               rollbackNote = `CRITICAL: Automatic post-rename rollback failed (${rbErr?.message || rbErr}). Recover from verified pre-restore safety backup (sha256: ${safetySha256}).`;
+            }
+          } else {
+            try {
+              if (fsOps.existsSync(targetPath)) {
+                fsOps.unlinkSync(targetPath);
+              }
+              rollbackNote = preflightLocal.isLegacy
+                ? 'Removed invalid newly created active database file; original legacy database file remains untouched.'
+                : 'Removed invalid newly created database file; no prior file existed.';
+            } catch (unlinkErr: any) {
+              rollbackNote = `CRITICAL: Could not remove invalid newly created database file (${unlinkErr?.message || unlinkErr}). Recover from verified pre-restore safety backup (sha256: ${safetySha256}).`;
             }
           }
           throw createHttpError(
@@ -8387,6 +8587,9 @@ export async function restoreFullDatabaseSnapshot(
       }
 
       // Supabase REST fallback: staged writes with compensating rollback on failure
+      if (!isSupabaseReady || !supabaseClient) {
+        throw createHttpError('Supabase client is unavailable for non-local database restore', 503);
+      }
       const mutatedMetaKeys: string[] = [];
       let recordsMutated = false;
       let serialsMutated = false;
@@ -20090,11 +20293,20 @@ export function __setRestoreAdaptersForTesting(adapters: RestoreTestAdapters): v
   restoreTestAdapters = { ...adapters };
 }
 
-export function __setLocalDataFileForTesting(filePath: string | null): void {
+export function __setLocalDataFileForTesting(
+  filePath: string | null,
+  legacyFilePath?: string | null
+): void {
   if (process.env.NODE_ENV === 'production') {
     throw new Error('Test local data file override is disabled in production.');
   }
   dataFileOverride = filePath ? path.resolve(filePath) : null;
+  legacyDataFileOverride =
+    legacyFilePath === undefined
+      ? null
+      : legacyFilePath
+      ? path.resolve(legacyFilePath)
+      : null;
 }
 
 
