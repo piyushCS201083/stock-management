@@ -1,0 +1,1067 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  __setDbAdaptersForTesting,
+  __setRestoreAdaptersForTesting,
+  hashLockKeyToBigInt,
+  restoreFullDatabaseSnapshot,
+  saveChargerLedgerWithStatus,
+  saveRecordWithStatus,
+} from '../server/db.ts';
+import {
+  __setBackupDirForTesting,
+  readCloudSpaceSnapshot,
+  uploadSnapshotToCloudSpace,
+  verifyBackupIntegrity,
+  verifySha256Hex,
+} from '../server/cloudinary.ts';
+import { computeSha256Hex } from '../server/security.ts';
+
+interface TxSnapshot {
+  stock_records: Map<string, any>;
+  battery_serials: Map<string, any>;
+  battery_metadata: Map<string, any>;
+  sync_tombstones: Array<any>;
+  audit_logs: Array<any>;
+  nextTombstoneId: number;
+  clientAdvisoryLocks: Set<string>;
+}
+
+class TransactionalRestoreMockPgPool {
+  stock_records = new Map<string, any>();
+  battery_serials = new Map<string, any>();
+  battery_metadata = new Map<string, any>();
+  sync_tombstones: Array<any> = [];
+  audit_logs: Array<any> = [];
+  nextTombstoneId = 1;
+
+  private activeAdvisoryLocks = new Map<string, number>();
+  private lockWaiters = new Map<string, Array<() => void>>();
+  private tableWriteLockOwner: number | null = null;
+  private tableWriteWaiters: Array<() => void> = [];
+
+  checkedOutCount = 0;
+  totalCheckouts = 0;
+  totalReleases = 0;
+  commits = 0;
+  rollbacks = 0;
+  lockTableCalls = 0;
+  writeClientIds = new Set<number>();
+  queryLog: Array<{ clientId: number; sql: string; params?: any[]; inTx: boolean }> = [];
+  failOnSql?: (sql: string, params?: any[]) => Error | null;
+  onAfterBegin?: (clientId: number) => void;
+  private nextClientId = 1;
+
+  private cloneState(clientId: number): TxSnapshot {
+    const clientAdvisoryLocks = new Set<string>();
+    for (const [lockId, owner] of this.activeAdvisoryLocks.entries()) {
+      if (owner === clientId) clientAdvisoryLocks.add(lockId);
+    }
+    return {
+      stock_records: new Map(Array.from(this.stock_records.entries()).map(([k, v]) => [k, structuredClone(v)])),
+      battery_serials: new Map(Array.from(this.battery_serials.entries()).map(([k, v]) => [k, structuredClone(v)])),
+      battery_metadata: new Map(Array.from(this.battery_metadata.entries()).map(([k, v]) => [k, structuredClone(v)])),
+      sync_tombstones: structuredClone(this.sync_tombstones),
+      audit_logs: structuredClone(this.audit_logs),
+      nextTombstoneId: this.nextTombstoneId,
+      clientAdvisoryLocks,
+    };
+  }
+
+  private restoreState(snap: TxSnapshot, clientId?: number): void {
+    this.stock_records = snap.stock_records;
+    this.battery_serials = snap.battery_serials;
+    this.battery_metadata = snap.battery_metadata;
+    this.sync_tombstones = snap.sync_tombstones;
+    this.audit_logs = snap.audit_logs;
+    this.nextTombstoneId = snap.nextTombstoneId;
+    if (clientId !== undefined) {
+      for (const [lockId, owner] of Array.from(this.activeAdvisoryLocks.entries())) {
+        if (owner === clientId && !snap.clientAdvisoryLocks.has(lockId)) {
+          this.activeAdvisoryLocks.delete(lockId);
+          this.wakeLockWaiters(lockId);
+        }
+      }
+    }
+  }
+
+  private wakeLockWaiters(lockId: string): void {
+    const waiters = this.lockWaiters.get(lockId);
+    if (!waiters || waiters.length === 0) return;
+    const next = waiters.shift()!;
+    if (waiters.length === 0) this.lockWaiters.delete(lockId);
+    next();
+  }
+
+  private async acquireAdvisoryLock(clientId: number, lockId: string): Promise<void> {
+    while (this.activeAdvisoryLocks.has(lockId) && this.activeAdvisoryLocks.get(lockId) !== clientId) {
+      await new Promise<void>((resolve) => {
+        const list = this.lockWaiters.get(lockId) || [];
+        list.push(resolve);
+        this.lockWaiters.set(lockId, list);
+      });
+    }
+    this.activeAdvisoryLocks.set(lockId, clientId);
+  }
+
+  private releaseAllLocksForClient(clientId: number): void {
+    for (const [lockId, owner] of Array.from(this.activeAdvisoryLocks.entries())) {
+      if (owner === clientId) {
+        this.activeAdvisoryLocks.delete(lockId);
+        this.wakeLockWaiters(lockId);
+      }
+    }
+    if (this.tableWriteLockOwner === clientId) {
+      this.tableWriteLockOwner = null;
+      const waiters = this.tableWriteWaiters.splice(0);
+      for (const w of waiters) w();
+    }
+  }
+
+  private async waitForTableWriteLock(clientId: number): Promise<void> {
+    while (this.tableWriteLockOwner !== null && this.tableWriteLockOwner !== clientId) {
+      await new Promise<void>((resolve) => {
+        this.tableWriteWaiters.push(resolve);
+      });
+    }
+  }
+
+  private execQuery(sql: string, params: any[] = [], clientId: number, inTx: boolean): { rows: any[]; rowCount: number } {
+    const trimmed = sql.trim();
+
+    if (/^INSERT INTO stock_records/i.test(trimmed)) {
+      this.writeClientIds.add(clientId);
+      const key = String(params[0]);
+      const data = typeof params[1] === 'string' ? JSON.parse(params[1]) : params[1];
+      this.stock_records.set(key, structuredClone(data));
+      return { rows: [{ date: key }], rowCount: 1 };
+    }
+    if (/^DELETE FROM stock_records$/i.test(trimmed)) {
+      this.writeClientIds.add(clientId);
+      const count = this.stock_records.size;
+      this.stock_records.clear();
+      return { rows: [], rowCount: count };
+    }
+    if (/^SELECT date, data FROM stock_records/i.test(trimmed)) {
+      const rows = Array.from(this.stock_records.entries()).map(([date, data]) => ({
+        date,
+        data: structuredClone(data),
+      }));
+      return { rows, rowCount: rows.length };
+    }
+    if (/^SELECT data FROM stock_records WHERE date = \$1/i.test(trimmed)) {
+      const val = this.stock_records.get(String(params[0]));
+      return val ? { rows: [{ data: structuredClone(val) }], rowCount: 1 } : { rows: [], rowCount: 0 };
+    }
+    if (/^INSERT INTO battery_serials/i.test(trimmed)) {
+      this.writeClientIds.add(clientId);
+      const sn = String(params[0]);
+      const data = typeof params[1] === 'string' ? JSON.parse(params[1]) : params[1];
+      this.battery_serials.set(sn, structuredClone(data));
+      return { rows: [{ serial_no: sn }], rowCount: 1 };
+    }
+    if (/^DELETE FROM battery_serials$/i.test(trimmed)) {
+      this.writeClientIds.add(clientId);
+      const count = this.battery_serials.size;
+      this.battery_serials.clear();
+      return { rows: [], rowCount: count };
+    }
+    if (/^SELECT serial_no, data FROM battery_serials/i.test(trimmed)) {
+      const rows = Array.from(this.battery_serials.entries()).map(([serial_no, data]) => ({
+        serial_no,
+        data: structuredClone(data),
+      }));
+      return { rows, rowCount: rows.length };
+    }
+    if (/^INSERT INTO battery_metadata/i.test(trimmed)) {
+      this.writeClientIds.add(clientId);
+      const key = String(params[0]);
+      const data = typeof params[1] === 'string' ? JSON.parse(params[1]) : params[1];
+      this.battery_metadata.set(key, structuredClone(data));
+      return { rows: [{ key }], rowCount: 1 };
+    }
+    if (/^SELECT key, data FROM battery_metadata WHERE key = ANY/i.test(trimmed)) {
+      const keys = Array.isArray(params[0]) ? params[0].map(String) : [];
+      const rows = keys
+        .filter((k) => this.battery_metadata.has(k))
+        .map((k) => ({ key: k, data: structuredClone(this.battery_metadata.get(k)) }));
+      return { rows, rowCount: rows.length };
+    }
+    if (/^SELECT data FROM battery_metadata WHERE key = \$1/i.test(trimmed)) {
+      const key = String(params[0]);
+      if (!this.battery_metadata.has(key)) return { rows: [], rowCount: 0 };
+      return { rows: [{ data: structuredClone(this.battery_metadata.get(key)) }], rowCount: 1 };
+    }
+    if (/^INSERT INTO sync_tombstones/i.test(trimmed)) {
+      const row = {
+        id: this.nextTombstoneId++,
+        entity_type: params[0],
+        entity_id: params[1],
+        category: params[2],
+        branch_id: params[3],
+        deleted_at: new Date().toISOString(),
+        inTx,
+      };
+      this.sync_tombstones.push(row);
+      return { rows: [{ id: row.id }], rowCount: 1 };
+    }
+    if (/^SELECT 1/i.test(trimmed)) {
+      return { rows: [{ '?column?': 1 }], rowCount: 1 };
+    }
+    return { rows: [], rowCount: 0 };
+  }
+
+  async query(sql: string, params: any[] = []): Promise<{ rows: any[]; rowCount: number }> {
+    const trimmed = sql.trim();
+    const err = this.failOnSql?.(trimmed, params);
+    if (err) throw err;
+    if (/^(INSERT|UPDATE|DELETE)/i.test(trimmed)) {
+      await this.waitForTableWriteLock(-1);
+    }
+    this.queryLog.push({ clientId: 0, sql: trimmed, params, inTx: false });
+    return this.execQuery(trimmed, params, 0, false);
+  }
+
+  async connect() {
+    const clientId = this.nextClientId++;
+    this.checkedOutCount++;
+    this.totalCheckouts++;
+    let inTx = false;
+    let txStartSnap: TxSnapshot | null = null;
+    const savepoints = new Map<string, TxSnapshot>();
+    let released = false;
+
+    return {
+      query: async (sql: string, params: any[] = []) => {
+        const trimmed = sql.trim();
+        this.queryLog.push({ clientId, sql: trimmed, params, inTx });
+
+        if (trimmed === 'BEGIN') {
+          inTx = true;
+          txStartSnap = this.cloneState(clientId);
+          savepoints.clear();
+          this.onAfterBegin?.(clientId);
+          return { rows: [], rowCount: 0 };
+        }
+        if (trimmed === 'COMMIT') {
+          inTx = false;
+          txStartSnap = null;
+          savepoints.clear();
+          this.commits++;
+          this.releaseAllLocksForClient(clientId);
+          return { rows: [], rowCount: 0 };
+        }
+        if (trimmed === 'ROLLBACK') {
+          if (txStartSnap) this.restoreState(txStartSnap);
+          inTx = false;
+          txStartSnap = null;
+          savepoints.clear();
+          this.rollbacks++;
+          this.releaseAllLocksForClient(clientId);
+          return { rows: [], rowCount: 0 };
+        }
+        const spMatch = trimmed.match(/^SAVEPOINT\s+([a-zA-Z0-9_]+)$/i);
+        if (spMatch) {
+          savepoints.set(spMatch[1], this.cloneState(clientId));
+          return { rows: [], rowCount: 0 };
+        }
+        const rbSpMatch = trimmed.match(/^ROLLBACK TO SAVEPOINT\s+([a-zA-Z0-9_]+)$/i);
+        if (rbSpMatch) {
+          const snap = savepoints.get(rbSpMatch[1]);
+          if (snap) this.restoreState(snap, clientId);
+          return { rows: [], rowCount: 0 };
+        }
+        const relSpMatch = trimmed.match(/^RELEASE SAVEPOINT\s+([a-zA-Z0-9_]+)$/i);
+        if (relSpMatch) {
+          savepoints.delete(relSpMatch[1]);
+          return { rows: [], rowCount: 0 };
+        }
+        if (/^LOCK TABLE\s+stock_records,\s*battery_serials,\s*battery_metadata\s+IN SHARE ROW EXCLUSIVE MODE$/i.test(trimmed)) {
+          this.lockTableCalls++;
+          await this.waitForTableWriteLock(clientId);
+          this.tableWriteLockOwner = clientId;
+          return { rows: [], rowCount: 0 };
+        }
+        if (/^SELECT pg_advisory_xact_lock\(/i.test(trimmed)) {
+          const lockId = String(params[0]);
+          if (inTx) {
+            await this.acquireAdvisoryLock(clientId, lockId);
+          }
+          return { rows: [{ pg_advisory_xact_lock: '' }], rowCount: 1 };
+        }
+
+        const err = this.failOnSql?.(trimmed, params);
+        if (err) throw err;
+
+        if (/^(INSERT|UPDATE|DELETE)/i.test(trimmed)) {
+          await this.waitForTableWriteLock(clientId);
+        }
+
+        return this.execQuery(trimmed, params, clientId, inTx);
+      },
+      release: () => {
+        if (released) return;
+        released = true;
+        if (inTx && txStartSnap) {
+          this.restoreState(txStartSnap);
+          inTx = false;
+        }
+        this.releaseAllLocksForClient(clientId);
+        this.checkedOutCount--;
+        this.totalReleases++;
+      },
+    };
+  }
+}
+
+function buildFull25Snapshot(tag: string) {
+  return {
+    version: 1,
+    app: 'battery-stock-register',
+    reason: `snapshot_${tag}`,
+    exportedAt: '2026-12-27T01:00:00.000Z',
+    stats: {
+      records: 1,
+      serials: 1,
+      chargerBoxes: 1,
+      chargerBoxTransactions: 1,
+      transfers: 1,
+    },
+    state: {
+      records: {
+        [`27-12-2026_${tag}`]: {
+          date: '27-12-2026',
+          branchId: 'main_branch',
+          stock: { b1: 5 },
+          inStock: { b1: 5 },
+          outStock: {},
+          customUnknownField: `keep_${tag}`,
+        },
+      },
+      columns: [{ id: 'b1', name: 'Battery 1' }],
+      teamMembers: [{ id: `tm_${tag}`, name: `Member ${tag}` }],
+      serials: {
+        [`BAT-${tag}-1`]: {
+          serialNo: `BAT-${tag}-1`,
+          modelId: 'b1',
+          branchId: 'main_branch',
+          status: 'in_stock',
+          unknownSerialField: `keep_ser_${tag}`,
+        },
+      },
+      chargerLedgers: {
+        [`27-12-2026_${tag}`]: { date: '27-12-2026', branchId: 'main_branch', stock: { c1: 2 } },
+      },
+      chargerColumns: [{ id: 'c1', name: 'Charger 1' }],
+      chargerSerials: {
+        [`CHG-${tag}-1`]: { serialNo: `CHG-${tag}-1`, modelId: 'c1', branchId: 'main_branch' },
+      },
+      chargerBoxes: {
+        [`box_${tag}_1`]: {
+          id: `box_${tag}_1`,
+          boxCode: `BX-${tag}-01`,
+          branchId: 'main_branch',
+          status: 'full',
+          activeTransferId: undefined,
+          serials: [`CHG-${tag}-1`],
+        },
+      },
+      chargerBoxTransactions: [
+        { id: `btx_${tag}_1`, boxId: `box_${tag}_1`, type: 'create', createdAt: '2026-12-27T01:00:00.000Z' },
+      ],
+      vehicleLedgers: {
+        [`27-12-2026_${tag}`]: { date: '27-12-2026', branchId: 'main_branch', stock: { v1: 1 } },
+      },
+      vehicleColumns: [{ id: 'v1', name: 'Vehicle 1' }],
+      vehicleSerials: {
+        [`VEH-${tag}-1`]: { serialNo: `VEH-${tag}-1`, modelId: 'v1', branchId: 'main_branch' },
+      },
+      chassisLedgers: {
+        [`27-12-2026_${tag}`]: { date: '27-12-2026', branchId: 'factory', stock: { ch1: 3 } },
+      },
+      chassisColumns: [{ id: 'ch1', name: 'Chassis 1' }],
+      chassisSerials: {
+        [`CHS-${tag}-1`]: { serialNo: `CHS-${tag}-1`, modelId: 'ch1', branchId: 'factory' },
+      },
+      motorLedgers: {
+        [`27-12-2026_${tag}`]: { date: '27-12-2026', branchId: 'factory', stock: { m1: 3 } },
+      },
+      motorColumns: [{ id: 'm1', name: 'Motor 1' }],
+      motorSerials: {
+        [`MTR-${tag}-1`]: { serialNo: `MTR-${tag}-1`, modelId: 'm1', branchId: 'factory' },
+      },
+      controllerLedgers: {
+        [`27-12-2026_${tag}`]: { date: '27-12-2026', branchId: 'factory', stock: { ct1: 3 } },
+      },
+      controllerColumns: [{ id: 'ct1', name: 'Controller 1' }],
+      controllerSerials: {
+        [`CTL-${tag}-1`]: { serialNo: `CTL-${tag}-1`, modelId: 'ct1', branchId: 'factory' },
+      },
+      manufacturingLogs: {
+        [`mfg_${tag}_1`]: { id: `mfg_${tag}_1`, date: '27-12-2026', quantity: 1 },
+      },
+      chargerRecords: {
+        [`cr_${tag}_1`]: { id: `cr_${tag}_1`, model: 'c1' },
+      },
+      vehicleRecords: {
+        [`vr_${tag}_1`]: { id: `vr_${tag}_1`, model: 'v1' },
+      },
+      branchTransfers: [
+        {
+          id: `tr_${tag}_1`,
+          fromBranchId: 'factory',
+          toBranchId: 'main_branch',
+          category: 'battery',
+          status: 'pending',
+        },
+      ],
+    },
+  };
+}
+
+function seedExcludedAndLiveState(pool: TransactionalRestoreMockPgPool, liveTag = 'OLD') {
+  const live = buildFull25Snapshot(liveTag).state;
+  for (const [k, v] of Object.entries(live.records)) pool.stock_records.set(k, v);
+  for (const [k, v] of Object.entries(live.serials)) pool.battery_serials.set(k, v);
+  const metaPairs: Array<[string, any]> = [
+    ['columns', live.columns],
+    ['team_members', live.teamMembers],
+    ['charger_ledgers', live.chargerLedgers],
+    ['charger_columns', live.chargerColumns],
+    ['charger_serials', live.chargerSerials],
+    ['charger_boxes', live.chargerBoxes],
+    ['charger_box_transactions', live.chargerBoxTransactions],
+    ['vehicle_ledgers', live.vehicleLedgers],
+    ['vehicle_columns', live.vehicleColumns],
+    ['vehicle_serials', live.vehicleSerials],
+    ['chassis_ledgers', live.chassisLedgers],
+    ['chassis_columns', live.chassisColumns],
+    ['chassis_serials', live.chassisSerials],
+    ['motor_ledgers', live.motorLedgers],
+    ['motor_columns', live.motorColumns],
+    ['motor_serials', live.motorSerials],
+    ['controller_ledgers', live.controllerLedgers],
+    ['controller_columns', live.controllerColumns],
+    ['controller_serials', live.controllerSerials],
+    ['manufacturing_logs', live.manufacturingLogs],
+    ['charger_records', live.chargerRecords],
+    ['vehicle_records', live.vehicleRecords],
+    ['branch_transfers', live.branchTransfers],
+    // Protected excluded keys that restore must NEVER delete or overwrite
+    ['branch_credentials', { main: { hash: 'keep-branch-hash' } }],
+    ['admin_credentials', { hash: 'keep-admin-hash' }],
+    ['session_secrets', { adminSecret: 'keep-sec-a', branchSecret: 'keep-sec-b' }],
+    ['backup_schedule_meta', { lastFullBackupAt: '2026-12-01T00:00:00.000Z' }],
+    ['reset_epoch', { epoch: 'keep-epoch-1' }],
+  ];
+  for (const [k, v] of metaPairs) pool.battery_metadata.set(k, v);
+}
+
+function setupTempBackupEnv() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'volmo-p03-test-'));
+  const prevEnv = {
+    CLOUDINARY_CLOUD_NAME: process.env.CLOUDINARY_CLOUD_NAME,
+    CLOUDINARY_API_KEY: process.env.CLOUDINARY_API_KEY,
+    CLOUDINARY_API_SECRET: process.env.CLOUDINARY_API_SECRET,
+    CLOUDINARY_URL: process.env.CLOUDINARY_URL,
+  };
+  delete process.env.CLOUDINARY_CLOUD_NAME;
+  delete process.env.CLOUDINARY_API_KEY;
+  delete process.env.CLOUDINARY_API_SECRET;
+  delete process.env.CLOUDINARY_URL;
+  __setBackupDirForTesting(dir);
+  return {
+    dir,
+    cleanup: () => {
+      __setBackupDirForTesting(null);
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function resetAdapters() {
+  __setRestoreAdaptersForTesting({});
+  __setDbAdaptersForTesting({
+    pgPool: null,
+    isPostgresConnected: false,
+    supabaseClient: null,
+    isSupabaseReady: false,
+  });
+}
+
+test('P0-3 A: PG replace restore atomically restores all 25 collections on one client and preserves excluded keys', async () => {
+  const env = setupTempBackupEnv();
+  const pool = new TransactionalRestoreMockPgPool();
+  seedExcludedAndLiveState(pool, 'OLD');
+  __setDbAdaptersForTesting({ pgPool: pool, isPostgresConnected: true, supabaseClient: null, isSupabaseReady: false });
+
+  try {
+    const incoming = buildFull25Snapshot('NEW');
+    const res = await restoreFullDatabaseSnapshot(incoming, { mode: 'replace' });
+
+    assert.equal(res.success, true);
+    assert.equal(res.atomicity, 'postgresql_transaction');
+    assert.equal(res.safetyBackupCreated, true);
+    assert.equal(res.safetyBackupVerified, true);
+    assert.ok(res.safetyBackupSha256 && /^[0-9a-f]{64}$/.test(res.safetyBackupSha256));
+    assert.equal(pool.writeClientIds.size, 1, 'ALL restore writes must execute on ONE PG transaction client');
+    assert.equal(pool.lockTableCalls, 1, 'Restore must acquire table-level write barrier inside PG tx');
+    assert.equal(pool.commits, 1);
+    assert.equal(pool.rollbacks, 0);
+    assert.equal(pool.checkedOutCount, 0);
+
+    // Every single one of the 25 collections replaced
+    assert.deepEqual(Array.from(pool.stock_records.keys()), ['27-12-2026_NEW']);
+    assert.equal(pool.stock_records.get('27-12-2026_NEW').customUnknownField, 'keep_NEW');
+    assert.deepEqual(Array.from(pool.battery_serials.keys()), ['BAT-NEW-1']);
+    assert.equal(pool.battery_serials.get('BAT-NEW-1').unknownSerialField, 'keep_ser_NEW');
+    assert.ok(pool.battery_metadata.get('charger_boxes').box_NEW_1);
+    assert.equal(pool.battery_metadata.get('charger_boxes').box_OLD_1, undefined);
+    assert.equal(pool.battery_metadata.get('charger_box_transactions')[0].id, 'btx_NEW_1');
+    assert.ok(pool.battery_metadata.get('chassis_serials')['CHS-NEW-1']);
+    assert.ok(pool.battery_metadata.get('motor_serials')['MTR-NEW-1']);
+    assert.ok(pool.battery_metadata.get('controller_serials')['CTL-NEW-1']);
+    assert.ok(pool.battery_metadata.get('manufacturing_logs').mfg_NEW_1);
+    assert.equal(pool.battery_metadata.get('branch_transfers')[0].id, 'tr_NEW_1');
+
+    // Verified counts cover all collections
+    assert.equal(res.verifiedCounts?.chargerBoxes, 1);
+    assert.equal(res.verifiedCounts?.chargerBoxTransactions, 1);
+    assert.equal(res.verifiedCounts?.chassisSerials, 1);
+    assert.equal(res.verifiedCounts?.motorSerials, 1);
+    assert.equal(res.verifiedCounts?.controllerSerials, 1);
+    assert.equal(res.verifiedCounts?.transfers, 1);
+
+    // Excluded credentials & config keys untouched
+    assert.equal(pool.battery_metadata.get('branch_credentials').main.hash, 'keep-branch-hash');
+    assert.equal(pool.battery_metadata.get('admin_credentials').hash, 'keep-admin-hash');
+    assert.equal(pool.battery_metadata.get('session_secrets').adminSecret, 'keep-sec-a');
+    assert.equal(pool.battery_metadata.get('backup_schedule_meta').lastFullBackupAt, '2026-12-01T00:00:00.000Z');
+    assert.equal(pool.battery_metadata.get('reset_epoch').epoch, 'keep-epoch-1');
+  } finally {
+    resetAdapters();
+    env.cleanup();
+  }
+});
+
+test('P0-3 B: PG merge restore merges all collections on one tx client and preserves existing untouched entries', async () => {
+  const env = setupTempBackupEnv();
+  const pool = new TransactionalRestoreMockPgPool();
+  seedExcludedAndLiveState(pool, 'OLD');
+  __setDbAdaptersForTesting({ pgPool: pool, isPostgresConnected: true, supabaseClient: null, isSupabaseReady: false });
+
+  try {
+    const incoming = buildFull25Snapshot('ADD');
+    const res = await restoreFullDatabaseSnapshot(incoming, { mode: 'merge' });
+
+    assert.equal(res.success, true);
+    assert.equal(res.atomicity, 'postgresql_transaction');
+    assert.equal(pool.writeClientIds.size, 1);
+    assert.equal(pool.stock_records.size, 2);
+    assert.equal(pool.battery_serials.size, 2);
+    assert.equal(Object.keys(pool.battery_metadata.get('charger_boxes')).length, 2);
+    assert.equal(pool.battery_metadata.get('charger_box_transactions').length, 2);
+    assert.equal(pool.battery_metadata.get('branch_transfers').length, 2);
+    assert.equal(res.verifiedCounts?.records, 2);
+    assert.equal(res.verifiedCounts?.chargerBoxes, 2);
+    assert.equal(res.verifiedCounts?.transfers, 2);
+    assert.equal(pool.battery_metadata.get('admin_credentials').hash, 'keep-admin-hash');
+  } finally {
+    resetAdapters();
+    env.cleanup();
+  }
+});
+
+test('P0-3 C/D/E: Safety backup export, upload, and read-back verification failures abort restore with zero mutations', async () => {
+  const env = setupTempBackupEnv();
+  const pool = new TransactionalRestoreMockPgPool();
+  seedExcludedAndLiveState(pool, 'SAFE');
+  __setDbAdaptersForTesting({ pgPool: pool, isPostgresConnected: true, supabaseClient: null, isSupabaseReady: false });
+  const incoming = buildFull25Snapshot('NEXT');
+
+  try {
+    // C: Export failure
+    __setRestoreAdaptersForTesting({
+      exportPreRestoreSnapshot: async () => {
+        throw new Error('export boom');
+      },
+    });
+    await assert.rejects(() => restoreFullDatabaseSnapshot(incoming, { mode: 'replace' }), /export boom/);
+    assert.equal(pool.writeClientIds.size, 0);
+    assert.equal(pool.rollbacks, 1);
+    assert.ok(pool.stock_records.has('27-12-2026_SAFE'));
+
+    // D: Upload failure (Cloudinary configured but upload failed)
+    __setRestoreAdaptersForTesting({
+      uploadSafetyBackup: async () => ({
+        success: false,
+        cloudinaryConfigured: true,
+        uploadedToCloudinary: false,
+        uploadedExcelToCloudinary: false,
+        localBackupPath: '',
+        timestamp: new Date().toISOString(),
+        error: 'cloudinary down',
+      }),
+    });
+    await assert.rejects(() => restoreFullDatabaseSnapshot(incoming, { mode: 'replace' }), /safety backup failed/i);
+    assert.equal(pool.writeClientIds.size, 0);
+    assert.ok(pool.stock_records.has('27-12-2026_SAFE'));
+
+    // E: Read-back verification failure
+    __setRestoreAdaptersForTesting({
+      verifySafetyBackup: async () => {
+        throw new Error('read-back checksum mismatch');
+      },
+    });
+    await assert.rejects(() => restoreFullDatabaseSnapshot(incoming, { mode: 'replace' }), /verification failed/i);
+    assert.equal(pool.writeClientIds.size, 0);
+    assert.ok(pool.stock_records.has('27-12-2026_SAFE'));
+  } finally {
+    resetAdapters();
+    env.cleanup();
+  }
+});
+
+test('P0-3 F/G/S: SHA-256 integrity verification, missing manifest rejection, attachment verification, and Cloudinary read-back', async () => {
+  const env = setupTempBackupEnv();
+  const prevFetch = globalThis.fetch;
+
+  try {
+    const payload = buildFull25Snapshot('INT');
+    const excelBuf = Buffer.from('fake-xlsx-stock-bytes');
+    const serialExcelBuf = Buffer.from('fake-xlsx-serial-bytes');
+
+    // S: Local backup + read-back + attachment verification succeeds
+    const uploaded = await uploadSnapshotToCloudSpace(payload, excelBuf, {
+      archiveVersioned: true,
+      serialExcelBuffer: serialExcelBuf,
+      backupKind: 'manual',
+    });
+    assert.equal(uploaded.success, true);
+    const expectedSha = computeSha256Hex(Buffer.from(JSON.stringify(payload), 'utf-8'));
+    const verified = await verifyBackupIntegrity(uploaded, payload, expectedSha);
+    assert.equal(verified.verified, true);
+    assert.equal(verified.sha256, expectedSha);
+
+    const readOk = await readCloudSpaceSnapshot({
+      source: 'local_disk',
+      fileName: 'latest_snapshot.json',
+      requireChecksum: true,
+      verifyAttachments: true,
+    });
+    assert.equal(readOk.app, 'battery-stock-register');
+    assert.equal(verifySha256Hex(Buffer.from('abc'), 'not-a-sha256'), false);
+
+    // Corrupted attachment fails when verifyAttachments is enabled
+    const stockExcelFile = path.join(env.dir, path.basename(uploaded.manifest!.files.stockRegisterXlsx!.publicId));
+    fs.writeFileSync(stockExcelFile, Buffer.from('tampered-xlsx'));
+    await assert.rejects(
+      () => readCloudSpaceSnapshot({ source: 'local_disk', fileName: 'latest_snapshot.json', verifyAttachments: true }),
+      /attachment SHA-256/i
+    );
+
+    // F: Tampered raw snapshot JSON bytes rejected BEFORE parsing
+    const latestJson = path.join(env.dir, 'latest_snapshot.json');
+    fs.writeFileSync(latestJson, JSON.stringify({ ...payload, tampered: true }));
+    await assert.rejects(
+      () => readCloudSpaceSnapshot({ source: 'local_disk', fileName: 'latest_snapshot.json', requireChecksum: true }),
+      /size mismatch|SHA-256 checksum/i
+    );
+    // Same-length byte flip MUST fail timing-safe SHA-256 verification
+    const origStr = JSON.stringify(payload);
+    const flipped = origStr.replace('keep_INT', 'keep_BAD');
+    assert.equal(Buffer.byteLength(flipped), Buffer.byteLength(origStr));
+    fs.writeFileSync(latestJson, flipped);
+    await assert.rejects(
+      () => readCloudSpaceSnapshot({ source: 'local_disk', fileName: 'latest_snapshot.json', requireChecksum: true }),
+      /SHA-256 checksum verification failed/i
+    );
+
+    // G: Missing manifest rejected for protected backup
+    const orphanPath = path.join(env.dir, 'snapshot_orphan_no_manifest.json');
+    fs.writeFileSync(orphanPath, origStr);
+    await assert.rejects(
+      () => readCloudSpaceSnapshot({ source: 'local_disk', fileName: 'snapshot_orphan_no_manifest.json', requireChecksum: true }),
+      /Missing integrity manifest/i
+    );
+
+    // Cloudinary mocked upload + read-back verification + tampering rejection
+    process.env.CLOUDINARY_CLOUD_NAME = 'demo-cloud';
+    process.env.CLOUDINARY_API_KEY = 'key123';
+    process.env.CLOUDINARY_API_SECRET = 'sec456';
+    const remoteStore = new Map<string, Buffer>();
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = String(input);
+      if (init?.method === 'POST' && url.includes('api.cloudinary.com')) {
+        const form = init.body as FormData;
+        const publicId = String(form.get('public_id'));
+        const file = form.get('file') as Blob;
+        const buf = Buffer.from(await file.arrayBuffer());
+        const secureUrl = `https://res.cloudinary.com/demo-cloud/raw/upload/v1/${publicId}`;
+        remoteStore.set(secureUrl, buf);
+        remoteStore.set(`https://res.cloudinary.com/demo-cloud/raw/upload/${publicId}`, buf);
+        return new Response(JSON.stringify({ secure_url: secureUrl, public_id: publicId, bytes: buf.byteLength, created_at: new Date().toISOString() }), { status: 200 });
+      }
+      const found = remoteStore.get(url);
+      if (found) {
+        return new Response(new Uint8Array(found), { status: 200 });
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as typeof fetch;
+
+    const cloudUp = await uploadSnapshotToCloudSpace(payload, excelBuf, { backupKind: 'manual' });
+    assert.equal(cloudUp.success, true);
+    assert.equal(cloudUp.uploadedToCloudinary, true);
+    assert.ok(cloudUp.manifestUrl);
+
+    const cloudVer = await verifyBackupIntegrity(cloudUp, payload, expectedSha);
+    assert.equal(cloudVer.verified, true);
+    assert.equal(cloudVer.source, 'cloudinary');
+
+    // Tamper remote bytes -> readCloudSpaceSnapshot rejects
+    const badBuf = Buffer.from(flipped, 'utf-8');
+    remoteStore.set(cloudUp.secureUrl!, badBuf);
+    await assert.rejects(
+      () => readCloudSpaceSnapshot({ source: 'cloudinary', secureUrl: cloudUp.secureUrl }),
+      /SHA-256 checksum verification failed/i
+    );
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetAdapters();
+    env.cleanup();
+  }
+});
+
+test('P0-3 H: Malformed snapshot, unsupported version, foreign app, and duplicate IDs rejected before mutation; legacy v1 accepted', async () => {
+  const env = setupTempBackupEnv();
+  const pool = new TransactionalRestoreMockPgPool();
+  seedExcludedAndLiveState(pool, 'LIVE');
+  __setDbAdaptersForTesting({ pgPool: pool, isPostgresConnected: true, supabaseClient: null, isSupabaseReady: false });
+
+  try {
+    let safetyCalled = false;
+    __setRestoreAdaptersForTesting({
+      exportPreRestoreSnapshot: async () => {
+        safetyCalled = true;
+        return buildFull25Snapshot('LIVE');
+      },
+    });
+
+    await assert.rejects(() => restoreFullDatabaseSnapshot({ version: 2, state: { records: {} } }), /Unsupported snapshot version/);
+    await assert.rejects(() => restoreFullDatabaseSnapshot({ version: 1, app: 'other-app', state: { records: {} } }), /app identifier/);
+    await assert.rejects(() => restoreFullDatabaseSnapshot({ version: 1, state: { records: [] } }), /missing records map/);
+    await assert.rejects(
+      () => restoreFullDatabaseSnapshot({
+        version: 1,
+        state: {
+          records: { d1: { date: '01-01-2026' } },
+          branchTransfers: [{ id: 'dup' }, { id: 'dup' }],
+        },
+      }),
+      /duplicate id/i
+    );
+    await assert.rejects(
+      () => restoreFullDatabaseSnapshot({
+        version: 1,
+        state: {
+          records: { d1: { date: '01-01-2026' } },
+          chargerBoxes: { k1: { id: 'same_box' }, k2: { id: 'same_box' } },
+        },
+      }),
+      /duplicate id/i
+    );
+    await assert.rejects(
+      () => restoreFullDatabaseSnapshot({
+        version: 1,
+        state: {
+          records: { d1: { date: '01-01-2026' } },
+          chargerBoxTransactions: [{ boxId: 'b1' }],
+        },
+      }),
+      /missing valid id/i
+    );
+    assert.equal(safetyCalled, false, 'Safety backup must NOT run when validation fails');
+    assert.equal(pool.totalCheckouts, 0, 'DB lock must NOT be acquired when validation fails');
+
+    // Legacy raw snapshot (no version wrapper, records only) remains supported in merge mode
+    __setRestoreAdaptersForTesting({});
+    const legacyRes = await restoreFullDatabaseSnapshot(
+      { records: { '28-12-2026_LEG': { date: '28-12-2026', branchId: 'main_branch' } } },
+      { mode: 'merge' }
+    );
+    assert.equal(legacyRes.success, true);
+    assert.ok(pool.stock_records.has('28-12-2026_LEG'));
+    assert.ok(pool.stock_records.has('27-12-2026_LIVE'));
+  } finally {
+    resetAdapters();
+    env.cleanup();
+  }
+});
+
+test('P0-3 I/J/K/L/M/N/O: Failure at every collection write or post-restore verification rolls back entire PG transaction', async () => {
+  const env = setupTempBackupEnv();
+  const cases: Array<{ name: string; failMatch: (sql: string, params?: any[]) => boolean }> = [
+    { name: 'I stock_records', failMatch: (sql) => /^INSERT INTO stock_records/i.test(sql) },
+    { name: 'J battery_serials', failMatch: (sql) => /^INSERT INTO battery_serials/i.test(sql) },
+    { name: 'K charger_ledgers', failMatch: (sql, params) => /^INSERT INTO battery_metadata/i.test(sql) && params?.[0] === 'charger_ledgers' },
+    { name: 'L branch_transfers', failMatch: (sql, params) => /^INSERT INTO battery_metadata/i.test(sql) && params?.[0] === 'branch_transfers' },
+    { name: 'M charger_boxes', failMatch: (sql, params) => /^INSERT INTO battery_metadata/i.test(sql) && params?.[0] === 'charger_boxes' },
+    { name: 'N controller_serials', failMatch: (sql, params) => /^INSERT INTO battery_metadata/i.test(sql) && params?.[0] === 'controller_serials' },
+  ];
+
+  try {
+    for (const tc of cases) {
+      const pool = new TransactionalRestoreMockPgPool();
+      seedExcludedAndLiveState(pool, 'ORIG');
+      __setDbAdaptersForTesting({ pgPool: pool, isPostgresConnected: true, supabaseClient: null, isSupabaseReady: false });
+
+      pool.failOnSql = (sql, params) => (tc.failMatch(sql, params) ? new Error(`Injected failure: ${tc.name}`) : null);
+
+      await assert.rejects(
+        () => restoreFullDatabaseSnapshot(buildFull25Snapshot('FAIL'), { mode: 'replace' }),
+        new RegExp(`Injected failure: ${tc.name}`)
+      );
+      assert.equal(pool.rollbacks, 1, `${tc.name} must trigger ROLLBACK`);
+      assert.equal(pool.commits, 0, `${tc.name} must NOT commit`);
+      assert.deepEqual(Array.from(pool.stock_records.keys()), ['27-12-2026_ORIG'], `${tc.name}: stock_records restored`);
+      assert.deepEqual(Array.from(pool.battery_serials.keys()), ['BAT-ORIG-1'], `${tc.name}: battery_serials restored`);
+      assert.ok(pool.battery_metadata.get('charger_boxes').box_ORIG_1, `${tc.name}: charger_boxes restored`);
+      assert.equal(pool.battery_metadata.get('branch_transfers')[0].id, 'tr_ORIG_1', `${tc.name}: transfers restored`);
+      assert.equal(pool.battery_metadata.get('admin_credentials').hash, 'keep-admin-hash');
+      assert.equal(pool.checkedOutCount, 0);
+    }
+
+    // O: Post-restore verification failure rolls back entire transaction
+    const poolO = new TransactionalRestoreMockPgPool();
+    seedExcludedAndLiveState(poolO, 'ORIG');
+    __setDbAdaptersForTesting({ pgPool: poolO, isPostgresConnected: true, supabaseClient: null, isSupabaseReady: false });
+    __setRestoreAdaptersForTesting({
+      postRestoreVerifyHook: async () => {
+        throw new Error('Post-restore invariant check failed');
+      },
+    });
+    await assert.rejects(
+      () => restoreFullDatabaseSnapshot(buildFull25Snapshot('BADVER'), { mode: 'replace' }),
+      /Post-restore invariant check failed/
+    );
+    assert.equal(poolO.rollbacks, 1);
+    assert.equal(poolO.commits, 0);
+    assert.deepEqual(Array.from(poolO.stock_records.keys()), ['27-12-2026_ORIG']);
+    assert.ok(poolO.battery_metadata.get('charger_boxes').box_ORIG_1);
+  } finally {
+    resetAdapters();
+    env.cleanup();
+  }
+});
+
+test('P0-3 P/Q: Concurrent restore & stock mutations and dual restores serialize cleanly via advisory & table locks', async () => {
+  const env = setupTempBackupEnv();
+  const pool = new TransactionalRestoreMockPgPool();
+  seedExcludedAndLiveState(pool, 'BASE');
+  __setDbAdaptersForTesting({ pgPool: pool, isPostgresConnected: true, supabaseClient: null, isSupabaseReady: false });
+
+  try {
+    // Q: Dual concurrent restores serialize cleanly
+    let activeInside = 0;
+    let maxActiveInside = 0;
+    __setRestoreAdaptersForTesting({
+      beforeCommitHook: async () => {
+        activeInside++;
+        maxActiveInside = Math.max(maxActiveInside, activeInside);
+        await new Promise((r) => setTimeout(r, 40));
+        activeInside--;
+      },
+    });
+
+    const [r1, r2] = await Promise.all([
+      restoreFullDatabaseSnapshot(buildFull25Snapshot('R1'), { mode: 'replace' }),
+      restoreFullDatabaseSnapshot(buildFull25Snapshot('R2'), { mode: 'replace' }),
+    ]);
+    assert.equal(r1.success, true);
+    assert.equal(r2.success, true);
+    assert.equal(maxActiveInside, 1, 'Two concurrent restores MUST serialize exclusively');
+
+    // Verify canonical lock order puts system:full_restore first
+    const restoreLockId = hashLockKeyToBigInt('system:full_restore');
+    const firstAdvisory = pool.queryLog.find((q) => /^SELECT pg_advisory_xact_lock\(/i.test(q.sql));
+    assert.equal(String(firstAdvisory?.params?.[0]), restoreLockId);
+
+    // P: Concurrent charger ledger mutation & battery record write serialize behind restore
+    const events: string[] = [];
+    __setRestoreAdaptersForTesting({
+      beforeCommitHook: async () => {
+        events.push('restore_inside_start');
+        await new Promise((r) => setTimeout(r, 60));
+        events.push('restore_inside_end');
+      },
+    });
+    const restorePromise = restoreFullDatabaseSnapshot(buildFull25Snapshot('FINAL'), { mode: 'replace' });
+    await new Promise((r) => setTimeout(r, 15));
+    const ledgerPromise = saveChargerLedgerWithStatus({
+      date: '29-12-2026',
+      branchId: 'main_branch',
+      stock: { c1: 9 },
+      inStock: { c1: 9 },
+      outStock: {},
+      lastModified: new Date().toISOString(),
+    } as any).then((res) => {
+      events.push('charger_ledger_done');
+      return res;
+    });
+    const recPromise = saveRecordWithStatus({
+      date: '29-12-2026',
+      branchId: 'main_branch',
+      stock: { b1: 9 },
+      inStock: { b1: 9 },
+      outStock: {},
+      lastModified: new Date().toISOString(),
+    } as any).then((res) => {
+      events.push('battery_record_done');
+      return res;
+    });
+
+    await Promise.all([restorePromise, ledgerPromise, recPromise]);
+    assert.ok(events.indexOf('restore_inside_end') < events.indexOf('charger_ledger_done'));
+    assert.ok(events.indexOf('restore_inside_end') < events.indexOf('battery_record_done'));
+    assert.ok(pool.stock_records.has('27-12-2026_FINAL'));
+    assert.ok(Array.from(pool.stock_records.keys()).some((k) => k.includes('29-12-2026')));
+    assert.equal(pool.checkedOutCount, 0);
+  } finally {
+    resetAdapters();
+    env.cleanup();
+  }
+});
+
+test('P0-3 R: Dry-run previews all collections without creating safety backup, acquiring locks, or mutating DB', async () => {
+  const env = setupTempBackupEnv();
+  const pool = new TransactionalRestoreMockPgPool();
+  seedExcludedAndLiveState(pool, 'LIVE');
+  __setDbAdaptersForTesting({ pgPool: pool, isPostgresConnected: true, supabaseClient: null, isSupabaseReady: false });
+
+  try {
+    let safetyCalled = false;
+    __setRestoreAdaptersForTesting({
+      exportPreRestoreSnapshot: async () => {
+        safetyCalled = true;
+        return buildFull25Snapshot('LIVE');
+      },
+    });
+    const res = await restoreFullDatabaseSnapshot(buildFull25Snapshot('DRY'), { dryRun: true, mode: 'replace' });
+    assert.equal(res.success, true);
+    assert.equal(res.dryRun, true);
+    assert.equal(res.preview?.records, 1);
+    assert.equal(res.preview?.chargerBoxes, 1);
+    assert.equal(res.preview?.chargerBoxTransactions, 1);
+    assert.equal(res.preview?.transfers, 1);
+    assert.equal(safetyCalled, false);
+    assert.equal(pool.totalCheckouts, 0);
+    assert.deepEqual(Array.from(pool.stock_records.keys()), ['27-12-2026_LIVE']);
+  } finally {
+    resetAdapters();
+    env.cleanup();
+  }
+});
+
+test('P0-3 Fallback: Supabase REST mode runs compensating rollback on mid-restore failure and reports non-transactional atomicity', async () => {
+  const env = setupTempBackupEnv();
+  const store: Record<string, Map<string, any>> = {
+    stock_records: new Map([['main_branch::27-12-2026', { date: '27-12-2026', branchId: 'main_branch' }]]),
+    battery_serials: new Map([['BAT-OLD-1', { serialNo: 'BAT-OLD-1', modelId: 'b1' }]]),
+    battery_metadata: new Map([['branch_transfers', [{ id: 'tr_OLD_1', status: 'pending' }]]]),
+  };
+
+  let failBranchTransfers = true;
+  const makeClient = () => ({
+    from: (table: string) => ({
+      select: () => ({
+        eq: (col: string, val: string) => {
+          const hit = store[table].get(val);
+          const row = hit !== undefined ? (table === 'stock_records' ? { date: val, data: hit } : table === 'battery_serials' ? { serial_no: val, data: hit } : { key: val, data: hit }) : null;
+          return {
+            maybeSingle: async () => ({ data: row, error: null }),
+            single: async () => ({ data: row, error: row ? null : { message: 'not found' } }),
+          };
+        },
+        order: () => ({
+          range: async () => ({
+            data: Array.from(store[table].entries()).map(([k, data]) =>
+              table === 'stock_records'
+                ? { date: k, data }
+                : table === 'battery_serials'
+                ? { serial_no: k, data }
+                : { key: k, data }
+            ),
+            error: null,
+          }),
+        }),
+        range: async () => ({
+          data: Array.from(store[table].entries()).map(([k, data]) =>
+            table === 'stock_records'
+              ? { date: k, data }
+              : table === 'battery_serials'
+              ? { serial_no: k, data }
+              : { key: k, data }
+          ),
+          error: null,
+        }),
+      }),
+      delete: () => ({
+        neq: async () => {
+          store[table].clear();
+          return { error: null };
+        },
+        eq: async (_col: string, val: string) => {
+          store[table].delete(val);
+          return { error: null };
+        },
+      }),
+      upsert: async (rows: any) => {
+        const list = Array.isArray(rows) ? rows : [rows];
+        for (const row of list) {
+          if (table === 'battery_metadata' && row.key === 'branch_transfers' && failBranchTransfers) {
+            return { error: { message: 'simulated supabase failure' } };
+          }
+          const k = table === 'stock_records' ? row.date : table === 'battery_serials' ? row.serial_no : row.key;
+          store[table].set(k, structuredClone(row.data));
+        }
+        return { error: null };
+      },
+    }),
+  });
+
+  __setDbAdaptersForTesting({
+    pgPool: null,
+    isPostgresConnected: false,
+    supabaseClient: makeClient(),
+    isSupabaseReady: true,
+  });
+
+  try {
+    await assert.rejects(
+      () => restoreFullDatabaseSnapshot(buildFull25Snapshot('SUPA'), { mode: 'replace' }),
+      /not cross-instance atomic/i
+    );
+    // Compensating rollback restored original records/serials/transfers
+    assert.deepEqual(Array.from(store.stock_records.keys()), ['main_branch::27-12-2026']);
+    assert.deepEqual(Array.from(store.battery_serials.keys()), ['BAT-OLD-1']);
+    assert.equal(store.battery_metadata.get('branch_transfers')[0].id, 'tr_OLD_1');
+
+    // When Supabase succeeds, reports explicit best_effort_non_transactional atomicity
+    failBranchTransfers = false;
+    const okRes = await restoreFullDatabaseSnapshot(buildFull25Snapshot('SUPA_OK'), { mode: 'replace' });
+    assert.equal(okRes.success, true);
+    assert.equal(okRes.atomicity, 'best_effort_non_transactional');
+    assert.ok(store.stock_records.has('27-12-2026_SUPA_OK'));
+  } finally {
+    resetAdapters();
+    env.cleanup();
+  }
+});

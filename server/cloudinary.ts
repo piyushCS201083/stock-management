@@ -66,19 +66,80 @@ export interface CloudinaryBackupResult {
   latestSerialExcelUrl?: string;
   serialExcelSecureUrl?: string;
   publicId?: string;
+  manifestUrl?: string;
   localBackupPath: string;
+  localManifestPath?: string;
   localExcelPath?: string;
   localSerialExcelPath?: string;
   timestamp: string;
   error?: string;
 }
 
+export interface BackupIntegrityVerificationResult {
+  verified: boolean;
+  source: 'cloudinary' | 'local_disk';
+  bytes: number;
+  sha256: string;
+  error?: string;
+}
+
 const CLOUDINARY_FOLDER = 'stock-register-backups';
-const LOCAL_BACKUP_DIR = path.resolve(process.cwd(), 'data', 'backups');
+const DEFAULT_LOCAL_BACKUP_DIR = path.resolve(process.cwd(), 'data', 'backups');
+const MAX_SNAPSHOT_BYTES = 50 * 1024 * 1024; // 50 MB hard cap
 const EXCEL_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
-if (!fs.existsSync(LOCAL_BACKUP_DIR)) {
-  fs.mkdirSync(LOCAL_BACKUP_DIR, { recursive: true });
+let localBackupDirOverride: string | null = null;
+
+export function getLocalBackupDir(): string {
+  const dir = localBackupDirOverride || DEFAULT_LOCAL_BACKUP_DIR;
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  return dir;
+}
+
+export function __setBackupDirForTesting(dir: string | null): void {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Backup directory override is disabled in production.');
+  }
+  localBackupDirOverride = dir ? path.resolve(dir) : null;
+  if (localBackupDirOverride && !fs.existsSync(localBackupDirOverride)) {
+    fs.mkdirSync(localBackupDirOverride, { recursive: true });
+  }
+}
+
+if (!fs.existsSync(DEFAULT_LOCAL_BACKUP_DIR)) {
+  fs.mkdirSync(DEFAULT_LOCAL_BACKUP_DIR, { recursive: true });
+}
+
+function createIntegrityError(message: string, statusCode = 400): Error & { statusCode: number } {
+  const err = new Error(message) as Error & { statusCode: number };
+  err.statusCode = statusCode;
+  return err;
+}
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+export function verifySha256Hex(rawBytes: Buffer, expectedHex?: string): boolean {
+  if (!Buffer.isBuffer(rawBytes) || typeof expectedHex !== 'string') {
+    return false;
+  }
+  const normalizedExpected = expectedHex.trim().toLowerCase();
+  if (!SHA256_HEX_RE.test(normalizedExpected)) {
+    return false;
+  }
+  const actualHex = computeSha256Hex(rawBytes).toLowerCase();
+  if (actualHex.length !== normalizedExpected.length) {
+    return false;
+  }
+  try {
+    return crypto.timingSafeEqual(
+      Buffer.from(actualHex, 'hex'),
+      Buffer.from(normalizedExpected, 'hex')
+    );
+  } catch {
+    return false;
+  }
 }
 
 let lastBackupAt: string | null = null;
@@ -269,22 +330,23 @@ function writeLocalBackupFiles(
   timestampSlug: string,
   writeArchive: boolean
 ): { jsonPath: string; excelPath?: string; serialExcelPath?: string } {
-  const latestJsonPath = path.join(LOCAL_BACKUP_DIR, 'latest_snapshot.json');
+  const backupDir = getLocalBackupDir();
+  const latestJsonPath = path.join(backupDir, 'latest_snapshot.json');
   fs.writeFileSync(latestJsonPath, jsonContent, 'utf-8');
 
   let jsonArchivePath = latestJsonPath;
   if (writeArchive) {
-    jsonArchivePath = path.join(LOCAL_BACKUP_DIR, `snapshot_${timestampSlug}.json`);
+    jsonArchivePath = path.join(backupDir, `snapshot_${timestampSlug}.json`);
     fs.writeFileSync(jsonArchivePath, jsonContent, 'utf-8');
   }
 
   let excelPath: string | undefined;
   if (excelBuffer && excelBuffer.length > 0) {
-    const latestExcelPath = path.join(LOCAL_BACKUP_DIR, 'latest_stock_register.xlsx');
+    const latestExcelPath = path.join(backupDir, 'latest_stock_register.xlsx');
     fs.writeFileSync(latestExcelPath, excelBuffer);
     excelPath = latestExcelPath;
     if (writeArchive) {
-      const archiveExcelPath = path.join(LOCAL_BACKUP_DIR, `stock_register_${timestampSlug}.xlsx`);
+      const archiveExcelPath = path.join(backupDir, `stock_register_${timestampSlug}.xlsx`);
       fs.writeFileSync(archiveExcelPath, excelBuffer);
       excelPath = archiveExcelPath;
     }
@@ -292,11 +354,11 @@ function writeLocalBackupFiles(
 
   let serialExcelPath: string | undefined;
   if (serialExcelBuffer && serialExcelBuffer.length > 0) {
-    const latestSerialExcelPath = path.join(LOCAL_BACKUP_DIR, 'latest_serial_history.xlsx');
+    const latestSerialExcelPath = path.join(backupDir, 'latest_serial_history.xlsx');
     fs.writeFileSync(latestSerialExcelPath, serialExcelBuffer);
     serialExcelPath = latestSerialExcelPath;
     if (writeArchive) {
-      const archiveSerialExcelPath = path.join(LOCAL_BACKUP_DIR, `serial_history_${timestampSlug}.xlsx`);
+      const archiveSerialExcelPath = path.join(backupDir, `serial_history_${timestampSlug}.xlsx`);
       fs.writeFileSync(archiveSerialExcelPath, serialExcelBuffer);
       serialExcelPath = archiveSerialExcelPath;
     }
@@ -306,17 +368,18 @@ function writeLocalBackupFiles(
   try {
     const prunePrefix = (prefix: string, ext: string) => {
       const files = fs
-        .readdirSync(LOCAL_BACKUP_DIR)
+        .readdirSync(backupDir)
         .filter((f) => f.startsWith(prefix) && f.endsWith(ext))
         .sort()
         .reverse();
       files.slice(15).forEach((oldFile) => {
         try {
-          fs.unlinkSync(path.join(LOCAL_BACKUP_DIR, oldFile));
+          fs.unlinkSync(path.join(backupDir, oldFile));
         } catch {}
       });
     };
     prunePrefix('snapshot_', '.json');
+    prunePrefix('manifest_', '.json');
     prunePrefix('stock_register_', '.xlsx');
     prunePrefix('serial_history_', '.xlsx');
   } catch {}
@@ -329,6 +392,7 @@ export async function uploadSnapshotToCloudSpace(
   excelBuffer?: Buffer,
   options?: { archiveVersioned?: boolean; serialExcelBuffer?: Buffer; backupKind?: 'auto' | 'manual' }
 ): Promise<CloudinaryBackupResult> {
+  const backupDir = getLocalBackupDir();
   if (isBackupUploadInFlight) {
     recordCloudinaryBackupKind('skipped');
     return {
@@ -337,7 +401,7 @@ export async function uploadSnapshotToCloudSpace(
       uploadedToCloudinary: false,
       uploadedExcelToCloudinary: false,
       uploadedSerialExcelToCloudinary: false,
-      localBackupPath: path.join(LOCAL_BACKUP_DIR, 'latest_snapshot.json'),
+      localBackupPath: path.join(backupDir, 'latest_snapshot.json'),
       timestamp: new Date().toISOString(),
       error: 'Another backup upload is already in progress. Please wait a moment.',
     };
@@ -420,13 +484,13 @@ export async function uploadSnapshotToCloudSpace(
       },
     };
 
-    try {
-      fs.writeFileSync(
-        path.join(LOCAL_BACKUP_DIR, 'latest_manifest.json'),
-        JSON.stringify(baseManifest),
-        'utf-8'
-      );
-    } catch {}
+    const serializedBaseManifest = JSON.stringify(baseManifest);
+    const localManifestPath = path.join(backupDir, `manifest_${backupId}.json`);
+    fs.writeFileSync(localManifestPath, serializedBaseManifest, 'utf-8');
+    fs.writeFileSync(path.join(backupDir, 'latest_manifest.json'), serializedBaseManifest, 'utf-8');
+    if (shouldArchive) {
+      fs.writeFileSync(path.join(backupDir, `manifest_${timestampSlug}.json`), serializedBaseManifest, 'utf-8');
+    }
 
     const cfg = getCloudinaryConfig();
     if (!cfg.configured) {
@@ -442,6 +506,7 @@ export async function uploadSnapshotToCloudSpace(
         uploadedExcelToCloudinary: false,
         uploadedSerialExcelToCloudinary: false,
         localBackupPath: localFiles.jsonPath,
+        localManifestPath,
         localExcelPath: localFiles.excelPath,
         localSerialExcelPath: localFiles.serialExcelPath,
         timestamp: now,
@@ -563,7 +628,16 @@ export async function uploadSnapshotToCloudSpace(
 
       const manifestId = `${cfg.folder}/manifest_${backupId}.json`;
       recordCloudinaryUploadAttempt(false);
-      await uploadRawToCloudinary(cfg, JSON.stringify(manifest), 'application/json', manifestId, false);
+      const stagedManifestRes = await uploadRawToCloudinary(
+        cfg,
+        JSON.stringify(manifest),
+        'application/json',
+        manifestId,
+        false
+      );
+      if (!stagedManifestRes?.secure_url) {
+        throw new Error('Staged backup manifest upload missing secure_url');
+      }
       recordCloudinaryUploadAttempt(false);
       await uploadRawToCloudinary(
         cfg,
@@ -624,7 +698,9 @@ export async function uploadSnapshotToCloudSpace(
         latestSerialExcelUrl: latestSerialExcelRes?.secure_url || stagedSerialExcelRes?.secure_url,
         serialExcelSecureUrl: stagedSerialExcelRes?.secure_url,
         publicId: stagedJsonRes.public_id || stagedJsonId,
+        manifestUrl: stagedManifestRes.secure_url,
         localBackupPath: localFiles.jsonPath,
+        localManifestPath,
         localExcelPath: localFiles.excelPath,
         localSerialExcelPath: localFiles.serialExcelPath,
         timestamp: now,
@@ -643,6 +719,7 @@ export async function uploadSnapshotToCloudSpace(
         uploadedSerialExcelToCloudinary: false,
         cloudName: cfg.cloudName,
         localBackupPath: localFiles.jsonPath,
+        localManifestPath,
         localExcelPath: localFiles.excelPath,
         localSerialExcelPath: localFiles.serialExcelPath,
         timestamp: now,
@@ -717,14 +794,15 @@ export async function listCloudSpaceBackups(): Promise<{
 
   // Always include local disk backups too so offline/fallback snapshots are accessible
   try {
+    const backupDir = getLocalBackupDir();
     const localFiles = fs
-      .readdirSync(LOCAL_BACKUP_DIR)
+      .readdirSync(backupDir)
       .filter((f) => f.endsWith('.json') || f.endsWith('.xlsx'))
       .sort()
       .reverse()
       .slice(0, 20);
     localFiles.forEach((file) => {
-      const fullPath = path.join(LOCAL_BACKUP_DIR, file);
+      const fullPath = path.join(backupDir, file);
       const stat = fs.statSync(fullPath);
       const format: 'json' | 'xlsx' = file.endsWith('.xlsx') ? 'xlsx' : 'json';
       backups.push({
@@ -747,42 +825,432 @@ export async function listCloudSpaceBackups(): Promise<{
   };
 }
 
+function validateAllowedCloudinaryUrl(urlStr: string, cloudName: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlStr);
+  } catch {
+    throw createIntegrityError('Invalid Cloudinary snapshot URL', 400);
+  }
+  const expectedPrefix = `/${cloudName}/`;
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.hostname !== 'res.cloudinary.com' ||
+    !parsed.pathname.startsWith(expectedPrefix) ||
+    parsed.pathname.includes('..')
+  ) {
+    throw createIntegrityError('Invalid Cloudinary snapshot URL for configured cloud', 400);
+  }
+  return parsed;
+}
+
+function validateManifestShape(rawManifest: any): BackupManifest {
+  if (!rawManifest || typeof rawManifest !== 'object' || Array.isArray(rawManifest)) {
+    throw createIntegrityError('Backup manifest is malformed or not an object', 400);
+  }
+  const snapFile = rawManifest?.files?.snapshotJson;
+  if (!snapFile || typeof snapFile !== 'object') {
+    throw createIntegrityError('Backup manifest missing snapshotJson entry', 400);
+  }
+  if (typeof snapFile.sha256 !== 'string' || !SHA256_HEX_RE.test(snapFile.sha256.trim())) {
+    throw createIntegrityError('Backup manifest has missing or invalid snapshotJson SHA-256 checksum', 400);
+  }
+  if (typeof snapFile.bytes !== 'number' || !Number.isFinite(snapFile.bytes) || snapFile.bytes <= 0) {
+    throw createIntegrityError('Backup manifest has missing or invalid snapshotJson byte length', 400);
+  }
+  return rawManifest as BackupManifest;
+}
+
+async function fetchRawBytesFromUrl(urlStr: string, cloudName: string, label: string): Promise<Buffer> {
+  validateAllowedCloudinaryUrl(urlStr, cloudName);
+  const res = await fetch(urlStr, { cache: 'no-store', signal: AbortSignal.timeout(30000) });
+  if (!res.ok) {
+    throw createIntegrityError(
+      `Failed to download ${label} from Cloudinary (HTTP ${res.status})`,
+      res.status >= 500 ? 503 : 400
+    );
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.byteLength > MAX_SNAPSHOT_BYTES) {
+    throw createIntegrityError(`${label} exceeds maximum allowed size (${MAX_SNAPSHOT_BYTES} bytes)`, 400);
+  }
+  recordCloudinaryDownload(buf.byteLength);
+  return buf;
+}
+
+function resolveLocalManifestPath(backupDir: string, snapshotFileName: string): string | null {
+  const candidates: string[] = [];
+  const bkMatch = snapshotFileName.match(/^snapshot_(bk_[^/]+)\.json$/);
+  const slugMatch = snapshotFileName.match(/^snapshot_(.+)\.json$/);
+  if (bkMatch) {
+    candidates.push(`manifest_${bkMatch[1]}.json`);
+  } else if (slugMatch) {
+    candidates.push(`manifest_${slugMatch[1]}.json`);
+  } else if (snapshotFileName === 'latest_snapshot.json') {
+    candidates.push('latest_manifest.json');
+  }
+  for (const name of candidates) {
+    const full = path.resolve(backupDir, path.basename(name));
+    if (full.startsWith(backupDir + path.sep) && fs.existsSync(full)) {
+      return full;
+    }
+  }
+  return null;
+}
+
+async function resolveCloudinaryManifest(
+  cfg: CloudinaryConfig,
+  snapshotUrl: URL
+): Promise<BackupManifest | null> {
+  const pathname = snapshotUrl.pathname;
+  const baseName = path.basename(pathname);
+  const strippedVersionPath = pathname.replace(/\/v\d+\//, '/');
+  const dirPath = path.posix.dirname(strippedVersionPath);
+
+  let manifestFileName: string | null = null;
+  const bkMatch = baseName.match(/^snapshot_(bk_[^/]+)\.json$/);
+  if (bkMatch) {
+    manifestFileName = `manifest_${bkMatch[1]}.json`;
+  } else if (baseName === 'latest_snapshot.json') {
+    manifestFileName = 'latest_manifest.json';
+  }
+  if (!manifestFileName) {
+    return null;
+  }
+
+  const directManifestUrl = `https://res.cloudinary.com${dirPath}/${manifestFileName}`;
+  try {
+    const manifestBuf = await fetchRawBytesFromUrl(directManifestUrl, cfg.cloudName, 'backup manifest');
+    const parsed = JSON.parse(manifestBuf.toString('utf-8'));
+    return validateManifestShape(parsed);
+  } catch (err: any) {
+    if (err?.statusCode === 400 && /HTTP 404/i.test(String(err?.message || ''))) {
+      // Fallback: resolve exact secure_url via Cloudinary Admin raw resource listing
+      try {
+        const auth = Buffer.from(`${cfg.apiKey}:${cfg.apiSecret}`).toString('base64');
+        const targetPrefix = `${cfg.folder}/${manifestFileName.replace(/\.json$/, '')}`;
+        const listUrl = `https://api.cloudinary.com/v1_1/${encodeURIComponent(
+          cfg.cloudName
+        )}/resources/raw?type=upload&prefix=${encodeURIComponent(targetPrefix)}&max_results=5`;
+        const listRes = await fetch(listUrl, {
+          headers: { Authorization: `Basic ${auth}` },
+          signal: AbortSignal.timeout(15000),
+        });
+        if (listRes.ok) {
+          const listJson: any = await listRes.json();
+          const resources = Array.isArray(listJson?.resources) ? listJson.resources : [];
+          const matched = resources.find(
+            (r: any) => path.basename(String(r?.public_id || '')) === manifestFileName && r?.secure_url
+          );
+          if (matched?.secure_url) {
+            const manifestBuf = await fetchRawBytesFromUrl(
+              String(matched.secure_url),
+              cfg.cloudName,
+              'backup manifest'
+            );
+            return validateManifestShape(JSON.parse(manifestBuf.toString('utf-8')));
+          }
+        }
+      } catch {
+        // Fall through to missing manifest handling
+      }
+      return null;
+    }
+    throw err;
+  }
+}
+
 export async function readCloudSpaceSnapshot(input: {
   source: 'cloudinary' | 'local_disk';
   secureUrl?: string;
   fileName?: string;
+  requireChecksum?: boolean;
+  verifyAttachments?: boolean;
+  allowLegacyWithoutManifest?: boolean;
 }): Promise<any> {
+  const requireChecksum = input.requireChecksum !== false;
+  const allowLegacyWithoutManifest = Boolean(input.allowLegacyWithoutManifest);
+  const verifyAttachments = Boolean(input.verifyAttachments);
+
   if (input.source === 'local_disk') {
+    const backupDir = getLocalBackupDir();
     const safeName = path.basename(String(input.fileName || 'latest_snapshot.json'));
-    if (!safeName.endsWith('.json')) {
-      throw new Error('Invalid snapshot filename');
+    if (!safeName.endsWith('.json') || safeName.startsWith('manifest_') || safeName === 'latest_manifest.json') {
+      throw createIntegrityError('Invalid snapshot filename', 400);
     }
-    const targetPath = path.resolve(LOCAL_BACKUP_DIR, safeName);
-    if (!targetPath.startsWith(LOCAL_BACKUP_DIR + path.sep) || !fs.existsSync(targetPath)) {
-      throw new Error('Local backup snapshot not found');
+    const targetPath = path.resolve(backupDir, safeName);
+    if (!targetPath.startsWith(backupDir + path.sep) || !fs.existsSync(targetPath)) {
+      throw createIntegrityError('Local backup snapshot not found', 404);
     }
-    const raw = fs.readFileSync(targetPath, 'utf-8');
-    return JSON.parse(raw);
+    const rawBuf = fs.readFileSync(targetPath);
+    if (rawBuf.byteLength > MAX_SNAPSHOT_BYTES) {
+      throw createIntegrityError('Snapshot exceeds maximum allowed size', 400);
+    }
+
+    const manifestPath = resolveLocalManifestPath(backupDir, safeName);
+    if (!manifestPath) {
+      if (requireChecksum && !allowLegacyWithoutManifest) {
+        throw createIntegrityError(
+          `Missing integrity manifest for local snapshot "${safeName}". Protected backups require SHA-256 verification.`,
+          400
+        );
+      }
+    } else {
+      let manifest: BackupManifest;
+      try {
+        manifest = validateManifestShape(JSON.parse(fs.readFileSync(manifestPath, 'utf-8')));
+      } catch (err: any) {
+        throw createIntegrityError(
+          err?.message || 'Local backup manifest is corrupted or unreadable',
+          400
+        );
+      }
+      const expected = manifest.files.snapshotJson;
+      if (rawBuf.byteLength !== expected.bytes) {
+        throw createIntegrityError(
+          `Snapshot byte size mismatch (expected ${expected.bytes}B, got ${rawBuf.byteLength}B)`,
+          400
+        );
+      }
+      if (!verifySha256Hex(rawBuf, expected.sha256)) {
+        throw createIntegrityError('Snapshot SHA-256 checksum verification failed (corrupted or modified file)', 400);
+      }
+      if (verifyAttachments) {
+        for (const [label, entry] of [
+          ['stockRegisterXlsx', manifest.files.stockRegisterXlsx],
+          ['serialHistoryXlsx', manifest.files.serialHistoryXlsx],
+        ] as const) {
+          if (!entry) continue;
+          const fileName = path.basename(String(entry.publicId || ''));
+          if (!fileName) continue;
+          const attPath = path.resolve(backupDir, fileName);
+          if (!attPath.startsWith(backupDir + path.sep) || !fs.existsSync(attPath)) {
+            if (entry.required) {
+              throw createIntegrityError(`Required backup attachment missing: ${label}`, 400);
+            }
+            continue;
+          }
+          const attBuf = fs.readFileSync(attPath);
+          if (attBuf.byteLength !== entry.bytes || !verifySha256Hex(attBuf, entry.sha256)) {
+            throw createIntegrityError(`Backup attachment SHA-256 verification failed for ${label}`, 400);
+          }
+        }
+      }
+    }
+
+    try {
+      return JSON.parse(rawBuf.toString('utf-8'));
+    } catch {
+      throw createIntegrityError('Local backup snapshot contains invalid JSON', 400);
+    }
   }
 
   const cfg = getCloudinaryConfig();
   if (!cfg.configured) {
-    throw new Error('Cloudinary is not configured in server environment');
+    throw createIntegrityError('Cloudinary is not configured in server environment', 503);
   }
 
   const urlStr = String(input.secureUrl || '').trim();
-  const allowedPrefix = `https://res.cloudinary.com/${cfg.cloudName}/`;
-  if (!urlStr.startsWith(allowedPrefix)) {
-    throw new Error('Invalid Cloudinary snapshot URL for configured cloud');
+  const parsedUrl = validateAllowedCloudinaryUrl(urlStr, cfg.cloudName);
+  const rawBuf = await fetchRawBytesFromUrl(urlStr, cfg.cloudName, 'snapshot JSON');
+
+  const manifest = await resolveCloudinaryManifest(cfg, parsedUrl);
+  if (!manifest) {
+    if (requireChecksum && !allowLegacyWithoutManifest) {
+      throw createIntegrityError(
+        'Missing integrity manifest for Cloudinary snapshot. Protected backups require SHA-256 verification.',
+        400
+      );
+    }
+  } else {
+    const expected = manifest.files.snapshotJson;
+    if (rawBuf.byteLength !== expected.bytes) {
+      throw createIntegrityError(
+        `Cloudinary snapshot byte size mismatch (expected ${expected.bytes}B, got ${rawBuf.byteLength}B)`,
+        400
+      );
+    }
+    if (!verifySha256Hex(rawBuf, expected.sha256)) {
+      throw createIntegrityError(
+        'Cloudinary snapshot SHA-256 checksum verification failed (corrupted or modified file)',
+        400
+      );
+    }
+    if (verifyAttachments) {
+      for (const [label, entry] of [
+        ['stockRegisterXlsx', manifest.files.stockRegisterXlsx],
+        ['serialHistoryXlsx', manifest.files.serialHistoryXlsx],
+      ] as const) {
+        if (!entry || !entry.secureUrl) {
+          if (entry?.required) {
+            throw createIntegrityError(`Required backup attachment URL missing: ${label}`, 400);
+          }
+          continue;
+        }
+        const attBuf = await fetchRawBytesFromUrl(entry.secureUrl, cfg.cloudName, label);
+        if (attBuf.byteLength !== entry.bytes || !verifySha256Hex(attBuf, entry.sha256)) {
+          throw createIntegrityError(`Backup attachment SHA-256 verification failed for ${label}`, 400);
+        }
+      }
+    }
   }
 
-  const res = await fetch(urlStr, { cache: 'no-store', signal: AbortSignal.timeout(30000) });
-  if (!res.ok) {
-    throw new Error(`Failed to download Cloudinary snapshot (HTTP ${res.status})`);
+  try {
+    return JSON.parse(rawBuf.toString('utf-8'));
+  } catch {
+    throw createIntegrityError('Cloudinary snapshot contains invalid JSON', 400);
   }
-  const rawText = await res.text();
-  recordCloudinaryDownload(Buffer.byteLength(rawText, 'utf-8'));
-  return JSON.parse(rawText);
+}
+
+export async function verifyBackupIntegrity(
+  backupResult: CloudinaryBackupResult,
+  expectedPayload: any,
+  expectedSha256: string
+): Promise<BackupIntegrityVerificationResult> {
+  if (!backupResult || !backupResult.success) {
+    throw createIntegrityError(
+      backupResult?.error || 'Safety backup did not complete successfully',
+      503
+    );
+  }
+  if (!SHA256_HEX_RE.test(String(expectedSha256 || '').trim())) {
+    throw createIntegrityError('Invalid expected SHA-256 digest for safety backup verification', 500);
+  }
+
+  const expectedStats = expectedPayload?.stats || {};
+  const assertParsedMatches = (parsed: any) => {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw createIntegrityError('Safety backup read-back payload is not a valid object', 503);
+    }
+    if (expectedPayload?.version !== undefined && parsed.version !== expectedPayload.version) {
+      throw createIntegrityError('Safety backup version mismatch on read-back verification', 503);
+    }
+    if (expectedPayload?.app !== undefined && parsed.app !== expectedPayload.app) {
+      throw createIntegrityError('Safety backup app identifier mismatch on read-back verification', 503);
+    }
+    const readStats = parsed.stats || {};
+    for (const key of [
+      'records',
+      'serials',
+      'chargerBoxes',
+      'chargerBoxTransactions',
+      'transfers',
+    ]) {
+      if (
+        expectedStats[key] !== undefined &&
+        Number(readStats[key]) !== Number(expectedStats[key])
+      ) {
+        throw createIntegrityError(
+          `Safety backup stats mismatch for ${key} (expected ${expectedStats[key]}, got ${readStats[key]})`,
+          503
+        );
+      }
+    }
+  };
+
+  if (backupResult.cloudinaryConfigured) {
+    if (!backupResult.uploadedToCloudinary || !backupResult.secureUrl) {
+      throw createIntegrityError(
+        'Safety backup was not uploaded to Cloudinary despite Cloudinary being configured',
+        503
+      );
+    }
+    const cfg = getCloudinaryConfig();
+    if (!cfg.configured) {
+      throw createIntegrityError('Cloudinary configuration became unavailable during backup verification', 503);
+    }
+
+    const parsedSnapshotUrl = validateAllowedCloudinaryUrl(backupResult.secureUrl, cfg.cloudName);
+    const manifest = backupResult.manifestUrl
+      ? validateManifestShape(
+          JSON.parse(
+            (await fetchRawBytesFromUrl(backupResult.manifestUrl, cfg.cloudName, 'safety backup manifest')).toString(
+              'utf-8'
+            )
+          )
+        )
+      : await resolveCloudinaryManifest(cfg, parsedSnapshotUrl);
+
+    if (!manifest) {
+      throw createIntegrityError('Safety backup manifest could not be read back from Cloudinary', 503);
+    }
+    if (backupResult.backupId && manifest.backupId !== backupResult.backupId) {
+      throw createIntegrityError('Safety backup manifest backupId mismatch on read-back verification', 503);
+    }
+    if (!SHA256_HEX_RE.test(manifest.files.snapshotJson.sha256)) {
+      throw createIntegrityError('Safety backup manifest missing valid SHA-256 checksum', 503);
+    }
+    const manifestDigestMatch = crypto.timingSafeEqual(
+      Buffer.from(manifest.files.snapshotJson.sha256.trim().toLowerCase(), 'hex'),
+      Buffer.from(expectedSha256.trim().toLowerCase(), 'hex')
+    );
+    if (!manifestDigestMatch) {
+      throw createIntegrityError('Safety backup manifest SHA-256 does not match exported payload', 503);
+    }
+
+    const rawBuf = await fetchRawBytesFromUrl(backupResult.secureUrl, cfg.cloudName, 'safety backup snapshot');
+    if (rawBuf.byteLength !== manifest.files.snapshotJson.bytes) {
+      throw createIntegrityError(
+        `Safety backup read-back size mismatch (expected ${manifest.files.snapshotJson.bytes}B, got ${rawBuf.byteLength}B)`,
+        503
+      );
+    }
+    if (!verifySha256Hex(rawBuf, expectedSha256)) {
+      throw createIntegrityError('Safety backup read-back SHA-256 checksum mismatch', 503);
+    }
+    assertParsedMatches(JSON.parse(rawBuf.toString('utf-8')));
+
+    return {
+      verified: true,
+      source: 'cloudinary',
+      bytes: rawBuf.byteLength,
+      sha256: computeSha256Hex(rawBuf),
+    };
+  }
+
+  // Local disk fallback verification (only when Cloudinary is NOT configured)
+  const backupDir = getLocalBackupDir();
+  const localPath = backupResult.localBackupPath;
+  if (!localPath || !fs.existsSync(localPath)) {
+    throw createIntegrityError('Local safety backup file not found for read-back verification', 503);
+  }
+  const manifestPath =
+    backupResult.localManifestPath ||
+    (backupResult.backupId ? path.join(backupDir, `manifest_${backupResult.backupId}.json`) : null) ||
+    resolveLocalManifestPath(backupDir, path.basename(localPath));
+  if (!manifestPath || !fs.existsSync(manifestPath)) {
+    throw createIntegrityError('Local safety backup manifest not found for read-back verification', 503);
+  }
+  const manifest = validateManifestShape(JSON.parse(fs.readFileSync(manifestPath, 'utf-8')));
+  if (backupResult.backupId && manifest.backupId !== backupResult.backupId) {
+    throw createIntegrityError('Local safety backup manifest backupId mismatch', 503);
+  }
+  const manifestDigestMatch = crypto.timingSafeEqual(
+    Buffer.from(manifest.files.snapshotJson.sha256.trim().toLowerCase(), 'hex'),
+    Buffer.from(expectedSha256.trim().toLowerCase(), 'hex')
+  );
+  if (!manifestDigestMatch) {
+    throw createIntegrityError('Local safety backup manifest SHA-256 does not match exported payload', 503);
+  }
+
+  const rawBuf = fs.readFileSync(localPath);
+  if (rawBuf.byteLength !== manifest.files.snapshotJson.bytes) {
+    throw createIntegrityError(
+      `Local safety backup read-back size mismatch (expected ${manifest.files.snapshotJson.bytes}B, got ${rawBuf.byteLength}B)`,
+      503
+    );
+  }
+  if (!verifySha256Hex(rawBuf, expectedSha256)) {
+    throw createIntegrityError('Local safety backup read-back SHA-256 checksum mismatch', 503);
+  }
+  assertParsedMatches(JSON.parse(rawBuf.toString('utf-8')));
+
+  return {
+    verified: true,
+    source: 'local_disk',
+    bytes: rawBuf.byteLength,
+    sha256: computeSha256Hex(rawBuf),
+  };
 }
 
 export async function purgeAndResetCloudSpace(
@@ -792,9 +1260,10 @@ export async function purgeAndResetCloudSpace(
 ): Promise<CloudinaryBackupResult> {
   // 1. Delete all old local disk backup files
   try {
-    const files = fs.readdirSync(LOCAL_BACKUP_DIR);
+    const backupDir = getLocalBackupDir();
+    const files = fs.readdirSync(backupDir);
     for (const file of files) {
-      const fullPath = path.join(LOCAL_BACKUP_DIR, file);
+      const fullPath = path.join(backupDir, file);
       try {
         if (fs.statSync(fullPath).isFile()) {
           fs.unlinkSync(fullPath);

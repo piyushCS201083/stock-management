@@ -61,12 +61,15 @@ import {
 } from '../src/utils/chargerBox.ts';
 import {
   uploadSnapshotToCloudSpace,
+  verifyBackupIntegrity,
   purgeAndResetCloudSpace,
   getCloudinaryConfig,
   getCloudinaryStatus,
   listCloudSpaceBackups,
   type CloudinaryBackupResult,
+  type BackupIntegrityVerificationResult,
 } from './cloudinary.ts';
+import { computeSha256Hex } from './security.ts';
 import {
   buildStockDatabaseExcelBuffer,
   buildSerialHistoryExcelBuffer,
@@ -848,12 +851,34 @@ interface PgTxContext {
 const pgTxStorage = new AsyncLocalStorage<PgTxContext>();
 const inProcessLockStorage = new AsyncLocalStorage<Set<string>>();
 const dbKeyLockQueues = new Map<string, Promise<void>>();
+let nonPgRestoreBarrier: Promise<void> | null = null;
 
 const CHARGER_DOMAIN_LOCK_ORDER: readonly string[] = [
+  'system:full_restore',
   'meta:branch_transfers',
   'atomic:charger_box_store',
   'meta:charger_ledgers',
   'meta:charger_serials',
+];
+
+const FULL_RESTORE_LOCK_KEYS: readonly string[] = [
+  'system:full_restore',
+  'meta:branch_transfers',
+  'atomic:charger_box_store',
+  'meta:charger_ledgers',
+  'meta:charger_serials',
+  'meta:vehicle_ledgers',
+  'meta:vehicle_serials',
+  'meta:chassis_ledgers',
+  'meta:chassis_serials',
+  'meta:motor_ledgers',
+  'meta:motor_serials',
+  'meta:controller_ledgers',
+  'meta:controller_serials',
+  'factory:manufacturing',
+  'meta:charger_records',
+  'meta:vehicle_records',
+  'serials:bulk',
 ];
 
 function sortDbLockKeysCanonical(lockKeys: string[]): string[] {
@@ -950,6 +975,11 @@ async function withDbKeyLock<T>(lockKey: string, fn: () => Promise<T>): Promise<
   const activeInProcessLocks = inProcessLockStorage.getStore();
   if (activeInProcessLocks && activeInProcessLocks.has(lockKey)) {
     return fn();
+  }
+
+  // Wait for any active in-process full restore barrier on top-level non-restore operations
+  if (nonPgRestoreBarrier && !activeInProcessLocks?.has('system:full_restore') && lockKey !== 'system:full_restore') {
+    await nonPgRestoreBarrier.catch(() => undefined);
   }
 
   // Top-level or nested acquisition: serialize in-process callers on the same key first
@@ -7208,6 +7238,445 @@ export async function triggerCloudSpaceBackupNow(
   }
 }
 
+const MAX_RESTORE_SNAPSHOT_BYTES = 50 * 1024 * 1024; // 50 MB hard cap
+
+const EXCLUDED_RESTORE_METADATA_KEYS = new Set<string>([
+  'branch_credentials',
+  'admin_credentials',
+  'session_secrets',
+  'backup_schedule_meta',
+  'reset_epoch',
+]);
+
+interface RestoreSnapshotMetaSpec {
+  stateField: keyof DatabaseState;
+  metaKey: string;
+  kind: 'map' | 'array';
+  idField?: string;
+}
+
+const RESTORE_METADATA_SPECS: readonly RestoreSnapshotMetaSpec[] = [
+  { stateField: 'columns', metaKey: 'columns', kind: 'array', idField: 'id' },
+  { stateField: 'teamMembers', metaKey: 'team_members', kind: 'array', idField: 'id' },
+  { stateField: 'chargerLedgers', metaKey: 'charger_ledgers', kind: 'map' },
+  { stateField: 'chargerColumns', metaKey: 'charger_columns', kind: 'array', idField: 'id' },
+  { stateField: 'chargerSerials', metaKey: 'charger_serials', kind: 'map' },
+  { stateField: 'chargerBoxes', metaKey: 'charger_boxes', kind: 'map', idField: 'id' },
+  { stateField: 'chargerBoxTransactions', metaKey: 'charger_box_transactions', kind: 'array', idField: 'id' },
+  { stateField: 'vehicleLedgers', metaKey: 'vehicle_ledgers', kind: 'map' },
+  { stateField: 'vehicleColumns', metaKey: 'vehicle_columns', kind: 'array', idField: 'id' },
+  { stateField: 'vehicleSerials', metaKey: 'vehicle_serials', kind: 'map' },
+  { stateField: 'chassisLedgers', metaKey: 'chassis_ledgers', kind: 'map' },
+  { stateField: 'chassisColumns', metaKey: 'chassis_columns', kind: 'array', idField: 'id' },
+  { stateField: 'chassisSerials', metaKey: 'chassis_serials', kind: 'map' },
+  { stateField: 'motorLedgers', metaKey: 'motor_ledgers', kind: 'map' },
+  { stateField: 'motorColumns', metaKey: 'motor_columns', kind: 'array', idField: 'id' },
+  { stateField: 'motorSerials', metaKey: 'motor_serials', kind: 'map' },
+  { stateField: 'controllerLedgers', metaKey: 'controller_ledgers', kind: 'map' },
+  { stateField: 'controllerColumns', metaKey: 'controller_columns', kind: 'array', idField: 'id' },
+  { stateField: 'controllerSerials', metaKey: 'controller_serials', kind: 'map' },
+  { stateField: 'manufacturingLogs', metaKey: 'manufacturing_logs', kind: 'map' },
+  { stateField: 'chargerRecords', metaKey: 'charger_records', kind: 'map' },
+  { stateField: 'vehicleRecords', metaKey: 'vehicle_records', kind: 'map' },
+  { stateField: 'branchTransfers', metaKey: 'branch_transfers', kind: 'array', idField: 'id' },
+];
+
+export interface RestoreVerifiedCounts {
+  records: number;
+  serials: number;
+  chargerLedgers: number;
+  chargerSerials: number;
+  chargerBoxes: number;
+  chargerBoxTransactions: number;
+  vehicleLedgers: number;
+  vehicleSerials: number;
+  chassisLedgers: number;
+  chassisSerials: number;
+  motorLedgers: number;
+  motorSerials: number;
+  controllerLedgers: number;
+  controllerSerials: number;
+  manufacturingLogs: number;
+  chargerRecords: number;
+  vehicleRecords: number;
+  transfers: number;
+}
+
+interface RestoreTestAdapters {
+  exportPreRestoreSnapshot?: () => Promise<any>;
+  uploadSafetyBackup?: typeof uploadSnapshotToCloudSpace;
+  verifySafetyBackup?: (
+    backupResult: CloudinaryBackupResult,
+    expectedPayload: any,
+    expectedSha256: string
+  ) => Promise<BackupIntegrityVerificationResult>;
+  beforeCommitHook?: () => Promise<void>;
+  postRestoreVerifyHook?: () => Promise<void>;
+}
+
+let restoreTestAdapters: RestoreTestAdapters = {};
+
+function isPlainObject(value: unknown): value is Record<string, any> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function parsePgJsonData(raw: any): any {
+  if (typeof raw === 'string') {
+    return JSON.parse(raw);
+  }
+  return raw;
+}
+
+function mergeArrayById(existing: any[] | undefined, incoming: any[], idField = 'id'): any[] {
+  const existingArr = Array.isArray(existing) ? existing : [];
+  const merged: any[] = [];
+  const indexById = new Map<string, number>();
+
+  for (const item of existingArr) {
+    if (isPlainObject(item) && typeof item[idField] === 'string' && item[idField].trim()) {
+      indexById.set(item[idField].trim(), merged.length);
+    }
+    merged.push(item);
+  }
+
+  for (const item of incoming) {
+    if (isPlainObject(item) && typeof item[idField] === 'string' && item[idField].trim()) {
+      const id = item[idField].trim();
+      const idx = indexById.get(id);
+      if (idx !== undefined) {
+        merged[idx] = item;
+      } else {
+        indexById.set(id, merged.length);
+        merged.push(item);
+      }
+    } else {
+      merged.push(item);
+    }
+  }
+
+  return merged;
+}
+
+function validateMapEntries(
+  mapObj: unknown,
+  label: string,
+  options?: { requireIdField?: string; checkDuplicateIdField?: string; checkNonEmptyDate?: boolean; checkSerialNo?: boolean }
+): Record<string, any> {
+  if (!isPlainObject(mapObj)) {
+    throw createHttpError(`Invalid snapshot payload: ${label} must be an object map`, 400);
+  }
+  const seenIds = new Set<string>();
+  for (const [key, entry] of Object.entries(mapObj)) {
+    if (!key || !key.trim()) {
+      throw createHttpError(`Invalid snapshot payload: ${label} contains an empty key`, 400);
+    }
+    if (!isPlainObject(entry)) {
+      throw createHttpError(`Invalid snapshot payload: ${label}[${key}] must be an object`, 400);
+    }
+    if (options?.checkNonEmptyDate && entry.date !== undefined) {
+      if (typeof entry.date !== 'string' || !entry.date.trim()) {
+        throw createHttpError(`Invalid snapshot payload: ${label}[${key}] has invalid date`, 400);
+      }
+    }
+    if (options?.checkSerialNo && entry.serialNo !== undefined) {
+      if (typeof entry.serialNo !== 'string' || !entry.serialNo.trim()) {
+        throw createHttpError(`Invalid snapshot payload: ${label}[${key}] has invalid serialNo`, 400);
+      }
+    }
+    if (options?.requireIdField) {
+      const idVal = entry[options.requireIdField];
+      if (typeof idVal !== 'string' || !idVal.trim()) {
+        throw createHttpError(
+          `Invalid snapshot payload: ${label}[${key}] is missing valid ${options.requireIdField}`,
+          400
+        );
+      }
+    }
+    if (options?.checkDuplicateIdField) {
+      const idVal = entry[options.checkDuplicateIdField];
+      if (typeof idVal === 'string' && idVal.trim()) {
+        const normalized = idVal.trim();
+        if (seenIds.has(normalized)) {
+          throw createHttpError(
+            `Invalid snapshot payload: duplicate ${options.checkDuplicateIdField} "${normalized}" in ${label}`,
+            400
+          );
+        }
+        seenIds.add(normalized);
+      }
+    }
+  }
+  return mapObj;
+}
+
+function validateArrayEntries(
+  arrVal: unknown,
+  label: string,
+  options?: { requireIdField?: string; checkDuplicateIdField?: string }
+): any[] {
+  if (!Array.isArray(arrVal)) {
+    throw createHttpError(`Invalid snapshot payload: ${label} must be an array`, 400);
+  }
+  const seenIds = new Set<string>();
+  for (let i = 0; i < arrVal.length; i++) {
+    const entry = arrVal[i];
+    if (!isPlainObject(entry)) {
+      throw createHttpError(`Invalid snapshot payload: ${label}[${i}] must be an object`, 400);
+    }
+    if (options?.requireIdField) {
+      const idVal = entry[options.requireIdField];
+      if (typeof idVal !== 'string' || !idVal.trim()) {
+        throw createHttpError(
+          `Invalid snapshot payload: ${label}[${i}] is missing valid ${options.requireIdField}`,
+          400
+        );
+      }
+    }
+    if (options?.checkDuplicateIdField) {
+      const idVal = entry[options.checkDuplicateIdField];
+      if (typeof idVal === 'string' && idVal.trim()) {
+        const normalized = idVal.trim();
+        if (seenIds.has(normalized)) {
+          throw createHttpError(
+            `Invalid snapshot payload: duplicate ${options.checkDuplicateIdField} "${normalized}" in ${label}`,
+            400
+          );
+        }
+        seenIds.add(normalized);
+      }
+    }
+  }
+  return arrVal;
+}
+
+function validateRestoreSnapshot(rawSnapshot: any): {
+  records: Record<string, DayRecord>;
+  serials: Record<string, BatterySerialItem>;
+  hasSerials: boolean;
+  presentMeta: Map<string, { spec: RestoreSnapshotMetaSpec; value: any }>;
+  preview: {
+    records: number;
+    serials: number;
+    chargerLedgers: number;
+    chargerSerials: number;
+    chargerBoxes: number;
+    chargerBoxTransactions: number;
+    vehicleLedgers: number;
+    vehicleSerials: number;
+    chassisLedgers: number;
+    chassisSerials: number;
+    motorLedgers: number;
+    motorSerials: number;
+    controllerLedgers: number;
+    controllerSerials: number;
+    manufacturingLogs: number;
+    chargerRecords: number;
+    vehicleRecords: number;
+    transfers: number;
+    hasCredentialsIncluded: boolean;
+  };
+} {
+  if (!isPlainObject(rawSnapshot)) {
+    throw createHttpError('Invalid snapshot payload: root must be an object', 400);
+  }
+
+  let serializedBytes = 0;
+  try {
+    serializedBytes = Buffer.byteLength(JSON.stringify(rawSnapshot), 'utf-8');
+  } catch {
+    throw createHttpError('Invalid snapshot payload: payload is not JSON-serializable', 400);
+  }
+  if (serializedBytes > MAX_RESTORE_SNAPSHOT_BYTES) {
+    throw createHttpError(
+      `Invalid snapshot payload: exceeds maximum allowed size (${MAX_RESTORE_SNAPSHOT_BYTES} bytes)`,
+      400
+    );
+  }
+
+  if (rawSnapshot.version !== undefined && rawSnapshot.version !== 1) {
+    throw createHttpError(`Unsupported snapshot version: ${String(rawSnapshot.version)}`, 400);
+  }
+  if (rawSnapshot.app !== undefined && rawSnapshot.app !== 'battery-stock-register') {
+    throw createHttpError(`Invalid snapshot app identifier: ${String(rawSnapshot.app)}`, 400);
+  }
+
+  const state = rawSnapshot.state !== undefined ? rawSnapshot.state : rawSnapshot;
+  if (!isPlainObject(state)) {
+    throw createHttpError('Invalid snapshot payload: state must be an object', 400);
+  }
+  if (!('records' in state) || !isPlainObject(state.records)) {
+    throw createHttpError('Invalid snapshot payload: missing records map', 400);
+  }
+
+  const records = validateMapEntries(state.records, 'records', {
+    checkNonEmptyDate: true,
+  }) as Record<string, DayRecord>;
+
+  const hasSerials = state.serials !== undefined;
+  const serials = (
+    hasSerials
+      ? validateMapEntries(state.serials, 'serials', { checkSerialNo: true })
+      : {}
+  ) as Record<string, BatterySerialItem>;
+
+  const presentMeta = new Map<string, { spec: RestoreSnapshotMetaSpec; value: any }>();
+  for (const spec of RESTORE_METADATA_SPECS) {
+    const rawVal = state[spec.stateField];
+    if (rawVal === undefined) continue;
+
+    if (spec.kind === 'array') {
+      const requireId =
+        spec.stateField === 'branchTransfers' || spec.stateField === 'chargerBoxTransactions'
+          ? 'id'
+          : undefined;
+      const validatedArr = validateArrayEntries(rawVal, String(spec.stateField), {
+        requireIdField: requireId,
+        checkDuplicateIdField: spec.idField,
+      });
+      presentMeta.set(spec.metaKey, { spec, value: validatedArr });
+    } else {
+      const requireId = spec.stateField === 'chargerBoxes' ? 'id' : undefined;
+      const validatedMap = validateMapEntries(rawVal, String(spec.stateField), {
+        requireIdField: requireId,
+        checkDuplicateIdField: spec.idField,
+      });
+      presentMeta.set(spec.metaKey, { spec, value: validatedMap });
+    }
+  }
+
+  const countMap = (key: string) => {
+    const entry = presentMeta.get(key);
+    return entry ? Object.keys(entry.value).length : 0;
+  };
+  const countArr = (key: string) => {
+    const entry = presentMeta.get(key);
+    return entry && Array.isArray(entry.value) ? entry.value.length : 0;
+  };
+
+  return {
+    records,
+    serials,
+    hasSerials,
+    presentMeta,
+    preview: {
+      records: Object.keys(records).length,
+      serials: Object.keys(serials).length,
+      chargerLedgers: countMap('charger_ledgers'),
+      chargerSerials: countMap('charger_serials'),
+      chargerBoxes: countMap('charger_boxes'),
+      chargerBoxTransactions: countArr('charger_box_transactions'),
+      vehicleLedgers: countMap('vehicle_ledgers'),
+      vehicleSerials: countMap('vehicle_serials'),
+      chassisLedgers: countMap('chassis_ledgers'),
+      chassisSerials: countMap('chassis_serials'),
+      motorLedgers: countMap('motor_ledgers'),
+      motorSerials: countMap('motor_serials'),
+      controllerLedgers: countMap('controller_ledgers'),
+      controllerSerials: countMap('controller_serials'),
+      manufacturingLogs: countMap('manufacturing_logs'),
+      chargerRecords: countMap('charger_records'),
+      vehicleRecords: countMap('vehicle_records'),
+      transfers: countArr('branch_transfers'),
+      // Credentials are intentionally excluded from snapshots for security
+      hasCredentialsIncluded: Boolean(state.branchCredentials || state.adminCredentials),
+    },
+  };
+}
+
+function assertMapKeysAndCount(
+  label: string,
+  expected: Record<string, any>,
+  actual: Record<string, any>
+): void {
+  const expectedKeys = Object.keys(expected);
+  const actualKeys = Object.keys(actual);
+  if (actualKeys.length !== expectedKeys.length) {
+    throw createHttpError(
+      `Post-restore verification failed for ${label}: expected ${expectedKeys.length} entries, found ${actualKeys.length}`,
+      500
+    );
+  }
+  for (const key of expectedKeys) {
+    if (!Object.prototype.hasOwnProperty.call(actual, key)) {
+      throw createHttpError(
+        `Post-restore verification failed for ${label}: missing expected key "${key}"`,
+        500
+      );
+    }
+  }
+}
+
+function assertArrayIdsAndCount(
+  label: string,
+  expected: any[],
+  actual: any[],
+  idField = 'id'
+): void {
+  if (!Array.isArray(actual) || actual.length !== expected.length) {
+    throw createHttpError(
+      `Post-restore verification failed for ${label}: expected ${expected.length} entries, found ${Array.isArray(actual) ? actual.length : 'non-array'}`,
+      500
+    );
+  }
+  const actualIds = new Set<string>();
+  for (const item of actual) {
+    if (isPlainObject(item) && typeof item[idField] === 'string' && item[idField].trim()) {
+      actualIds.add(item[idField].trim());
+    }
+  }
+  for (const item of expected) {
+    if (isPlainObject(item) && typeof item[idField] === 'string' && item[idField].trim()) {
+      const id = item[idField].trim();
+      if (!actualIds.has(id)) {
+        throw createHttpError(
+          `Post-restore verification failed for ${label}: missing expected ${idField} "${id}"`,
+          500
+        );
+      }
+    }
+  }
+}
+
+function assertChargerBoxOwnership(
+  expectedBoxes: Record<string, any>,
+  actualBoxes: Record<string, any>
+): void {
+  assertMapKeysAndCount('chargerBoxes', expectedBoxes, actualBoxes);
+  for (const [key, expBox] of Object.entries(expectedBoxes)) {
+    const actBox = actualBoxes[key];
+    if (!isPlainObject(actBox)) {
+      throw createHttpError(`Post-restore verification failed for chargerBoxes[${key}]: invalid entry`, 500);
+    }
+    if (actBox.id !== expBox.id || actBox.status !== expBox.status || actBox.activeTransferId !== expBox.activeTransferId) {
+      throw createHttpError(
+        `Post-restore verification failed for chargerBoxes[${key}]: ownership or status mismatch`,
+        500
+      );
+    }
+  }
+}
+
+function assertBranchTransferOwnership(expected: any[], actual: any[]): void {
+  assertArrayIdsAndCount('branchTransfers', expected, actual, 'id');
+  const actualById = new Map<string, any>();
+  for (const tr of actual) {
+    if (isPlainObject(tr) && typeof tr.id === 'string') {
+      actualById.set(tr.id.trim(), tr);
+    }
+  }
+  for (const exp of expected) {
+    if (isPlainObject(exp) && typeof exp.id === 'string') {
+      const act = actualById.get(exp.id.trim());
+      if (!act || act.status !== exp.status || act.fromBranchId !== exp.fromBranchId || act.toBranchId !== exp.toBranchId) {
+        throw createHttpError(
+          `Post-restore verification failed for branchTransfers[${exp.id}]: status or branch ownership mismatch`,
+          500
+        );
+      }
+    }
+  }
+}
+
 export async function restoreFullDatabaseSnapshot(
   rawSnapshot: any,
   options?: { dryRun?: boolean; mode?: 'merge' | 'replace' }
@@ -7215,299 +7684,633 @@ export async function restoreFullDatabaseSnapshot(
   success: boolean;
   dryRun: boolean;
   mode: 'merge' | 'replace';
+  atomicity?: 'postgresql_transaction' | 'best_effort_non_transactional';
   restoredRecords: number;
   restoredSerials: number;
   safetyBackupCreated?: boolean;
+  safetyBackupVerified?: boolean;
   safetyBackupPath?: string;
+  safetyBackupSha256?: string;
   preview?: {
     records: number;
     serials: number;
     chargerLedgers: number;
     chargerSerials: number;
+    chargerBoxes: number;
+    chargerBoxTransactions: number;
     vehicleLedgers: number;
     vehicleSerials: number;
+    chassisLedgers: number;
+    chassisSerials: number;
+    motorLedgers: number;
+    motorSerials: number;
+    controllerLedgers: number;
+    controllerSerials: number;
+    manufacturingLogs: number;
+    chargerRecords: number;
+    vehicleRecords: number;
     transfers: number;
     hasCredentialsIncluded: boolean;
   };
-  verifiedCounts?: {
-    records: number;
-    serials: number;
-    transfers: number;
-  };
+  verifiedCounts?: RestoreVerifiedCounts;
   timestamp: string;
 }> {
   await assertRemoteDbReadyIfConfigured();
 
-  const state = rawSnapshot?.state || rawSnapshot;
-  if (!state || typeof state !== 'object' || !state.records || typeof state.records !== 'object' || Array.isArray(state.records)) {
-    throw new Error('Invalid snapshot payload: missing records map');
-  }
-  if (state.serials !== undefined && (typeof state.serials !== 'object' || Array.isArray(state.serials))) {
-    throw new Error('Invalid snapshot payload: serials must be an object map');
-  }
-
+  // 1. Validate snapshot completely BEFORE acquiring locks, creating safety backups, or mutating data.
   const mode: 'merge' | 'replace' = options?.mode === 'replace' ? 'replace' : 'merge';
-  const incomingRecords = state.records as Record<string, DayRecord>;
-  const incomingSerials = (state.serials || {}) as Record<string, BatterySerialItem>;
-  const incomingColumns = Array.isArray(state.columns) ? (state.columns as BatteryColumn[]) : undefined;
-  const incomingTeam = Array.isArray(state.teamMembers) ? (state.teamMembers as TeamMember[]) : undefined;
-  const incomingChargerLedgers =
-    state.chargerLedgers && typeof state.chargerLedgers === 'object'
-      ? (state.chargerLedgers as Record<string, DayRecord>)
-      : undefined;
-  const incomingChargerColumns = Array.isArray(state.chargerColumns)
-    ? (state.chargerColumns as BatteryColumn[])
-    : undefined;
-  const incomingChargerSerials =
-    state.chargerSerials && typeof state.chargerSerials === 'object'
-      ? (state.chargerSerials as Record<string, BatterySerialItem>)
-      : undefined;
-  const incomingVehicleLedgers =
-    state.vehicleLedgers && typeof state.vehicleLedgers === 'object'
-      ? (state.vehicleLedgers as Record<string, DayRecord>)
-      : undefined;
-  const incomingVehicleColumns = Array.isArray(state.vehicleColumns)
-    ? (state.vehicleColumns as BatteryColumn[])
-    : undefined;
-  const incomingVehicleSerials =
-    state.vehicleSerials && typeof state.vehicleSerials === 'object'
-      ? (state.vehicleSerials as Record<string, BatterySerialItem>)
-      : undefined;
-  const incomingChargers =
-    state.chargerRecords && typeof state.chargerRecords === 'object' ? state.chargerRecords : undefined;
-  const incomingVehicles =
-    state.vehicleRecords && typeof state.vehicleRecords === 'object' ? state.vehicleRecords : undefined;
-  const incomingTransfers = Array.isArray(state.branchTransfers)
-    ? (state.branchTransfers as BranchTransfer[])
-    : undefined;
-
-  const preview = {
-    records: Object.keys(incomingRecords).length,
-    serials: Object.keys(incomingSerials).length,
-    chargerLedgers: incomingChargerLedgers ? Object.keys(incomingChargerLedgers).length : 0,
-    chargerSerials: incomingChargerSerials ? Object.keys(incomingChargerSerials).length : 0,
-    vehicleLedgers: incomingVehicleLedgers ? Object.keys(incomingVehicleLedgers).length : 0,
-    vehicleSerials: incomingVehicleSerials ? Object.keys(incomingVehicleSerials).length : 0,
-    transfers: incomingTransfers ? incomingTransfers.length : 0,
-    // Credentials are intentionally excluded from snapshots for security
-    hasCredentialsIncluded: Boolean(state.branchCredentials || state.adminCredentials),
-  };
+  const validated = validateRestoreSnapshot(rawSnapshot);
 
   if (options?.dryRun) {
     return {
       success: true,
       dryRun: true,
       mode,
-      restoredRecords: preview.records,
-      restoredSerials: preview.serials,
-      preview,
+      restoredRecords: validated.preview.records,
+      restoredSerials: validated.preview.serials,
+      preview: validated.preview,
       timestamp: new Date().toISOString(),
     };
   }
 
-  // Always capture a pre-restore safety snapshot on local disk before mutating live data
-  let safetyBackupCreated = false;
-  let safetyBackupPath: string | undefined;
-  try {
-    const preRestoreSnap = await exportFullDatabaseSnapshot('pre_restore_safety');
-    const localSafety = await uploadSnapshotToCloudSpace(
-      { ...preRestoreSnap, reason: 'pre_restore_safety' },
-      undefined,
-      { archiveVersioned: true, backupKind: 'manual' }
-    );
-    safetyBackupCreated = localSafety.success;
-    safetyBackupPath = localSafety.localBackupPath;
-  } catch (safetyErr: any) {
-    console.warn('[DBMS] Pre-restore safety snapshot warning:', safetyErr?.message || safetyErr);
-  }
+  let postCommitMirrorFn: (() => void) | null = null;
 
-  const assertRemoteMetaWrite = (res: { persistedToRemote: boolean; remoteError?: string }, label: string) => {
-    if (isStrictRemoteRequired() && !res.persistedToRemote) {
-      throw new RemoteDbUnavailableError(
-        res.remoteError || `Failed to persist ${label} to Supabase database`
-      );
+  const result = await withOrderedDbKeyLocks([...FULL_RESTORE_LOCK_KEYS], async () => {
+    const activeTx = pgTxStorage.getStore();
+    const usePgTx = Boolean(isPostgresConnected && pgPool && activeTx);
+
+    let releaseNonPgBarrier: (() => void) | null = null;
+    if (!usePgTx) {
+      nonPgRestoreBarrier = new Promise<void>((resolve) => {
+        releaseNonPgBarrier = resolve;
+      });
     }
-  };
 
-  // For replace mode on direct PG, replace stock_records & battery_serials atomically in a transaction
-  if (mode === 'replace' && isPostgresConnected && pgPool) {
-    const client = await pgPool.connect();
     try {
-      await client.query('BEGIN');
-      await client.query('DELETE FROM stock_records');
-      await client.query('DELETE FROM battery_serials');
-      for (const [key, rec] of Object.entries(incomingRecords)) {
-        await client.query(
-          `INSERT INTO stock_records (date, data, updated_at) VALUES ($1, $2, NOW())`,
-          [key, JSON.stringify(rec)]
+      // Acquire table-level write barrier in PostgreSQL so even single-key record/serial writes
+      // cannot race with the safety backup snapshot, restore writes, or post-restore verification.
+      if (usePgTx && activeTx) {
+        try {
+          await activeTx.client.query(
+            'LOCK TABLE stock_records, battery_serials, battery_metadata IN SHARE ROW EXCLUSIVE MODE'
+          );
+        } catch (lockErr: any) {
+          activeTx.aborted = true;
+          throw lockErr;
+        }
+      }
+
+      // 2. Mandatory pre-restore safety backup (export -> upload -> read back -> verify SHA-256 & stats).
+      // Abort restore immediately if ANY step fails.
+      const preRestoreSnap = await (restoreTestAdapters.exportPreRestoreSnapshot
+        ? restoreTestAdapters.exportPreRestoreSnapshot()
+        : exportFullDatabaseSnapshot('pre_restore_safety'));
+
+      if (!isPlainObject(preRestoreSnap) || !isPlainObject(preRestoreSnap.state) || !isPlainObject(preRestoreSnap.state.records)) {
+        if (activeTx) activeTx.aborted = true;
+        throw createHttpError('Pre-restore safety backup export returned an invalid snapshot payload', 503);
+      }
+
+      const safetyPayload = { ...preRestoreSnap, reason: 'pre_restore_safety' };
+      const safetyJsonBytes = Buffer.from(JSON.stringify(safetyPayload), 'utf-8');
+      const safetySha256 = computeSha256Hex(safetyJsonBytes);
+      const uploadFn = restoreTestAdapters.uploadSafetyBackup || uploadSnapshotToCloudSpace;
+      const safetyUpload = await uploadFn(
+        safetyPayload,
+        undefined,
+        { archiveVersioned: true, backupKind: 'manual' }
+      );
+
+      if (!safetyUpload || !safetyUpload.success) {
+        if (activeTx) activeTx.aborted = true;
+        throw createHttpError(
+          `Restore aborted: pre-restore safety backup failed (${safetyUpload?.error || 'unknown error'})`,
+          503
         );
       }
-      for (const [sn, item] of Object.entries(incomingSerials)) {
-        await client.query(
-          `INSERT INTO battery_serials (serial_no, data, updated_at) VALUES ($1, $2, NOW())`,
-          [sn, JSON.stringify(item)]
+      if (safetyUpload.cloudinaryConfigured && !safetyUpload.uploadedToCloudinary) {
+        if (activeTx) activeTx.aborted = true;
+        throw createHttpError(
+          'Restore aborted: pre-restore safety backup failed to upload to Cloudinary',
+          503
         );
       }
-      await client.query('COMMIT');
-    } catch (txErr) {
-      await client.query('ROLLBACK').catch(() => {});
-      throw txErr;
+
+      const verifyFn = restoreTestAdapters.verifySafetyBackup || verifyBackupIntegrity;
+      try {
+        await verifyFn(safetyUpload, safetyPayload, safetySha256);
+      } catch (verifyErr: any) {
+        if (activeTx) activeTx.aborted = true;
+        throw createHttpError(
+          `Restore aborted: pre-restore safety backup verification failed (${verifyErr?.message || verifyErr})`,
+          503
+        );
+      }
+
+      const safetyBackupPath = safetyUpload.localBackupPath;
+
+      const buildMergedState = (
+        existingRecords: Record<string, any>,
+        existingSerials: Record<string, any>,
+        existingMeta: Map<string, any>
+      ) => {
+        const nextRecords: Record<string, any> =
+          mode === 'replace'
+            ? { ...validated.records }
+            : { ...existingRecords, ...validated.records };
+
+        const nextSerials: Record<string, any> = validated.hasSerials
+          ? mode === 'replace'
+            ? { ...validated.serials }
+            : { ...existingSerials, ...validated.serials }
+          : { ...existingSerials };
+
+        const nextMeta = new Map<string, { spec: RestoreSnapshotMetaSpec; value: any }>();
+        for (const [metaKey, { spec, value }] of validated.presentMeta.entries()) {
+          if (EXCLUDED_RESTORE_METADATA_KEYS.has(metaKey)) continue;
+          const prevVal = existingMeta.get(metaKey);
+          let finalVal: any;
+          if (spec.kind === 'array') {
+            if (mode === 'replace') {
+              finalVal = value;
+            } else {
+              // In merge mode, preserve existing items while updating matching IDs
+              finalVal = mergeArrayById(prevVal, value, spec.idField || 'id');
+            }
+          } else {
+            finalVal =
+              mode === 'replace'
+                ? value
+                : { ...(isPlainObject(prevVal) ? prevVal : {}), ...value };
+          }
+          nextMeta.set(metaKey, { spec, value: finalVal });
+        }
+
+        return { nextRecords, nextSerials, nextMeta };
+      };
+
+      const buildVerifiedCounts = (
+        recordsMap: Record<string, any>,
+        serialsMap: Record<string, any>,
+        metaMap: Map<string, any>
+      ): RestoreVerifiedCounts => {
+        const mapLen = (k: string) => {
+          const v = metaMap.get(k);
+          return isPlainObject(v) ? Object.keys(v).length : 0;
+        };
+        const arrLen = (k: string) => {
+          const v = metaMap.get(k);
+          return Array.isArray(v) ? v.length : 0;
+        };
+        return {
+          records: Object.keys(recordsMap).length,
+          serials: Object.keys(serialsMap).length,
+          chargerLedgers: mapLen('charger_ledgers'),
+          chargerSerials: mapLen('charger_serials'),
+          chargerBoxes: mapLen('charger_boxes'),
+          chargerBoxTransactions: arrLen('charger_box_transactions'),
+          vehicleLedgers: mapLen('vehicle_ledgers'),
+          vehicleSerials: mapLen('vehicle_serials'),
+          chassisLedgers: mapLen('chassis_ledgers'),
+          chassisSerials: mapLen('chassis_serials'),
+          motorLedgers: mapLen('motor_ledgers'),
+          motorSerials: mapLen('motor_serials'),
+          controllerLedgers: mapLen('controller_ledgers'),
+          controllerSerials: mapLen('controller_serials'),
+          manufacturingLogs: mapLen('manufacturing_logs'),
+          chargerRecords: mapLen('charger_records'),
+          vehicleRecords: mapLen('vehicle_records'),
+          transfers: arrLen('branch_transfers'),
+        };
+      };
+
+      const verifyAllCollections = (
+        expectedRecords: Record<string, any>,
+        expectedSerials: Record<string, any>,
+        expectedMeta: Map<string, { spec: RestoreSnapshotMetaSpec; value: any }>,
+        actualRecords: Record<string, any>,
+        actualSerials: Record<string, any>,
+        actualMeta: Map<string, any>
+      ): RestoreVerifiedCounts => {
+        assertMapKeysAndCount('records', expectedRecords, actualRecords);
+        assertMapKeysAndCount('serials', expectedSerials, actualSerials);
+
+        for (const [metaKey, { spec, value }] of expectedMeta.entries()) {
+          const actualVal = actualMeta.get(metaKey);
+          if (metaKey === 'charger_boxes') {
+            assertChargerBoxOwnership(value, isPlainObject(actualVal) ? actualVal : {});
+          } else if (metaKey === 'branch_transfers') {
+            assertBranchTransferOwnership(value, Array.isArray(actualVal) ? actualVal : []);
+          } else if (spec.kind === 'array') {
+            assertArrayIdsAndCount(String(spec.stateField), value, Array.isArray(actualVal) ? actualVal : [], spec.idField || 'id');
+          } else {
+            assertMapKeysAndCount(String(spec.stateField), value, isPlainObject(actualVal) ? actualVal : {});
+          }
+        }
+
+        return buildVerifiedCounts(actualRecords, actualSerials, actualMeta);
+      };
+
+      // 3A. PostgreSQL SINGLE-TRANSACTION ATOMIC RESTORE PATH (ALL 25 collections on activeTx.client)
+      if (usePgTx && activeTx) {
+        const client = activeTx.client;
+        try {
+          const existingRecords: Record<string, any> = {};
+          const recRows = await client.query('SELECT date, data FROM stock_records');
+          for (const row of recRows.rows) {
+            if (row?.date) existingRecords[row.date] = parsePgJsonData(row.data);
+          }
+
+          const existingSerials: Record<string, any> = {};
+          const serRows = await client.query('SELECT serial_no, data FROM battery_serials');
+          for (const row of serRows.rows) {
+            if (row?.serial_no) existingSerials[row.serial_no] = parsePgJsonData(row.data);
+          }
+
+          const allMetaKeys = RESTORE_METADATA_SPECS.map((s) => s.metaKey);
+          const existingMeta = new Map<string, any>();
+          const metaRows = await client.query(
+            'SELECT key, data FROM battery_metadata WHERE key = ANY($1::text[]) FOR UPDATE',
+            [allMetaKeys]
+          );
+          for (const row of metaRows.rows) {
+            if (row?.key && !EXCLUDED_RESTORE_METADATA_KEYS.has(row.key)) {
+              existingMeta.set(row.key, parsePgJsonData(row.data));
+            }
+          }
+
+          const { nextRecords, nextSerials, nextMeta } = buildMergedState(
+            existingRecords,
+            existingSerials,
+            existingMeta
+          );
+
+          // Apply stock_records
+          if (mode === 'replace') {
+            await client.query('DELETE FROM stock_records');
+            for (const [key, rec] of Object.entries(nextRecords)) {
+              await client.query(
+                `INSERT INTO stock_records (date, data, updated_at) VALUES ($1, $2, NOW())`,
+                [key, JSON.stringify(rec)]
+              );
+            }
+          } else {
+            for (const [key, rec] of Object.entries(validated.records)) {
+              await client.query(
+                `INSERT INTO stock_records (date, data, updated_at)
+                 VALUES ($1, $2, NOW())
+                 ON CONFLICT (date) DO UPDATE SET data = $2, updated_at = NOW()`,
+                [key, JSON.stringify(rec)]
+              );
+            }
+          }
+
+          // Apply battery_serials
+          if (mode === 'replace' && validated.hasSerials) {
+            await client.query('DELETE FROM battery_serials');
+            for (const [sn, item] of Object.entries(nextSerials)) {
+              await client.query(
+                `INSERT INTO battery_serials (serial_no, data, updated_at) VALUES ($1, $2, NOW())`,
+                [sn, JSON.stringify(item)]
+              );
+            }
+          } else if (validated.hasSerials) {
+            for (const [sn, item] of Object.entries(validated.serials)) {
+              await client.query(
+                `INSERT INTO battery_serials (serial_no, data, updated_at)
+                 VALUES ($1, $2, NOW())
+                 ON CONFLICT (serial_no) DO UPDATE SET data = $2, updated_at = NOW()`,
+                [sn, JSON.stringify(item)]
+              );
+            }
+          }
+
+          // Apply ALL present battery_metadata collections (including charger_boxes & charger_box_transactions)
+          // Excluded credentials/config keys are NEVER deleted or overwritten.
+          for (const [metaKey, { value }] of nextMeta.entries()) {
+            const upRes = await client.query(
+              `INSERT INTO battery_metadata (key, data, updated_at)
+               VALUES ($1, $2, NOW())
+               ON CONFLICT (key) DO UPDATE SET data = $2, updated_at = NOW()
+               RETURNING key`,
+              [metaKey, JSON.stringify(value)]
+            );
+            if ((upRes.rowCount || 0) < 1) {
+              throw createHttpError(`PostgreSQL metadata restore failed for key "${metaKey}"`, 500);
+            }
+          }
+
+          // Post-restore verification INSIDE the same transaction BEFORE COMMIT
+          const postRecords: Record<string, any> = {};
+          const postRecRows = await client.query('SELECT date, data FROM stock_records');
+          for (const row of postRecRows.rows) {
+            if (row?.date) postRecords[row.date] = parsePgJsonData(row.data);
+          }
+
+          const postSerials: Record<string, any> = {};
+          const postSerRows = await client.query('SELECT serial_no, data FROM battery_serials');
+          for (const row of postSerRows.rows) {
+            if (row?.serial_no) postSerials[row.serial_no] = parsePgJsonData(row.data);
+          }
+
+          const postMeta = new Map<string, any>();
+          const postMetaRows = await client.query(
+            'SELECT key, data FROM battery_metadata WHERE key = ANY($1::text[])',
+            [allMetaKeys]
+          );
+          for (const row of postMetaRows.rows) {
+            if (row?.key) postMeta.set(row.key, parsePgJsonData(row.data));
+          }
+
+          const verifiedCounts = verifyAllCollections(
+            nextRecords,
+            nextSerials,
+            nextMeta,
+            postRecords,
+            postSerials,
+            postMeta
+          );
+
+          if (restoreTestAdapters.postRestoreVerifyHook) {
+            await restoreTestAdapters.postRestoreVerifyHook();
+          }
+          if (restoreTestAdapters.beforeCommitHook) {
+            await restoreTestAdapters.beforeCommitHook();
+          }
+
+          // Schedule local file mirror strictly AFTER the PostgreSQL transaction commits
+          postCommitMirrorFn = () => {
+            mirrorToLocalFile((local) => {
+              local.records = nextRecords;
+              local.serials = nextSerials;
+              for (const { spec, value } of nextMeta.values()) {
+                (local as any)[spec.stateField] = value;
+              }
+            });
+          };
+
+          return {
+            success: true,
+            dryRun: false,
+            mode,
+            atomicity: 'postgresql_transaction' as const,
+            restoredRecords: validated.preview.records,
+            restoredSerials: validated.preview.serials,
+            safetyBackupCreated: true,
+            safetyBackupVerified: true,
+            safetyBackupPath,
+            safetyBackupSha256: safetySha256,
+            preview: validated.preview,
+            verifiedCounts,
+            timestamp: new Date().toISOString(),
+          };
+        } catch (pgErr) {
+          activeTx.aborted = true;
+          throw pgErr;
+        }
+      }
+
+      // 3B. NON-POSTGRESQL FALLBACK (Supabase REST / Local JSON)
+      // Explicitly NOT cross-instance atomic; uses staged recovery / compensating rollback.
+      const preState = preRestoreSnap.state;
+      const existingRecords = isPlainObject(preState.records) ? preState.records : {};
+      const existingSerials = isPlainObject(preState.serials) ? preState.serials : {};
+      const existingMeta = new Map<string, any>();
+      for (const spec of RESTORE_METADATA_SPECS) {
+        if (preState[spec.stateField] !== undefined) {
+          existingMeta.set(spec.metaKey, preState[spec.stateField]);
+        }
+      }
+
+      const { nextRecords, nextSerials, nextMeta } = buildMergedState(
+        existingRecords,
+        existingSerials,
+        existingMeta
+      );
+
+      // Local JSON file mode: single atomic file replacement (tmp + rename)
+      if (!isSupabaseReady || !supabaseClient) {
+        const local = readLocalFile();
+        local.records = nextRecords;
+        local.serials = nextSerials;
+        for (const { spec, value } of nextMeta.values()) {
+          (local as any)[spec.stateField] = value;
+        }
+        writeLocalFile(local);
+
+        const afterLocal = readLocalFile();
+        const afterMeta = new Map<string, any>();
+        for (const spec of RESTORE_METADATA_SPECS) {
+          if ((afterLocal as any)[spec.stateField] !== undefined) {
+            afterMeta.set(spec.metaKey, (afterLocal as any)[spec.stateField]);
+          }
+        }
+        const verifiedCounts = verifyAllCollections(
+          nextRecords,
+          nextSerials,
+          nextMeta,
+          afterLocal.records || {},
+          afterLocal.serials || {},
+          afterMeta
+        );
+
+        return {
+          success: true,
+          dryRun: false,
+          mode,
+          atomicity: 'best_effort_non_transactional' as const,
+          restoredRecords: validated.preview.records,
+          restoredSerials: validated.preview.serials,
+          safetyBackupCreated: true,
+          safetyBackupVerified: true,
+          safetyBackupPath,
+          safetyBackupSha256: safetySha256,
+          preview: validated.preview,
+          verifiedCounts,
+          timestamp: new Date().toISOString(),
+        };
+      }
+
+      // Supabase REST fallback: staged writes with compensating rollback on failure
+      const mutatedMetaKeys: string[] = [];
+      let recordsMutated = false;
+      let serialsMutated = false;
+
+      const compensateSupabase = async () => {
+        const rollbackErrors: string[] = [];
+        try {
+          if (recordsMutated) {
+            if (mode === 'replace') {
+              await supabaseClient!.from('stock_records').delete().neq('date', '');
+            }
+            const prevRecRows = Object.entries(existingRecords).map(([date, data]) => ({
+              date,
+              data,
+              updated_at: new Date().toISOString(),
+            }));
+            if (prevRecRows.length > 0) {
+              const { error } = await supabaseClient!.from('stock_records').upsert(prevRecRows, { onConflict: 'date' });
+              if (error) rollbackErrors.push(`stock_records: ${error.message}`);
+            }
+          }
+        } catch (err: any) {
+          rollbackErrors.push(`stock_records: ${err?.message || err}`);
+        }
+        try {
+          if (serialsMutated) {
+            if (mode === 'replace') {
+              await supabaseClient!.from('battery_serials').delete().neq('serial_no', '');
+            }
+            const prevSerRows = Object.entries(existingSerials).map(([serial_no, data]) => ({
+              serial_no,
+              data,
+              updated_at: new Date().toISOString(),
+            }));
+            if (prevSerRows.length > 0) {
+              const { error } = await supabaseClient!.from('battery_serials').upsert(prevSerRows, { onConflict: 'serial_no' });
+              if (error) rollbackErrors.push(`battery_serials: ${error.message}`);
+            }
+          }
+        } catch (err: any) {
+          rollbackErrors.push(`battery_serials: ${err?.message || err}`);
+        }
+        for (const key of mutatedMetaKeys.reverse()) {
+          try {
+            if (existingMeta.has(key)) {
+              const { error } = await supabaseClient!
+                .from('battery_metadata')
+                .upsert({ key, data: existingMeta.get(key), updated_at: new Date().toISOString() }, { onConflict: 'key' });
+              if (error) rollbackErrors.push(`${key}: ${error.message}`);
+            } else {
+              const { error } = await supabaseClient!.from('battery_metadata').delete().eq('key', key);
+              if (error) rollbackErrors.push(`${key}: ${error.message}`);
+            }
+          } catch (err: any) {
+            rollbackErrors.push(`${key}: ${err?.message || err}`);
+          }
+        }
+        return rollbackErrors;
+      };
+
+      try {
+        // stock_records
+        if (mode === 'replace') {
+          const { error: delRecErr } = await supabaseClient.from('stock_records').delete().neq('date', '');
+          if (delRecErr) throw new Error(`Failed clearing stock_records: ${delRecErr.message}`);
+        }
+        recordsMutated = true;
+        const recEntries = Object.entries(mode === 'replace' ? nextRecords : validated.records).map(
+          ([date, data]) => ({ date, data, updated_at: new Date().toISOString() })
+        );
+        if (recEntries.length > 0) {
+          const { error } = await supabaseClient.from('stock_records').upsert(recEntries, { onConflict: 'date' });
+          if (error) throw new Error(`Failed restoring stock_records: ${error.message}`);
+        }
+
+        // battery_serials
+        if (validated.hasSerials) {
+          if (mode === 'replace') {
+            const { error: delSerErr } = await supabaseClient.from('battery_serials').delete().neq('serial_no', '');
+            if (delSerErr) throw new Error(`Failed clearing battery_serials: ${delSerErr.message}`);
+          }
+          serialsMutated = true;
+          const serEntries = Object.entries(mode === 'replace' ? nextSerials : validated.serials).map(
+            ([serial_no, data]) => ({ serial_no, data, updated_at: new Date().toISOString() })
+          );
+          if (serEntries.length > 0) {
+            const { error } = await supabaseClient.from('battery_serials').upsert(serEntries, { onConflict: 'serial_no' });
+            if (error) throw new Error(`Failed restoring battery_serials: ${error.message}`);
+          }
+        }
+
+        // battery_metadata (all present collections)
+        for (const [metaKey, { value }] of nextMeta.entries()) {
+          const { error } = await supabaseClient
+            .from('battery_metadata')
+            .upsert({ key: metaKey, data: value, updated_at: new Date().toISOString() }, { onConflict: 'key' });
+          if (error) throw new Error(`Failed restoring metadata key "${metaKey}": ${error.message}`);
+          mutatedMetaKeys.push(metaKey);
+        }
+
+        const [postRecRows, postSerRows, postMetaRows] = await Promise.all([
+          fetchAllSupabaseRows<{ date: string; data: any }>('stock_records', 'date, data'),
+          fetchAllSupabaseRows<{ serial_no: string; data: any }>('battery_serials', 'serial_no, data'),
+          fetchAllSupabaseRows<{ key: string; data: any }>('battery_metadata', 'key, data'),
+        ]);
+        const postRecords: Record<string, any> = {};
+        for (const row of postRecRows) {
+          if (row?.date) postRecords[row.date] = row.data;
+        }
+        const postSerials: Record<string, any> = {};
+        for (const row of postSerRows) {
+          if (row?.serial_no) postSerials[row.serial_no] = row.data;
+        }
+        const postMeta = new Map<string, any>();
+        for (const row of postMetaRows) {
+          if (row?.key) postMeta.set(row.key, row.data);
+        }
+        const verifiedCounts = verifyAllCollections(
+          nextRecords,
+          nextSerials,
+          nextMeta,
+          postRecords,
+          postSerials,
+          postMeta
+        );
+
+        if (restoreTestAdapters.postRestoreVerifyHook) {
+          await restoreTestAdapters.postRestoreVerifyHook();
+        }
+
+        postCommitMirrorFn = () => {
+          mirrorToLocalFile((local) => {
+            local.records = nextRecords;
+            local.serials = nextSerials;
+            for (const { spec, value } of nextMeta.values()) {
+              (local as any)[spec.stateField] = value;
+            }
+          });
+        };
+
+        return {
+          success: true,
+          dryRun: false,
+          mode,
+          atomicity: 'best_effort_non_transactional' as const,
+          restoredRecords: validated.preview.records,
+          restoredSerials: validated.preview.serials,
+          safetyBackupCreated: true,
+          safetyBackupVerified: true,
+          safetyBackupPath,
+          safetyBackupSha256: safetySha256,
+          preview: validated.preview,
+          verifiedCounts,
+          timestamp: new Date().toISOString(),
+        };
+      } catch (restErr: any) {
+        const rbErrors = await compensateSupabase();
+        const detail =
+          rbErrors.length > 0
+            ? `Compensating rollback encountered errors (Supabase REST mode is not cross-instance atomic): ${rbErrors.join('; ')}`
+            : 'Compensating rollback completed (Supabase REST mode is not cross-instance atomic).';
+        throw createHttpError(
+          `Restore failed: ${restErr?.message || restErr}. ${detail}`,
+          restErr?.statusCode || 503
+        );
+      }
     } finally {
-      client.release();
+      if (releaseNonPgBarrier) {
+        nonPgRestoreBarrier = null;
+        releaseNonPgBarrier();
+      }
     }
-  } else {
-    await backupPermanentCodebase(incomingRecords, incomingSerials);
+  });
+
+  if (postCommitMirrorFn) {
+    (postCommitMirrorFn as () => void)();
   }
 
-  if (incomingColumns && incomingColumns.length > 0) {
-    assertRemoteMetaWrite(await saveColumnsWithStatus(incomingColumns), 'battery columns');
-  }
-  if (incomingChargerColumns && incomingChargerColumns.length > 0) {
-    assertRemoteMetaWrite(await saveChargerColumnsWithStatus(incomingChargerColumns), 'charger columns');
-  }
-  if (incomingVehicleColumns && incomingVehicleColumns.length > 0) {
-    assertRemoteMetaWrite(await saveVehicleColumnsWithStatus(incomingVehicleColumns), 'vehicle columns');
-  }
-  if (incomingTeam && incomingTeam.length > 0) {
-    assertRemoteMetaWrite(await saveTeamMembersWithStatus(incomingTeam), 'team members');
-  }
-  const applyMap = (existing: Record<string, any>, incoming: Record<string, any>) =>
-    mode === 'replace' ? incoming : { ...existing, ...incoming };
-
-  if (incomingChargerLedgers) {
-    const nextChargerLedgers = applyMap(await getAllChargerLedgers(), incomingChargerLedgers);
-    assertRemoteMetaWrite(
-      await writeMetadataValue('charger_ledgers', nextChargerLedgers, 'restoreChargerLedgers'),
-      'charger ledgers'
-    );
-    mirrorToLocalFile((local) => {
-      local.chargerLedgers = nextChargerLedgers;
-    });
-  }
-  if (incomingChargerSerials) {
-    const nextChargerSerials = applyMap(await getAllChargerSerials(), incomingChargerSerials);
-    assertRemoteMetaWrite(
-      await writeMetadataValue('charger_serials', nextChargerSerials, 'restoreChargerSerials'),
-      'charger serials'
-    );
-    mirrorToLocalFile((local) => {
-      local.chargerSerials = nextChargerSerials;
-    });
-  }
-  if (incomingVehicleLedgers) {
-    const nextVehicleLedgers = applyMap(await getAllVehicleLedgers(), incomingVehicleLedgers);
-    assertRemoteMetaWrite(
-      await writeMetadataValue('vehicle_ledgers', nextVehicleLedgers, 'restoreVehicleLedgers'),
-      'vehicle ledgers'
-    );
-    mirrorToLocalFile((local) => {
-      local.vehicleLedgers = nextVehicleLedgers;
-    });
-  }
-  if (incomingVehicleSerials) {
-    const nextVehicleSerials = applyMap(await getAllVehicleSerials(), incomingVehicleSerials);
-    assertRemoteMetaWrite(
-      await writeMetadataValue('vehicle_serials', nextVehicleSerials, 'restoreVehicleSerials'),
-      'vehicle serials'
-    );
-    mirrorToLocalFile((local) => {
-      local.vehicleSerials = nextVehicleSerials;
-    });
-  }
-  if (incomingChargers) {
-    const nextChargers = applyMap(await getChargerRecords(), incomingChargers);
-    assertRemoteMetaWrite(
-      await writeMetadataValue('charger_records', nextChargers, 'restoreChargerRecords'),
-      'charger records'
-    );
-    mirrorToLocalFile((local) => {
-      local.chargerRecords = nextChargers;
-    });
-  }
-  if (incomingVehicles) {
-    const nextVehicles = applyMap(await getVehicleRecords(), incomingVehicles);
-    assertRemoteMetaWrite(
-      await writeMetadataValue('vehicle_records', nextVehicles, 'restoreVehicleRecords'),
-      'vehicle records'
-    );
-    mirrorToLocalFile((local) => {
-      local.vehicleRecords = nextVehicles;
-    });
-  }
-  if (incomingTransfers) {
-    assertRemoteMetaWrite(await saveBranchTransfersList(incomingTransfers), 'branch transfers');
-  }
-  const restoreComponent = async (
-    cat: FactoryComponentCategoryId,
-    ledgers: any,
-    cols: any,
-    serialsMap: any
-  ) => {
-    const cfg = COMPONENT_META_KEYS[cat];
-    if (Array.isArray(cols) && cols.length > 0) {
-      assertRemoteMetaWrite(await saveComponentColumnsWithStatus(cat, cols), `${cat} columns`);
-    }
-    if (ledgers && typeof ledgers === 'object') {
-      const next = applyMap(await getAllComponentLedgers(cat), ledgers);
-      assertRemoteMetaWrite(
-        await writeMetadataValue(cfg.ledgersKey, next, `restore:${cfg.ledgersKey}`),
-        `${cat} ledgers`
-      );
-      mirrorToLocalFile((local) => {
-        local[cfg.localLedgersField] = next;
-      });
-    }
-    if (serialsMap && typeof serialsMap === 'object') {
-      const next = applyMap(await getAllComponentSerials(cat), serialsMap);
-      assertRemoteMetaWrite(
-        await writeMetadataValue(cfg.serialsKey, next, `restore:${cfg.serialsKey}`),
-        `${cat} serials`
-      );
-      mirrorToLocalFile((local) => {
-        local[cfg.localSerialsField] = next;
-      });
-    }
-  };
-  await Promise.all([
-    restoreComponent('chassis', state.chassisLedgers, state.chassisColumns, state.chassisSerials),
-    restoreComponent('motor', state.motorLedgers, state.motorColumns, state.motorSerials),
-    restoreComponent('controller', state.controllerLedgers, state.controllerColumns, state.controllerSerials),
-  ]);
-  if (state.manufacturingLogs && typeof state.manufacturingLogs === 'object') {
-    const nextMfg = applyMap(await getAllManufacturingLogs(), state.manufacturingLogs);
-    assertRemoteMetaWrite(
-      await writeMetadataValue('manufacturing_logs', nextMfg, 'restore:manufacturing_logs'),
-      'manufacturing logs'
-    );
-    mirrorToLocalFile((local) => {
-      local.manufacturingLogs = nextMfg;
-    });
-  }
-
-  // Note: Authentication records (branch_credentials, admin_credentials) are never overwritten or exposed by restore.
-  // Note: Do NOT auto-purge restored inventory — verify exact counts and let Admin run dry-run reconciliation if desired.
-  const [postRecords, postSerials, postTransfers] = await Promise.all([
-    getAllRecords(),
-    getAllSerials(),
-    getBranchTransfers(),
-  ]);
-
-  return {
-    success: true,
-    dryRun: false,
-    mode,
-    restoredRecords: preview.records,
-    restoredSerials: preview.serials,
-    safetyBackupCreated,
-    safetyBackupPath,
-    preview,
-    verifiedCounts: {
-      records: Object.keys(postRecords).length,
-      serials: Object.keys(postSerials).length,
-      transfers: postTransfers.length,
-    },
-    timestamp: new Date().toISOString(),
-  };
+  return result;
 }
 
 export async function backupPermanentCodebase(
@@ -19023,6 +19826,13 @@ export async function __withPgSavepointForTesting<T>(fn: () => Promise<T>): Prom
     throw new Error('Test savepoint helper is disabled in production.');
   }
   return withPgSavepoint(fn);
+}
+
+export function __setRestoreAdaptersForTesting(adapters: RestoreTestAdapters): void {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Test restore adapters are disabled in production.');
+  }
+  restoreTestAdapters = { ...adapters };
 }
 
 

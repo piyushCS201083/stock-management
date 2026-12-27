@@ -4465,20 +4465,32 @@ app.post('/api/cloud/cloudinary/restore', requireAdmin, async (req, res) => {
     if (source !== 'cloudinary' && source !== 'local_disk') {
       return res.status(400).json({ success: false, error: 'Valid source (cloudinary or local_disk) is required' });
     }
+    if (mode !== undefined && mode !== 'merge' && mode !== 'replace') {
+      return res.status(400).json({ success: false, error: 'Valid mode (merge or replace) is required' });
+    }
     const restoreMode: 'merge' | 'replace' = mode === 'replace' ? 'replace' : 'merge';
-    const snapshot = await readCloudSpaceSnapshot({ source, secureUrl, fileName });
+    // Never trust caller-supplied checksums — always verify against the stored backup manifest.
+    const snapshot = await readCloudSpaceSnapshot({
+      source,
+      secureUrl,
+      fileName,
+      requireChecksum: true,
+      allowLegacyWithoutManifest: false,
+    });
     const restored = await restoreFullDatabaseSnapshot(snapshot, {
       dryRun: Boolean(dryRun),
       mode: restoreMode,
     });
-    if (!dryRun) {
+    if (!dryRun && restored.success) {
       await logAudit('ADMIN_SNAPSHOT_RESTORE', {
         source,
         mode: restoreMode,
-        fileName: fileName || 'snapshot',
+        atomicity: restored.atomicity,
+        fileName: typeof fileName === 'string' && fileName.trim() ? fileName.trim().slice(0, 120) : 'snapshot',
         restoredRecords: restored.restoredRecords,
         restoredSerials: restored.restoredSerials,
         safetyBackupCreated: restored.safetyBackupCreated,
+        safetyBackupVerified: restored.safetyBackupVerified,
         timestamp: new Date().toISOString(),
       });
       broadcastRealtime('PERMANENT_SYNC_COMPLETE', restored);
@@ -4488,7 +4500,11 @@ app.post('/api/cloud/cloudinary/restore', requireAdmin, async (req, res) => {
       source,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+    const code = Number(err?.statusCode);
+    const status = code === 400 || code === 404 || code === 409 || code === 503 ? code : 500;
+    const rawMsg = typeof err?.message === 'string' ? err.message : 'Restore failed';
+    const safeMsg = status === 500 ? 'Database restore failed unexpectedly' : rawMsg.replace(/(?:\/[A-Za-z0-9._-]+){2,}/g, '[path]');
+    res.status(status).json({ success: false, error: safeMsg });
   }
 });
 

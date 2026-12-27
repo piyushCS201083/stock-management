@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "node --import tsx --test tests/production-audit.test.ts tests/security-phase1.test.ts tests/charger-box.test.ts tests/v13-concurrency-sync.test.ts tests/status-endpoints.test.ts tests/p0-1-charger-concurrency.test.ts tests/p0-2-transfer-deletion.test.ts"
+    "test": "node --import tsx --test tests/production-audit.test.ts tests/security-phase1.test.ts tests/charger-box.test.ts tests/v13-concurrency-sync.test.ts tests/status-endpoints.test.ts tests/p0-1-charger-concurrency.test.ts tests/p0-2-transfer-deletion.test.ts tests/p0-3-atomic-restore.test.ts"
   },
   "engines": {
     "node": ">=20.18.0 <23.0.0"
