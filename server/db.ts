@@ -888,6 +888,7 @@ async function withPgSavepoint<T>(fn: () => Promise<T>): Promise<T> {
   }
   const spName = `sp_${++ctx.savepointSeq}`;
   const prevAborted = ctx.aborted;
+  const prevHeldLocks = new Set(ctx.heldLocks);
   await ctx.client.query(`SAVEPOINT ${spName}`);
   try {
     const result = await fn();
@@ -898,6 +899,7 @@ async function withPgSavepoint<T>(fn: () => Promise<T>): Promise<T> {
       await ctx.client.query(`ROLLBACK TO SAVEPOINT ${spName}`);
       await ctx.client.query(`RELEASE SAVEPOINT ${spName}`);
       ctx.aborted = prevAborted;
+      ctx.heldLocks = prevHeldLocks;
     } catch {
       ctx.aborted = true;
     }

@@ -40,6 +40,7 @@ interface TxSnapshot {
   sync_tombstones: Array<any>;
   audit_logs: Array<any>;
   nextTombstoneId: number;
+  clientAdvisoryLocks: Set<string>;
 }
 
 class TransactionalMockPgPool {
@@ -60,11 +61,15 @@ class TransactionalMockPgPool {
   totalReleases = 0;
   commits = 0;
   rollbacks = 0;
-  queryLog: Array<{ clientId: number; sql: string; inTx: boolean }> = [];
+  queryLog: Array<{ clientId: number; sql: string; params?: any[]; inTx: boolean }> = [];
   failOnSql?: (sql: string, params?: any[]) => Error | null;
   private nextClientId = 1;
 
-  private cloneState(): TxSnapshot {
+  private cloneState(clientId: number): TxSnapshot {
+    const clientAdvisoryLocks = new Set<string>();
+    for (const [lockId, owner] of this.activeAdvisoryLocks.entries()) {
+      if (owner === clientId) clientAdvisoryLocks.add(lockId);
+    }
     return {
       stock_records: new Map(
         Array.from(this.stock_records.entries()).map(([k, v]) => [k, structuredClone(v)])
@@ -78,16 +83,30 @@ class TransactionalMockPgPool {
       sync_tombstones: structuredClone(this.sync_tombstones),
       audit_logs: structuredClone(this.audit_logs),
       nextTombstoneId: this.nextTombstoneId,
+      clientAdvisoryLocks,
     };
   }
 
-  private restoreState(snap: TxSnapshot): void {
+  private restoreState(snap: TxSnapshot, clientId?: number): void {
     this.stock_records = snap.stock_records;
     this.battery_serials = snap.battery_serials;
     this.battery_metadata = snap.battery_metadata;
     this.sync_tombstones = snap.sync_tombstones;
     this.audit_logs = snap.audit_logs;
     this.nextTombstoneId = snap.nextTombstoneId;
+    if (clientId !== undefined) {
+      for (const [lockId, owner] of Array.from(this.activeAdvisoryLocks.entries())) {
+        if (owner === clientId && !snap.clientAdvisoryLocks.has(lockId)) {
+          this.activeAdvisoryLocks.delete(lockId);
+          const waiters = this.lockWaiters.get(lockId);
+          if (waiters && waiters.length > 0) {
+            const next = waiters.shift()!;
+            if (waiters.length === 0) this.lockWaiters.delete(lockId);
+            next();
+          }
+        }
+      }
+    }
   }
 
   private async acquireAdvisoryLock(lockId: string, clientId: number): Promise<void> {
@@ -134,7 +153,7 @@ class TransactionalMockPgPool {
     params?: any[]
   ): Promise<{ rows: any[]; rowCount: number }> {
     const trimmed = sql.trim().replace(/\s+/g, ' ');
-    this.queryLog.push({ clientId, sql: trimmed, inTx });
+    this.queryLog.push({ clientId, sql: trimmed, params, inTx });
 
     if (this.failOnSql) {
       const err = this.failOnSql(trimmed, params);
@@ -311,7 +330,7 @@ class TransactionalMockPgPool {
         const trimmed = sql.trim().replace(/\s+/g, ' ');
         if (/^BEGIN$/i.test(trimmed)) {
           inTx = true;
-          txStartSnap = pool.cloneState();
+          txStartSnap = pool.cloneState(clientId);
           savepoints.clear();
           return { rows: [], rowCount: 0 };
         }
@@ -325,7 +344,7 @@ class TransactionalMockPgPool {
         }
         if (/^ROLLBACK$/i.test(trimmed)) {
           if (txStartSnap) {
-            pool.restoreState(txStartSnap);
+            pool.restoreState(txStartSnap, clientId);
           }
           inTx = false;
           txStartSnap = null;
@@ -336,13 +355,13 @@ class TransactionalMockPgPool {
         }
         const spMatch = trimmed.match(/^SAVEPOINT\s+(\w+)$/i);
         if (spMatch) {
-          savepoints.set(spMatch[1], pool.cloneState());
+          savepoints.set(spMatch[1], pool.cloneState(clientId));
           return { rows: [], rowCount: 0 };
         }
         const rbSpMatch = trimmed.match(/^ROLLBACK TO SAVEPOINT\s+(\w+)$/i);
         if (rbSpMatch) {
           const snap = savepoints.get(rbSpMatch[1]);
-          if (snap) pool.restoreState(snap);
+          if (snap) pool.restoreState(snap, clientId);
           return { rows: [], rowCount: 0 };
         }
         const relSpMatch = trimmed.match(/^RELEASE SAVEPOINT\s+(\w+)$/i);
@@ -356,7 +375,7 @@ class TransactionalMockPgPool {
         if (!released) {
           released = true;
           if (inTx) {
-            if (txStartSnap) pool.restoreState(txStartSnap);
+            if (txStartSnap) pool.restoreState(txStartSnap, clientId);
             inTx = false;
             pool.releaseLocksForClient(clientId);
           }
@@ -861,6 +880,147 @@ test('V1.3-8: recordSyncTombstone metadata fallback keeps timestamp cursor intac
     assert.equal(pool.sync_tombstones.length, 1);
     assert.equal(pool.sync_tombstones[0].entity_type, 'record');
     assert.equal(pool.sync_tombstones[0].entity_key, '2026-12-23');
+    assert.equal(pool.checkedOutCount, 0);
+  } finally {
+    teardown();
+  }
+});
+
+test('V1.3.1-1: Nested advisory lock bookkeeping rolls back on savepoint failure and re-acquires lock on retry', async () => {
+  const { pool, teardown } = setupPool();
+  try {
+    const lockA = 'outer:lockA';
+    const lockB = 'nested:lockB';
+    const lockC = 'nested:lockC';
+    const idA = hashLockKeyToBigInt(lockA);
+    const idB = hashLockKeyToBigInt(lockB);
+    const idC = hashLockKeyToBigInt(lockC);
+
+    const lockQueryCountFor = (lockId: string) =>
+      pool.queryLog.filter(
+        (q) =>
+          /^SELECT pg_advisory_xact_lock\(/i.test(q.sql) &&
+          String(q.params?.[0] ?? '') === lockId
+      ).length;
+
+    const events: string[] = [];
+
+    await __runWithDbKeyLockForTesting(lockA, async () => {
+      assert.equal(pool.isLockHeld(idA), true);
+      assert.equal(lockQueryCountFor(idA), 1);
+
+      // 1. Direct nested lock B acquires B, then fails and rolls back its savepoint
+      await assert.rejects(
+        __runWithDbKeyLockForTesting(lockB, async () => {
+          assert.equal(pool.isLockHeld(idB), true, 'B should be held inside nested call');
+          throw new Error('nested B failed');
+        }),
+        /nested B failed/
+      );
+
+      assert.equal(pool.isLockHeld(idA), true, 'outer lock A must remain held after B rollback');
+      assert.equal(pool.isLockHeld(idB), false, 'lock B must be released in PG after savepoint rollback');
+      assert.equal(lockQueryCountFor(idB), 1);
+
+      // 2. Concurrent external client can acquire released B; retry of nested B MUST wait for it
+      const clientExt = await pool.connect();
+      await clientExt.query('BEGIN');
+      await clientExt.query('SELECT pg_advisory_xact_lock($1::bigint)', [idB]);
+      const extOwner = pool.getLockOwner(idB);
+      assert.ok(extOwner !== undefined, 'external client must be able to acquire released lock B');
+
+      const retryPromise = __runWithDbKeyLockForTesting(lockB, async () => {
+        events.push('outer:reacquired_B');
+        assert.notEqual(pool.getLockOwner(idB), extOwner, 'outer tx must hold B after external commit');
+      });
+
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(events.includes('outer:reacquired_B'), false, 'retry of B must block until external client commits');
+      events.push('ext:releasing_B');
+      await clientExt.query('COMMIT');
+      clientExt.release();
+
+      await retryPromise;
+      assert.deepEqual(events, ['ext:releasing_B', 'outer:reacquired_B']);
+      assert.equal(pool.isLockHeld(idB), true, 'committed nested lock B must stay held');
+      assert.equal(lockQueryCountFor(idB), 3, 'initial + external + re-acquired B lock queries expected');
+
+      // 3. Subsequent nested B after successful acquisition MUST be re-entrant (no new lock query)
+      await __runWithDbKeyLockForTesting(lockB, async () => {
+        assert.equal(pool.isLockHeld(idB), true);
+      });
+      assert.equal(lockQueryCountFor(idB), 3, 'successful nested lock B must remain tracked as held');
+
+      // 4. Multi-level nested: C fails while B is held -> C removed, A & B stay tracked
+      await assert.rejects(
+        __runWithDbKeyLockForTesting(lockC, async () => {
+          assert.equal(pool.isLockHeld(idC), true);
+          throw new Error('nested C failed');
+        }),
+        /nested C failed/
+      );
+      assert.equal(pool.isLockHeld(idA), true);
+      assert.equal(pool.isLockHeld(idB), true);
+      assert.equal(pool.isLockHeld(idC), false);
+      assert.equal(lockQueryCountFor(idC), 1);
+
+      await __runWithDbKeyLockForTesting(lockC, async () => {
+        assert.equal(pool.isLockHeld(idC), true);
+      });
+      assert.equal(lockQueryCountFor(idC), 2, 'C must be re-acquired after its savepoint rolled back');
+      await __runWithDbKeyLockForTesting(lockB, async () => {});
+      assert.equal(lockQueryCountFor(idB), 3, 'B must stay re-entrant after C failed');
+    });
+
+    assert.equal(pool.isLockHeld(idA), false);
+    assert.equal(pool.isLockHeld(idB), false);
+    assert.equal(pool.isLockHeld(idC), false);
+    assert.equal(pool.checkedOutCount, 0);
+  } finally {
+    teardown();
+  }
+});
+
+test('V1.3.1-2: Outer savepoint rollback restores heldLocks even when inner nested lock succeeded', async () => {
+  const { pool, teardown } = setupPool();
+  try {
+    const lockA = 'outer:sp:A';
+    const lockB = 'inner:sp:B';
+    const idA = hashLockKeyToBigInt(lockA);
+    const idB = hashLockKeyToBigInt(lockB);
+
+    const lockQueryCountFor = (lockId: string) =>
+      pool.queryLog.filter(
+        (q) =>
+          /^SELECT pg_advisory_xact_lock\(/i.test(q.sql) &&
+          String(q.params?.[0] ?? '') === lockId
+      ).length;
+
+    await __runWithDbKeyLockForTesting(lockA, async () => {
+      await assert.rejects(
+        __withPgSavepointForTesting(async () => {
+          // Nested lock B succeeds and releases its inner savepoint...
+          await __runWithDbKeyLockForTesting(lockB, async () => {
+            assert.equal(pool.isLockHeld(idB), true);
+          });
+          assert.equal(pool.isLockHeld(idB), true);
+          // ...then the surrounding savepoint throws!
+          throw new Error('surrounding savepoint rollback');
+        }),
+        /surrounding savepoint rollback/
+      );
+
+      assert.equal(pool.isLockHeld(idA), true, 'A must remain held');
+      assert.equal(pool.isLockHeld(idB), false, 'B must be released when surrounding savepoint rolls back');
+      assert.equal(lockQueryCountFor(idB), 1);
+
+      // Next nested lock B MUST re-acquire in PostgreSQL rather than skipping via stale heldLocks
+      await __runWithDbKeyLockForTesting(lockB, async () => {
+        assert.equal(pool.isLockHeld(idB), true);
+      });
+      assert.equal(lockQueryCountFor(idB), 2);
+    });
+
     assert.equal(pool.checkedOutCount, 0);
   } finally {
     teardown();
