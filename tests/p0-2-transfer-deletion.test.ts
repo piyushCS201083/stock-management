@@ -942,8 +942,10 @@ test('P0-2 (14): Failure during deletion or pending full-box undo rolls back ALL
     pool.failOnSql = (sql) =>
       /^INSERT INTO sync_tombstones/i.test(sql) ? new Error('Simulated full-box tombstone failure') : null;
 
-    const failUndo = await adminDeleteBranchTransferWithUndo(trfBox.createdTransfer!.id, 'admin_rb');
-    assert.equal(failUndo.persistedToRemote, false);
+    await assert.rejects(
+      () => adminDeleteBranchTransferWithUndo(trfBox.createdTransfer!.id, 'admin_rb'),
+      (err: any) => err?.code === 'PG_TRANSACTION_ABORTED'
+    );
     assert.equal((await getChargerBoxes())[box.box.id].status, 'in_transit');
     assert.equal((await getChargerBoxes())[box.box.id].activeTransferId, trfBox.createdTransfer!.id);
     assert.equal((await getAllChargerSerials())['RBF-001'].status, 'dispatched');

@@ -1369,9 +1369,10 @@ test('V1.3.1-6 (F): Strict remote tombstone failure rolls back transfer deletion
       }
       return null;
     };
-    const failRes1 = await adminDeleteBranchTransferWithUndo('trf-fail-1');
-    assert.equal(failRes1.persistedToRemote, false);
-    assert.deepEqual(failRes1.serialDeletions, []);
+    await assert.rejects(
+      () => adminDeleteBranchTransferWithUndo('trf-fail-1'),
+      (err: any) => err?.code === 'PG_TRANSACTION_ABORTED'
+    );
     assert.ok(pool.battery_serials.has('BAT-FAIL-1'), 'serial must be rolled back');
     assert.equal((pool.battery_metadata.get('branch_transfers') || []).length, 1, 'transfer must NOT be deleted');
     assert.equal(pool.sync_tombstones.length, 0, 'no tombstones may persist on failure');
@@ -1383,9 +1384,10 @@ test('V1.3.1-6 (F): Strict remote tombstone failure rolls back transfer deletion
       }
       return null;
     };
-    const failRes2 = await adminDeleteBranchTransferWithUndo('trf-fail-1');
-    assert.equal(failRes2.persistedToRemote, false);
-    assert.deepEqual(failRes2.serialDeletions, []);
+    await assert.rejects(
+      () => adminDeleteBranchTransferWithUndo('trf-fail-1'),
+      (err: any) => err?.code === 'PG_TRANSACTION_ABORTED'
+    );
     assert.ok(pool.battery_serials.has('BAT-FAIL-1'), 'serial delete must roll back when transfer tombstone fails');
     assert.equal((pool.battery_metadata.get('branch_transfers') || []).length, 1, 'transfer delete must roll back');
     assert.equal(pool.sync_tombstones.length, 0, 'earlier serial tombstone must roll back with outer tx');
@@ -1525,10 +1527,10 @@ test('V1.3.1-7 (Task 2.1): adminDeleteBranchTransferWithUndo runs confirmed cate
       }
       return null;
     };
-    const failedRes = await adminDeleteBranchTransferWithUndo('trf-recon-1');
-    assert.equal(failedRes.persistedToRemote, false);
-    assert.deepEqual(failedRes.serialDeletions, []);
-    assert.deepEqual(failedRes.updatedRecords, []);
+    await assert.rejects(
+      () => adminDeleteBranchTransferWithUndo('trf-recon-1'),
+      (err: any) => err?.code === 'PG_TRANSACTION_ABORTED'
+    );
     assert.ok(pool.battery_serials.has('BAT-RECON-TX'), 'reconciled serial must roll back');
     assert.equal((pool.battery_metadata.get('branch_transfers') || []).length, 1, 'transfer delete must roll back');
     assert.equal(pool.sync_tombstones.length, 0, 'transfer tombstone written before reconciliation failure must roll back');

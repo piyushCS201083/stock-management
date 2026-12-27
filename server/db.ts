@@ -227,6 +227,109 @@ export class RemoteDbUnavailableError extends Error {
   }
 }
 
+export class ConcurrentWriteConflictError extends Error {
+  readonly statusCode = 409;
+  readonly code = 'CONCURRENT_WRITE_CONFLICT';
+  readonly conflict = true;
+  readonly target: string;
+  constructor(target: string, message?: string) {
+    super(
+      message ||
+        `Concurrent modification detected on "${target}". Refresh the latest data and retry.`
+    );
+    this.name = 'ConcurrentWriteConflictError';
+    this.target = target;
+  }
+}
+
+export class PgTxAbortedError extends Error {
+  readonly statusCode = 503;
+  readonly code = 'PG_TRANSACTION_ABORTED';
+  readonly transactionRolledBack = true;
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'PgTxAbortedError';
+  }
+}
+
+interface SupabaseExpectedSnapshot {
+  exists: boolean;
+  data: any;
+}
+
+const supabaseMetaReadSnapshots = new AsyncLocalStorage<Map<string, SupabaseExpectedSnapshot>>();
+
+function recordSupabaseMetaReadSnapshot(key: string, exists: boolean, rawData: any): void {
+  const store = supabaseMetaReadSnapshots.getStore();
+  if (!store || store.has(key)) return;
+  let parsed = rawData;
+  if (exists && typeof rawData === 'string') {
+    try {
+      parsed = JSON.parse(rawData);
+    } catch {
+      parsed = rawData;
+    }
+  }
+  store.set(key, {
+    exists,
+    data: exists ? deepCloneJson(parsed) : null,
+  });
+}
+
+async function callSupabaseConditionalWriteRpc(
+  fnName:
+    | 'rpc_conditional_write_stock_record'
+    | 'rpc_conditional_delete_stock_record'
+    | 'rpc_conditional_write_battery_serial'
+    | 'rpc_conditional_delete_battery_serial'
+    | 'rpc_conditional_bulk_write_battery_serials'
+    | 'rpc_conditional_write_metadata'
+    | 'rpc_conditional_write_metadata_batch',
+  args: Record<string, any>,
+  targetLabel: string
+): Promise<any> {
+  if (!supabaseClient || typeof (supabaseClient as any).rpc !== 'function') {
+    throw new RemoteDbUnavailableError(
+      `Conditional Supabase write RPC (${fnName}) is unavailable. Apply migration 20261227020000_conditional_rest_writers_rpc.sql before writing via Supabase REST.`
+    );
+  }
+  const { data, error } = await (supabaseClient as any).rpc(fnName, args);
+  if (error) {
+    const code = String(error.code || '');
+    const msg = String(error.message || '');
+    const detail = String(error.details || error.detail || '');
+    if (
+      code === '42883' ||
+      code === 'PGRST202' ||
+      /could not find the function|function .* does not exist/i.test(msg)
+    ) {
+      throw new RemoteDbUnavailableError(
+        `Conditional Supabase write RPC (${fnName}) is missing. Apply migration 20261227020000_conditional_rest_writers_rpc.sql before writing via Supabase REST.`
+      );
+    }
+    if (
+      code === '40001' ||
+      code === '23505' ||
+      /CONFLICT_STALE_DATA|CONFLICT_CONCURRENT_INSERT/i.test(detail) ||
+      /stale or concurrently modified|inserted concurrently/i.test(msg)
+    ) {
+      throw new ConcurrentWriteConflictError(
+        targetLabel,
+        /CONFLICT_CONCURRENT_INSERT/i.test(detail) || /inserted concurrently/i.test(msg)
+          ? `A competing writer inserted "${targetLabel}" concurrently. Refresh and retry.`
+          : `Stale write rejected for "${targetLabel}" because it was modified concurrently. Refresh and retry.`
+      );
+    }
+    throw error instanceof Error
+      ? error
+      : new Error(sanitizeDbErrorMessage(error) || `Conditional Supabase RPC ${fnName} failed`);
+  }
+  if (!data || (data as any).ok !== true) {
+    throw new Error(`Conditional Supabase RPC ${fnName} did not confirm success for ${targetLabel}.`);
+  }
+  return data;
+}
+
 export function isProductionRuntime(): boolean {
   return Boolean(
     process.env.RENDER === 'true' ||
@@ -1025,6 +1128,7 @@ interface PgTxContext {
   heldLocks: Set<string>;
   savepointSeq: number;
   aborted: boolean;
+  abortError?: unknown;
   pendingTombstones: SyncTombstoneEntry[];
 }
 
@@ -1115,6 +1219,7 @@ async function withPgSavepoint<T>(fn: () => Promise<T>): Promise<T> {
   }
   const spName = `sp_${++ctx.savepointSeq}`;
   const prevAborted = ctx.aborted;
+  const prevAbortError = ctx.abortError;
   const prevHeldLocks = new Set(ctx.heldLocks);
   const prevPendingTombstoneCount = ctx.pendingTombstones.length;
   await ctx.client.query(`SAVEPOINT ${spName}`);
@@ -1127,10 +1232,12 @@ async function withPgSavepoint<T>(fn: () => Promise<T>): Promise<T> {
       await ctx.client.query(`ROLLBACK TO SAVEPOINT ${spName}`);
       await ctx.client.query(`RELEASE SAVEPOINT ${spName}`);
       ctx.aborted = prevAborted;
+      ctx.abortError = prevAbortError;
       ctx.heldLocks = prevHeldLocks;
       ctx.pendingTombstones.length = prevPendingTombstoneCount;
-    } catch {
+    } catch (rbErr) {
       ctx.aborted = true;
+      ctx.abortError = ctx.abortError ?? rbErr ?? err;
     }
     throw err;
   }
@@ -1193,6 +1300,12 @@ async function withDbKeyLock<T>(
       nextInProcessLocks.add(lockKey);
 
       if (!hasTxPool) {
+        const existingSnapStore = supabaseMetaReadSnapshots.getStore();
+        if (isSupabaseReady && !existingSnapStore) {
+          return await supabaseMetaReadSnapshots.run(new Map(), () =>
+            inProcessLockStorage.run(nextInProcessLocks, fn)
+          );
+        }
         return await inProcessLockStorage.run(nextInProcessLocks, fn);
       }
 
@@ -1203,6 +1316,7 @@ async function withDbKeyLock<T>(
       heldLocks: new Set([lockKey]),
       savepointSeq: 0,
       aborted: false,
+      abortError: undefined,
       pendingTombstones: [],
     };
     const lockId64 = hashLockKeyToBigInt(lockKey);
@@ -1214,13 +1328,23 @@ async function withDbKeyLock<T>(
         inProcessLockStorage.run(nextInProcessLocks, fn)
       );
       if (ctx.aborted) {
-        await client.query('ROLLBACK');
-        if (options?.throwOnAbort) {
-          throw new Error(
-            'PostgreSQL transaction was aborted and rolled back; operation did not commit.'
-          );
-        }
-        return result;
+        // Discard ALL deferred effects (tombstones, etc.) and ROLLBACK.
+        // NEVER return a successful business result for an aborted transaction.
+        ctx.pendingTombstones.length = 0;
+        await client.query('ROLLBACK').catch(() => {});
+        const underlying = ctx.abortError;
+        const detail =
+          underlying instanceof Error
+            ? underlying.message
+            : typeof underlying === 'string' && underlying.trim()
+            ? underlying
+            : '';
+        throw new PgTxAbortedError(
+          detail
+            ? `PostgreSQL transaction was aborted and rolled back: ${detail}`
+            : 'PostgreSQL transaction was aborted and rolled back; operation did not commit.',
+          underlying !== undefined ? { cause: underlying } : undefined
+        );
       }
       await client.query('COMMIT');
       // Flush deferred in-memory tombstones ONLY after PostgreSQL COMMIT succeeds.
@@ -1235,6 +1359,7 @@ async function withDbKeyLock<T>(
       }
       return result;
     } catch (err) {
+      ctx.pendingTombstones.length = 0;
       if (began) {
         await client.query('ROLLBACK').catch(() => {});
       }
@@ -1356,6 +1481,9 @@ async function pgQueryWithRetry<R extends pg.QueryResultRow = any>(
       return await activeCtx.client.query<R>(text, params);
     } catch (err: any) {
       activeCtx.aborted = true;
+      if (activeCtx.abortError === undefined) {
+        activeCtx.abortError = err;
+      }
       throw err;
     }
   }
@@ -2077,6 +2205,10 @@ export async function saveRecordWithStatus(
         ? getColumns()
         : getColumns().catch(() => DEFAULT_BATTERY_COLUMNS),
     ]);
+    const expectedStockSnapshot: SupabaseExpectedSnapshot = {
+      exists: prevRecord !== null,
+      data: prevRecord !== null ? deepCloneJson(prevRecord) : null,
+    };
 
   const prevTxIds = new Set((prevRecord?.transactions || []).map((t) => t.id));
   const incomingTx = Array.isArray(record.transactions) ? record.transactions : [];
@@ -2266,43 +2398,44 @@ export async function saveRecordWithStatus(
     }
   } else if (isSupabaseReady && supabaseClient) {
     try {
-      const { data, error } = await supabaseClient
-        .from('stock_records')
-        .upsert(
-          {
-            date: storageKey,
-            data: updatedRecord,
-            updated_at: updatedRecord.lastModified,
-          },
-          { onConflict: 'date' }
-        )
-        .select('date');
-      if (!error && Array.isArray(data) && data.length > 0) {
-        persistedToRemote = true;
-        lastVerifiedAt = new Date().toISOString();
-        supabaseLastError = '';
-        supabaseClient
-          .from('audit_logs')
-          .insert({
-            action: 'SAVE_RECORD',
-            details: {
-              key: storageKey,
-              date: record.date,
-              branchId,
-              performedBy: updatedRecord.lastModifiedBy || 'system',
-            },
-          })
-          .then(() => {}, () => {});
-      } else {
-        remoteError = markRemoteDbFailure(
-          'supabase',
-          error || new Error('Supabase write did not return confirmation row')
-        );
-        console.error('[DBMS] Supabase saveRecord error:', remoteError);
+      if (process.env.NODE_ENV !== 'production' && reconciliationTestAdapters.beforeRestWrite) {
+        await reconciliationTestAdapters.beforeRestWrite({
+          table: 'stock_records',
+          key: storageKey,
+          expectedExists: expectedStockSnapshot.exists,
+        });
       }
+      await callSupabaseConditionalWriteRpc(
+        'rpc_conditional_write_stock_record',
+        {
+          p_date: storageKey,
+          p_expected_exists: expectedStockSnapshot.exists,
+          p_expected_data: expectedStockSnapshot.data,
+          p_data: updatedRecord,
+        },
+        `stock_records:${storageKey}`
+      );
+      persistedToRemote = true;
+      lastVerifiedAt = new Date().toISOString();
+      supabaseLastError = '';
+      supabaseClient
+        .from('audit_logs')
+        .insert({
+          action: 'SAVE_RECORD',
+          details: {
+            key: storageKey,
+            date: record.date,
+            branchId,
+            performedBy: updatedRecord.lastModifiedBy || 'system',
+          },
+        })
+        .then(() => {}, () => {});
     } catch (err: any) {
+      if (err instanceof ConcurrentWriteConflictError) {
+        throw err;
+      }
       remoteError = markRemoteDbFailure('supabase', err);
-      console.error('[DBMS] Supabase saveRecord exception:', remoteError);
+      console.error('[DBMS] Supabase saveRecord conditional RPC error:', remoteError);
     }
   }
 
@@ -2399,23 +2532,38 @@ export async function deleteRecord(date: string): Promise<{
 
       if (isSupabaseReady && supabaseClient) {
         try {
-          const { error } = await supabaseClient.from('stock_records').delete().eq('date', date);
-          if (!error) {
-            await persistTombstoneInsideTx();
-            lastVerifiedAt = new Date().toISOString();
-            supabaseLastError = '';
-            scheduleCloudSpaceBackup(`deleteRecord:${date}`);
-            return { success: true, persistedToRemote: true };
+          const existingRecord = await getRecord(date);
+          if (existingRecord !== null) {
+            if (process.env.NODE_ENV !== 'production' && reconciliationTestAdapters.beforeRestWrite) {
+              await reconciliationTestAdapters.beforeRestWrite({
+                table: 'stock_records',
+                key: date,
+                expectedExists: true,
+              });
+            }
+            await callSupabaseConditionalWriteRpc(
+              'rpc_conditional_delete_stock_record',
+              {
+                p_date: date,
+                p_expected_data: deepCloneJson(existingRecord),
+              },
+              `stock_records:${date}`
+            );
           }
-          const remoteError = markRemoteDbFailure('supabase', error);
-          console.error('[DBMS] Supabase deleteRecord error:', remoteError);
-          return { success: false, persistedToRemote: false, remoteError };
+          await persistTombstoneInsideTx();
+          lastVerifiedAt = new Date().toISOString();
+          supabaseLastError = '';
+          scheduleCloudSpaceBackup(`deleteRecord:${date}`);
+          return { success: true, persistedToRemote: true };
         } catch (err: any) {
+          if (err instanceof ConcurrentWriteConflictError) {
+            throw err;
+          }
           if (isStrictRemoteRequired() && /tombstone/i.test(String(err?.message || ''))) {
             return { success: false, persistedToRemote: false, remoteError: err?.message || 'Tombstone persistence failed' };
           }
           const remoteError = markRemoteDbFailure('supabase', err);
-          console.error('[DBMS] Supabase deleteRecord exception:', remoteError);
+          console.error('[DBMS] Supabase deleteRecord conditional RPC exception:', remoteError);
           return { success: false, persistedToRemote: false, remoteError };
         }
       }
@@ -2498,6 +2646,7 @@ export async function getColumns(): Promise<BatteryColumn[]> {
       console.error('[DBMS] Supabase getColumns error:', error.message);
       throw new Error(error.message || 'Supabase getColumns failed');
     }
+    recordSupabaseMetaReadSnapshot('columns', Boolean(data?.data), data?.data);
     if (data?.data) {
       const cols = typeof data.data === 'string' ? JSON.parse(data.data) : data.data;
       if (Array.isArray(cols) && cols.length > 0) return stripLeadAcid(cols);
@@ -2551,6 +2700,7 @@ export async function getTeamMembers(): Promise<TeamMember[]> {
       console.error('[DBMS] Supabase getTeamMembers error:', error.message);
       throw new Error(error.message || 'Supabase getTeamMembers failed');
     }
+    recordSupabaseMetaReadSnapshot('team_members', Boolean(data?.data), data?.data);
     if (data?.data) {
       const team = typeof data.data === 'string' ? JSON.parse(data.data) : data.data;
       if (Array.isArray(team)) return team;
@@ -2800,9 +2950,14 @@ export async function saveSerialWithStatus(
   return withDbKeyLock(`serial:${normalizedSerial}`, async () => {
     await assertRemoteDbReadyIfConfigured();
 
+    const prevNormItem = await getSerial(normalizedSerial);
     const prevItem =
-      (await getSerial(normalizedSerial)) ||
+      prevNormItem ||
       (normalizedSerial !== item.serialNo ? await getSerial(item.serialNo) : null);
+    const expectedSerialSnapshot: SupabaseExpectedSnapshot = {
+      exists: prevNormItem !== null,
+      data: prevNormItem !== null ? deepCloneJson(prevNormItem) : null,
+    };
     const attributedItem = applySerialActorAttribution(normalizedItem, prevItem, actorLoginId);
 
     if (attributedItem.status !== 'dispatched') {
@@ -2847,31 +3002,32 @@ export async function saveSerialWithStatus(
       }
     } else if (isSupabaseReady && supabaseClient) {
       try {
-        const { data, error } = await supabaseClient
-          .from('battery_serials')
-          .upsert(
-            {
-              serial_no: attributedItem.serialNo,
-              data: attributedItem,
-              updated_at: new Date().toISOString(),
-            },
-            { onConflict: 'serial_no' }
-          )
-          .select('serial_no');
-        if (!error && Array.isArray(data) && data.length > 0) {
-          persistedToRemote = true;
-          lastVerifiedAt = new Date().toISOString();
-          supabaseLastError = '';
-        } else {
-          remoteError = markRemoteDbFailure(
-            'supabase',
-            error || new Error('Supabase saveSerial did not return confirmation row')
-          );
-          console.error('[DBMS] Supabase saveSerial error:', remoteError);
+        if (process.env.NODE_ENV !== 'production' && reconciliationTestAdapters.beforeRestWrite) {
+          await reconciliationTestAdapters.beforeRestWrite({
+            table: 'battery_serials',
+            key: attributedItem.serialNo,
+            expectedExists: expectedSerialSnapshot.exists,
+          });
         }
+        await callSupabaseConditionalWriteRpc(
+          'rpc_conditional_write_battery_serial',
+          {
+            p_serial_no: attributedItem.serialNo,
+            p_expected_exists: expectedSerialSnapshot.exists,
+            p_expected_data: expectedSerialSnapshot.data,
+            p_data: attributedItem,
+          },
+          `battery_serials:${attributedItem.serialNo}`
+        );
+        persistedToRemote = true;
+        lastVerifiedAt = new Date().toISOString();
+        supabaseLastError = '';
       } catch (err: any) {
+        if (err instanceof ConcurrentWriteConflictError) {
+          throw err;
+        }
         remoteError = markRemoteDbFailure('supabase', err);
-        console.error('[DBMS] Supabase saveSerial exception:', remoteError);
+        console.error('[DBMS] Supabase saveSerial conditional RPC error:', remoteError);
       }
     }
 
@@ -2983,29 +3139,38 @@ export async function bulkSaveSerialsWithStatus(
       }
     } else if (isSupabaseReady && supabaseClient) {
       try {
-        const rows = attributedItems.map((item) => ({
-          serial_no: item.serialNo,
-          data: item,
-          updated_at: new Date().toISOString(),
-        }));
-        const { data, error } = await supabaseClient
-          .from('battery_serials')
-          .upsert(rows, { onConflict: 'serial_no' })
-          .select('serial_no');
-        if (!error && Array.isArray(data) && data.length === rows.length) {
-          persistedToRemote = true;
-          lastVerifiedAt = new Date().toISOString();
-          supabaseLastError = '';
-        } else {
-          remoteError = markRemoteDbFailure(
-            'supabase',
-            error || new Error('Supabase bulkSaveSerials did not confirm all rows')
-          );
-          console.error('[DBMS] Supabase bulkSaveSerials error:', remoteError);
+        const itemsPayload = attributedItems.map((item) => {
+          const prevExact = Object.prototype.hasOwnProperty.call(existingAll, item.serialNo)
+            ? existingAll[item.serialNo]
+            : undefined;
+          return {
+            serialNo: item.serialNo,
+            expectedExists: prevExact !== undefined,
+            expectedData: prevExact !== undefined ? deepCloneJson(prevExact) : null,
+            data: item,
+          };
+        });
+        if (process.env.NODE_ENV !== 'production' && reconciliationTestAdapters.beforeRestWrite) {
+          await reconciliationTestAdapters.beforeRestWrite({
+            table: 'battery_serials',
+            key: itemsPayload.map((x) => x.serialNo).join(','),
+            expectedExists: itemsPayload.some((x) => x.expectedExists),
+          });
         }
+        await callSupabaseConditionalWriteRpc(
+          'rpc_conditional_bulk_write_battery_serials',
+          { p_items: itemsPayload },
+          `battery_serials:bulk(${itemsPayload.length})`
+        );
+        persistedToRemote = true;
+        lastVerifiedAt = new Date().toISOString();
+        supabaseLastError = '';
       } catch (err: any) {
+        if (err instanceof ConcurrentWriteConflictError) {
+          throw err;
+        }
         remoteError = markRemoteDbFailure('supabase', err);
-        console.error('[DBMS] Supabase bulkSaveSerials exception:', remoteError);
+        console.error('[DBMS] Supabase bulkSaveSerials conditional RPC error:', remoteError);
       }
     }
 
@@ -3093,26 +3258,38 @@ export async function deleteSerial(
 
       if (isSupabaseReady && supabaseClient) {
         try {
-          const { error } = await supabaseClient
-            .from('battery_serials')
-            .delete()
-            .eq('serial_no', serialNo);
-          if (!error) {
-            await persistTombstoneInsideTx();
-            lastVerifiedAt = new Date().toISOString();
-            supabaseLastError = '';
-            scheduleCloudSpaceBackup(`deleteSerial:${serialNo}`);
-            return { success: true, persistedToRemote: true };
+          const existingSerial = await getSerial(serialNo);
+          if (existingSerial !== null) {
+            if (process.env.NODE_ENV !== 'production' && reconciliationTestAdapters.beforeRestWrite) {
+              await reconciliationTestAdapters.beforeRestWrite({
+                table: 'battery_serials',
+                key: serialNo,
+                expectedExists: true,
+              });
+            }
+            await callSupabaseConditionalWriteRpc(
+              'rpc_conditional_delete_battery_serial',
+              {
+                p_serial_no: serialNo,
+                p_expected_data: deepCloneJson(existingSerial),
+              },
+              `battery_serials:${serialNo}`
+            );
           }
-          const remoteError = markRemoteDbFailure('supabase', error);
-          console.error('[DBMS] Supabase deleteSerial error:', remoteError);
-          return { success: false, persistedToRemote: false, remoteError };
+          await persistTombstoneInsideTx();
+          lastVerifiedAt = new Date().toISOString();
+          supabaseLastError = '';
+          scheduleCloudSpaceBackup(`deleteSerial:${serialNo}`);
+          return { success: true, persistedToRemote: true };
         } catch (err: any) {
+          if (err instanceof ConcurrentWriteConflictError) {
+            throw err;
+          }
           if (isStrictRemoteRequired() && (tombstoneErrorThrown || /tombstone/i.test(String(err?.message || '')))) {
             return { success: false, persistedToRemote: false, remoteError: err?.message || 'Tombstone persistence failed' };
           }
           const remoteError = markRemoteDbFailure('supabase', err);
-          console.error('[DBMS] Supabase deleteSerial exception:', remoteError);
+          console.error('[DBMS] Supabase deleteSerial conditional RPC exception:', remoteError);
           return { success: false, persistedToRemote: false, remoteError };
         }
       }
@@ -3177,6 +3354,7 @@ async function readMetadataMap<T>(key: string): Promise<Record<string, T> | null
       throw new Error(error.message || `Supabase readMetadataMap(${key}) failed`);
     }
     lastVerifiedAt = new Date().toISOString();
+    recordSupabaseMetaReadSnapshot(key, Boolean(data?.data), data?.data);
     if (!data?.data) return {};
     return typeof data.data === 'string' ? JSON.parse(data.data) : data.data;
   }
@@ -3187,7 +3365,7 @@ async function writeMetadataValue(
   key: string,
   value: any,
   reason: string,
-  options?: { strictErrors?: boolean; deferBackup?: boolean }
+  options?: { strictErrors?: boolean; deferBackup?: boolean; expected?: SupabaseExpectedSnapshot }
 ): Promise<{ persistedToRemote: boolean; remoteError?: string }> {
   await assertRemoteDbReadyIfConfigured();
 
@@ -3218,32 +3396,41 @@ async function writeMetadataValue(
     }
   } else if (isSupabaseReady && supabaseClient) {
     try {
-      const { data, error } = await supabaseClient
-        .from('battery_metadata')
-        .upsert(
-          {
-            key,
-            data: value,
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: 'key' }
-        )
-        .select('key');
-      if (!error && Array.isArray(data) && data.length > 0) {
-        persistedToRemote = true;
-        lastVerifiedAt = new Date().toISOString();
-        supabaseLastError = '';
-      } else {
-        const failErr = error || new Error(`Supabase write did not confirm metadata key ${key}`);
-        remoteError = markRemoteDbFailure('supabase', failErr);
-        console.error(`[DBMS] Supabase writeMetadataValue(${key}) error:`, remoteError);
-        if (options?.strictErrors) {
-          throw failErr instanceof Error ? failErr : new Error(remoteError || `Supabase writeMetadataValue(${key}) failed`);
-        }
+      const expected =
+        options?.expected ??
+        supabaseMetaReadSnapshots.getStore()?.get(key) ??
+        (await readSupabaseMetadataEntryStrict(key));
+      if (process.env.NODE_ENV !== 'production' && reconciliationTestAdapters.beforeRestWrite) {
+        await reconciliationTestAdapters.beforeRestWrite({
+          table: 'battery_metadata',
+          key,
+          expectedExists: expected.exists,
+        });
+      }
+      await callSupabaseConditionalWriteRpc(
+        'rpc_conditional_write_metadata',
+        {
+          p_key: key,
+          p_expected_exists: expected.exists,
+          p_expected_data: expected.data,
+          p_data: value,
+        },
+        `battery_metadata:${key}`
+      );
+      persistedToRemote = true;
+      lastVerifiedAt = new Date().toISOString();
+      supabaseLastError = '';
+      // Advance snapshot in current scope only after confirmed commit so sequential writes in one lock succeed.
+      const snapStore = supabaseMetaReadSnapshots.getStore();
+      if (snapStore) {
+        snapStore.set(key, { exists: true, data: deepCloneJson(value) });
       }
     } catch (err: any) {
+      if (err instanceof ConcurrentWriteConflictError) {
+        throw err;
+      }
       remoteError = markRemoteDbFailure('supabase', err);
-      console.error(`[DBMS] Supabase writeMetadataValue(${key}) exception:`, remoteError);
+      console.error(`[DBMS] Supabase writeMetadataValue(${key}) conditional RPC error:`, remoteError);
       if (options?.strictErrors) {
         throw err instanceof Error ? err : new Error(remoteError || `Supabase writeMetadataValue(${key}) failed`);
       }
@@ -3323,30 +3510,45 @@ async function writeMetadataBatch(
     }
   } else if (isSupabaseReady && supabaseClient) {
     try {
-      const nowIso = new Date().toISOString();
-      const rows = entries.map((entry) => ({
-        key: entry.key,
-        data: entry.value,
-        updated_at: nowIso,
-      }));
-      const { data, error } = await supabaseClient
-        .from('battery_metadata')
-        .upsert(rows, { onConflict: 'key' })
-        .select('key');
-      if (!error && Array.isArray(data) && data.length === rows.length) {
-        persistedToRemote = true;
-        lastVerifiedAt = new Date().toISOString();
-        supabaseLastError = '';
-      } else {
-        remoteError = markRemoteDbFailure(
-          'supabase',
-          error || new Error(`Supabase batch write did not confirm all ${rows.length} keys`)
-        );
-        console.error(`[DBMS] Supabase writeMetadataBatch(${reason}) error:`, remoteError);
+      const snapStore = supabaseMetaReadSnapshots.getStore();
+      const itemsPayload = await Promise.all(
+        entries.map(async (entry) => {
+          const expected =
+            snapStore?.get(entry.key) ?? (await readSupabaseMetadataEntryStrict(entry.key));
+          return {
+            key: entry.key,
+            expectedExists: expected.exists,
+            expectedData: expected.data,
+            data: entry.value,
+          };
+        })
+      );
+      if (process.env.NODE_ENV !== 'production' && reconciliationTestAdapters.beforeRestWrite) {
+        await reconciliationTestAdapters.beforeRestWrite({
+          table: 'battery_metadata',
+          key: itemsPayload.map((x) => x.key).join(','),
+          expectedExists: itemsPayload.some((x) => x.expectedExists),
+        });
+      }
+      await callSupabaseConditionalWriteRpc(
+        'rpc_conditional_write_metadata_batch',
+        { p_items: itemsPayload },
+        `battery_metadata:batch(${itemsPayload.map((x) => x.key).join(',')})`
+      );
+      persistedToRemote = true;
+      lastVerifiedAt = new Date().toISOString();
+      supabaseLastError = '';
+      if (snapStore) {
+        entries.forEach((entry) => {
+          snapStore.set(entry.key, { exists: true, data: deepCloneJson(entry.value) });
+        });
       }
     } catch (err: any) {
+      if (err instanceof ConcurrentWriteConflictError) {
+        throw err;
+      }
       remoteError = markRemoteDbFailure('supabase', err);
-      console.error(`[DBMS] Supabase writeMetadataBatch(${reason}) exception:`, remoteError);
+      console.error(`[DBMS] Supabase writeMetadataBatch(${reason}) conditional RPC error:`, remoteError);
     }
   }
 
@@ -3378,6 +3580,7 @@ export async function getChargerColumns(): Promise<BatteryColumn[]> {
       console.error('[DBMS] Supabase getChargerColumns error:', error.message);
       throw new Error(error.message || 'Supabase getChargerColumns failed');
     }
+    recordSupabaseMetaReadSnapshot('charger_columns', Boolean(data?.data), data?.data);
     if (data?.data) {
       const parsed = typeof data.data === 'string' ? JSON.parse(data.data) : data.data;
       if (Array.isArray(parsed) && parsed.length > 0) return parsed;
@@ -3994,6 +4197,7 @@ export async function getVehicleColumns(): Promise<BatteryColumn[]> {
       console.error('[DBMS] Supabase getVehicleColumns error:', error.message);
       throw new Error(error.message || 'Supabase getVehicleColumns failed');
     }
+    recordSupabaseMetaReadSnapshot('vehicle_columns', Boolean(data?.data), data?.data);
     if (data?.data) {
       const parsed = typeof data.data === 'string' ? JSON.parse(data.data) : data.data;
       if (Array.isArray(parsed) && parsed.length > 0) return parsed;
@@ -4654,6 +4858,7 @@ export async function getComponentColumns(
     if (error) {
       throw new Error(error.message || `Supabase get${category}Columns failed`);
     }
+    recordSupabaseMetaReadSnapshot(cfg.columnsKey, Boolean(data?.data), data?.data);
     if (data?.data) {
       const parsed = typeof data.data === 'string' ? JSON.parse(data.data) : data.data;
       if (Array.isArray(parsed) && parsed.length > 0) return parsed;
@@ -9174,6 +9379,7 @@ async function readRawBranchTransfers(): Promise<BranchTransfer[]> {
       console.error('[DBMS] Supabase getBranchTransfers error:', error.message);
       throw new Error(error.message || 'Supabase getBranchTransfers failed');
     }
+    recordSupabaseMetaReadSnapshot('branch_transfers', Boolean(data?.data), data?.data);
     if (!data?.data) return [];
     const parsed = typeof data.data === 'string' ? JSON.parse(data.data) : data.data;
     return Array.isArray(parsed) ? parsed : [];
@@ -10575,28 +10781,24 @@ async function overwriteSerialExact(
         }
       } else if (isSupabaseReady && supabaseClient) {
         try {
-          const { data, error } = await supabaseClient
-            .from('battery_serials')
-            .upsert(
-              {
-                serial_no: item.serialNo,
-                data: item,
-                updated_at: new Date().toISOString(),
-              },
-              { onConflict: 'serial_no' }
-            )
-            .select('serial_no');
-          if (!error && Array.isArray(data) && data.length > 0) {
-            persistedToRemote = true;
-            lastVerifiedAt = new Date().toISOString();
-            supabaseLastError = '';
-          } else {
-            remoteError = markRemoteDbFailure(
-              'supabase',
-              error || new Error('Supabase overwriteSerialExact failed')
-            );
-          }
+          const prevExact = await getSerial(item.serialNo);
+          await callSupabaseConditionalWriteRpc(
+            'rpc_conditional_write_battery_serial',
+            {
+              p_serial_no: item.serialNo,
+              p_expected_exists: prevExact !== null,
+              p_expected_data: prevExact !== null ? deepCloneJson(prevExact) : null,
+              p_data: item,
+            },
+            `battery_serials:${item.serialNo}`
+          );
+          persistedToRemote = true;
+          lastVerifiedAt = new Date().toISOString();
+          supabaseLastError = '';
         } catch (err: any) {
+          if (err instanceof ConcurrentWriteConflictError) {
+            throw err;
+          }
           remoteError = markRemoteDbFailure('supabase', err);
         }
       }
@@ -10934,29 +11136,24 @@ async function overwriteBatteryRecordsExact(
         }
       } else if (isSupabaseReady && supabaseClient) {
         try {
-          const { data, error } = await supabaseClient
-            .from('stock_records')
-            .upsert(
-              {
-                date: key,
-                data: record,
-                updated_at: record.lastModified || new Date().toISOString(),
-              },
-              { onConflict: 'date' }
-            )
-            .select('date');
-          if (!error && Array.isArray(data) && data.length > 0) {
-            persistedOne = true;
-            lastVerifiedAt = new Date().toISOString();
-            supabaseLastError = '';
-          } else {
-            const failErr = error || new Error('Supabase overwriteBatteryRecordsExact failed');
-            lastError = markRemoteDbFailure('supabase', failErr);
-            if (options?.strictErrors) {
-              throw failErr instanceof Error ? failErr : new Error(lastError || `Supabase stock_records write failed for ${key}`);
-            }
-          }
+          const prevExact = await getRecord(key);
+          await callSupabaseConditionalWriteRpc(
+            'rpc_conditional_write_stock_record',
+            {
+              p_date: key,
+              p_expected_exists: prevExact !== null,
+              p_expected_data: prevExact !== null ? deepCloneJson(prevExact) : null,
+              p_data: record,
+            },
+            `stock_records:${key}`
+          );
+          persistedOne = true;
+          lastVerifiedAt = new Date().toISOString();
+          supabaseLastError = '';
         } catch (err: any) {
+          if (err instanceof ConcurrentWriteConflictError) {
+            throw err;
+          }
           lastError = markRemoteDbFailure('supabase', err);
           if (options?.strictErrors) {
             throw err instanceof Error ? err : new Error(lastError || `Supabase stock_records write failed for ${key}`);
@@ -18687,6 +18884,11 @@ export interface ReconciliationTestAdapters {
   onBackupScheduled?: (reason: string) => void;
   onPgQuery?: (sql: string, txActive: boolean) => void;
   beforeRpcApply?: (payload: any) => void | Promise<void>;
+  beforeRestWrite?: (ctx: {
+    table: string;
+    key: string;
+    expectedExists: boolean;
+  }) => void | Promise<void>;
   beforeApplyWrite?: (ctx: {
     reportId: string;
     discrepancyId: string;
@@ -24585,12 +24787,20 @@ export function __setDbAdaptersForTesting(opts: {
 
 export async function __runWithDbKeyLockForTesting<T>(
   lockKey: string,
-  fn: () => Promise<T>
+  fn: () => Promise<T>,
+  options?: { throwOnAbort?: boolean }
 ): Promise<T> {
   if (process.env.NODE_ENV === 'production') {
     throw new Error('Test lock helper is disabled in production.');
   }
-  return withDbKeyLock(lockKey, fn);
+  return withDbKeyLock(lockKey, fn, options);
+}
+
+export function __getMemoryTombstonesForTesting(): SyncTombstoneEntry[] {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Test tombstone helper is disabled in production.');
+  }
+  return deepCloneJson(memoryTombstones);
 }
 
 export async function __pgQueryForTesting<R extends pg.QueryResultRow = any>(

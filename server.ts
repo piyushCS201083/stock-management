@@ -960,7 +960,7 @@ app.get('/api/admin/status', async (req, res) => {
       adminLabel: configStatus.adminLabel,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -994,7 +994,7 @@ app.post('/api/admin/claim', async (req, res) => {
       },
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message || 'Claim failed' });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message || 'Claim failed' });
   }
 });
 
@@ -1042,7 +1042,7 @@ app.post('/api/admin/login', loginRateLimiter, async (req, res) => {
       },
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1064,7 +1064,7 @@ app.post('/api/admin/change-password', requireAdmin, async (req, res) => {
     await changeClaimedAdminPassword(currentPassword, newPassword);
     res.json({ success: true });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
   }
 });
 
@@ -1076,7 +1076,7 @@ app.get('/api/admin/analytics', requireAdmin, async (req, res) => {
       data: snapshot,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1144,7 +1144,7 @@ app.post('/api/admin/movements/update', requireAdmin, async (req, res) => {
       persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
   }
 });
 
@@ -1207,7 +1207,7 @@ app.post('/api/admin/movements/delete', requireAdmin, async (req, res) => {
       persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
   }
 });
 
@@ -1253,7 +1253,7 @@ app.post('/api/admin/transactions/delete', requireAdmin, async (req, res) => {
       persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
   }
 });
 
@@ -1291,7 +1291,7 @@ app.post('/api/admin/transfers/update', requireAdmin, async (req, res) => {
       persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
   }
 });
 
@@ -1715,7 +1715,7 @@ app.post('/api/auth/branch-login', loginRateLimiter, async (req, res) => {
       },
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1762,7 +1762,7 @@ app.get('/api/admin/branch-credentials', requireAdmin, async (req, res) => {
     const data = await getBranchCredentialsSummary();
     res.json({ success: true, ...data });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -1781,7 +1781,7 @@ app.post('/api/admin/branch-credentials/update', requireAdmin, async (req, res) 
       githubSync: result.githubSync,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
   }
 });
 
@@ -1802,7 +1802,7 @@ app.post('/api/admin/branch-credentials/bulk-update', requireAdmin, async (req, 
       ...result,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
   }
 });
 
@@ -1828,7 +1828,7 @@ app.post('/api/admin/branch-credentials/create', requireAdmin, async (req, res) 
       githubSync: result.githubSync,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
   }
 });
 
@@ -1852,7 +1852,7 @@ app.post('/api/admin/branch-credentials/permissions', requireAdmin, async (req, 
       githubSync: result.githubSync,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
   }
 });
 
@@ -1869,7 +1869,7 @@ app.delete('/api/admin/branch-credentials/:loginId', requireAdmin, async (req, r
       ...result,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
   }
 });
 
@@ -2019,7 +2019,7 @@ app.get('/api/sync/delta', requireBranchAccess, async (req: express.Request & { 
       ...getDbResponseMeta(),
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({
       success: false,
       ...getDbResponseMeta(),
       error: err.message,
@@ -2108,7 +2108,7 @@ app.get('/api/records', requireBranchAccess, requireBranchCategory('battery'), a
       resetDateIST: getResetDateIST(),
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2124,7 +2124,7 @@ app.get('/api/records/:date', requireBranchAccess, requireBranchCategory('batter
     }
     res.json({ success: true, data: record, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2163,7 +2163,7 @@ app.post('/api/records', requireBranchAccess, requireBranchCategory('battery'), 
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2197,7 +2197,7 @@ app.delete('/api/records/:date', requireBranchAccess, requireBranchCategory('bat
       remoteError: delRes.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2218,7 +2218,7 @@ app.get('/api/columns', requireBranchAccess, async (req: express.Request & { bra
     }
     res.json({ success: true, data: cached.value, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2250,7 +2250,7 @@ app.post('/api/columns', requireBranchAccess, requireBranchCategory('battery'), 
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2271,7 +2271,7 @@ app.get('/api/team', requireBranchAccess, async (req: express.Request & { branch
     }
     res.json({ success: true, data: cached.value, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2308,7 +2308,7 @@ app.post('/api/team', requireAdmin, async (req, res) => {
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2468,7 +2468,7 @@ app.get('/api/serials/trace', requireBranchAccess, async (req: express.Request &
       ...getDbResponseMeta(),
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2494,7 +2494,7 @@ app.post('/api/serials/check-active', requireBranchAccess, async (req: express.R
       ...getDbResponseMeta(),
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2555,7 +2555,7 @@ app.get('/api/serials', requireBranchAccess, requireBranchCategory('battery'), a
       resetDateIST: getResetDateIST(),
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2570,7 +2570,7 @@ app.get('/api/serials/:serialNo', requireBranchAccess, requireBranchCategory('ba
     }
     res.json({ success: true, data: item, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2610,7 +2610,7 @@ app.post('/api/serials', requireBranchAccess, requireBranchCategory('battery'), 
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2654,7 +2654,7 @@ app.post('/api/serials/bulk', requireBranchAccess, requireBranchCategory('batter
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2685,7 +2685,7 @@ app.delete('/api/serials/:serialNo', requireBranchAccess, requireBranchCategory(
       remoteError: delRes.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2717,7 +2717,7 @@ app.get('/api/charger-records', requireBranchAccess, requireBranchCategory('char
       resetDateIST: getResetDateIST(),
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2733,7 +2733,7 @@ app.get('/api/charger-records/:date', requireBranchAccess, requireBranchCategory
     }
     res.json({ success: true, data: record, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2772,7 +2772,7 @@ app.post('/api/charger-records', requireBranchAccess, requireBranchCategory('cha
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2806,7 +2806,7 @@ app.delete('/api/charger-records/:date', requireBranchAccess, requireBranchCateg
       remoteError: delRes.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2826,7 +2826,7 @@ app.get('/api/charger-columns', requireBranchAccess, async (req: express.Request
     }
     res.json({ success: true, data: cached.value, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2858,7 +2858,7 @@ app.post('/api/charger-columns', requireBranchAccess, requireBranchCategory('cha
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2889,7 +2889,7 @@ app.get('/api/charger-serials', requireBranchAccess, requireBranchCategory('char
       resetDateIST: getResetDateIST(),
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2904,7 +2904,7 @@ app.get('/api/charger-serials/:serialNo', requireBranchAccess, requireBranchCate
     }
     res.json({ success: true, data: item, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2944,7 +2944,7 @@ app.post('/api/charger-serials', requireBranchAccess, requireBranchCategory('cha
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -2988,7 +2988,7 @@ app.post('/api/charger-serials/bulk', requireBranchAccess, requireBranchCategory
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -3019,7 +3019,7 @@ app.delete('/api/charger-serials/:serialNo', requireBranchAccess, requireBranchC
       remoteError: delRes.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -3080,7 +3080,7 @@ app.get('/api/charger-boxes', requireBranchAccess, requireBranchCategory('charge
       ...getDbResponseMeta(),
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -3089,7 +3089,7 @@ app.get('/api/charger-boxes/next-code', requireBranchAccess, requireBranchCatego
     const nextBoxCode = await getNextChargerBoxCode();
     res.json({ success: true, nextBoxCode });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -3107,7 +3107,7 @@ app.post('/api/charger-boxes/validate-serials', requireBranchAccess, requireBran
     });
     res.json({ success: true, data: validation, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
   }
 });
 
@@ -3321,7 +3321,7 @@ app.get('/api/vehicle-records', requireBranchAccess, requireBranchCategory('vehi
       resetDateIST: getResetDateIST(),
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -3337,7 +3337,7 @@ app.get('/api/vehicle-records/:date', requireBranchAccess, requireBranchCategory
     }
     res.json({ success: true, data: record, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -3376,7 +3376,7 @@ app.post('/api/vehicle-records', requireBranchAccess, requireBranchCategory('veh
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -3410,7 +3410,7 @@ app.delete('/api/vehicle-records/:date', requireBranchAccess, requireBranchCateg
       remoteError: delRes.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -3430,7 +3430,7 @@ app.get('/api/vehicle-columns', requireBranchAccess, async (req: express.Request
     }
     res.json({ success: true, data: cached.value, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -3462,7 +3462,7 @@ app.post('/api/vehicle-columns', requireBranchAccess, requireBranchCategory('veh
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -3493,7 +3493,7 @@ app.get('/api/vehicle-serials', requireBranchAccess, requireBranchCategory('vehi
       resetDateIST: getResetDateIST(),
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -3508,7 +3508,7 @@ app.get('/api/vehicle-serials/:serialNo', requireBranchAccess, requireBranchCate
     }
     res.json({ success: true, data: item, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -3548,7 +3548,7 @@ app.post('/api/vehicle-serials', requireBranchAccess, requireBranchCategory('veh
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -3592,7 +3592,7 @@ app.post('/api/vehicle-serials/bulk', requireBranchAccess, requireBranchCategory
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -3623,7 +3623,7 @@ app.delete('/api/vehicle-serials/:serialNo', requireBranchAccess, requireBranchC
       remoteError: delRes.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -3640,7 +3640,7 @@ app.get('/api/chargers', requireBranchAccess, requireBranchCategory('charger'), 
     });
     res.json({ success: true, data: scoped, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -3674,7 +3674,7 @@ app.post('/api/chargers', requireBranchAccess, requireBranchCategory('charger'),
       remoteError: saved.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -3691,7 +3691,7 @@ app.get('/api/vehicles', requireBranchAccess, requireBranchCategory('vehicle'), 
     });
     res.json({ success: true, data: scoped, ...getDbResponseMeta() });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -3725,7 +3725,7 @@ app.post('/api/vehicles', requireBranchAccess, requireBranchCategory('vehicle'),
       remoteError: saved.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -3765,7 +3765,7 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           resetDateIST: getResetDateIST(),
         });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+        res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -3785,7 +3785,7 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
         }
         res.json({ success: true, data: record, ...getDbResponseMeta() });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+        res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -3836,7 +3836,7 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           remoteError: result.remoteError,
         });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+        res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -3874,7 +3874,7 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           remoteError: delRes.remoteError,
         });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+        res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -3884,7 +3884,7 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
       const columns = await getComponentColumns(componentCategory);
       res.json({ success: true, data: columns, ...getDbResponseMeta() });
     } catch (err: any) {
-      res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+      res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
     }
   });
 
@@ -3922,7 +3922,7 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           remoteError: result.remoteError,
         });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+        res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -3955,7 +3955,7 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           resetDateIST: getResetDateIST(),
         });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+        res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -3975,7 +3975,7 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
         }
         res.json({ success: true, data: item, ...getDbResponseMeta() });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+        res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -4021,7 +4021,7 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           remoteError: result.remoteError,
         });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+        res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -4068,7 +4068,7 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           remoteError: result.remoteError,
         });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+        res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -4106,7 +4106,7 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           remoteError: delRes.remoteError,
         });
       } catch (err: any) {
-        res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+        res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
       }
     }
   );
@@ -4130,7 +4130,7 @@ app.get(
         ...getDbResponseMeta(),
       });
     } catch (err: any) {
-      res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+      res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
     }
   }
 );
@@ -4351,7 +4351,7 @@ app.get('/api/transfers', requireBranchAccess, async (req: express.Request & { b
       ...getDbResponseMeta(),
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -4572,7 +4572,7 @@ app.post('/api/transfers/discard', requireBranchAccess, async (req: express.Requ
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 400).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -4660,7 +4660,7 @@ app.post('/api/backup-permanent', requireAdmin, async (req, res) => {
       persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -4706,7 +4706,7 @@ app.post('/api/cloud/cloudinary/backup', requireAdmin, async (req, res) => {
       cloudinaryStatus: getCloudinaryStatus(),
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -4769,7 +4769,7 @@ app.post('/api/system/factory-reset', requireAdmin, async (req, res) => {
     });
     res.json(result);
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
   }
 });
 
@@ -4790,7 +4790,7 @@ app.post('/api/system/factory-reset/branch', requireAdmin, async (req, res) => {
     });
     res.json(result);
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
   }
 });
 
@@ -4811,7 +4811,7 @@ app.post('/api/system/factory-reset/category', requireAdmin, async (req, res) =>
     });
     res.json(result);
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
   }
 });
 

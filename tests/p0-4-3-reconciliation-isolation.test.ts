@@ -4,9 +4,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  __getMemoryTombstonesForTesting,
+  __pgQueryForTesting,
+  __runWithDbKeyLockForTesting,
   __setDbAdaptersForTesting,
   __setLocalDataFileForTesting,
   __setReconciliationAdaptersForTesting,
+  __withPgSavepointForTesting,
+  ConcurrentWriteConflictError,
+  PgTxAbortedError,
   ReconciliationAuditError,
   ReconciliationConflictError,
   ReconciliationRollbackError,
@@ -15,6 +21,7 @@ import {
   approveAndApplyReconciliationCorrection,
   generateReconciliationReport,
   recordSyncTombstone,
+  saveChargerSerialWithStatus,
   saveRecordWithStatus,
   saveSerialWithStatus,
 } from '../server/db.ts';
@@ -185,6 +192,154 @@ function createSimulatedSupabaseWithAtomicRpc(opts: {
 
   const client: any = {
     rpc: async (fnName: string, args: any) => {
+      if (fnName === 'rpc_conditional_write_stock_record') {
+        const { p_date, p_expected_exists, p_expected_data, p_data } = args || {};
+        if (p_expected_exists) {
+          if (!stockStore.has(p_date) || !stableEquals(stockStore.get(p_date), p_expected_data)) {
+            return {
+              data: null,
+              error: { code: '40001', message: `Stale or concurrently modified stock record: ${p_date}`, details: 'CONFLICT_STALE_DATA' },
+            };
+          }
+          stockStore.set(p_date, clone(p_data));
+          return { data: { ok: true, date: p_date, operation: 'update' }, error: null };
+        }
+        if (stockStore.has(p_date)) {
+          return {
+            data: null,
+            error: { code: '40001', message: `Stock record inserted concurrently: ${p_date}`, details: 'CONFLICT_CONCURRENT_INSERT' },
+          };
+        }
+        stockStore.set(p_date, clone(p_data));
+        return { data: { ok: true, date: p_date, operation: 'insert' }, error: null };
+      }
+
+      if (fnName === 'rpc_conditional_delete_stock_record') {
+        const { p_date, p_expected_data } = args || {};
+        if (stockStore.has(p_date)) {
+          if (!stableEquals(stockStore.get(p_date), p_expected_data)) {
+            return {
+              data: null,
+              error: { code: '40001', message: `Stale or concurrently modified stock record before delete: ${p_date}`, details: 'CONFLICT_STALE_DATA' },
+            };
+          }
+          stockStore.delete(p_date);
+          return { data: { ok: true, date: p_date, deleted: true }, error: null };
+        }
+        return { data: { ok: true, date: p_date, deleted: false }, error: null };
+      }
+
+      if (fnName === 'rpc_conditional_write_battery_serial') {
+        const { p_serial_no, p_expected_exists, p_expected_data, p_data } = args || {};
+        if (p_expected_exists) {
+          if (!serialStore.has(p_serial_no) || !stableEquals(serialStore.get(p_serial_no), p_expected_data)) {
+            return {
+              data: null,
+              error: { code: '40001', message: `Stale or concurrently modified battery serial: ${p_serial_no}`, details: 'CONFLICT_STALE_DATA' },
+            };
+          }
+          serialStore.set(p_serial_no, clone(p_data));
+          return { data: { ok: true, serialNo: p_serial_no, operation: 'update' }, error: null };
+        }
+        if (serialStore.has(p_serial_no)) {
+          return {
+            data: null,
+            error: { code: '40001', message: `Battery serial inserted concurrently: ${p_serial_no}`, details: 'CONFLICT_CONCURRENT_INSERT' },
+          };
+        }
+        serialStore.set(p_serial_no, clone(p_data));
+        return { data: { ok: true, serialNo: p_serial_no, operation: 'insert' }, error: null };
+      }
+
+      if (fnName === 'rpc_conditional_delete_battery_serial') {
+        const { p_serial_no, p_expected_data } = args || {};
+        if (serialStore.has(p_serial_no)) {
+          if (!stableEquals(serialStore.get(p_serial_no), p_expected_data)) {
+            return {
+              data: null,
+              error: { code: '40001', message: `Stale or concurrently modified battery serial before delete: ${p_serial_no}`, details: 'CONFLICT_STALE_DATA' },
+            };
+          }
+          serialStore.delete(p_serial_no);
+          return { data: { ok: true, serialNo: p_serial_no, deleted: true }, error: null };
+        }
+        return { data: { ok: true, serialNo: p_serial_no, deleted: false }, error: null };
+      }
+
+      if (fnName === 'rpc_conditional_bulk_write_battery_serials') {
+        const items: any[] = args?.p_items || [];
+        const snap = clone(Array.from(serialStore.entries()));
+        for (const it of items) {
+          if (it.expectedExists) {
+            if (!serialStore.has(it.serialNo) || !stableEquals(serialStore.get(it.serialNo), it.expectedData)) {
+              serialStore.clear();
+              for (const [k, v] of snap) serialStore.set(k, v);
+              return {
+                data: null,
+                error: { code: '40001', message: `Stale or concurrently modified battery serial in bulk write: ${it.serialNo}`, details: 'CONFLICT_STALE_DATA' },
+              };
+            }
+          } else if (serialStore.has(it.serialNo)) {
+            serialStore.clear();
+            for (const [k, v] of snap) serialStore.set(k, v);
+            return {
+              data: null,
+              error: { code: '40001', message: `Battery serial inserted concurrently in bulk write: ${it.serialNo}`, details: 'CONFLICT_CONCURRENT_INSERT' },
+            };
+          }
+          serialStore.set(it.serialNo, clone(it.data));
+        }
+        return { data: { ok: true, written: items.length }, error: null };
+      }
+
+      if (fnName === 'rpc_conditional_write_metadata') {
+        const { p_key, p_expected_exists, p_expected_data, p_data } = args || {};
+        if (p_expected_exists) {
+          if (!metaStore.has(p_key) || !stableEquals(metaStore.get(p_key), p_expected_data)) {
+            return {
+              data: null,
+              error: { code: '40001', message: `Stale or concurrently modified metadata key: ${p_key}`, details: 'CONFLICT_STALE_DATA' },
+            };
+          }
+          metaStore.set(p_key, clone(p_data));
+          return { data: { ok: true, key: p_key, operation: 'update' }, error: null };
+        }
+        if (metaStore.has(p_key)) {
+          return {
+            data: null,
+            error: { code: '40001', message: `Metadata key inserted concurrently: ${p_key}`, details: 'CONFLICT_CONCURRENT_INSERT' },
+          };
+        }
+        metaStore.set(p_key, clone(p_data));
+        return { data: { ok: true, key: p_key, operation: 'insert' }, error: null };
+      }
+
+      if (fnName === 'rpc_conditional_write_metadata_batch') {
+        const items: any[] = args?.p_items || [];
+        const snap = clone(Array.from(metaStore.entries()));
+        for (const it of items) {
+          if (it.expectedExists) {
+            if (!metaStore.has(it.key) || !stableEquals(metaStore.get(it.key), it.expectedData)) {
+              metaStore.clear();
+              for (const [k, v] of snap) metaStore.set(k, v);
+              return {
+                data: null,
+                error: { code: '40001', message: `Stale or concurrently modified metadata key in batch: ${it.key}`, details: 'CONFLICT_STALE_DATA' },
+              };
+            }
+          } else if (metaStore.has(it.key)) {
+            metaStore.clear();
+            for (const [k, v] of snap) metaStore.set(k, v);
+            return {
+              data: null,
+              error: { code: '40001', message: `Metadata key inserted concurrently in batch: ${it.key}`, details: 'CONFLICT_CONCURRENT_INSERT' },
+            };
+          }
+          metaStore.set(it.key, clone(it.data));
+        }
+        return { data: { ok: true, written: items.length }, error: null };
+      }
+
       if (fnName !== 'rpc_apply_reconciliation_bulk') {
         return { data: null, error: { code: '42883', message: `Unknown RPC ${fnName}` } };
       }
@@ -1791,5 +1946,371 @@ test('P0-4.3 #24 [LOCAL JSON & SIMULATED SUPABASE RPC]: Duplicate correction und
     assert.equal(sb.tombstoneStore.length, 1);
   } finally {
     sbCtx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 25. Stale Supabase REST stock writer after successful reconciliation
+// ---------------------------------------------------------------------------
+test('P0-4.3 #25 [SIMULATED SUPABASE RPC]: Stale REST saveRecordWithStatus after committed reconciliation is rejected with 409 without overwriting reconciled stock', async () => {
+  const ctx = setupIsolatedEnv();
+  const initialRecord = makeBatteryDayRecord({
+    date: '21-12-2026',
+    stock: { '60x24_flat': 0 },
+    inStock: { '60x24_flat': 5 },
+    hasManualOpeningOverride: true,
+  });
+  let reconciledRecordSnapshot: any = null;
+
+  const sb = createSimulatedSupabaseWithAtomicRpc({
+    initialStockRecords: { '21-12-2026': initialRecord },
+  });
+
+  try {
+    __setDbAdaptersForTesting({ pgPool: null, isPostgresConnected: false, supabaseClient: sb.client, isSupabaseReady: true });
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    let reconCommitted = false;
+
+    __setReconciliationAdaptersForTesting({
+      beforeRestWrite: async ({ table, key }) => {
+        if (reconCommitted || table !== 'stock_records') return;
+        reconCommitted = true;
+        await applyReconciliationWithReport({
+          confirmedByAdmin: true,
+          categories: ['battery'],
+          purgeSerialLess: true,
+          reportId: report.reportId,
+          expectedSnapshotVersion: report.snapshotVersion,
+          requireSnapshotMatch: true,
+        });
+        reconciledRecordSnapshot = clone(sb.stockStore.get(key));
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        saveRecordWithStatus({
+          ...clone(initialRecord),
+          notes: 'Stale REST write from outdated snapshot',
+        } as any),
+      (err: any) => err instanceof ConcurrentWriteConflictError && err.statusCode === 409
+    );
+    assert.equal(reconCommitted, true);
+    assert.ok(reconciledRecordSnapshot);
+    assert.deepEqual(sb.stockStore.get('21-12-2026'), reconciledRecordSnapshot);
+    assert.notEqual(sb.stockStore.get('21-12-2026').notes, 'Stale REST write from outdated snapshot');
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 26. Stale Supabase REST serial writer after successful reconciliation
+// ---------------------------------------------------------------------------
+test('P0-4.3 #26 [SIMULATED SUPABASE RPC]: Stale REST saveSerialWithStatus after committed reconciliation is rejected with 409 without resurrecting deleted serial', async () => {
+  const ctx = setupIsolatedEnv();
+  const origSerial = makeSerial({ serialNo: 'BAT-STALE-SER-1' });
+  const sb = createSimulatedSupabaseWithAtomicRpc({
+    initialBatterySerials: { 'BAT-STALE-SER-1': origSerial },
+    initialStockRecords: { '20-12-2026': makeBatteryDayRecord({ stock: { '60x24_flat': 0 } }) },
+  });
+
+  try {
+    __setDbAdaptersForTesting({ pgPool: null, isPostgresConnected: false, supabaseClient: sb.client, isSupabaseReady: true });
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    let reconCommitted = false;
+
+    __setReconciliationAdaptersForTesting({
+      beforeRestWrite: async ({ table }) => {
+        if (reconCommitted || table !== 'battery_serials') return;
+        reconCommitted = true;
+        await applyReconciliationWithReport({
+          confirmedByAdmin: true,
+          categories: ['battery'],
+          reportId: report.reportId,
+          expectedSnapshotVersion: report.snapshotVersion,
+          requireSnapshotMatch: true,
+        });
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        saveSerialWithStatus({
+          ...clone(origSerial),
+          remarks: 'Stale serial edit after deletion by reconciliation',
+        } as any),
+      (err: any) => err instanceof ConcurrentWriteConflictError && err.statusCode === 409
+    );
+    assert.equal(reconCommitted, true);
+    assert.equal(sb.serialStore.has('BAT-STALE-SER-1'), false, 'Deleted reconciled serial must NOT be resurrected');
+    assert.equal(sb.auditStore.length, 1);
+    assert.equal(sb.tombstoneStore.length, 1);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 27. Stale Supabase REST metadata writer after successful reconciliation
+// ---------------------------------------------------------------------------
+test('P0-4.3 #27 [SIMULATED SUPABASE RPC]: Stale REST charger metadata writer after committed reconciliation is rejected with 409 without overwriting reconciled metadata', async () => {
+  const ctx = setupIsolatedEnv();
+  const initialChargerSerials = {
+    'CHG-STALE-EXCESS': makeSerial({ serialNo: 'CHG-STALE-EXCESS', modelId: 'chg_60v', modelName: '60V Charger' }),
+  };
+  let reconciledMetaSnapshot: any = null;
+
+  const sb = createSimulatedSupabaseWithAtomicRpc({
+    initialMetadata: {
+      charger_serials: initialChargerSerials,
+      charger_ledgers: {
+        '20-12-2026': makeBatteryDayRecord({
+          stock: { chg_60v: 0 },
+          inStock: { chg_60v: 0 },
+          outStock: { chg_60v: 0 },
+        }),
+      },
+    },
+  });
+
+  try {
+    __setDbAdaptersForTesting({ pgPool: null, isPostgresConnected: false, supabaseClient: sb.client, isSupabaseReady: true });
+    const report = await generateReconciliationReport({ categories: ['charger'] });
+    let reconCommitted = false;
+
+    __setReconciliationAdaptersForTesting({
+      beforeRestWrite: async ({ table, key }) => {
+        if (reconCommitted || table !== 'battery_metadata' || key !== 'charger_serials') return;
+        reconCommitted = true;
+        await applyReconciliationWithReport({
+          confirmedByAdmin: true,
+          categories: ['charger'],
+          reportId: report.reportId,
+          expectedSnapshotVersion: report.snapshotVersion,
+          requireSnapshotMatch: true,
+        });
+        reconciledMetaSnapshot = clone(sb.metaStore.get('charger_serials'));
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        saveChargerSerialWithStatus(
+          makeSerial({
+            serialNo: 'CHG-STALE-NEW',
+            modelId: 'chg_60v',
+            modelName: '60V Charger',
+          }) as any
+        ),
+      (err: any) => err instanceof ConcurrentWriteConflictError && err.statusCode === 409
+    );
+    assert.equal(reconCommitted, true);
+    assert.ok(reconciledMetaSnapshot);
+    assert.deepEqual(sb.metaStore.get('charger_serials'), reconciledMetaSnapshot);
+    assert.equal(Boolean(sb.metaStore.get('charger_serials')?.['CHG-STALE-EXCESS']), false);
+    assert.equal(Boolean(sb.metaStore.get('charger_serials')?.['CHG-STALE-NEW']), false);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 28. PostgreSQL aborted transaction cannot return success WITHOUT throwOnAbort
+// ---------------------------------------------------------------------------
+test('P0-4.3 #28 [SIMULATED PG ADAPTER]: Aborted PG transaction (including failed nested savepoint rollback) ALWAYS throws without throwOnAbort', async () => {
+  const ctx = setupIsolatedEnv();
+  const txEvents: string[] = [];
+  let released = false;
+  const rootDbError = Object.assign(new Error('Forced PG query abort inside tx'), { code: '23505' });
+
+  const client = {
+    query: async (sql: string) => {
+      const q = sql.trim().replace(/\s+/g, ' ');
+      txEvents.push(q);
+      if (/^ROLLBACK TO SAVEPOINT/i.test(q)) {
+        throw new Error('Savepoint rollback failed (25P02 simulated)');
+      }
+      if (/INSERT INTO bad_table/i.test(q)) {
+        throw rootDbError;
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    release: () => {
+      released = true;
+    },
+  };
+
+  try {
+    __setDbAdaptersForTesting({
+      pgPool: { query: client.query, connect: async () => client } as any,
+      isPostgresConnected: true,
+      supabaseClient: null,
+      isSupabaseReady: false,
+    });
+
+    // A) Direct query error swallowed inside callback (NO throwOnAbort option)
+    await assert.rejects(
+      () =>
+        __runWithDbKeyLockForTesting('test:abort_no_opt', async () => {
+          try {
+            await __pgQueryForTesting('INSERT INTO bad_table VALUES (1)');
+          } catch {
+            // Caller accidentally swallows query failure — transaction is still aborted!
+          }
+          return { falseSuccess: true };
+        }),
+      (err: any) =>
+        err instanceof PgTxAbortedError &&
+        err.transactionRolledBack === true &&
+        err.cause === rootDbError &&
+        /Forced PG query abort/i.test(err.message)
+    );
+    assert.equal(released, true);
+    assert.ok(txEvents.some((e) => /^ROLLBACK$/i.test(e)));
+    assert.equal(txEvents.some((e) => /^COMMIT$/i.test(e)), false);
+
+    // B) Nested savepoint rollback failure swallowed inside outer callback
+    txEvents.length = 0;
+    released = false;
+    await assert.rejects(
+      () =>
+        __runWithDbKeyLockForTesting('test:abort_sp_fail', async () => {
+          try {
+            await __withPgSavepointForTesting(async () => {
+              await __pgQueryForTesting('INSERT INTO bad_table VALUES (2)');
+            });
+          } catch {
+            // Caller swallows failed savepoint error — ctx.aborted MUST remain true!
+          }
+          return { falseSuccess: true };
+        }),
+      (err: any) => err instanceof PgTxAbortedError && err.transactionRolledBack === true
+    );
+    assert.equal(released, true);
+    assert.ok(txEvents.some((e) => /^ROLLBACK$/i.test(e)));
+    assert.equal(txEvents.some((e) => /^COMMIT$/i.test(e)), false);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 29. PostgreSQL aborted transaction cannot return success WITH throwOnAbort
+// ---------------------------------------------------------------------------
+test('P0-4.3 #29 [SIMULATED PG ADAPTER]: Aborted PG transaction ALWAYS throws PgTxAbortedError with throwOnAbort=true and preserves original cause', async () => {
+  const ctx = setupIsolatedEnv();
+  const txEvents: string[] = [];
+  let released = false;
+  const rootDbError = Object.assign(new Error('Simulated PG serialization failure'), { code: '40001' });
+
+  const client = {
+    query: async (sql: string) => {
+      const q = sql.trim().replace(/\s+/g, ' ');
+      txEvents.push(q);
+      if (/UPDATE stock_records/i.test(q)) {
+        throw rootDbError;
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    release: () => {
+      released = true;
+    },
+  };
+
+  try {
+    __setDbAdaptersForTesting({
+      pgPool: { query: client.query, connect: async () => client } as any,
+      isPostgresConnected: true,
+      supabaseClient: null,
+      isSupabaseReady: false,
+    });
+
+    await assert.rejects(
+      () =>
+        __runWithDbKeyLockForTesting(
+          'test:abort_with_opt',
+          async () => {
+            try {
+              await __pgQueryForTesting('UPDATE stock_records SET data = $1', ['{}']);
+            } catch {
+              // Swallowed error should still fail outer transaction!
+            }
+            return { falseSuccess: true };
+          },
+          { throwOnAbort: true }
+        ),
+      (err: any) =>
+        err instanceof PgTxAbortedError &&
+        err.cause === rootDbError &&
+        /Simulated PG serialization failure/i.test(err.message)
+    );
+    assert.equal(released, true);
+    assert.ok(txEvents.some((e) => /^ROLLBACK$/i.test(e)));
+    assert.equal(txEvents.some((e) => /^COMMIT$/i.test(e)), false);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 30. Deferred tombstones and other effects are discarded following PG rollback
+// ---------------------------------------------------------------------------
+test('P0-4.3 #30 [SIMULATED PG ADAPTER]: Deferred tombstones are discarded on PG transaction rollback even when inner error is swallowed', async () => {
+  const ctx = setupIsolatedEnv();
+  const txEvents: string[] = [];
+  let released = false;
+  const tombstoneKey = 'BAT-DEFERRED-ROLLBACK-30';
+
+  const client = {
+    query: async (sql: string) => {
+      const q = sql.trim().replace(/\s+/g, ' ');
+      txEvents.push(q);
+      if (/INSERT INTO sync_tombstones/i.test(q)) {
+        return { rows: [{ id: 99, cursor_ts: new Date().toISOString() }], rowCount: 1 };
+      }
+      if (/INSERT INTO fail_after_tombstone/i.test(q)) {
+        throw Object.assign(new Error('Failure after tombstone staging'), { code: '53300' });
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    release: () => {
+      released = true;
+    },
+  };
+
+  try {
+    __setDbAdaptersForTesting({
+      pgPool: { query: client.query, connect: async () => client } as any,
+      isPostgresConnected: true,
+      supabaseClient: null,
+      isSupabaseReady: false,
+    });
+
+    const beforeTombstones = __getMemoryTombstonesForTesting();
+    assert.equal(beforeTombstones.some((t) => t.entityKey === tombstoneKey), false);
+
+    await assert.rejects(
+      () =>
+        __runWithDbKeyLockForTesting('test:discard_tombstones', async () => {
+          // Stage a deferred tombstone inside the PG transaction
+          await recordSyncTombstone('serial', tombstoneKey, 'chandravadni_naka', 'battery');
+          try {
+            await __pgQueryForTesting('INSERT INTO fail_after_tombstone VALUES (1)');
+          } catch {
+            // Swallow failure — rollback MUST still discard the staged tombstone!
+          }
+          return { falseSuccess: true };
+        }),
+      (err: any) => err instanceof PgTxAbortedError
+    );
+
+    const afterTombstones = __getMemoryTombstonesForTesting();
+    assert.equal(afterTombstones.some((t) => t.entityKey === tombstoneKey), false);
+    assert.equal(released, true);
+    assert.ok(txEvents.some((e) => /^ROLLBACK$/i.test(e)));
+    assert.equal(txEvents.some((e) => /^COMMIT$/i.test(e)), false);
+  } finally {
+    ctx.cleanup();
   }
 });
