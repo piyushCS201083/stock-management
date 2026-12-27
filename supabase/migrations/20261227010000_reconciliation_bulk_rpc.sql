@@ -259,71 +259,113 @@ BEGIN
   END LOOP;
 
   -- 4. Apply targeted inventory mutations (ALL inside this single transaction)
+  --    STRICT OPTIMISTIC CONCURRENCY:
+  --      - Existing rows use conditional UPDATE/DELETE matching v_expected_data.
+  --      - Missing rows use plain INSERT (NO ON CONFLICT DO UPDATE!) so any
+  --        concurrent insertion between step 3 and step 4 raises unique_violation
+  --        (23505), which is converted to 40001 / CONFLICT_CONCURRENT_INSERT and
+  --        rolls back the entire transaction cleanly.
 
-  -- 4a. battery_serials updates
+  -- 4a. battery_serials updates (conditional on expected state)
   FOR v_item IN
     SELECT elem
     FROM jsonb_array_elements(COALESCE(p_payload->'batterySerialUpdates', '[]'::jsonb)) AS elem
     ORDER BY elem->>'serialNo' ASC
   LOOP
     v_key := v_item->>'serialNo';
+    v_expected_data := v_item->'expectedData';
     v_new_data := v_item->'data';
     UPDATE public.battery_serials
     SET data = v_new_data,
         updated_at = v_now
-    WHERE serial_no = v_key;
+    WHERE serial_no = v_key
+      AND data IS NOT DISTINCT FROM v_expected_data;
     IF NOT FOUND THEN
-      RAISE EXCEPTION 'Battery serial disappeared during update: %', v_key
+      RAISE EXCEPTION 'Stale or concurrently modified battery serial during update: %', v_key
         USING ERRCODE = '40001', DETAIL = 'CONFLICT_STALE_DATA';
     END IF;
     v_battery_updated := v_battery_updated + 1;
   END LOOP;
 
-  -- 4b. battery_serials deletes
+  -- 4b. battery_serials deletes (conditional on expected state)
   FOR v_item IN
     SELECT elem
     FROM jsonb_array_elements(COALESCE(p_payload->'batterySerialDeletes', '[]'::jsonb)) AS elem
     ORDER BY elem->>'serialNo' ASC
   LOOP
     v_key := v_item->>'serialNo';
+    v_expected_data := v_item->'expectedData';
     DELETE FROM public.battery_serials
-    WHERE serial_no = v_key;
+    WHERE serial_no = v_key
+      AND data IS NOT DISTINCT FROM v_expected_data;
     IF NOT FOUND THEN
-      RAISE EXCEPTION 'Battery serial disappeared during delete: %', v_key
+      RAISE EXCEPTION 'Stale or concurrently modified battery serial during delete: %', v_key
         USING ERRCODE = '40001', DETAIL = 'CONFLICT_STALE_DATA';
     END IF;
     v_battery_deleted := v_battery_deleted + 1;
   END LOOP;
 
-  -- 4c. stock_records upserts
+  -- 4c. stock_records mutations (NO ON CONFLICT DO UPDATE!)
   FOR v_item IN
     SELECT elem
     FROM jsonb_array_elements(COALESCE(p_payload->'stockRecordUpserts', '[]'::jsonb)) AS elem
     ORDER BY elem->>'date' ASC
   LOOP
     v_key := v_item->>'date';
+    v_expected_exists := COALESCE((v_item->>'expectedExists')::boolean, false);
+    v_expected_data := v_item->'expectedData';
     v_new_data := v_item->'data';
-    INSERT INTO public.stock_records (date, data, updated_at)
-    VALUES (v_key, v_new_data, v_now)
-    ON CONFLICT (date) DO UPDATE
-      SET data = EXCLUDED.data,
-          updated_at = v_now;
+    IF v_expected_exists THEN
+      UPDATE public.stock_records
+      SET data = v_new_data,
+          updated_at = v_now
+      WHERE date = v_key
+        AND data IS NOT DISTINCT FROM v_expected_data;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Stale or concurrently modified stock record during update: %', v_key
+          USING ERRCODE = '40001', DETAIL = 'CONFLICT_STALE_DATA';
+      END IF;
+    ELSE
+      BEGIN
+        INSERT INTO public.stock_records (date, data, updated_at)
+        VALUES (v_key, v_new_data, v_now);
+      EXCEPTION WHEN unique_violation THEN
+        RAISE EXCEPTION 'Stock record inserted concurrently before mutation: %', v_key
+          USING ERRCODE = '40001', DETAIL = 'CONFLICT_CONCURRENT_INSERT';
+      END;
+    END IF;
     v_stock_upserted := v_stock_upserted + 1;
   END LOOP;
 
-  -- 4d. battery_metadata upserts
+  -- 4d. battery_metadata mutations (NO ON CONFLICT DO UPDATE!)
   FOR v_item IN
     SELECT elem
     FROM jsonb_array_elements(COALESCE(p_payload->'metadataUpserts', '[]'::jsonb)) AS elem
     ORDER BY elem->>'key' ASC
   LOOP
     v_key := v_item->>'key';
+    v_expected_exists := COALESCE((v_item->>'expectedExists')::boolean, false);
+    v_expected_data := v_item->'expectedData';
     v_new_data := v_item->'data';
-    INSERT INTO public.battery_metadata (key, data, updated_at)
-    VALUES (v_key, v_new_data, v_now)
-    ON CONFLICT (key) DO UPDATE
-      SET data = EXCLUDED.data,
-          updated_at = v_now;
+    IF v_expected_exists THEN
+      UPDATE public.battery_metadata
+      SET data = v_new_data,
+          updated_at = v_now
+      WHERE key = v_key
+        AND data IS NOT DISTINCT FROM v_expected_data;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Stale or concurrently modified metadata key during update: %', v_key
+          USING ERRCODE = '40001', DETAIL = 'CONFLICT_STALE_DATA';
+      END IF;
+    ELSE
+      BEGIN
+        INSERT INTO public.battery_metadata (key, data, updated_at)
+        VALUES (v_key, v_new_data, v_now);
+      EXCEPTION WHEN unique_violation THEN
+        RAISE EXCEPTION 'Metadata key inserted concurrently before mutation: %', v_key
+          USING ERRCODE = '40001', DETAIL = 'CONFLICT_CONCURRENT_INSERT';
+      END;
+    END IF;
     v_metadata_upserted := v_metadata_upserted + 1;
   END LOOP;
 

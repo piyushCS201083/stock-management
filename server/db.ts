@@ -1030,7 +1030,9 @@ interface PgTxContext {
 
 const pgTxStorage = new AsyncLocalStorage<PgTxContext>();
 const inProcessLockStorage = new AsyncLocalStorage<Set<string>>();
+const localJsonLockStorage = new AsyncLocalStorage<boolean>();
 const dbKeyLockQueues = new Map<string, Promise<void>>();
+let localJsonWriteQueue: Promise<void> = Promise.resolve();
 let nonPgRestoreBarrier: Promise<void> | null = null;
 
 const CHARGER_DOMAIN_LOCK_ORDER: readonly string[] = [
@@ -1168,27 +1170,31 @@ async function withDbKeyLock<T>(
     await nonPgRestoreBarrier.catch(() => undefined);
   }
 
-  // Top-level or nested acquisition: serialize in-process callers on the same key first
-  const prev = dbKeyLockQueues.get(lockKey) || Promise.resolve();
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const chained = prev.catch(() => undefined).then(() => gate);
-  dbKeyLockQueues.set(lockKey, chained);
+  const hasTxPool = Boolean(
+    isPostgresConnected && pgPool && typeof (pgPool as any).connect === 'function'
+  );
+  const needsLocalJsonFileMutex =
+    !hasTxPool && !isSupabaseReady && !localJsonLockStorage.getStore();
 
-  await prev.catch(() => undefined);
+  const runWithKeyQueue = async (): Promise<T> => {
+    // Top-level or nested acquisition: serialize in-process callers on the same key first
+    const prev = dbKeyLockQueues.get(lockKey) || Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.catch(() => undefined).then(() => gate);
+    dbKeyLockQueues.set(lockKey, chained);
 
-  try {
-    const nextInProcessLocks = new Set(activeInProcessLocks || []);
-    nextInProcessLocks.add(lockKey);
+    await prev.catch(() => undefined);
 
-    const hasTxPool = Boolean(
-      isPostgresConnected && pgPool && typeof (pgPool as any).connect === 'function'
-    );
-    if (!hasTxPool) {
-      return await inProcessLockStorage.run(nextInProcessLocks, fn);
-    }
+    try {
+      const nextInProcessLocks = new Set(activeInProcessLocks || []);
+      nextInProcessLocks.add(lockKey);
+
+      if (!hasTxPool) {
+        return await inProcessLockStorage.run(nextInProcessLocks, fn);
+      }
 
     const client = await pgPool!.connect();
     let began = false;
@@ -1236,11 +1242,33 @@ async function withDbKeyLock<T>(
     } finally {
       client.release();
     }
-  } finally {
-    release();
-    if (dbKeyLockQueues.get(lockKey) === chained) {
-      dbKeyLockQueues.delete(lockKey);
+    } finally {
+      release();
+      if (dbKeyLockQueues.get(lockKey) === chained) {
+        dbKeyLockQueues.delete(lockKey);
+      }
     }
+  };
+
+  if (!needsLocalJsonFileMutex) {
+    return runWithKeyQueue();
+  }
+
+  // In pure local JSON mode (single-file persistence), serialize ALL top-level
+  // locked operations within this Node.js process so individual record/serial
+  // writes cannot interleave with bulk reconciliation, audit, or rollback.
+  // NOTE: This does NOT provide multi-process or multi-instance protection.
+  const prevFile = localJsonWriteQueue;
+  let releaseFile!: () => void;
+  const fileGate = new Promise<void>((resolve) => {
+    releaseFile = resolve;
+  });
+  localJsonWriteQueue = prevFile.catch(() => undefined).then(() => fileGate);
+  await prevFile.catch(() => undefined);
+  try {
+    return await localJsonLockStorage.run(true, runWithKeyQueue);
+  } finally {
+    releaseFile();
   }
 }
 
@@ -22220,6 +22248,11 @@ export async function applyReconciliationWithReport(options: {
             'Atomic reconciliation RPC (rpc_apply_reconciliation_bulk) is missing. Apply migration 20261227010000_reconciliation_bulk_rpc.sql before applying bulk corrections.'
           );
         }
+        if (/CONFLICT_CONCURRENT_INSERT/i.test(detail) || /inserted concurrently/i.test(msg)) {
+          throw new ReconciliationStaleReportError(
+            'A competing writer inserted a conflicting stock record or metadata row before the reconciliation transaction could commit. Refresh and generate a new reconciliation report.'
+          );
+        }
         if (code === '23505' || /DUPLICATE_RECONCILIATION_CORRECTION/i.test(detail)) {
           throw new ReconciliationConflictError(
             'This reconciliation report discrepancy has already been applied.'
@@ -22228,7 +22261,7 @@ export async function applyReconciliationWithReport(options: {
         if (
           code === '40001' ||
           /CONFLICT_STALE_DATA/i.test(detail) ||
-          /stale or concurrently modified|inserted concurrently|disappeared during/i.test(msg)
+          /stale or concurrently modified|disappeared during/i.test(msg)
         ) {
           throw new ReconciliationStaleReportError(
             'Inventory changed concurrently before the reconciliation transaction could commit. Refresh and generate a new reconciliation report.'
