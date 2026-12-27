@@ -1815,4 +1815,140 @@ test('P0-3 Preflight 11: Remote PostgreSQL mode skips local JSON preflight even 
   }
 });
 
+test('P0-3 Preflight 12: Remote Supabase REST mode skips local JSON preflight even when the active local database is corrupted', async () => {
+  const env = setupTempLegacyLocalDbEnv();
+  const corruptedBytes = Buffer.from('{ "records": { broken', 'utf-8');
+  fs.writeFileSync(env.activeFile, corruptedBytes);
+
+  const store: Record<string, Map<string, any>> = {
+    stock_records: new Map([['main_branch::27-12-2026', { date: '27-12-2026', branchId: 'main_branch' }]]),
+    battery_serials: new Map([['BAT-SUPA-OLD-1', { serialNo: 'BAT-SUPA-OLD-1', modelId: 'b1' }]]),
+    battery_metadata: new Map([['branch_transfers', [{ id: 'tr_SUPA_OLD_1', status: 'pending' }]]]),
+  };
+
+  let failBranchTransfers = true;
+  let capturedSafetyPayload: any = null;
+  let readLocalFileStrictCalled = false;
+
+  const makeClient = () => ({
+    from: (table: string) => ({
+      select: () => ({
+        eq: (_col: string, val: string) => {
+          const hit = store[table].get(val);
+          const row =
+            hit !== undefined
+              ? table === 'stock_records'
+                ? { date: val, data: hit }
+                : table === 'battery_serials'
+                ? { serial_no: val, data: hit }
+                : { key: val, data: hit }
+              : null;
+          return {
+            maybeSingle: async () => ({ data: row, error: null }),
+            single: async () => ({ data: row, error: row ? null : { message: 'not found' } }),
+          };
+        },
+        order: () => ({
+          range: async () => ({
+            data: Array.from(store[table].entries()).map(([k, data]) =>
+              table === 'stock_records'
+                ? { date: k, data }
+                : table === 'battery_serials'
+                ? { serial_no: k, data }
+                : { key: k, data }
+            ),
+            error: null,
+          }),
+        }),
+        range: async () => ({
+          data: Array.from(store[table].entries()).map(([k, data]) =>
+            table === 'stock_records'
+              ? { date: k, data }
+              : table === 'battery_serials'
+              ? { serial_no: k, data }
+              : { key: k, data }
+          ),
+          error: null,
+        }),
+      }),
+      delete: () => ({
+        neq: async () => {
+          store[table].clear();
+          return { error: null };
+        },
+        eq: async (_col: string, val: string) => {
+          store[table].delete(val);
+          return { error: null };
+        },
+      }),
+      upsert: async (rows: any) => {
+        const list = Array.isArray(rows) ? rows : [rows];
+        for (const row of list) {
+          if (table === 'battery_metadata' && row.key === 'branch_transfers' && failBranchTransfers) {
+            return { error: { message: 'simulated supabase failure' } };
+          }
+          const k = table === 'stock_records' ? row.date : table === 'battery_serials' ? row.serial_no : row.key;
+          store[table].set(k, structuredClone(row.data));
+        }
+        return { error: null };
+      },
+    }),
+  });
+
+  __setDbAdaptersForTesting({
+    pgPool: null,
+    isPostgresConnected: false,
+    supabaseClient: makeClient(),
+    isSupabaseReady: true,
+  });
+
+  __setRestoreAdaptersForTesting({
+    atomicFsOps: {
+      readFileSync: ((p: fs.PathLike, enc?: any) => {
+        const stack = new Error().stack || '';
+        if (String(p) === env.activeFile && stack.includes('readLocalFileStrict')) {
+          readLocalFileStrictCalled = true;
+        }
+        return fs.readFileSync(p, enc);
+      }) as typeof fs.readFileSync,
+    },
+    uploadSafetyBackup: async (payload, ...rest) => {
+      capturedSafetyPayload = structuredClone(payload);
+      return uploadSnapshotToCloudSpace(payload, ...rest);
+    },
+  });
+
+  try {
+    // 1. Mid-restore failure triggers existing compensating rollback (not local preflight rejection)
+    await assert.rejects(
+      () => restoreFullDatabaseSnapshot(buildFull25Snapshot('SUPA_PF_FAIL'), { mode: 'replace' }),
+      /not cross-instance atomic/i
+    );
+    assert.equal(readLocalFileStrictCalled, false, 'Supabase REST mode must skip local JSON preflight');
+    assert.deepEqual(Array.from(store.stock_records.keys()), ['main_branch::27-12-2026']);
+    assert.deepEqual(Array.from(store.battery_serials.keys()), ['BAT-SUPA-OLD-1']);
+    assert.equal(store.battery_metadata.get('branch_transfers')[0].id, 'tr_SUPA_OLD_1');
+    assert.ok(fs.readFileSync(env.activeFile).equals(corruptedBytes), 'Corrupted local file must remain byte-for-byte unchanged after rollback');
+
+    // 2. Valid restore succeeds through Supabase REST path and keeps corrupted local file untouched
+    failBranchTransfers = false;
+    capturedSafetyPayload = null;
+    const okRes = await restoreFullDatabaseSnapshot(buildFull25Snapshot('SUPA_PF_NEW'), { mode: 'replace' });
+    assert.equal(okRes.success, true);
+    assert.equal(okRes.atomicity, 'best_effort_non_transactional');
+    assert.equal(okRes.safetyBackupCreated, true);
+    assert.equal(okRes.safetyBackupVerified, true);
+    assert.equal(readLocalFileStrictCalled, false, 'Supabase REST mode must never run local JSON preflight');
+    assert.ok(capturedSafetyPayload?.state?.records?.['main_branch::27-12-2026'], 'Safety backup must reflect Supabase state');
+    assert.ok(store.stock_records.has('27-12-2026_SUPA_PF_NEW'));
+    assert.ok(store.battery_serials.has('BAT-SUPA_PF_NEW-1'));
+    assert.equal(store.battery_metadata.get('branch_transfers')[0].id, 'tr_SUPA_PF_NEW_1');
+    assert.ok(fs.readFileSync(env.activeFile).equals(corruptedBytes), 'Corrupted local file must remain byte-for-byte unchanged after successful Supabase restore');
+    assert.deepEqual(listTempFiles(env.dbDir), []);
+  } finally {
+    env.cleanup();
+  }
+});
+
+
 
