@@ -99,8 +99,9 @@ import {
   isStandaloneBatteryColumn,
 } from '../types/stock';
 import { exportRecordToExcel, exportSerialHistoryToExcel } from '../utils/excelExport';
+import { ReconciliationReportPanel } from './ReconciliationReportPanel';
 
-export type AdminTabId = 'analytics' | 'exports' | 'backend' | 'backups' | 'passwords' | 'security';
+export type AdminTabId = 'analytics' | 'reconciliation' | 'exports' | 'backend' | 'backups' | 'passwords' | 'security';
 
 interface AdminPortalModalProps {
   isOpen: boolean;
@@ -1566,6 +1567,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
 
   const tabItems: Array<{ id: AdminTabId; label: string; icon: React.ReactNode }> = [
     { id: 'analytics', label: 'Data Analysis', icon: <BarChart3 className="w-4 h-4" /> },
+    { id: 'reconciliation', label: 'Reconciliation', icon: <ShieldCheck className="w-4 h-4" /> },
     { id: 'exports', label: 'Excel & Exports', icon: <FileSpreadsheet className="w-4 h-4" /> },
     { id: 'backend', label: 'Backend Data', icon: <Database className="w-4 h-4" /> },
     { id: 'backups', label: 'Backups & Audit', icon: <Cloud className="w-4 h-4" /> },
@@ -5123,6 +5125,18 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                     )}
                   </div>
                 </div>
+              )}
+
+              {/* =========================================================
+                  TAB: SERIAL-STOCK RECONCILIATION (P0-4)
+                 ========================================================= */}
+              {activeTab === 'reconciliation' && adminToken && (
+                <ReconciliationReportPanel
+                  adminToken={adminToken}
+                  onDataReload={onDataReload}
+                  onShowToast={onShowToast}
+                  onUnauthorized={onSignedOut}
+                />
               )}
 
               {/* =========================================================

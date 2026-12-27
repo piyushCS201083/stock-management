@@ -13,6 +13,8 @@ import {
   DEFAULT_BRANCH_ID,
   FACTORY_BRANCH_ID,
   ManufacturingRecord,
+  ReconciliationReport,
+  ReconciliationReportFilter,
   StockCategoryId,
   TeamMember,
   getBatteryRecordKey,
@@ -6788,5 +6790,92 @@ export async function apiOutwardChargerBox(
     return { success: false, error: err?.message || 'Network error' };
   }
 }
+
+export async function apiFetchReconciliationReport(
+  adminToken: string,
+  filters?: ReconciliationReportFilter
+): Promise<{
+  success: boolean;
+  report?: ReconciliationReport;
+  error?: string;
+  unauthorized?: boolean;
+}> {
+  const base = getApiBaseUrl();
+  const params = new URLSearchParams();
+  if (filters?.categories && filters.categories.length === 1) {
+    params.set('category', filters.categories[0]);
+  }
+  if (filters?.branchId) params.set('branchId', filters.branchId);
+  if (filters?.modelId) params.set('modelId', filters.modelId);
+  if (filters?.discrepancyType && filters.discrepancyType !== 'all') {
+    params.set('discrepancyType', filters.discrepancyType);
+  }
+  if (filters?.status) params.set('status', filters.status);
+  if (filters?.dateFrom) params.set('dateFrom', filters.dateFrom);
+  if (filters?.dateTo) params.set('dateTo', filters.dateTo);
+  const qs = params.toString();
+  try {
+    const res = await fetch(`${base}/api/admin/reconciliation/report${qs ? `?${qs}` : ''}`, {
+      cache: 'no-store',
+      headers: buildAdminHeaders(adminToken),
+    });
+    const json = await safeParseJsonResponse(res);
+    if (res.status === 401) {
+      return { success: false, unauthorized: true, error: json?.error || 'Session expired' };
+    }
+    if (!res.ok || !json?.success) {
+      return { success: false, error: json?.error || `HTTP ${res.status}` };
+    }
+    return { success: true, report: json.report };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Failed to load reconciliation report' };
+  }
+}
+
+export async function apiApplyReconciliation(
+  adminToken: string,
+  payload: {
+    confirmedByAdmin: boolean;
+    categories?: StockCategoryId[];
+    branchId?: string;
+    purgeSerialLess?: boolean;
+  }
+): Promise<{
+  success: boolean;
+  requiresAdminConfirmation?: boolean;
+  reconciled?: {
+    removedCount: number;
+    removed: Array<{ category: StockCategoryId; branchId: string; serialNo: string; modelId: string }>;
+    skippedReason?: string;
+  };
+  report?: ReconciliationReport;
+  error?: string;
+  unauthorized?: boolean;
+}> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/admin/reconciliation/apply`, {
+      method: 'POST',
+      headers: buildAdminHeaders(adminToken, true),
+      body: JSON.stringify(payload),
+    });
+    const json = await safeParseJsonResponse(res);
+    if (res.status === 401) {
+      return { success: false, unauthorized: true, error: json?.error || 'Session expired' };
+    }
+    if (!res.ok || !json?.success) {
+      return { success: false, error: json?.error || `HTTP ${res.status}` };
+    }
+    return {
+      success: true,
+      requiresAdminConfirmation: Boolean(json.requiresAdminConfirmation),
+      reconciled: json.reconciled,
+      report: json.report,
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Failed to apply reconciliation' };
+  }
+}
+
 
 

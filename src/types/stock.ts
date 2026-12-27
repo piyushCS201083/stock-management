@@ -914,3 +914,102 @@ export const INITIAL_BASELINE_SERIALS: Record<string, BatterySerialItem> = {
   },
 };
 
+export type ReconciliationDiscrepancyType =
+  | 'duplicate_serial'
+  | 'missing_serial'
+  | 'orphan_serial'
+  | 'negative_stock'
+  | 'invalid_location'
+  | 'duplicate_movement'
+  | 'inconsistent_transfer_state'
+  | 'location_mismatch'
+  | 'status_mismatch'
+  | 'stock_quantity_mismatch';
+
+export const RECONCILIATION_DISCREPANCY_LABELS: Record<ReconciliationDiscrepancyType, string> = {
+  duplicate_serial: 'Duplicate Serial',
+  missing_serial: 'Missing Serial',
+  orphan_serial: 'Orphan Serial',
+  negative_stock: 'Negative Stock',
+  invalid_location: 'Invalid Location',
+  duplicate_movement: 'Duplicate Movement',
+  inconsistent_transfer_state: 'Inconsistent Transfer State',
+  location_mismatch: 'Location Mismatch',
+  status_mismatch: 'Status Mismatch',
+  stock_quantity_mismatch: 'Stock Qty Mismatch',
+};
+
+export type ReconciliationSeverity = 'critical' | 'warning' | 'info';
+
+export interface ReconciliationReportFilter {
+  categories?: StockCategoryId[];
+  branchId?: string;
+  modelId?: string;
+  discrepancyType?: ReconciliationDiscrepancyType | 'all';
+  status?: string;
+  dateFrom?: string;
+  dateTo?: string;
+}
+
+export interface ReconciliationReportItem {
+  id: string;
+  discrepancyType: ReconciliationDiscrepancyType;
+  severity: ReconciliationSeverity;
+  category: StockCategoryId;
+  modelId: string;
+  modelName: string;
+  serialNo: string | null;
+  currentLocation: string | null;
+  expectedLocation: string | null;
+  currentStatus: string | null;
+  expectedStatus: string | null;
+  description: string;
+  relatedTransactionRef: string | null;
+  eventDate: string | null;
+  detectedAt: string;
+  closingQty?: number;
+  activeSerialCount?: number;
+  difference?: number;
+  sampleSerials?: string[];
+}
+
+export interface ReconciliationSlotSummary {
+  category: StockCategoryId;
+  branchId: string;
+  modelId: string;
+  modelName: string;
+  closingQty: number;
+  activeSerialCount: number;
+  difference: number;
+  status: 'matched' | 'excess_serials' | 'missing_serials' | 'negative_stock';
+}
+
+export interface ReconciliationReportSummary {
+  totalRecordsChecked: number;
+  totalDiscrepancies: number;
+  duplicateSerials: number;
+  missingSerials: number;
+  orphanSerials: number;
+  negativeStock: number;
+  invalidLocations: number;
+  duplicateMovements: number;
+  inconsistentTransferStates: number;
+  locationMismatches: number;
+  statusMismatches: number;
+  stockQuantityMismatches: number;
+  successfullyReconciled: number;
+  matchedSlots: number;
+  criticalCount: number;
+  warningCount: number;
+}
+
+export interface ReconciliationReport {
+  dryRun: true;
+  generatedAt: string;
+  appliedFilters: ReconciliationReportFilter;
+  summary: ReconciliationReportSummary;
+  discrepancies: ReconciliationReportItem[];
+  slotSummary: ReconciliationSlotSummary[];
+}
+
+

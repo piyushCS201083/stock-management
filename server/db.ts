@@ -23,6 +23,11 @@ import type {
   ChargerBoxTransaction,
   DayRecord,
   ManufacturingRecord,
+  ReconciliationDiscrepancyType,
+  ReconciliationReport,
+  ReconciliationReportFilter,
+  ReconciliationReportItem,
+  ReconciliationSlotSummary,
   StockCategoryId,
   StockTransactionEntry,
   TeamMember,
@@ -18222,6 +18227,1153 @@ export async function generateReconciliationDryRunReport(options?: {
     },
     discrepancies,
   };
+}
+
+// =========================================================================
+// V1.4 P0-4: Comprehensive Read-Only Serial-Stock Reconciliation Engine
+// Compares all ACTUAL data sources without inventing duplicate sources of truth:
+//   - Physical inventory ledgers (6 categories + vehicle colourLedger)
+//   - Serial master records (6 categories)
+//   - Ledger transactions (in/out/repair/service/transfer/adjustment)
+//   - Inter-branch transfers (pending/partial/received/discarded)
+//   - Charger boxes & charger box transactions
+//   - Manufacturing logs (vehicle + chassis/motor/controller)
+// =========================================================================
+
+const VALID_BRANCH_ID_SET = new Set(BRANCHES.map((b) => b.id));
+const VALID_RECONCILIATION_CATEGORIES: StockCategoryId[] = [
+  'battery',
+  'charger',
+  'vehicle',
+  'chassis',
+  'motor',
+  'controller',
+];
+
+function getLatestBranchLedgerDate(
+  ledgersMap: Record<string, DayRecord>,
+  branchId: string
+): string | null {
+  let latestIso = '';
+  let latestDate: string | null = null;
+  Object.entries(ledgersMap || {}).forEach(([key, rec]) => {
+    if (!rec || !rec.date) return;
+    const recBranch = (rec.branchId || parseBatteryRecordKey(key).branchId || DEFAULT_BRANCH_ID).trim();
+    if (recBranch !== branchId) return;
+    const iso = toIsoDateServer(rec.date);
+    if (iso && iso >= latestIso) {
+      latestIso = iso;
+      latestDate = rec.date;
+    }
+  });
+  return latestDate;
+}
+
+function normalizeFilterIsoDate(raw?: string): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  const converted = toIsoDateServer(trimmed);
+  return /^\d{4}-\d{2}-\d{2}$/.test(converted) ? converted : null;
+}
+
+function resolveModelLabel(
+  modelId: string,
+  columns: BatteryColumn[],
+  category: StockCategoryId
+): string {
+  const cleanId = String(modelId || '').trim();
+  if (cleanId === 'repair') return getSpecialModelLabel('repair', category);
+  if (cleanId === 'service') return getSpecialModelLabel('service', category, 'short');
+  if (category === 'battery' && cleanId === LEAD_ACID_BATTERY_COL_ID) {
+    return getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, 'battery', 'short');
+  }
+  const found = columns.find((c) => c.id === cleanId);
+  return found?.name || cleanId || 'Unknown Model';
+}
+
+function sortSerialHistoryChronologically(history: BatteryMovementEvent[]): BatteryMovementEvent[] {
+  return [...history].sort((a, b) => {
+    const diff = parseTs(a?.timestamp) - parseTs(b?.timestamp);
+    if (diff !== 0) return diff;
+    return toIsoDateServer(a?.date).localeCompare(toIsoDateServer(b?.date));
+  });
+}
+
+export async function generateReconciliationReport(
+  options?: ReconciliationReportFilter & { reconciledCountOverride?: number }
+): Promise<ReconciliationReport> {
+  await assertRemoteDbReadyIfConfigured();
+  const detectedAt = new Date().toISOString();
+
+  const targetCategories: StockCategoryId[] =
+    options?.categories && options.categories.length > 0
+      ? options.categories.filter((c) => VALID_RECONCILIATION_CATEGORIES.includes(c))
+      : [...VALID_RECONCILIATION_CATEGORIES];
+
+  const branchFilter = options?.branchId?.trim() || '';
+  const modelFilter = options?.modelId?.trim().toLowerCase() || '';
+  const typeFilter: ReconciliationDiscrepancyType | 'all' =
+    options?.discrepancyType && options.discrepancyType !== 'all'
+      ? options.discrepancyType
+      : 'all';
+  const statusFilter = options?.status?.trim().toLowerCase() || '';
+  const fromIso = normalizeFilterIsoDate(options?.dateFrom);
+  const toIso = normalizeFilterIsoDate(options?.dateTo);
+
+  const discrepancies: ReconciliationReportItem[] = [];
+  const slotSummary: ReconciliationSlotSummary[] = [];
+  let seq = 0;
+  let totalRecordsChecked = 0;
+
+  const pushItem = (
+    item: Omit<ReconciliationReportItem, 'id' | 'detectedAt'>
+  ) => {
+    seq += 1;
+    discrepancies.push({
+      ...item,
+      id: `rec_${seq}_${item.discrepancyType}`,
+      detectedAt,
+    });
+  };
+
+  // Load shared cross-category collections once
+  const [transfers, chargerBoxes, chargerBoxTransactions, manufacturingLogs] = await Promise.all([
+    readRawBranchTransfers().catch(() => [] as BranchTransfer[]),
+    getChargerBoxes().catch(() => ({} as Record<string, ChargerBox>)),
+    getChargerBoxTransactions().catch(() => [] as ChargerBoxTransaction[]),
+    getAllManufacturingLogs().catch(() => ({} as Record<string, ManufacturingRecord>)),
+  ]);
+
+  totalRecordsChecked +=
+    transfers.length +
+    Object.keys(chargerBoxes || {}).length +
+    chargerBoxTransactions.length +
+    Object.keys(manufacturingLogs || {}).length;
+
+  const serialMapsByCategory = new Map<StockCategoryId, Record<string, BatterySerialItem>>();
+  const serialUpperLookupByCategory = new Map<StockCategoryId, Map<string, BatterySerialItem>>();
+  const columnsByCategory = new Map<StockCategoryId, BatteryColumn[]>();
+  const seenGlobalTxIds = new Map<string, { category: StockCategoryId; date: string; branchId: string }>();
+
+  // ---------------------------------------------------------------------
+  // 1. Per-Category Ledger vs Serial Master vs History checks
+  // ---------------------------------------------------------------------
+  for (const category of targetCategories) {
+    const [{ ledgersMap, columns }, serialsMap] = await Promise.all([
+      getCategoryLedgersAndColumnsServer(category),
+      category === 'battery'
+        ? getAllSerials()
+        : category === 'charger'
+        ? getAllChargerSerials()
+        : category === 'vehicle'
+        ? getAllVehicleSerials()
+        : getAllComponentSerials(category as FactoryComponentCategoryId),
+    ]);
+
+    columnsByCategory.set(category, columns);
+    serialMapsByCategory.set(category, serialsMap || {});
+
+    const upperLookup = new Map<string, BatterySerialItem>();
+    serialUpperLookupByCategory.set(category, upperLookup);
+
+    const ledgerEntries = Object.entries(ledgersMap || {});
+    const serialEntries = Object.entries(serialsMap || {});
+    totalRecordsChecked += ledgerEntries.length + serialEntries.length;
+
+    // Track latest record per branch for closing-stock & negative-stock checks
+    const closingByBranch = computeLatestClosingStockByBranchServer(
+      ledgersMap,
+      columns,
+      category === 'battery'
+    );
+    const latestDateByBranch = new Map<string, string | null>();
+    closingByBranch.forEach((_, bId) => {
+      latestDateByBranch.set(bId, getLatestBranchLedgerDate(ledgersMap, bId));
+    });
+
+    // 1A. Ledger checks: invalid locations, negative opening/inward/closing, duplicate transactions
+    const seenSerialMovementsInLedger = new Map<string, { txId: string; date: string }>();
+    for (const [recKey, rec] of ledgerEntries) {
+      if (!rec || !rec.date) continue;
+      const bId = (rec.branchId || parseBatteryRecordKey(recKey).branchId || DEFAULT_BRANCH_ID).trim();
+
+      if (!VALID_BRANCH_ID_SET.has(bId)) {
+        pushItem({
+          discrepancyType: 'invalid_location',
+          severity: 'critical',
+          category,
+          modelId: 'ledger',
+          modelName: 'Stock Ledger',
+          serialNo: null,
+          currentLocation: bId,
+          expectedLocation: BRANCHES.map((b) => b.id).join(', '),
+          currentStatus: 'invalid_branch',
+          expectedStatus: 'valid_branch',
+          description: `Ledger record "${recKey}" references unknown branch "${bId}".`,
+          relatedTransactionRef: recKey,
+          eventDate: rec.date,
+        });
+      } else if (isFactoryComponentCategory(category) && bId !== FACTORY_BRANCH_ID) {
+        pushItem({
+          discrepancyType: 'invalid_location',
+          severity: 'warning',
+          category,
+          modelId: 'ledger',
+          modelName: 'Stock Ledger',
+          serialNo: null,
+          currentLocation: bId,
+          expectedLocation: FACTORY_BRANCH_ID,
+          currentStatus: 'non_factory_branch',
+          expectedStatus: 'factory_only',
+          description: `Factory-only category "${category}" has ledger record "${recKey}" at non-factory branch "${bId}".`,
+          relatedTransactionRef: recKey,
+          eventDate: rec.date,
+        });
+      }
+
+      // Vehicle colourLedger negative checks & total mismatch on latest date
+      if (category === 'vehicle' && rec.colourLedger && isPlainObject(rec.colourLedger)) {
+        Object.entries(rec.colourLedger).forEach(([mId, colourMap]) => {
+          if (!isPlainObject(colourMap)) return;
+          let colourClosingSum = 0;
+          Object.entries(colourMap).forEach(([colour, row]) => {
+            if (!isPlainObject(row)) return;
+            const cOpen = Number((row as any).opening || 0);
+            const cIn = Number((row as any).in || 0);
+            const cOut = Number((row as any).out || 0);
+            const cClose = cOpen + cIn + cOut;
+            colourClosingSum += cClose;
+            if (cClose < 0) {
+              pushItem({
+                discrepancyType: 'negative_stock',
+                severity: 'critical',
+                category,
+                modelId: mId,
+                modelName: resolveModelLabel(mId, columns, category),
+                serialNo: null,
+                currentLocation: bId,
+                expectedLocation: bId,
+                currentStatus: `closing_${cClose}`,
+                expectedStatus: 'non_negative',
+                description: `Vehicle colour "${colour}" has negative closing stock (${cClose}) on ${rec.date}.`,
+                relatedTransactionRef: recKey,
+                eventDate: rec.date,
+                closingQty: cClose,
+              });
+            }
+          });
+          const modelClose =
+            Number(rec.stock?.[mId] || 0) +
+            Number(rec.inStock?.[mId] || 0) +
+            Number(rec.outStock?.[mId] || 0);
+          if (colourClosingSum !== modelClose) {
+            pushItem({
+              discrepancyType: 'stock_quantity_mismatch',
+              severity: 'warning',
+              category,
+              modelId: mId,
+              modelName: resolveModelLabel(mId, columns, category),
+              serialNo: null,
+              currentLocation: bId,
+              expectedLocation: bId,
+              currentStatus: `colour_sum_${colourClosingSum}`,
+              expectedStatus: `ledger_${modelClose}`,
+              description: `Vehicle colourLedger closing sum (${colourClosingSum}) does not match main ledger closing (${modelClose}) on ${rec.date}.`,
+              relatedTransactionRef: recKey,
+              eventDate: rec.date,
+              closingQty: modelClose,
+              activeSerialCount: colourClosingSum,
+              difference: Math.abs(colourClosingSum - modelClose),
+            });
+          }
+        });
+      }
+
+      // Inspect transactions for duplicate IDs and duplicate same-day serial movements
+      if (Array.isArray(rec.transactions)) {
+        totalRecordsChecked += rec.transactions.length;
+        for (const tx of rec.transactions) {
+          if (!tx) continue;
+          if (tx.id) {
+            const prevTx = seenGlobalTxIds.get(tx.id);
+            if (prevTx) {
+              pushItem({
+                discrepancyType: 'duplicate_movement',
+                severity: 'warning',
+                category,
+                modelId: tx.modelId || 'unknown',
+                modelName: tx.modelName || resolveModelLabel(tx.modelId || '', columns, category),
+                serialNo: Array.isArray(tx.serialNos) && tx.serialNos.length > 0 ? tx.serialNos[0] : null,
+                currentLocation: tx.branchId || bId,
+                expectedLocation: prevTx.branchId,
+                currentStatus: tx.action || 'unknown',
+                expectedStatus: 'unique_transaction',
+                description: `Duplicate transaction ID "${tx.id}" found in both ${prevTx.category}:${prevTx.branchId} (${prevTx.date}) and ${category}:${bId} (${rec.date}).`,
+                relatedTransactionRef: tx.id,
+                eventDate: tx.date || rec.date,
+              });
+            } else {
+              seenGlobalTxIds.set(tx.id, { category, date: tx.date || rec.date, branchId: tx.branchId || bId });
+            }
+          }
+
+          if (Array.isArray(tx.serialNos)) {
+            for (const rawSn of tx.serialNos) {
+              const sn = String(rawSn || '').trim().toUpperCase();
+              if (!sn) continue;
+              const moveSig = `${category}::${bId}::${tx.date || rec.date}::${tx.action}::${sn}`;
+              const prevMove = seenSerialMovementsInLedger.get(moveSig);
+              if (prevMove && prevMove.txId !== tx.id) {
+                pushItem({
+                  discrepancyType: 'duplicate_movement',
+                  severity: 'warning',
+                  category,
+                  modelId: tx.modelId || 'unknown',
+                  modelName: tx.modelName || resolveModelLabel(tx.modelId || '', columns, category),
+                  serialNo: sn,
+                  currentLocation: tx.branchId || bId,
+                  expectedLocation: tx.branchId || bId,
+                  currentStatus: tx.action || 'unknown',
+                  expectedStatus: 'single_movement',
+                  description: `Serial "${sn}" recorded action "${tx.action}" multiple times on ${tx.date || rec.date} at branch "${bId}".`,
+                  relatedTransactionRef: `${prevMove.txId}, ${tx.id}`,
+                  eventDate: tx.date || rec.date,
+                });
+              } else {
+                seenSerialMovementsInLedger.set(moveSig, { txId: tx.id, date: tx.date || rec.date });
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Check negative closing balances on the latest branch ledger
+    closingByBranch.forEach((cols, bId) => {
+      const eventDate = latestDateByBranch.get(bId) || null;
+      Object.entries(cols).forEach(([colId, closingQty]) => {
+        if (Number(closingQty) < 0) {
+          pushItem({
+            discrepancyType: 'negative_stock',
+            severity: 'critical',
+            category,
+            modelId: colId,
+            modelName: resolveModelLabel(colId, columns, category),
+            serialNo: null,
+            currentLocation: bId,
+            expectedLocation: bId,
+            currentStatus: `closing_${closingQty}`,
+            expectedStatus: 'non_negative',
+            description: `Model "${resolveModelLabel(colId, columns, category)}" has negative closing stock (${closingQty}) at branch "${bId}".`,
+            relatedTransactionRef: eventDate ? `${bId}::${eventDate}` : null,
+            eventDate,
+            closingQty: Number(closingQty),
+          });
+        }
+      });
+    });
+
+    // 1B. Serial master checks: duplicates, invalid locations, placeholders, history/status mismatches, duplicate movements
+    const keysByNormalizedSerial = new Map<string, Array<{ key: string; item: BatterySerialItem }>>();
+    const activeByChassis = new Map<string, Array<{ key: string; item: BatterySerialItem }>>();
+    const activeByMotor = new Map<string, Array<{ key: string; item: BatterySerialItem }>>();
+    const activeByController = new Map<string, Array<{ key: string; item: BatterySerialItem }>>();
+    const activeBySlot = new Map<string, string[]>();
+
+    for (const [key, item] of serialEntries) {
+      if (!item) continue;
+      const normSn = String(item.serialNo || key || '').trim().toUpperCase();
+      if (!normSn) continue;
+      if (!upperLookup.has(normSn)) upperLookup.set(normSn, item);
+      if (category === 'vehicle' && item.chassisNo) {
+        const chs = item.chassisNo.trim().toUpperCase();
+        if (chs && !upperLookup.has(chs)) upperLookup.set(chs, item);
+      }
+
+      const dupList = keysByNormalizedSerial.get(normSn) || [];
+      dupList.push({ key, item });
+      keysByNormalizedSerial.set(normSn, dupList);
+
+      const rawBranch = (item.branchId || DEFAULT_BRANCH_ID).trim();
+      const effectiveBranch = resolveSerialBranchIdServer(item, category);
+      const colId = resolveSerialModelColumnForCapacity(item, columns, category);
+      const modelName = item.modelName || resolveModelLabel(colId, columns, category);
+
+      if (!VALID_BRANCH_ID_SET.has(rawBranch)) {
+        pushItem({
+          discrepancyType: 'invalid_location',
+          severity: 'critical',
+          category,
+          modelId: colId,
+          modelName,
+          serialNo: normSn,
+          currentLocation: rawBranch,
+          expectedLocation: BRANCHES.map((b) => b.id).join(', '),
+          currentStatus: item.status,
+          expectedStatus: item.status,
+          description: `Serial "${normSn}" is assigned to unknown branch "${rawBranch}".`,
+          relatedTransactionRef: key,
+          eventDate: item.outwardDate || item.inwardDate || null,
+        });
+      } else if (isFactoryComponentCategory(category) && rawBranch !== FACTORY_BRANCH_ID) {
+        pushItem({
+          discrepancyType: 'location_mismatch',
+          severity: 'warning',
+          category,
+          modelId: colId,
+          modelName,
+          serialNo: normSn,
+          currentLocation: rawBranch,
+          expectedLocation: FACTORY_BRANCH_ID,
+          currentStatus: item.status,
+          expectedStatus: item.status,
+          description: `Factory-only component "${normSn}" (${category}) is assigned to "${rawBranch}" instead of "${FACTORY_BRANCH_ID}".`,
+          relatedTransactionRef: key,
+          eventDate: item.outwardDate || item.inwardDate || null,
+        });
+      }
+
+      if (item.status !== 'dispatched') {
+        if (isAutoGeneratedSerialItem(item)) {
+          pushItem({
+            discrepancyType: 'orphan_serial',
+            severity: 'warning',
+            category,
+            modelId: colId,
+            modelName,
+            serialNo: normSn,
+            currentLocation: effectiveBranch,
+            expectedLocation: null,
+            currentStatus: item.status,
+            expectedStatus: 'real_serial_only',
+            description: `Active serial "${normSn}" appears to be a synthetic/placeholder token.`,
+            relatedTransactionRef: key,
+            eventDate: item.inwardDate || null,
+          });
+        }
+
+        const slot = `${effectiveBranch}::${colId}`;
+        const slotList = activeBySlot.get(slot) || [];
+        slotList.push(normSn);
+        activeBySlot.set(slot, slotList);
+
+        if (category === 'vehicle') {
+          const chs = String(item.chassisNo || '').trim().toUpperCase();
+          const mtr = String(item.motorNo || '').trim().toUpperCase();
+          const ctl = String(item.controllerNo || '').trim().toUpperCase();
+          if (chs) {
+            const arr = activeByChassis.get(chs) || [];
+            arr.push({ key, item });
+            activeByChassis.set(chs, arr);
+          }
+          if (mtr) {
+            const arr = activeByMotor.get(mtr) || [];
+            arr.push({ key, item });
+            activeByMotor.set(mtr, arr);
+          }
+          if (ctl) {
+            const arr = activeByController.get(ctl) || [];
+            arr.push({ key, item });
+            activeByController.set(ctl, arr);
+          }
+        }
+      }
+
+      // Inspect serial movement history for duplicate event IDs & status mismatch
+      if (Array.isArray(item.history) && item.history.length > 0) {
+        const seenEvtIds = new Set<string>();
+        for (const evt of item.history) {
+          if (evt?.id) {
+            if (seenEvtIds.has(evt.id)) {
+              pushItem({
+                discrepancyType: 'duplicate_movement',
+                severity: 'warning',
+                category,
+                modelId: colId,
+                modelName,
+                serialNo: normSn,
+                currentLocation: effectiveBranch,
+                expectedLocation: effectiveBranch,
+                currentStatus: item.status,
+                expectedStatus: item.status,
+                description: `Serial "${normSn}" has duplicate movement event ID "${evt.id}" in history.`,
+                relatedTransactionRef: evt.id,
+                eventDate: evt.date || null,
+              });
+            }
+            seenEvtIds.add(evt.id);
+          }
+        }
+
+        const sorted = sortSerialHistoryChronologically(item.history);
+        const latestEvt = sorted[sorted.length - 1];
+        if (latestEvt) {
+          const isOutEvt = latestEvt.type === 'out' || latestEvt.type === 'repair_out';
+          const isInEvt =
+            latestEvt.type === 'in' || latestEvt.type === 'repair_in' || latestEvt.type === 'service';
+          if (item.status !== 'dispatched' && isOutEvt) {
+            pushItem({
+              discrepancyType: 'status_mismatch',
+              severity: 'critical',
+              category,
+              modelId: colId,
+              modelName,
+              serialNo: normSn,
+              currentLocation: effectiveBranch,
+              expectedLocation: effectiveBranch,
+              currentStatus: item.status,
+              expectedStatus: 'dispatched',
+              description: `Serial "${normSn}" is marked "${item.status}", but its latest movement event (${latestEvt.date}) is "${latestEvt.type}".`,
+              relatedTransactionRef: latestEvt.id || null,
+              eventDate: latestEvt.date || null,
+            });
+          } else if (item.status === 'dispatched' && isInEvt) {
+            pushItem({
+              discrepancyType: 'status_mismatch',
+              severity: 'critical',
+              category,
+              modelId: colId,
+              modelName,
+              serialNo: normSn,
+              currentLocation: effectiveBranch,
+              expectedLocation: latestEvt.branchId || effectiveBranch,
+              currentStatus: 'dispatched',
+              expectedStatus:
+                latestEvt.type === 'repair_in'
+                  ? 'in_repair'
+                  : latestEvt.type === 'service'
+                  ? 'service_standby'
+                  : 'in_stock',
+              description: `Serial "${normSn}" is marked "dispatched", but its latest movement event (${latestEvt.date}) is "${latestEvt.type}".`,
+              relatedTransactionRef: latestEvt.id || null,
+              eventDate: latestEvt.date || null,
+            });
+          }
+        }
+      }
+
+      if (item.status === 'in_repair' && String(item.modelId || '').toLowerCase() !== 'repair') {
+        pushItem({
+          discrepancyType: 'status_mismatch',
+          severity: 'warning',
+          category,
+          modelId: colId,
+          modelName,
+          serialNo: normSn,
+          currentLocation: effectiveBranch,
+          expectedLocation: effectiveBranch,
+          currentStatus: `${item.status} (modelId: ${item.modelId})`,
+          expectedStatus: 'in_repair (modelId: repair)',
+          description: `Serial "${normSn}" has status "in_repair" but modelId is "${item.modelId}" instead of "repair".`,
+          relatedTransactionRef: key,
+          eventDate: item.inwardDate || null,
+        });
+      } else if (item.status === 'service_standby' && String(item.modelId || '').toLowerCase() !== 'service') {
+        pushItem({
+          discrepancyType: 'status_mismatch',
+          severity: 'warning',
+          category,
+          modelId: colId,
+          modelName,
+          serialNo: normSn,
+          currentLocation: effectiveBranch,
+          expectedLocation: effectiveBranch,
+          currentStatus: `${item.status} (modelId: ${item.modelId})`,
+          expectedStatus: 'service_standby (modelId: service)',
+          description: `Serial "${normSn}" has status "service_standby" but modelId is "${item.modelId}" instead of "service".`,
+          relatedTransactionRef: key,
+          eventDate: item.inwardDate || null,
+        });
+      }
+    }
+
+    // Report duplicate normalized serial keys within the category
+    keysByNormalizedSerial.forEach((entries, normSn) => {
+      if (entries.length > 1) {
+        const branches = Array.from(
+          new Set(entries.map((e) => resolveSerialBranchIdServer(e.item, category)))
+        );
+        const statuses = Array.from(new Set(entries.map((e) => e.item.status)));
+        pushItem({
+          discrepancyType: 'duplicate_serial',
+          severity: 'critical',
+          category,
+          modelId: entries[0].item.modelId || 'unknown',
+          modelName: entries[0].item.modelName || resolveModelLabel(entries[0].item.modelId, columns, category),
+          serialNo: normSn,
+          currentLocation: branches.join(', '),
+          expectedLocation: branches[0] || null,
+          currentStatus: statuses.join(', '),
+          expectedStatus: 'single_master_record',
+          description: `Normalized serial "${normSn}" appears ${entries.length} times under keys: ${entries.map((e) => e.key).join(', ')}.`,
+          relatedTransactionRef: entries.map((e) => e.key).join(', '),
+          eventDate: entries[0].item.inwardDate || null,
+        });
+      }
+    });
+
+    // Report active duplicate chassis/motor/controller tokens on vehicles
+    if (category === 'vehicle') {
+      const checkVehiclePart = (
+        label: string,
+        map: Map<string, Array<{ key: string; item: BatterySerialItem }>>
+      ) => {
+        map.forEach((entries, token) => {
+          if (entries.length <= 1) return;
+          const uniqueKeys = new Set(entries.map((e) => (e.item.serialNo || e.key).trim().toUpperCase()));
+          if (uniqueKeys.size <= 1) return;
+          pushItem({
+            discrepancyType: 'duplicate_serial',
+            severity: 'critical',
+            category: 'vehicle',
+            modelId: entries[0].item.modelId || 'unknown',
+            modelName: entries[0].item.modelName || 'Vehicle',
+            serialNo: token,
+            currentLocation: Array.from(new Set(entries.map((e) => e.item.branchId || DEFAULT_BRANCH_ID))).join(', '),
+            expectedLocation: entries[0].item.branchId || DEFAULT_BRANCH_ID,
+            currentStatus: 'active_duplicate',
+            expectedStatus: 'unique_active_vehicle',
+            description: `${label} "${token}" is actively assigned to ${uniqueKeys.size} different vehicles: ${Array.from(uniqueKeys).join(', ')}.`,
+            relatedTransactionRef: Array.from(uniqueKeys).join(', '),
+            eventDate: entries[0].item.inwardDate || null,
+          });
+        });
+      };
+      checkVehiclePart('Chassis No.', activeByChassis);
+      checkVehiclePart('Motor No.', activeByMotor);
+      checkVehiclePart('Controller No.', activeByController);
+    }
+
+    // 1C. Compare closing stock vs active serial count per (branchId, modelId) slot
+    const allSlots = new Set<string>();
+    closingByBranch.forEach((cols, bId) => {
+      Object.keys(cols).forEach((colId) => allSlots.add(`${bId}::${colId}`));
+    });
+    activeBySlot.forEach((_, slot) => allSlots.add(slot));
+
+    allSlots.forEach((slot) => {
+      const [branchId, modelId] = slot.split('::');
+      const rawClosing = Number(closingByBranch.get(branchId)?.[modelId] ?? 0);
+      const closingQty = Math.max(0, rawClosing);
+      const serialList = activeBySlot.get(slot) || [];
+      const activeSerialCount = serialList.length;
+      const modelName = resolveModelLabel(modelId, columns, category);
+      const eventDate = latestDateByBranch.get(branchId) || null;
+
+      if (rawClosing < 0) {
+        slotSummary.push({
+          category,
+          branchId,
+          modelId,
+          modelName,
+          closingQty: rawClosing,
+          activeSerialCount,
+          difference: activeSerialCount - rawClosing,
+          status: 'negative_stock',
+        });
+        return;
+      }
+
+      if (activeSerialCount === closingQty) {
+        if (activeSerialCount > 0 || closingQty > 0) {
+          slotSummary.push({
+            category,
+            branchId,
+            modelId,
+            modelName,
+            closingQty,
+            activeSerialCount,
+            difference: 0,
+            status: 'matched',
+          });
+        }
+        return;
+      }
+
+      if (activeSerialCount > closingQty) {
+        const diff = activeSerialCount - closingQty;
+        slotSummary.push({
+          category,
+          branchId,
+          modelId,
+          modelName,
+          closingQty,
+          activeSerialCount,
+          difference: diff,
+          status: 'excess_serials',
+        });
+        pushItem({
+          discrepancyType: closingQty === 0 ? 'orphan_serial' : 'stock_quantity_mismatch',
+          severity: closingQty === 0 ? 'critical' : 'warning',
+          category,
+          modelId,
+          modelName,
+          serialNo: serialList[0] || null,
+          currentLocation: branchId,
+          expectedLocation: branchId,
+          currentStatus: `${activeSerialCount} active serial(s)`,
+          expectedStatus: `${closingQty} closing stock`,
+          description:
+            closingQty === 0
+              ? `Found ${activeSerialCount} active serial(s) with 0 closing stock for "${modelName}" at "${branchId}".`
+              : `Active serial count (${activeSerialCount}) exceeds closing stock (${closingQty}) by ${diff} for "${modelName}" at "${branchId}".`,
+          relatedTransactionRef: eventDate ? `${branchId}::${eventDate}` : null,
+          eventDate,
+          closingQty,
+          activeSerialCount,
+          difference: diff,
+          sampleSerials: serialList.slice(0, 10),
+        });
+      } else {
+        const diff = closingQty - activeSerialCount;
+        slotSummary.push({
+          category,
+          branchId,
+          modelId,
+          modelName,
+          closingQty,
+          activeSerialCount,
+          difference: -diff,
+          status: 'missing_serials',
+        });
+        pushItem({
+          discrepancyType: 'missing_serial',
+          severity: 'warning',
+          category,
+          modelId,
+          modelName,
+          serialNo: null,
+          currentLocation: branchId,
+          expectedLocation: branchId,
+          currentStatus: `${activeSerialCount} active serial(s)`,
+          expectedStatus: `${closingQty} closing stock`,
+          description: `Closing stock (${closingQty}) exceeds active serial count (${activeSerialCount}) by ${diff} untracked unit(s) for "${modelName}" at "${branchId}".`,
+          relatedTransactionRef: eventDate ? `${branchId}::${eventDate}` : null,
+          eventDate,
+          closingQty,
+          activeSerialCount,
+          difference: diff,
+        });
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------
+  // 2. Inter-Branch Transfer Integrity Checks
+  // ---------------------------------------------------------------------
+  const pendingTransfersByCatSerial = new Map<string, BranchTransfer[]>();
+  const targetCatSet = new Set(targetCategories);
+
+  for (const trf of transfers) {
+    if (!trf || !Array.isArray(trf.items)) continue;
+    const cat: StockCategoryId = VALID_RECONCILIATION_CATEGORIES.includes(trf.category as StockCategoryId)
+      ? (trf.category as StockCategoryId)
+      : 'battery';
+    if (!targetCatSet.has(cat)) continue;
+
+    const cols = columnsByCategory.get(cat) || [];
+    const lookup = serialUpperLookupByCategory.get(cat) || new Map<string, BatterySerialItem>();
+
+    // Check transfer status vs item flags
+    const totalItems = trf.items.length;
+    const resolvedItems = trf.items.filter((i) => i?.received || i?.discarded).length;
+    const expectedStatus: BranchTransfer['status'] =
+      totalItems > 0 && resolvedItems === totalItems
+        ? 'received'
+        : resolvedItems > 0
+        ? 'partial'
+        : 'pending';
+    if (totalItems > 0 && trf.status !== expectedStatus) {
+      pushItem({
+        discrepancyType: 'inconsistent_transfer_state',
+        severity: 'warning',
+        category: cat,
+        modelId: trf.items[0]?.modelId || 'transfer',
+        modelName: trf.items[0]?.modelName || 'Transfer',
+        serialNo: null,
+        currentLocation: trf.fromBranchId,
+        expectedLocation: trf.toBranchId,
+        currentStatus: trf.status,
+        expectedStatus,
+        description: `Transfer "${trf.id}" has status "${trf.status}" but ${resolvedItems}/${totalItems} items are received/discarded (expected "${expectedStatus}").`,
+        relatedTransactionRef: trf.id,
+        eventDate: trf.date || null,
+      });
+    }
+
+    for (const item of trf.items) {
+      if (!item) continue;
+      const serialTokens = Array.from(
+        new Set(
+          [
+            ...(Array.isArray(item.serialNos) ? item.serialNos : []),
+            ...((Array.isArray(item.serialDetails) ? item.serialDetails : []).map((d) => d?.serialNo || '')),
+          ]
+            .map((s) => String(s || '').trim().toUpperCase())
+            .filter(Boolean)
+        )
+      );
+
+      for (const sn of serialTokens) {
+        const master = lookup.get(sn);
+        if (!master) {
+          pushItem({
+            discrepancyType: 'missing_serial',
+            severity: item.received ? 'warning' : 'critical',
+            category: cat,
+            modelId: item.modelId,
+            modelName: item.modelName || resolveModelLabel(item.modelId, cols, cat),
+            serialNo: sn,
+            currentLocation: item.received ? trf.toBranchId : trf.fromBranchId,
+            expectedLocation: trf.toBranchId,
+            currentStatus: item.received ? 'received_missing_master' : 'pending_missing_master',
+            expectedStatus: 'present_in_master',
+            description: `Transfer "${trf.id}" references serial "${sn}" which is missing from ${cat} serial master records.`,
+            relatedTransactionRef: trf.id,
+            eventDate: trf.date || null,
+          });
+          continue;
+        }
+
+        const masterBranch = resolveSerialBranchIdServer(master, cat);
+
+        if (!item.received && !item.discarded) {
+          const pendKey = `${cat}::${sn}`;
+          const pendList = pendingTransfersByCatSerial.get(pendKey) || [];
+          pendList.push(trf);
+          pendingTransfersByCatSerial.set(pendKey, pendList);
+
+          if (master.status === 'dispatched') {
+            pushItem({
+              discrepancyType: 'inconsistent_transfer_state',
+              severity: 'critical',
+              category: cat,
+              modelId: item.modelId,
+              modelName: item.modelName || resolveModelLabel(item.modelId, cols, cat),
+              serialNo: sn,
+              currentLocation: masterBranch,
+              expectedLocation: trf.fromBranchId,
+              currentStatus: 'dispatched',
+              expectedStatus: 'in_stock',
+              description: `Pending transfer "${trf.id}" includes serial "${sn}", which is already marked "dispatched".`,
+              relatedTransactionRef: trf.id,
+              eventDate: trf.date || null,
+            });
+          } else if (masterBranch !== trf.fromBranchId && !isFactoryComponentCategory(cat)) {
+            pushItem({
+              discrepancyType: 'location_mismatch',
+              severity: 'critical',
+              category: cat,
+              modelId: item.modelId,
+              modelName: item.modelName || resolveModelLabel(item.modelId, cols, cat),
+              serialNo: sn,
+              currentLocation: masterBranch,
+              expectedLocation: trf.fromBranchId,
+              currentStatus: master.status,
+              expectedStatus: 'in_stock',
+              description: `Pending transfer "${trf.id}" dispatches serial "${sn}" from "${trf.fromBranchId}", but master record places it at "${masterBranch}".`,
+              relatedTransactionRef: trf.id,
+              eventDate: trf.date || null,
+            });
+          }
+        } else if (item.received && !item.discarded && master.status !== 'dispatched' && masterBranch === trf.fromBranchId && !isFactoryComponentCategory(cat)) {
+          // Only flag if no newer received transfer sent it back to fromBranchId
+          const trfTs = Date.parse(item.receivedAt || trf.receivedAt || trf.createdAt || '') || 0;
+          const hasNewerReturn = transfers.some((other) => {
+            if (!other || other.id === trf.id || other.toBranchId !== trf.fromBranchId) return false;
+            const otherCat: StockCategoryId = VALID_RECONCILIATION_CATEGORIES.includes(other.category as StockCategoryId)
+              ? (other.category as StockCategoryId)
+              : 'battery';
+            if (otherCat !== cat) return false;
+            return (other.items || []).some((oi) => {
+              if (!oi?.received || oi.discarded) return false;
+              const oTs = Date.parse(oi.receivedAt || other.receivedAt || other.createdAt || '') || 0;
+              if (oTs <= trfTs) return false;
+              return (oi.serialNos || []).some((os) => String(os || '').trim().toUpperCase() === sn);
+            });
+          });
+          if (!hasNewerReturn) {
+            pushItem({
+              discrepancyType: 'location_mismatch',
+              severity: 'critical',
+              category: cat,
+              modelId: item.modelId,
+              modelName: item.modelName || resolveModelLabel(item.modelId, cols, cat),
+              serialNo: sn,
+              currentLocation: masterBranch,
+              expectedLocation: trf.toBranchId,
+              currentStatus: master.status,
+              expectedStatus: `in_stock@${trf.toBranchId}`,
+              description: `Serial "${sn}" was received at "${trf.toBranchId}" (transfer "${trf.id}") but remains active at source branch "${trf.fromBranchId}".`,
+              relatedTransactionRef: trf.id,
+              eventDate: trf.date || null,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // Flag serials simultaneously listed in multiple pending outgoing transfers
+  pendingTransfersByCatSerial.forEach((trfList, key) => {
+    if (trfList.length <= 1) return;
+    const [catRaw, sn] = key.split('::');
+    const cat = catRaw as StockCategoryId;
+    pushItem({
+      discrepancyType: 'inconsistent_transfer_state',
+      severity: 'critical',
+      category: cat,
+      modelId: trfList[0].items?.[0]?.modelId || 'transfer',
+      modelName: trfList[0].items?.[0]?.modelName || 'Transfer',
+      serialNo: sn,
+      currentLocation: Array.from(new Set(trfList.map((t) => t.fromBranchId))).join(', '),
+      expectedLocation: trfList[0].fromBranchId,
+      currentStatus: `in_${trfList.length}_pending_transfers`,
+      expectedStatus: 'single_pending_transfer',
+      description: `Serial "${sn}" is simultaneously listed in ${trfList.length} pending transfers: ${trfList.map((t) => t.id).join(', ')}.`,
+      relatedTransactionRef: trfList.map((t) => t.id).join(', '),
+      eventDate: trfList[0].date || null,
+    });
+  });
+
+  // ---------------------------------------------------------------------
+  // 3. Charger Box Integrity Cross-Checks
+  // ---------------------------------------------------------------------
+  if (targetCatSet.has('charger')) {
+    const chgLookup = serialUpperLookupByCategory.get('charger') || new Map<string, BatterySerialItem>();
+    const chgCols = columnsByCategory.get('charger') || [];
+    Object.values(chargerBoxes || {}).forEach((box) => {
+      if (!box) return;
+      if (box.status === 'in_transit') {
+        const hasPendingTrf = transfers.some(
+          (t) => t && t.boxId === box.id && t.status !== 'received'
+        );
+        if (!hasPendingTrf) {
+          pushItem({
+            discrepancyType: 'status_mismatch',
+            severity: 'warning',
+            category: 'charger',
+            modelId: box.modelId,
+            modelName: box.modelName || resolveModelLabel(box.modelId, chgCols, 'charger'),
+            serialNo: box.boxCode,
+            currentLocation: box.branchId,
+            expectedLocation: box.destinationBranchId || box.branchId,
+            currentStatus: 'in_transit',
+            expectedStatus: 'full_or_transferred',
+            description: `Charger box "${box.boxCode}" has status "in_transit" without any matching pending transfer.`,
+            relatedTransactionRef: box.activeTransferId || box.id,
+            eventDate: box.lastTransferDate || box.inwardDate || null,
+          });
+        }
+      }
+      (box.serialNos || []).forEach((rawSn) => {
+        const sn = String(rawSn || '').trim().toUpperCase();
+        if (!sn) return;
+        const master = chgLookup.get(sn);
+        if (!master) {
+          pushItem({
+            discrepancyType: 'missing_serial',
+            severity: 'warning',
+            category: 'charger',
+            modelId: box.modelId,
+            modelName: box.modelName || resolveModelLabel(box.modelId, chgCols, 'charger'),
+            serialNo: sn,
+            currentLocation: box.branchId,
+            expectedLocation: box.branchId,
+            currentStatus: 'in_box_missing_master',
+            expectedStatus: 'present_in_master',
+            description: `Charger box "${box.boxCode}" lists serial "${sn}", which is missing from charger serial master records.`,
+            relatedTransactionRef: box.id,
+            eventDate: box.inwardDate || null,
+          });
+        } else if (master.boxId && master.boxId !== box.id) {
+          pushItem({
+            discrepancyType: 'duplicate_serial',
+            severity: 'critical',
+            category: 'charger',
+            modelId: box.modelId,
+            modelName: box.modelName || resolveModelLabel(box.modelId, chgCols, 'charger'),
+            serialNo: sn,
+            currentLocation: master.branchId || box.branchId,
+            expectedLocation: box.branchId,
+            currentStatus: `box:${master.boxId}`,
+            expectedStatus: `box:${box.id}`,
+            description: `Charger serial "${sn}" belongs to box "${box.boxCode}" (${box.id}) but master record links it to box "${master.boxId}".`,
+            relatedTransactionRef: box.id,
+            eventDate: box.inwardDate || null,
+          });
+        }
+      });
+    });
+  }
+
+  // ---------------------------------------------------------------------
+  // 4. Manufacturing Log Cross-Checks (Vehicle + Chassis/Motor/Controller)
+  // ---------------------------------------------------------------------
+  if (targetCatSet.has('vehicle')) {
+    const vehLookup = serialUpperLookupByCategory.get('vehicle') || new Map<string, BatterySerialItem>();
+    Object.values(manufacturingLogs || {}).forEach((mfg) => {
+      if (!mfg || !mfg.vehicleSerialNo) return;
+      const vsn = mfg.vehicleSerialNo.trim().toUpperCase();
+      if (!vehLookup.has(vsn)) {
+        pushItem({
+          discrepancyType: 'missing_serial',
+          severity: 'warning',
+          category: 'vehicle',
+          modelId: mfg.modelId,
+          modelName: mfg.modelName || mfg.modelId,
+          serialNo: vsn,
+          currentLocation: mfg.branchId || FACTORY_BRANCH_ID,
+          expectedLocation: mfg.branchId || FACTORY_BRANCH_ID,
+          currentStatus: 'mfg_logged_missing_master',
+          expectedStatus: 'present_in_master',
+          description: `Manufacturing log "${mfg.id}" created vehicle "${vsn}", which is missing from vehicle serial master records.`,
+          relatedTransactionRef: mfg.id,
+          eventDate: mfg.date || null,
+        });
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------
+  // 5. Apply Report Filters (model, location, discrepancyType, status, date range)
+  // ---------------------------------------------------------------------
+  const filteredDiscrepancies = discrepancies.filter((item) => {
+    if (branchFilter) {
+      const curMatch = (item.currentLocation || '').includes(branchFilter);
+      const expMatch = (item.expectedLocation || '').includes(branchFilter);
+      if (!curMatch && !expMatch) return false;
+    }
+    if (modelFilter) {
+      const hay = `${item.modelId} ${item.modelName} ${item.serialNo || ''}`.toLowerCase();
+      if (!hay.includes(modelFilter)) return false;
+    }
+    if (typeFilter !== 'all' && item.discrepancyType !== typeFilter) {
+      return false;
+    }
+    if (statusFilter) {
+      const hay = `${item.currentStatus || ''} ${item.expectedStatus || ''}`.toLowerCase();
+      if (!hay.includes(statusFilter)) return false;
+    }
+    if (fromIso || toIso) {
+      const itemIso = item.eventDate ? toIsoDateServer(item.eventDate) : '';
+      if (!itemIso || !/^\d{4}-\d{2}-\d{2}$/.test(itemIso)) return false;
+      if (fromIso && itemIso < fromIso) return false;
+      if (toIso && itemIso > toIso) return false;
+    }
+    return true;
+  });
+
+  const filteredSlots = slotSummary.filter((s) => {
+    if (branchFilter && s.branchId !== branchFilter) return false;
+    if (modelFilter && !`${s.modelId} ${s.modelName}`.toLowerCase().includes(modelFilter)) return false;
+    return true;
+  });
+
+  const countByType = (t: ReconciliationDiscrepancyType) =>
+    filteredDiscrepancies.filter((d) => d.discrepancyType === t).length;
+  const matchedSlots = filteredSlots.filter((s) => s.status === 'matched').length;
+
+  return {
+    dryRun: true,
+    generatedAt: detectedAt,
+    appliedFilters: {
+      categories: targetCategories,
+      branchId: branchFilter || undefined,
+      modelId: options?.modelId?.trim() || undefined,
+      discrepancyType: typeFilter,
+      status: options?.status?.trim() || undefined,
+      dateFrom: options?.dateFrom?.trim() || undefined,
+      dateTo: options?.dateTo?.trim() || undefined,
+    },
+    summary: {
+      totalRecordsChecked,
+      totalDiscrepancies: filteredDiscrepancies.length,
+      duplicateSerials: countByType('duplicate_serial'),
+      missingSerials: countByType('missing_serial'),
+      orphanSerials: countByType('orphan_serial'),
+      negativeStock: countByType('negative_stock'),
+      invalidLocations: countByType('invalid_location'),
+      duplicateMovements: countByType('duplicate_movement'),
+      inconsistentTransferStates: countByType('inconsistent_transfer_state'),
+      locationMismatches: countByType('location_mismatch'),
+      statusMismatches: countByType('status_mismatch'),
+      stockQuantityMismatches: countByType('stock_quantity_mismatch'),
+      successfullyReconciled:
+        typeof options?.reconciledCountOverride === 'number'
+          ? options.reconciledCountOverride
+          : matchedSlots,
+      matchedSlots,
+      criticalCount: filteredDiscrepancies.filter((d) => d.severity === 'critical').length,
+      warningCount: filteredDiscrepancies.filter((d) => d.severity === 'warning').length,
+    },
+    discrepancies: filteredDiscrepancies,
+    slotSummary: filteredSlots,
+  };
+}
+
+export async function applyReconciliationWithReport(options: {
+  confirmedByAdmin: boolean;
+  categories?: StockCategoryId[];
+  branchId?: string;
+  purgeSerialLess?: boolean;
+}): Promise<{
+  requiresAdminConfirmation?: boolean;
+  reconciled: {
+    removedCount: number;
+    removed: Array<{ category: StockCategoryId; branchId: string; serialNo: string; modelId: string }>;
+    skippedReason?: string;
+  };
+  purged?: Awaited<ReturnType<typeof purgeSerialLessStockServer>>;
+  report: ReconciliationReport;
+}> {
+  if (options.confirmedByAdmin !== true) {
+    const report = await generateReconciliationReport({
+      categories: options.categories,
+      branchId: options.branchId,
+    });
+    return {
+      requiresAdminConfirmation: true,
+      reconciled: { removedCount: 0, removed: [], skippedReason: 'requires_admin_confirmation' },
+      report,
+    };
+  }
+
+  const reconciled = await reconcileZeroStockAndExcessSerialsServer({
+    categories: options.categories,
+    branchId: options.branchId,
+    silentAudit: false,
+    confirmedByAdmin: true,
+  });
+
+  const purged = options.purgeSerialLess
+    ? await purgeSerialLessStockServer({
+        categories: options.categories,
+        silentAudit: false,
+        confirmedByAdmin: true,
+      })
+    : undefined;
+
+  const purgedUnits = purged ? Math.max(0, Number((purged as any).removedSerialsCount || 0) + Number((purged as any).adjustedSlotsCount || 0)) : 0;
+  const totalApplied = reconciled.removedCount + purgedUnits;
+
+  await logAudit('P04_RECONCILIATION_APPLIED', {
+    categories: options.categories || VALID_RECONCILIATION_CATEGORIES,
+    branchId: options.branchId || 'all',
+    removedExcessSerials: reconciled.removedCount,
+    purgeSerialLess: Boolean(options.purgeSerialLess),
+    totalApplied,
+  }).catch(() => {});
+
+  const report = await generateReconciliationReport({
+    categories: options.categories,
+    branchId: options.branchId,
+    reconciledCountOverride: totalApplied,
+  });
+
+  return { reconciled, purged, report };
 }
 
 // =========================================================================

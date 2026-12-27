@@ -120,6 +120,8 @@ import {
   reconcileZeroStockAndExcessSerialsServer,
   purgeSerialLessStockServer,
   generateReconciliationDryRunReport,
+  generateReconciliationReport,
+  applyReconciliationWithReport,
   getBackupScheduleStatus,
   getIncrementalSyncDelta,
   getRecordsPage,
@@ -1402,6 +1404,110 @@ app.post('/api/admin/reconcile-serial-stock', requireAdmin, async (req, res) => 
       success: false,
       ...getDbResponseMeta(),
       error: err?.message || 'Serial stock reconciliation failed',
+    });
+  }
+});
+
+// V1.4 P0-4: Comprehensive Serial-Stock Reconciliation Report & Safe Confirmed Apply
+const ALLOWED_RECON_TYPES = new Set([
+  'all',
+  'duplicate_serial',
+  'missing_serial',
+  'orphan_serial',
+  'negative_stock',
+  'invalid_location',
+  'duplicate_movement',
+  'inconsistent_transfer_state',
+  'location_mismatch',
+  'status_mismatch',
+  'stock_quantity_mismatch',
+]);
+
+app.get('/api/admin/reconciliation/report', requireAdmin, async (req, res) => {
+  try {
+    const rawCat = typeof req.query.category === 'string' ? req.query.category.trim().toLowerCase() : '';
+    let categories: StockCategoryId[] | undefined;
+    if (rawCat && rawCat !== 'all') {
+      if (!ALL_FACTORY_CATEGORIES.includes(rawCat as StockCategoryId)) {
+        return res.status(400).json({
+          success: false,
+          error: `Invalid category filter "${rawCat}"`,
+        });
+      }
+      categories = [rawCat as StockCategoryId];
+    }
+
+    const rawType = typeof req.query.discrepancyType === 'string' ? req.query.discrepancyType.trim() : 'all';
+    if (!ALLOWED_RECON_TYPES.has(rawType)) {
+      return res.status(400).json({
+        success: false,
+        error: `Invalid discrepancyType filter "${rawType}"`,
+      });
+    }
+
+    const report = await generateReconciliationReport({
+      categories,
+      branchId: typeof req.query.branchId === 'string' ? req.query.branchId.trim() : undefined,
+      modelId: typeof req.query.modelId === 'string' ? req.query.modelId.trim() : undefined,
+      discrepancyType: rawType as any,
+      status: typeof req.query.status === 'string' ? req.query.status.trim() : undefined,
+      dateFrom: typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim() : undefined,
+      dateTo: typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : undefined,
+    });
+    res.json({ success: true, report, ...getDbResponseMeta() });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 500).json({
+      success: false,
+      ...getDbResponseMeta(),
+      error: err?.message || 'Reconciliation report generation failed',
+    });
+  }
+});
+
+app.post('/api/admin/reconciliation/apply', requireAdmin, async (req, res) => {
+  try {
+    const rawCats = Array.isArray(req.body?.categories)
+      ? req.body.categories.filter((c: unknown) => typeof c === 'string' && ALL_FACTORY_CATEGORIES.includes(c as StockCategoryId))
+      : undefined;
+    const branchId = typeof req.body?.branchId === 'string' ? req.body.branchId.trim() || undefined : undefined;
+    const confirmedByAdmin = req.body?.confirmedByAdmin === true;
+    const purgeSerialLess = req.body?.purgeSerialLess === true;
+
+    const outcome = await applyReconciliationWithReport({
+      confirmedByAdmin,
+      categories: rawCats && rawCats.length > 0 ? (rawCats as StockCategoryId[]) : undefined,
+      branchId,
+      purgeSerialLess,
+    });
+
+    if (outcome.requiresAdminConfirmation) {
+      return res.json({
+        success: true,
+        requiresAdminConfirmation: true,
+        message: 'Dry-run report generated. No stock or serial records were changed. Pass confirmedByAdmin: true after review to apply reconciliation.',
+        report: outcome.report,
+        ...getDbResponseMeta(),
+      });
+    }
+
+    const dbMeta = getDbResponseMeta();
+    broadcastRealtime('PERMANENT_SYNC_COMPLETE', {
+      reconciled: outcome.reconciled,
+      purged: outcome.purged,
+    });
+    res.json({
+      success: true,
+      reconciled: outcome.reconciled,
+      purged: outcome.purged,
+      report: outcome.report,
+      ...dbMeta,
+      persistedToRemote: dbMeta.storage !== 'local_file',
+    });
+  } catch (err: any) {
+    res.status(err?.statusCode === 503 ? 503 : 500).json({
+      success: false,
+      ...getDbResponseMeta(),
+      error: err?.message || 'Reconciliation apply failed',
     });
   }
 });
