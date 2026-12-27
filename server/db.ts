@@ -12171,6 +12171,7 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
   branchId?: string;
   silentAudit?: boolean;
   confirmedByAdmin?: boolean;
+  deferEffects?: boolean;
 }): Promise<{
   removedCount: number;
   removed: Array<{ category: StockCategoryId; branchId: string; serialNo: string; modelId: string }>;
@@ -12339,10 +12340,14 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
                 [key, JSON.stringify(item)]
               );
             } else if (isSupabaseReady && supabaseClient) {
-              await supabaseClient
+              const { error: healErr } = await supabaseClient
                 .from('battery_serials')
                 .update({ data: item, updated_at: new Date().toISOString() })
                 .eq('serial_no', key);
+              if (healErr) {
+                markRemoteDbFailure('supabase', healErr);
+                throw new Error(healErr.message || `Failed to heal battery serial ${key}`);
+              }
             }
           }
         }
@@ -12412,7 +12417,7 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
         }
       }
 
-      if (removedMeta.length > 0) {
+      if (removedMeta.length > 0 && !options?.deferEffects) {
         const entityType = getSerialTombstoneEntityType(category);
         const seenKeys = new Set<string>();
         for (const r of removedMeta) {
@@ -12441,8 +12446,10 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
     }
   }
 
-  if (allRemoved.length > 0) {
-    scheduleCloudSpaceBackup(`reconcileSerials:${allRemoved.length}`);
+  if (allRemoved.length > 0 && !options?.deferEffects) {
+    if (!pgTxStorage.getStore()) {
+      scheduleCloudSpaceBackup(`reconcileSerials:${allRemoved.length}`);
+    }
     if (!options?.silentAudit) {
       await logAudit('AUTO_CLEAN_ZERO_STOCK_SERIAL', {
         removedCount: allRemoved.length,
@@ -12469,6 +12476,7 @@ export async function purgeSerialLessStockServer(options?: {
   categories?: StockCategoryId[];
   silentAudit?: boolean;
   confirmedByAdmin?: boolean;
+  deferEffects?: boolean;
 }): Promise<{
   removedSyntheticSerials: Array<{ category: StockCategoryId; branchId: string; serialNo: string }>;
   purgedStockEntries: Array<{
@@ -12554,10 +12562,14 @@ export async function purgeSerialLessStockServer(options?: {
           ]);
         } else if (isSupabaseReady && supabaseClient) {
           for (let i = 0; i < keysToDelete.length; i += 100) {
-            await supabaseClient
+            const { error: delErr } = await supabaseClient
               .from('battery_serials')
               .delete()
               .in('serial_no', keysToDelete.slice(i, i + 100));
+            if (delErr) {
+              markRemoteDbFailure('supabase', delErr);
+              throw new Error(delErr.message || 'Failed to delete synthetic battery serials');
+            }
           }
         }
         if (!isStrictRemoteRequired() || isPostgresConnected || isSupabaseReady) {
@@ -12947,11 +12959,14 @@ export async function purgeSerialLessStockServer(options?: {
   });
 
   if (
-    removedSyntheticSerials.length > 0 ||
-    purgedStockEntries.length > 0 ||
-    cleanedTransferItems > 0
+    !options?.deferEffects &&
+    (removedSyntheticSerials.length > 0 ||
+      purgedStockEntries.length > 0 ||
+      cleanedTransferItems > 0)
   ) {
-    scheduleCloudSpaceBackup(`purgeSerialLessStock:${purgedStockEntries.length}`);
+    if (!pgTxStorage.getStore()) {
+      scheduleCloudSpaceBackup(`purgeSerialLessStock:${purgedStockEntries.length}`);
+    }
     if (!options?.silentAudit) {
       await logAudit('PURGE_SERIAL_LESS_STOCK', {
         removedSyntheticCount: removedSyntheticSerials.length,
@@ -18371,6 +18386,40 @@ export class ReconciliationAuditError extends Error {
   }
 }
 
+export class ReconciliationRollbackError extends Error {
+  statusCode = 500;
+  code = 'RECONCILIATION_ROLLBACK_FAILED';
+  criticalIntegrityError = true;
+  correctionId: string;
+  reportId: string;
+  discrepancyId: string;
+  failedSteps: string[];
+  originalError: string;
+  recoverySnapshot: Record<string, any>;
+  constructor(details: {
+    correctionId: string;
+    reportId: string;
+    discrepancyId: string;
+    failedSteps: string[];
+    originalError: unknown;
+    recoverySnapshot: Record<string, any>;
+    message?: string;
+  }) {
+    const safeOrig = sanitizeDbErrorMessage(details.originalError) || 'Audit persistence failed';
+    super(
+      details.message ||
+        `CRITICAL INTEGRITY ERROR: Correction ${details.correctionId} (report ${details.reportId}, discrepancy ${details.discrepancyId}) failed during audit persistence and compensating rollback could not be verified (${details.failedSteps.join('; ')}). Manual recovery is required.`
+    );
+    this.name = 'ReconciliationRollbackError';
+    this.correctionId = details.correctionId;
+    this.reportId = details.reportId;
+    this.discrepancyId = details.discrepancyId;
+    this.failedSteps = details.failedSteps;
+    this.originalError = safeOrig;
+    this.recoverySnapshot = details.recoverySnapshot;
+  }
+}
+
 export interface ReconciliationTestAdapters {
   failReadSources?: Partial<Record<string, string | Error>>;
   failAuditPersist?: boolean | ((audit: ReconciliationCorrectionAuditRecord) => Error | null);
@@ -20651,36 +20700,20 @@ export async function approveAndApplyReconciliationCorrection(options: {
         await reconciliationTestAdapters.afterCorrectionMutation({ reportId, discrepancyId });
       }
 
-      // Strictly persist audit record; if it fails, execute compensating rollback of original data!
+      // Strictly persist audit record; if it fails, execute VERIFIED compensating rollback of original data!
       try {
         await insertRemoteReconciliationAuditStrict(correctionAudit);
       } catch (auditErr) {
-        if (category === 'battery') {
-          if (nextItem) {
-            await supabaseClient
-              .from('battery_serials')
-              .update({ data: currentItem, updated_at: new Date().toISOString() })
-              .eq('serial_no', proposed.targetKey);
-          } else {
-            await supabaseClient
-              .from('battery_serials')
-              .upsert(
-                { serial_no: proposed.targetKey, data: currentItem, updated_at: new Date().toISOString() },
-                { onConflict: 'serial_no' }
-              );
-          }
-        } else {
-          await supabaseClient
-            .from('battery_metadata')
-            .upsert(
-              {
-                key: catLocks.serialMetaKey!,
-                data: previousSerialsSnapshot,
-                updated_at: new Date().toISOString(),
-              },
-              { onConflict: 'key' }
-            );
-        }
+        await restoreAndVerifySupabaseIndividualSerial({
+          category,
+          targetKey: proposed.targetKey,
+          metaKey: catLocks.serialMetaKey ?? undefined,
+          wasDelete: !nextItem,
+          originalSerial: currentItem,
+          previousSerialsSnapshot,
+          auditRecord: correctionAudit,
+          auditErr,
+        });
         throw auditErr;
       }
 
@@ -20766,6 +20799,443 @@ export async function approveAndApplyReconciliationCorrection(options: {
   });
 }
 
+function getBulkReconciliationLockKeys(
+  categories: StockCategoryId[],
+  includePurge: boolean
+): string[] {
+  const keys = new Set<string>();
+  for (const category of categories) {
+    const locks = getCategoryLockKeysForReconciliation(category);
+    keys.add(locks.serialLockKey);
+    if (includePurge) {
+      keys.add(locks.ledgerLockKey);
+    }
+  }
+  if (includePurge) {
+    keys.add('meta:branch_transfers');
+  }
+  return Array.from(keys);
+}
+
+interface SupabaseBulkRollbackSnapshot {
+  categories: StockCategoryId[];
+  includePurge: boolean;
+  batterySerials?: Record<string, any>;
+  batteryRecords?: Record<string, any>;
+  metadataByKey: Record<string, { exists: boolean; data: any }>;
+}
+
+async function readSupabaseMetadataEntryStrict(
+  key: string
+): Promise<{ exists: boolean; data: any }> {
+  if (!supabaseClient) {
+    throw new Error('Supabase client unavailable');
+  }
+  const { data, error } = await supabaseClient
+    .from('battery_metadata')
+    .select('key, data')
+    .eq('key', key)
+    .maybeSingle();
+  if (error) {
+    throw error;
+  }
+  if (!data) {
+    return { exists: false, data: null };
+  }
+  return { exists: true, data: deepCloneJson(data.data) };
+}
+
+async function captureSupabaseBulkSnapshot(
+  categories: StockCategoryId[],
+  includePurge: boolean
+): Promise<SupabaseBulkRollbackSnapshot> {
+  if (!supabaseClient) {
+    throw new ReconciliationAuditError('Supabase client unavailable for pre-mutation snapshot.');
+  }
+  const snapshot: SupabaseBulkRollbackSnapshot = {
+    categories: [...categories],
+    includePurge,
+    metadataByKey: {},
+  };
+
+  for (const category of categories) {
+    if (category === 'battery') {
+      const rows = await fetchAllSupabaseRows<{ serial_no: string; data: any }>(
+        'battery_serials',
+        'serial_no, data'
+      );
+      const map: Record<string, any> = {};
+      for (const r of rows) {
+        if (r && typeof r.serial_no === 'string') {
+          map[r.serial_no] = deepCloneJson(r.data);
+        }
+      }
+      snapshot.batterySerials = map;
+
+      if (includePurge) {
+        const recRows = await fetchAllSupabaseRows<{ date: string; data: any }>(
+          'battery_records',
+          'date, data'
+        );
+        const recMap: Record<string, any> = {};
+        for (const r of recRows) {
+          if (r && typeof r.date === 'string') {
+            recMap[r.date] = deepCloneJson(r.data);
+          }
+        }
+        snapshot.batteryRecords = recMap;
+      }
+    } else {
+      const locks = getCategoryLockKeysForReconciliation(category);
+      if (locks.serialMetaKey) {
+        snapshot.metadataByKey[locks.serialMetaKey] = await readSupabaseMetadataEntryStrict(
+          locks.serialMetaKey
+        );
+      }
+      if (includePurge) {
+        const ledgerMetaKey = locks.ledgerLockKey.startsWith('meta:')
+          ? locks.ledgerLockKey.slice('meta:'.length)
+          : null;
+        if (ledgerMetaKey) {
+          snapshot.metadataByKey[ledgerMetaKey] = await readSupabaseMetadataEntryStrict(
+            ledgerMetaKey
+          );
+        }
+      }
+    }
+  }
+
+  if (includePurge) {
+    snapshot.metadataByKey['branch_transfers'] = await readSupabaseMetadataEntryStrict(
+      'branch_transfers'
+    );
+  }
+
+  return snapshot;
+}
+
+function deepCloneJson<T>(value: T): T {
+  if (value === undefined || value === null) return value;
+  return JSON.parse(JSON.stringify(value));
+}
+
+async function restoreAndVerifySupabaseIndividualSerial(params: {
+  category: StockCategoryId;
+  targetKey: string;
+  metaKey?: string;
+  wasDelete: boolean;
+  originalSerial: BatterySerialItem;
+  previousSerialsSnapshot: Record<string, BatterySerialItem>;
+  auditRecord: ReconciliationCorrectionAuditRecord;
+  auditErr: unknown;
+}): Promise<void> {
+  const {
+    category,
+    targetKey,
+    metaKey,
+    wasDelete,
+    originalSerial,
+    previousSerialsSnapshot,
+    auditRecord,
+    auditErr,
+  } = params;
+
+  const failedSteps: string[] = [];
+  const recoverySnapshot: Record<string, any> =
+    category === 'battery'
+      ? {
+          storage: 'supabase',
+          table: 'battery_serials',
+          targetKey,
+          originalSerial: deepCloneJson(originalSerial),
+        }
+      : {
+          storage: 'supabase',
+          table: 'battery_metadata',
+          metaKey,
+          targetKey,
+          originalSerial: deepCloneJson(originalSerial),
+          previousSerialsSnapshot: deepCloneJson(previousSerialsSnapshot),
+        };
+
+  if (!supabaseClient) {
+    failedSteps.push('Supabase client became unavailable during rollback');
+  } else if (category === 'battery') {
+    const nowIso = new Date().toISOString();
+    if (wasDelete) {
+      const { error: restoreErr } = await supabaseClient
+        .from('battery_serials')
+        .upsert(
+          { serial_no: targetKey, data: originalSerial, updated_at: nowIso },
+          { onConflict: 'serial_no' }
+        );
+      if (restoreErr) {
+        failedSteps.push(
+          `battery_serials restore upsert failed: ${sanitizeDbErrorMessage(restoreErr) || 'unknown error'}`
+        );
+      }
+    } else {
+      const { error: restoreErr } = await supabaseClient
+        .from('battery_serials')
+        .update({ data: originalSerial, updated_at: nowIso })
+        .eq('serial_no', targetKey);
+      if (restoreErr) {
+        failedSteps.push(
+          `battery_serials restore update failed: ${sanitizeDbErrorMessage(restoreErr) || 'unknown error'}`
+        );
+      }
+    }
+
+    // Verify exact restoration by re-reading from Supabase
+    const { data: verifyRow, error: verifyErr } = await supabaseClient
+      .from('battery_serials')
+      .select('serial_no, data')
+      .eq('serial_no', targetKey)
+      .maybeSingle();
+    if (verifyErr) {
+      failedSteps.push(
+        `battery_serials rollback verification read failed: ${sanitizeDbErrorMessage(verifyErr) || 'unknown error'}`
+      );
+    } else if (!verifyRow) {
+      failedSteps.push(`battery_serials rollback verification failed: row "${targetKey}" not found after restore`);
+    } else if (computeCanonicalHash(verifyRow.data) !== computeCanonicalHash(originalSerial)) {
+      failedSteps.push(`battery_serials rollback verification failed: restored data for "${targetKey}" does not match original snapshot`);
+    }
+  } else {
+    const { error: restoreErr } = await supabaseClient
+      .from('battery_metadata')
+      .upsert(
+        {
+          key: metaKey!,
+          data: previousSerialsSnapshot,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'key' }
+      );
+    if (restoreErr) {
+      failedSteps.push(
+        `battery_metadata("${metaKey}") restore upsert failed: ${sanitizeDbErrorMessage(restoreErr) || 'unknown error'}`
+      );
+    }
+
+    const { data: verifyRow, error: verifyErr } = await supabaseClient
+      .from('battery_metadata')
+      .select('key, data')
+      .eq('key', metaKey!)
+      .maybeSingle();
+    if (verifyErr) {
+      failedSteps.push(
+        `battery_metadata("${metaKey}") rollback verification read failed: ${sanitizeDbErrorMessage(verifyErr) || 'unknown error'}`
+      );
+    } else if (!verifyRow) {
+      failedSteps.push(`battery_metadata("${metaKey}") rollback verification failed: key not found after restore`);
+    } else if (computeCanonicalHash(verifyRow.data) !== computeCanonicalHash(previousSerialsSnapshot)) {
+      failedSteps.push(`battery_metadata("${metaKey}") rollback verification failed: restored map does not match original snapshot`);
+    }
+  }
+
+  if (failedSteps.length > 0) {
+    console.error('[CRITICAL][RECONCILIATION] Supabase individual rollback verification failed:', {
+      correctionId: auditRecord.correctionId,
+      reportId: auditRecord.reportId,
+      discrepancyId: auditRecord.discrepancyId,
+      failedSteps,
+    });
+    throw new ReconciliationRollbackError({
+      correctionId: auditRecord.correctionId,
+      reportId: auditRecord.reportId,
+      discrepancyId: auditRecord.discrepancyId,
+      failedSteps,
+      originalError: auditErr,
+      recoverySnapshot,
+    });
+  }
+}
+
+async function restoreAndVerifySupabaseBulkSnapshot(params: {
+  snapshot: SupabaseBulkRollbackSnapshot;
+  auditRecord: ReconciliationCorrectionAuditRecord;
+  originalErr: unknown;
+}): Promise<void> {
+  const { snapshot, auditRecord, originalErr } = params;
+  const failedSteps: string[] = [];
+  const nowIso = new Date().toISOString();
+
+  if (!supabaseClient) {
+    failedSteps.push('Supabase client became unavailable during bulk rollback');
+  } else {
+    // 1. Restore battery_serials rows if snapshotted
+    if (snapshot.batterySerials) {
+      const origEntries = Object.entries(snapshot.batterySerials);
+      const origKeys = new Set(origEntries.map(([k]) => k));
+      for (let i = 0; i < origEntries.length; i += 100) {
+        const chunk = origEntries.slice(i, i + 100).map(([serial_no, data]) => ({
+          serial_no,
+          data,
+          updated_at: nowIso,
+        }));
+        const { error } = await supabaseClient
+          .from('battery_serials')
+          .upsert(chunk, { onConflict: 'serial_no' });
+        if (error) {
+          failedSteps.push(
+            `battery_serials bulk restore failed: ${sanitizeDbErrorMessage(error) || 'unknown error'}`
+          );
+        }
+      }
+      // Remove any stray rows introduced after snapshot & verify exact equality
+      try {
+        const currentRows = await fetchAllSupabaseRows<{ serial_no: string; data: any }>(
+          'battery_serials',
+          'serial_no, data'
+        );
+        const extraKeys = currentRows
+          .map((r) => r.serial_no)
+          .filter((sn) => typeof sn === 'string' && !origKeys.has(sn));
+        for (let i = 0; i < extraKeys.length; i += 100) {
+          const { error } = await supabaseClient
+            .from('battery_serials')
+            .delete()
+            .in('serial_no', extraKeys.slice(i, i + 100));
+          if (error) {
+            failedSteps.push(
+              `battery_serials stray row cleanup failed: ${sanitizeDbErrorMessage(error) || 'unknown error'}`
+            );
+          }
+        }
+        const verifyRows = await fetchAllSupabaseRows<{ serial_no: string; data: any }>(
+          'battery_serials',
+          'serial_no, data'
+        );
+        const verifyMap: Record<string, any> = {};
+        for (const r of verifyRows) {
+          if (r && typeof r.serial_no === 'string') verifyMap[r.serial_no] = r.data;
+        }
+        if (computeCanonicalHash(verifyMap) !== computeCanonicalHash(snapshot.batterySerials)) {
+          failedSteps.push('battery_serials bulk rollback verification failed: restored state mismatches snapshot');
+        }
+      } catch (verifyErr) {
+        failedSteps.push(
+          `battery_serials bulk verification read failed: ${sanitizeDbErrorMessage(verifyErr) || 'unknown error'}`
+        );
+      }
+    }
+
+    // 2. Restore battery_records if snapshotted (purgeSerialLess)
+    if (snapshot.batteryRecords) {
+      const origEntries = Object.entries(snapshot.batteryRecords);
+      for (let i = 0; i < origEntries.length; i += 100) {
+        const chunk = origEntries.slice(i, i + 100).map(([date, data]) => ({
+          date,
+          data,
+          updated_at: nowIso,
+        }));
+        const { error } = await supabaseClient
+          .from('battery_records')
+          .upsert(chunk, { onConflict: 'date' });
+        if (error) {
+          failedSteps.push(
+            `battery_records bulk restore failed: ${sanitizeDbErrorMessage(error) || 'unknown error'}`
+          );
+        }
+      }
+      try {
+        const verifyRows = await fetchAllSupabaseRows<{ date: string; data: any }>(
+          'battery_records',
+          'date, data'
+        );
+        const verifyMap: Record<string, any> = {};
+        for (const r of verifyRows) {
+          if (r && typeof r.date === 'string') verifyMap[r.date] = r.data;
+        }
+        if (computeCanonicalHash(verifyMap) !== computeCanonicalHash(snapshot.batteryRecords)) {
+          failedSteps.push('battery_records bulk rollback verification failed: restored state mismatches snapshot');
+        }
+      } catch (verifyErr) {
+        failedSteps.push(
+          `battery_records bulk verification read failed: ${sanitizeDbErrorMessage(verifyErr) || 'unknown error'}`
+        );
+      }
+    }
+
+    // 3. Restore all snapshotted metadata keys and verify exact equality
+    for (const [metaKey, entry] of Object.entries(snapshot.metadataByKey)) {
+      if (entry.exists) {
+        const { error } = await supabaseClient
+          .from('battery_metadata')
+          .upsert({ key: metaKey, data: entry.data, updated_at: nowIso }, { onConflict: 'key' });
+        if (error) {
+          failedSteps.push(
+            `battery_metadata("${metaKey}") bulk restore failed: ${sanitizeDbErrorMessage(error) || 'unknown error'}`
+          );
+        }
+      } else {
+        const { error } = await supabaseClient
+          .from('battery_metadata')
+          .delete()
+          .eq('key', metaKey);
+        if (error) {
+          failedSteps.push(
+            `battery_metadata("${metaKey}") bulk delete restore failed: ${sanitizeDbErrorMessage(error) || 'unknown error'}`
+          );
+        }
+      }
+
+      try {
+        const verifyEntry = await readSupabaseMetadataEntryStrict(metaKey);
+        if (entry.exists) {
+          if (
+            !verifyEntry.exists ||
+            computeCanonicalHash(verifyEntry.data) !== computeCanonicalHash(entry.data)
+          ) {
+            failedSteps.push(`battery_metadata("${metaKey}") bulk rollback verification failed: restored data mismatches snapshot`);
+          }
+        } else if (verifyEntry.exists) {
+          failedSteps.push(`battery_metadata("${metaKey}") bulk rollback verification failed: key still exists after restore`);
+        }
+      } catch (verifyErr) {
+        failedSteps.push(
+          `battery_metadata("${metaKey}") bulk verification read failed: ${sanitizeDbErrorMessage(verifyErr) || 'unknown error'}`
+        );
+      }
+    }
+  }
+
+  if (failedSteps.length > 0) {
+    console.error('[CRITICAL][RECONCILIATION] Supabase bulk rollback verification failed:', {
+      correctionId: auditRecord.correctionId,
+      reportId: auditRecord.reportId,
+      discrepancyId: auditRecord.discrepancyId,
+      failedSteps,
+    });
+    throw new ReconciliationRollbackError({
+      correctionId: auditRecord.correctionId,
+      reportId: auditRecord.reportId,
+      discrepancyId: auditRecord.discrepancyId,
+      failedSteps,
+      originalError: originalErr,
+      recoverySnapshot: snapshot as Record<string, any>,
+    });
+  }
+}
+
+async function recordBulkRemovedTombstones(
+  removed: Array<{ category: StockCategoryId; branchId: string; serialNo: string; modelId: string }>
+): Promise<void> {
+  const seen = new Set<string>();
+  for (const r of removed) {
+    const entityType = getSerialTombstoneEntityType(r.category);
+    const tombstoneKey =
+      r.category === 'vehicle' || isFactoryComponentCategory(r.category)
+        ? r.serialNo.trim().toUpperCase()
+        : r.serialNo;
+    const dedupeKey = `${entityType}::${tombstoneKey.trim().toUpperCase()}`;
+    if (!tombstoneKey.trim() || seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    await recordSyncTombstone(entityType, tombstoneKey, r.branchId, r.category);
+  }
+}
+
 export async function applyReconciliationWithReport(options: {
   confirmedByAdmin: boolean;
   categories?: StockCategoryId[];
@@ -20800,15 +21270,31 @@ export async function applyReconciliationWithReport(options: {
     };
   }
 
+  const targetCategories: StockCategoryId[] =
+    options.categories && options.categories.length > 0
+      ? options.categories
+      : VALID_RECONCILIATION_CATEGORIES;
+  const includePurge = Boolean(options.purgeSerialLess);
+  const lockKeys = getBulkReconciliationLockKeys(targetCategories, includePurge);
+
   const mustVerifySnapshot =
     Boolean(options.requireSnapshotMatch) ||
     Boolean(options.reportId) ||
     Boolean(options.expectedSnapshotVersion);
 
-  const reportId = options.reportId?.trim() || `rpt_direct_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-  let verifiedSnapshotVersion = options.expectedSnapshotVersion?.trim() || '';
+  const reportId =
+    options.reportId?.trim() || `rpt_direct_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const adminUserId = String(options.adminUserId || 'admin').trim();
+  const approvedAt = options.approvedAt || new Date().toISOString();
+  const reason = String(
+    options.reason || 'Admin-confirmed bulk excess/zero-stock serial reconciliation'
+  ).trim();
+  const correctionId = `cor_bulk_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
 
-  if (mustVerifySnapshot) {
+  const verifySnapshotIfRequired = async (): Promise<string> => {
+    if (!mustVerifySnapshot) {
+      return options.expectedSnapshotVersion?.trim() || '';
+    }
     if (!options.reportId?.trim() || !options.expectedSnapshotVersion?.trim()) {
       throw new ReconciliationStaleReportError(
         'Both reportId and expectedSnapshotVersion are required. Generate a fresh reconciliation report before applying changes.'
@@ -20834,117 +21320,268 @@ export async function applyReconciliationWithReport(options: {
         'Inventory changed since this reconciliation report was generated. Refresh and review the new report before retrying.'
       );
     }
-    verifiedSnapshotVersion = freshCheck.snapshotVersion;
-  }
+    return freshCheck.snapshotVersion;
+  };
 
-  // Preflight audit availability before mutating any inventory records so
-  // missing/unavailable audit storage can never leave un-audited stock mutations.
+  const buildBulkAuditRecord = (
+    reconciled: {
+      removedCount: number;
+      removed: Array<{ category: StockCategoryId; branchId: string; serialNo: string; modelId: string }>;
+    },
+    purged: Awaited<ReturnType<typeof purgeSerialLessStockServer>> | undefined,
+    verifiedSnapshotVersion: string
+  ): { auditRecord: ReconciliationCorrectionAuditRecord; totalApplied: number } => {
+    const purgedUnits = purged
+      ? Math.max(
+          0,
+          Number((purged as any).removedSyntheticSerials?.length || 0) +
+            Number((purged as any).purgedStockEntries?.length || 0)
+        )
+      : 0;
+    const totalApplied = reconciled.removedCount + purgedUnits;
+    const auditRecord: ReconciliationCorrectionAuditRecord = {
+      correctionId,
+      reportId,
+      discrepancyId: 'bulk_excess_serial_cleanup',
+      category: (options.categories && options.categories.length === 1
+        ? options.categories[0]
+        : 'battery') as StockCategoryId,
+      modelId: 'bulk',
+      modelName: 'Bulk Excess Serial Cleanup',
+      serialNo: null,
+      action: 'bulk_excess_serial_cleanup',
+      originalValues: {
+        categories: targetCategories,
+        branchId: options.branchId || 'all',
+        removedSerials: reconciled.removed,
+      },
+      correctedValues: {
+        removedExcessSerials: reconciled.removedCount,
+        purgeSerialLess: includePurge,
+        totalApplied,
+      },
+      adminUserId,
+      approvedAt,
+      correctedAt: new Date().toISOString(),
+      reason,
+      relatedTransactionRef: reportId,
+      snapshotVersion: verifiedSnapshotVersion || 'direct',
+    };
+    return { auditRecord, totalApplied };
+  };
+
+  // Preflight static injected audit failure before acquiring write locks or mutating data
   const injectedFailPreflight = reconciliationTestAdapters.failAuditPersist;
   if (injectedFailPreflight && typeof injectedFailPreflight !== 'function') {
     throw new ReconciliationAuditError('Reconciliation audit persistence failed (preflight).');
   }
+
+  // -----------------------------------------------------------------------
+  // PATH A: PostgreSQL — Single atomic BEGIN...COMMIT transaction covering
+  // bulk inventory changes, tombstones, and mandatory strict audit insert.
+  // -----------------------------------------------------------------------
   if (isPostgresConnected && pgPool) {
-    try {
-      await pgQueryWithRetry('SELECT 1 FROM public.reconciliation_correction_audits LIMIT 0', []);
-    } catch (err: any) {
-      const code = String(err?.code || '');
-      if (code === '42P01') {
+    const txResult = await withOrderedDbKeyLocks(lockKeys, async () => {
+      try {
+        await pgQueryWithRetry('SELECT 1 FROM public.reconciliation_correction_audits LIMIT 0', []);
+      } catch (err: any) {
+        const code = String(err?.code || '');
+        if (code === '42P01') {
+          throw new ReconciliationAuditError(
+            'Reconciliation correction audit table is missing. Apply migration 20261227000000_reconciliation_correction_audit.sql before applying corrections.'
+          );
+        }
         throw new ReconciliationAuditError(
-          'Reconciliation correction audit table is missing. Apply migration 20261227000000_reconciliation_correction_audit.sql before applying corrections.'
+          sanitizeDbErrorMessage(err) || 'Reconciliation audit table is unavailable.'
         );
       }
-      throw new ReconciliationAuditError(
-        sanitizeDbErrorMessage(err) || 'Reconciliation audit table is unavailable.'
-      );
-    }
-  } else if (isSupabaseReady && supabaseClient) {
-    const { error: preflightErr } = await supabaseClient
-      .from('reconciliation_correction_audits')
-      .select('correction_id')
-      .limit(0);
-    if (preflightErr) {
-      const code = String(preflightErr.code || '');
-      if (code === '42P01' || code === 'PGRST205') {
-        throw new ReconciliationAuditError(
-          'Reconciliation correction audit table is missing. Apply migration 20261227000000_reconciliation_correction_audit.sql before applying corrections.'
-        );
-      }
-      throw new ReconciliationAuditError(
-        sanitizeDbErrorMessage(preflightErr) || 'Reconciliation audit table is unavailable.'
-      );
-    }
-  }
 
-  let localSnapshotBeforeBulk: string | null = null;
-  const isLocalOnlyMode =
-    !(isPostgresConnected && pgPool) &&
-    !(isSupabaseReady && supabaseClient) &&
-    !isStrictRemoteRequired();
-  if (isLocalOnlyMode) {
-    const activeFile = getActiveDataFile();
-    if (fs.existsSync(activeFile)) {
-      localSnapshotBeforeBulk = fs.readFileSync(activeFile, 'utf-8');
-    }
-  }
+      const verifiedSnapshotVersion = await verifySnapshotIfRequired();
 
-  const reconciled = await reconcileZeroStockAndExcessSerialsServer({
-    categories: options.categories,
-    branchId: options.branchId,
-    silentAudit: false,
-    confirmedByAdmin: true,
-  });
-
-  const purged = options.purgeSerialLess
-    ? await purgeSerialLessStockServer({
+      const reconciled = await reconcileZeroStockAndExcessSerialsServer({
         categories: options.categories,
-        silentAudit: false,
+        branchId: options.branchId,
+        silentAudit: true,
+        deferEffects: true,
         confirmedByAdmin: true,
-      })
-    : undefined;
+      });
 
-  const purgedUnits = purged
-    ? Math.max(
-        0,
-        Number((purged as any).removedSerialsCount || 0) +
-          Number((purged as any).adjustedSlotsCount || 0)
-      )
-    : 0;
-  const totalApplied = reconciled.removedCount + purgedUnits;
+      const purged = includePurge
+        ? await purgeSerialLessStockServer({
+            categories: options.categories,
+            silentAudit: true,
+            deferEffects: true,
+            confirmedByAdmin: true,
+          })
+        : undefined;
 
-  const auditRecord: ReconciliationCorrectionAuditRecord = {
-    correctionId: `cor_bulk_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`,
-    reportId,
-    discrepancyId: 'bulk_excess_serial_cleanup',
-    category: (options.categories && options.categories.length === 1
-      ? options.categories[0]
-      : 'battery') as StockCategoryId,
-    modelId: 'bulk',
-    modelName: 'Bulk Excess Serial Cleanup',
-    serialNo: null,
-    action: 'bulk_excess_serial_cleanup',
-    originalValues: {
-      categories: options.categories || VALID_RECONCILIATION_CATEGORIES,
-      branchId: options.branchId || 'all',
-      removedSerials: reconciled.removed,
-    },
-    correctedValues: {
-      removedExcessSerials: reconciled.removedCount,
-      purgeSerialLess: Boolean(options.purgeSerialLess),
-      totalApplied,
-    },
-    adminUserId: String(options.adminUserId || 'admin').trim(),
-    approvedAt: options.approvedAt || new Date().toISOString(),
-    correctedAt: new Date().toISOString(),
-    reason: String(options.reason || 'Admin-confirmed bulk excess/zero-stock serial reconciliation').trim(),
-    relatedTransactionRef: reportId,
-    snapshotVersion: verifiedSnapshotVersion || 'direct',
-  };
+      const { auditRecord, totalApplied } = buildBulkAuditRecord(
+        reconciled,
+        purged,
+        verifiedSnapshotVersion
+      );
 
-  if (isPostgresConnected && pgPool) {
-    await insertRemoteReconciliationAuditStrict(auditRecord);
-  } else if (isSupabaseReady && supabaseClient) {
-    await insertRemoteReconciliationAuditStrict(auditRecord);
-  } else if (isLocalOnlyMode) {
+      // Persist strict audit inside SAME PostgreSQL transaction (any error rolls back ALL mutations!)
+      await insertRemoteReconciliationAuditStrict(auditRecord);
+
+      // Persist deletion tombstones inside SAME PostgreSQL transaction
+      if (reconciled.removed.length > 0) {
+        await recordBulkRemovedTombstones(reconciled.removed);
+      }
+
+      return { auditRecord, reconciled, purged, totalApplied };
+    });
+
+    if (txResult.totalApplied > 0) {
+      scheduleCloudSpaceBackup(`reconcileSerials:${txResult.totalApplied}`);
+    }
+
+    const report = await generateReconciliationReport({
+      categories: options.categories,
+      branchId: options.branchId,
+      reconciledCountOverride: txResult.totalApplied,
+    });
+    return {
+      correctionAuditId: txResult.auditRecord.correctionId,
+      reconciled: txResult.reconciled,
+      purged: txResult.purged,
+      report,
+    };
+  }
+
+  // -----------------------------------------------------------------------
+  // PATH B: Supabase REST — Pre-mutation snapshot + strict audit + VERIFIED
+  // compensating rollback (throws ReconciliationRollbackError on failure).
+  // -----------------------------------------------------------------------
+  if (isSupabaseReady && supabaseClient) {
+    const sb = supabaseClient;
+    const sbResult = await withOrderedDbKeyLocks(lockKeys, async () => {
+      const { error: preflightErr } = await sb
+        .from('reconciliation_correction_audits')
+        .select('correction_id')
+        .limit(0);
+      if (preflightErr) {
+        const code = String(preflightErr.code || '');
+        if (code === '42P01' || code === 'PGRST205') {
+          throw new ReconciliationAuditError(
+            'Reconciliation correction audit table is missing. Apply migration 20261227000000_reconciliation_correction_audit.sql before applying corrections.'
+          );
+        }
+        throw new ReconciliationAuditError(
+          sanitizeDbErrorMessage(preflightErr) || 'Reconciliation audit table is unavailable.'
+        );
+      }
+
+      const verifiedSnapshotVersion = await verifySnapshotIfRequired();
+      const snapshot = await captureSupabaseBulkSnapshot(targetCategories, includePurge);
+
+      let reconciled: {
+        removedCount: number;
+        removed: Array<{ category: StockCategoryId; branchId: string; serialNo: string; modelId: string }>;
+        skippedReason?: string;
+      } = { removedCount: 0, removed: [] };
+      let purged: Awaited<ReturnType<typeof purgeSerialLessStockServer>> | undefined;
+      let pendingAuditRecord: ReconciliationCorrectionAuditRecord = buildBulkAuditRecord(
+        reconciled,
+        undefined,
+        verifiedSnapshotVersion
+      ).auditRecord;
+
+      try {
+        reconciled = await reconcileZeroStockAndExcessSerialsServer({
+          categories: options.categories,
+          branchId: options.branchId,
+          silentAudit: true,
+          deferEffects: true,
+          confirmedByAdmin: true,
+        });
+
+        purged = includePurge
+          ? await purgeSerialLessStockServer({
+              categories: options.categories,
+              silentAudit: true,
+              deferEffects: true,
+              confirmedByAdmin: true,
+            })
+          : undefined;
+
+        const built = buildBulkAuditRecord(reconciled, purged, verifiedSnapshotVersion);
+        pendingAuditRecord = built.auditRecord;
+
+        await insertRemoteReconciliationAuditStrict(pendingAuditRecord);
+
+        if (reconciled.removed.length > 0) {
+          await recordBulkRemovedTombstones(reconciled.removed);
+        }
+
+        return {
+          auditRecord: pendingAuditRecord,
+          reconciled,
+          purged,
+          totalApplied: built.totalApplied,
+        };
+      } catch (err) {
+        await restoreAndVerifySupabaseBulkSnapshot({
+          snapshot,
+          auditRecord: pendingAuditRecord,
+          originalErr: err,
+        });
+        throw err;
+      }
+    });
+
+    if (sbResult.totalApplied > 0) {
+      scheduleCloudSpaceBackup(`reconcileSerials:${sbResult.totalApplied}`);
+    }
+
+    const report = await generateReconciliationReport({
+      categories: options.categories,
+      branchId: options.branchId,
+      reconciledCountOverride: sbResult.totalApplied,
+    });
+    return {
+      correctionAuditId: sbResult.auditRecord.correctionId,
+      reconciled: sbResult.reconciled,
+      purged: sbResult.purged,
+      report,
+    };
+  }
+
+  // -----------------------------------------------------------------------
+  // PATH C: Local JSON — Locked snapshot + atomic write with rollback
+  // -----------------------------------------------------------------------
+  if (isStrictRemoteRequired()) {
+    throw new ReconciliationAuditError('Remote database disconnected; audit could not be persisted.');
+  }
+
+  const localResult = await withOrderedDbKeyLocks(lockKeys, async () => {
+    const verifiedSnapshotVersion = await verifySnapshotIfRequired();
+    const activeFile = getActiveDataFile();
+    const localSnapshotBeforeBulk = fs.existsSync(activeFile)
+      ? fs.readFileSync(activeFile, 'utf-8')
+      : null;
+
+    const reconciled = await reconcileZeroStockAndExcessSerialsServer({
+      categories: options.categories,
+      branchId: options.branchId,
+      silentAudit: false,
+      confirmedByAdmin: true,
+    });
+
+    const purged = includePurge
+      ? await purgeSerialLessStockServer({
+          categories: options.categories,
+          silentAudit: false,
+          confirmedByAdmin: true,
+        })
+      : undefined;
+
+    const { auditRecord, totalApplied } = buildBulkAuditRecord(
+      reconciled,
+      purged,
+      verifiedSnapshotVersion
+    );
+
     try {
       const injectedFail = reconciliationTestAdapters.failAuditPersist;
       if (injectedFail) {
@@ -20961,24 +21598,29 @@ export async function applyReconciliationWithReport(options: {
         ? localState.reconciliationCorrectionAudits
         : [];
       localState.reconciliationCorrectionAudits = [auditRecord, ...existingAudits];
-      writeJsonFileAtomically(getActiveDataFile(), JSON.stringify(localState, null, 2));
+      writeJsonFileAtomically(activeFile, JSON.stringify(localState, null, 2));
     } catch (auditErr) {
       if (localSnapshotBeforeBulk !== null) {
-        writeJsonFileAtomically(getActiveDataFile(), localSnapshotBeforeBulk);
+        writeJsonFileAtomically(activeFile, localSnapshotBeforeBulk);
       }
       throw auditErr;
     }
-  } else {
-    throw new ReconciliationAuditError('Remote database disconnected; audit could not be persisted.');
-  }
+
+    return { auditRecord, reconciled, purged, totalApplied };
+  });
 
   const report = await generateReconciliationReport({
     categories: options.categories,
     branchId: options.branchId,
-    reconciledCountOverride: totalApplied,
+    reconciledCountOverride: localResult.totalApplied,
   });
 
-  return { correctionAuditId: auditRecord.correctionId, reconciled, purged, report };
+  return {
+    correctionAuditId: localResult.auditRecord.correctionId,
+    reconciled: localResult.reconciled,
+    purged: localResult.purged,
+    report,
+  };
 }
 
 // =========================================================================

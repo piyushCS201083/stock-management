@@ -1255,6 +1255,13 @@ test('P0-4.1 #17 [SIMULATED SUPABASE ADAPTER]: Audit failure (PGRST205 / insert 
           range: () => builder,
           limit: () => builder,
           maybeSingle: async () => {
+            if (table === 'battery_serials' && filters.serial_no) {
+              const row = serialStore.get(filters.serial_no);
+              return {
+                data: row ? { serial_no: filters.serial_no, data: JSON.parse(JSON.stringify(row)) } : null,
+                error: null,
+              };
+            }
             if (table === 'reconciliation_correction_audits') {
               return { data: null, error: null };
             }

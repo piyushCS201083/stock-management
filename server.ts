@@ -129,6 +129,7 @@ import {
   ReconciliationConflictError,
   ReconciliationValidationError,
   ReconciliationAuditError,
+  ReconciliationRollbackError,
   getBackupScheduleStatus,
   getIncrementalSyncDelta,
   getRecordsPage,
@@ -1364,6 +1365,22 @@ function sendReconciliationError(res: express.Response, err: any, fallbackMessag
       status: 'failed',
       code: err.code,
       failedSources: err.failedSources,
+      ...getDbResponseMeta(),
+      error: err.message,
+    });
+  }
+  if (err instanceof ReconciliationRollbackError) {
+    return res.status(500).json({
+      success: false,
+      code: err.code,
+      criticalIntegrityError: true,
+      rollbackFailed: true,
+      correctionId: err.correctionId,
+      reportId: err.reportId,
+      discrepancyId: err.discrepancyId,
+      failedSteps: err.failedSteps,
+      originalError: err.originalError,
+      recoverySnapshot: err.recoverySnapshot,
       ...getDbResponseMeta(),
       error: err.message,
     });
