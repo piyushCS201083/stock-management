@@ -172,6 +172,11 @@ import {
   createRateLimiter,
   issueSseTicket,
 } from './server/security.ts';
+import {
+  registerStatusRoutes,
+  sanitizeAdminDbStatusPayload,
+  sanitizeDbErrorMessage,
+} from './server/statusEndpoints.ts';
 
 dotenv.config();
 
@@ -668,6 +673,12 @@ const ocrRateLimiter = createRateLimiter({
   keyPrefix: 'ocr',
   message: 'OCR scan rate limit reached. Please wait a moment before scanning again.',
 });
+const dbStatusForceRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  maxRequests: 10,
+  keyPrefix: 'db_status_force',
+  message: 'Too many forced database status checks. Please wait before retrying.',
+});
 
 // Streaming gzip/deflate compression middleware for JSON/API responses.
 // Automatically skips SSE streams (/api/realtime), binary/already-compressed formats, and 204/304.
@@ -853,53 +864,40 @@ function getDbResponseMeta() {
 }
 
 // API Routes
-app.get('/api/health', async (req, res) => {
-  const force = req.query.force === '1' || req.query.force === 'true';
-  const db = await pingRemoteDb(force);
-  const status =
-    db.connectionState === 'supabase_connected'
-      ? 'healthy'
-      : db.connectionState === 'local_mode'
-      ? 'local_mode'
-      : 'degraded';
-  res.json({
-    status,
-    healthy: db.connectionState !== 'disconnected',
-    uptime: process.uptime(),
-    timestamp: new Date().toISOString(),
-    db,
-  });
+registerStatusRoutes(app, {
+  requireAdmin,
+  requireBranchAccess,
+  pingRemoteDb,
+  getDbStatus,
+  forcePingRateLimiter: dbStatusForceRateLimiter,
 });
 
-app.get('/api/db/status', async (req, res) => {
-  const force = req.query.force === '1' || req.query.force === 'true';
-  const db = await pingRemoteDb(force);
-  res.json(db);
-});
-
-app.post('/api/db/test', requireAdmin, async (req, res) => {
+app.post('/api/db/test', requireAdmin, async (_req, res) => {
   try {
-    const result = await initDb();
-    const db = await pingRemoteDb(true);
+    await initDb();
+    const rawDb = await pingRemoteDb(true);
+    const db = sanitizeAdminDbStatusPayload(rawDb);
     const connected = db.connectionState === 'supabase_connected';
     const isLocalMode = db.connectionState === 'local_mode';
     if (!connected && !isLocalMode) {
       return res.status(503).json({
         success: false,
-        initResult: result,
         db,
-        error: db.remoteError || db.supabaseLastError || 'Supabase database is disconnected.',
+        error: db.error || 'Database is disconnected.',
         timestamp: new Date().toISOString(),
       });
     }
     res.json({
       success: true,
-      initResult: result,
       db,
       timestamp: new Date().toISOString(),
     });
   } catch (err: any) {
-    res.status(503).json({ success: false, error: err.message, db: getDbStatus() });
+    res.status(503).json({
+      success: false,
+      error: sanitizeDbErrorMessage(err) || 'Database connectivity check failed.',
+      db: sanitizeAdminDbStatusPayload(getDbStatus()),
+    });
   }
 });
 

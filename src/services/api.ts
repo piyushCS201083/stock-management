@@ -217,13 +217,39 @@ function deriveConnectionState(db: any): 'supabase_connected' | 'disconnected' |
 
 function mapHealthResponse(data: any, resolvedUrl: string): BackendStatus {
   const db = data?.db || data || {};
-  const connectionState = deriveConnectionState(db);
+  const hasExplicitDbState = Boolean(
+    db?.connectionState === 'supabase_connected' ||
+      db?.connectionState === 'disconnected' ||
+      db?.connectionState === 'local_mode' ||
+      typeof db?.remoteConnected === 'boolean' ||
+      typeof db?.postgresConnected === 'boolean' ||
+      typeof db?.supabaseReady === 'boolean' ||
+      typeof db?.remoteRequired === 'boolean'
+  );
+  const connectionState = hasExplicitDbState
+    ? deriveConnectionState(db)
+    : data?.healthy === false || data?.status === 'unavailable' || data?.status === 'degraded'
+    ? 'disconnected'
+    : 'supabase_connected';
   return {
-    online: true,
-    engine: db.engine || (connectionState === 'disconnected' ? 'Disconnected' : 'Cloud DBMS'),
+    online: data?.healthy !== false,
+    engine:
+      db.engine ||
+      (!hasExplicitDbState
+        ? data?.healthy === false
+          ? 'Unavailable'
+          : 'API Online'
+        : connectionState === 'disconnected'
+        ? 'Disconnected'
+        : 'Cloud DBMS'),
     url: resolvedUrl,
-    connectionState,
-    status: db.status || (connectionState === 'supabase_connected' ? 'connected' : connectionState),
+    connectionState: hasExplicitDbState ? connectionState : undefined,
+    status:
+      db.status === 'ok'
+        ? 'connected'
+        : db.status === 'unavailable'
+        ? 'disconnected'
+        : db.status || (connectionState === 'supabase_connected' ? 'connected' : connectionState),
     storage: db.storage,
     storageLocation: db.storageLocation,
     postgresConnected: db.postgresConnected,
@@ -275,12 +301,30 @@ export async function checkBackendHealth(options?: { bypassCache?: boolean }): P
         });
 
         const data = await safeParseJsonResponse(res);
-        if (data && (res.ok || data.db)) {
+        if (data && (res.ok || data.db || typeof data.healthy === 'boolean')) {
           if (base && candidateBase === '' && typeof window !== 'undefined') {
             localStorage.removeItem('battery_custom_backend_url');
           }
+          let mergedPayload = data;
+          // Public /api/health returns only generic availability; fetch minimal DB state
+          // from the authenticated endpoint when a branch/master session is active.
+          if (activeBranchToken && res.ok) {
+            try {
+              const syncRes = await fetch(`${candidateBase}/api/sync/status`, {
+                method: 'GET',
+                cache: 'no-store',
+                headers: buildBranchHeaders(false),
+              });
+              const syncData = await safeParseJsonResponse(syncRes);
+              if (syncData && (syncRes.ok || syncData.connectionState)) {
+                mergedPayload = { ...data, ...syncData };
+              }
+            } catch {
+              // Keep minimal /api/health availability result if sync status is unreachable
+            }
+          }
           const mapped = mapHealthResponse(
-            data,
+            mergedPayload,
             candidateBase || (typeof window !== 'undefined' ? window.location.origin : '')
           );
           lastHealthCache = { value: mapped, at: Date.now() };

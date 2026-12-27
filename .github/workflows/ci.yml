@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    name: Typecheck, Build & Test
+    runs-on: ubuntu-latest
+
+    env:
+      CI: 'true'
+      NODE_ENV: test
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.14.0'
+
+      - name: Setup Bun (for bun.lock)
+        if: hashFiles('package-lock.json') == '' && hashFiles('bun.lock') != ''
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies from existing lockfile
+        shell: bash
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --legacy-peer-deps
+          elif [ -f bun.lock ]; then
+            bun install --frozen-lockfile
+          else
+            npm install --legacy-peer-deps
+          fi
+
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+
+      - name: Production frontend build
+        run: npm run build
+
+      - name: Run full test suite
+        run: npm test
