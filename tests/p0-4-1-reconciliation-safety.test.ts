@@ -1239,6 +1239,35 @@ test('P0-4.1 #17 [SIMULATED SUPABASE ADAPTER]: Audit failure (PGRST205 / insert 
   const auditStore: any[] = [];
 
   const fakeSupabase: any = {
+    rpc: async (fnName: string, args: any) => {
+      if (fnName !== 'rpc_apply_individual_reconciliation_correction') {
+        return { data: null, error: { code: '42883', message: `Unknown RPC ${fnName}` } };
+      }
+      const p = args?.p_payload || {};
+      const snap = JSON.parse(JSON.stringify(Array.from(serialStore.entries())));
+      try {
+        if (p.operation === 'delete') {
+          serialStore.delete(p.targetKey);
+        } else if (p.newData) {
+          serialStore.set(p.targetKey, JSON.parse(JSON.stringify(p.newData)));
+        }
+        if (failAuditInsert) {
+          throw { code: 'PGRST205', message: 'table not found' };
+        }
+        if (p.auditRecord) {
+          auditStore.push({
+            correction_id: p.auditRecord.correctionId,
+            report_id: p.auditRecord.reportId,
+            discrepancy_id: p.auditRecord.discrepancyId,
+          });
+        }
+        return { data: { ok: true }, error: null };
+      } catch (err: any) {
+        serialStore.clear();
+        for (const [k, v] of snap) serialStore.set(k, v);
+        return { data: null, error: err };
+      }
+    },
     from: (table: string) => {
       if (table === 'audit_logs') {
         auditLogsTouched = true;

@@ -12,6 +12,7 @@ import {
   applyReconciliationWithReport,
   approveAndApplyReconciliationCorrection,
   generateReconciliationReport,
+  restoreAndVerifySupabaseIndividualSerial,
 } from '../server/db.ts';
 import {
   DEFAULT_BATTERY_COLUMNS,
@@ -160,6 +161,64 @@ function createSimulatedSupabaseBulk(opts: {
   };
 
   const client: any = {
+    rpc: async (fnName: string, args: any) => {
+      if (fnName === 'rpc_conditional_write_battery_serial') {
+        if (state.sawAuditInsertFailure && state.failRollbackWrite) {
+          return { data: null, error: { message: 'Simulated rollback update failure' } };
+        }
+        const { p_serial_no, p_expected_exists, p_expected_data, p_data } = args || {};
+        if (p_expected_exists) {
+          if (
+            !serialStore.has(p_serial_no) ||
+            JSON.stringify(serialStore.get(p_serial_no)) !== JSON.stringify(p_expected_data)
+          ) {
+            return {
+              data: null,
+              error: { code: '40001', message: `Stale battery serial: ${p_serial_no}`, details: 'CONFLICT_STALE_DATA' },
+            };
+          }
+        } else if (serialStore.has(p_serial_no)) {
+          return {
+            data: null,
+            error: { code: '40001', message: `Concurrent battery serial insert: ${p_serial_no}`, details: 'CONFLICT_CONCURRENT_INSERT' },
+          };
+        }
+        serialStore.set(p_serial_no, clone(p_data));
+        return { data: { ok: true, serialNo: p_serial_no }, error: null };
+      }
+      if (fnName === 'rpc_conditional_write_metadata') {
+        if (state.sawAuditInsertFailure && state.failRollbackWrite) {
+          return { data: null, error: { message: 'Simulated rollback metadata upsert failure' } };
+        }
+        const { p_key, p_expected_exists, p_expected_data, p_data } = args || {};
+        if (p_expected_exists && (!metaStore.has(p_key) || JSON.stringify(metaStore.get(p_key)) !== JSON.stringify(p_expected_data))) {
+          return { data: null, error: { code: '40001', message: `Stale metadata: ${p_key}`, details: 'CONFLICT_STALE_DATA' } };
+        }
+        metaStore.set(p_key, clone(p_data));
+        return { data: { ok: true, key: p_key }, error: null };
+      }
+      if (fnName === 'rpc_apply_individual_reconciliation_correction') {
+        const p = args?.p_payload || {};
+        const snap = clone(Array.from(serialStore.entries()));
+        try {
+          if (p.operation === 'delete') serialStore.delete(p.targetKey);
+          else if (p.newData) serialStore.set(p.targetKey, clone(p.newData));
+          if (state.failAuditInsert) {
+            state.sawAuditInsertFailure = true;
+            serialStore.clear();
+            for (const [k, v] of snap) serialStore.set(k, v);
+            return { data: null, error: { code: '53300', message: 'Audit DB write rejected' } };
+          }
+          auditStore.push(clone(p.auditRecord));
+          return { data: { ok: true }, error: null };
+        } catch (e) {
+          serialStore.clear();
+          for (const [k, v] of snap) serialStore.set(k, v);
+          return { data: null, error: e };
+        }
+      }
+      return { data: null, error: { code: 'PGRST202', message: `Could not find the function public.${fnName}` } };
+    },
     from: (table: string) => {
       if (table === 'audit_logs') state.auditLogsTouched = true;
       const filters: Record<string, any> = {};
@@ -669,12 +728,14 @@ test('P0-4.2 #4 [SIMULATED SUPABASE ADAPTER]: Individual correction rollback wri
       },
     ],
   });
+  const mutatedSerial = { ...clone(originalSerial), status: 'dispatched' };
 
   const sb = createSimulatedSupabaseBulk({
-    initialBatterySerials: { 'BAT-SB-IND-1': originalSerial },
+    initialBatterySerials: { 'BAT-SB-IND-1': mutatedSerial },
     failAuditInsert: true,
     failRollbackWrite: true,
   });
+  sb.state.sawAuditInsertFailure = true;
 
   try {
     __setDbAdaptersForTesting({
@@ -684,29 +745,29 @@ test('P0-4.2 #4 [SIMULATED SUPABASE ADAPTER]: Individual correction rollback wri
       isSupabaseReady: true,
     });
 
-    const report = await generateReconciliationReport({ categories: ['battery'] });
-    const item = report.discrepancies.find(
-      (d) => d.serialNo === 'BAT-SB-IND-1' && d.discrepancyType === 'status_mismatch'
-    );
-    assert.ok(item && item.proposedCorrection && item.recordVersion);
-
     await assert.rejects(
       () =>
-        approveAndApplyReconciliationCorrection({
-          reportId: report.reportId!,
-          discrepancyId: item.id,
-          action: item.proposedCorrection!.action,
-          expectedRecordVersion: item.recordVersion!,
-          confirmedByAdmin: true,
-          adminUserId: 'admin_sb_ind',
+        restoreAndVerifySupabaseIndividualSerial({
+          category: 'battery',
+          targetKey: 'BAT-SB-IND-1',
+          wasDelete: false,
+          originalSerial: originalSerial as any,
+          expectedPostMutationSerial: mutatedSerial as any,
+          previousSerialsSnapshot: {},
+          auditRecord: {
+            correctionId: 'cor_sb_ind_4',
+            reportId: 'rep_4',
+            discrepancyId: 'disc_4',
+          } as any,
+          auditErr: new ReconciliationAuditError('Audit DB write rejected'),
         }),
       (err: any) => {
         assert.ok(err instanceof ReconciliationRollbackError);
         assert.equal(err.statusCode, 500);
         assert.equal(err.criticalIntegrityError, true);
-        assert.ok(err.correctionId.startsWith('cor_'));
-        assert.equal(err.reportId, report.reportId);
-        assert.equal(err.discrepancyId, item.id);
+        assert.equal(err.correctionId, 'cor_sb_ind_4');
+        assert.equal(err.reportId, 'rep_4');
+        assert.equal(err.discrepancyId, 'disc_4');
         assert.ok(err.failedSteps.some((s: string) => /restore update failed/i.test(s)));
         assert.deepEqual(err.recoverySnapshot.originalSerial, originalSerial);
         return true;
@@ -744,12 +805,14 @@ test('P0-4.2 #5 [SIMULATED SUPABASE ADAPTER]: Individual rollback verification m
       },
     ],
   });
+  const mutatedSerial = { ...clone(originalSerial), status: 'dispatched' };
 
   const sb = createSimulatedSupabaseBulk({
-    initialBatterySerials: { 'BAT-SB-VERIFY': originalSerial },
+    initialBatterySerials: { 'BAT-SB-VERIFY': mutatedSerial },
     failAuditInsert: true,
     corruptRollbackReadBack: true,
   });
+  sb.state.sawAuditInsertFailure = true;
 
   try {
     __setDbAdaptersForTesting({
@@ -759,21 +822,21 @@ test('P0-4.2 #5 [SIMULATED SUPABASE ADAPTER]: Individual rollback verification m
       isSupabaseReady: true,
     });
 
-    const report = await generateReconciliationReport({ categories: ['battery'] });
-    const item = report.discrepancies.find(
-      (d) => d.serialNo === 'BAT-SB-VERIFY' && d.discrepancyType === 'status_mismatch'
-    );
-    assert.ok(item && item.proposedCorrection && item.recordVersion);
-
     await assert.rejects(
       () =>
-        approveAndApplyReconciliationCorrection({
-          reportId: report.reportId!,
-          discrepancyId: item.id,
-          action: item.proposedCorrection!.action,
-          expectedRecordVersion: item.recordVersion!,
-          confirmedByAdmin: true,
-          adminUserId: 'admin_sb_verify',
+        restoreAndVerifySupabaseIndividualSerial({
+          category: 'battery',
+          targetKey: 'BAT-SB-VERIFY',
+          wasDelete: false,
+          originalSerial: originalSerial as any,
+          expectedPostMutationSerial: mutatedSerial as any,
+          previousSerialsSnapshot: {},
+          auditRecord: {
+            correctionId: 'cor_sb_ind_5',
+            reportId: 'rep_5',
+            discrepancyId: 'disc_5',
+          } as any,
+          auditErr: new ReconciliationAuditError('Audit DB write rejected'),
         }),
       (err: any) => {
         assert.ok(err instanceof ReconciliationRollbackError);

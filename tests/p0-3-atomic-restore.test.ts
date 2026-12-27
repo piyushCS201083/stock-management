@@ -972,7 +972,7 @@ test('P0-3 R: Dry-run previews all collections without creating safety backup, a
   }
 });
 
-test('P0-3 Fallback: Supabase REST mode runs compensating rollback on mid-restore failure and reports non-transactional atomicity', async () => {
+test('P0-3 Fallback: Supabase mode uses atomic rpc_restore_full_snapshot, rolls back cleanly on failure, and fails closed when RPC is missing', async () => {
   const env = setupTempBackupEnv();
   const store: Record<string, Map<string, any>> = {
     stock_records: new Map([['main_branch::27-12-2026', { date: '27-12-2026', branchId: 'main_branch' }]]),
@@ -981,10 +981,43 @@ test('P0-3 Fallback: Supabase REST mode runs compensating rollback on mid-restor
   };
 
   let failBranchTransfers = true;
+  let exposeRpc = true;
   const makeClient = () => ({
+    rpc: async (fnName: string, args: any) => {
+      if (!exposeRpc) {
+        return { data: null, error: { code: 'PGRST202', message: `Could not find the function public.${fnName}` } };
+      }
+      if (fnName !== 'rpc_restore_full_snapshot') {
+        return { data: null, error: { code: '42883', message: `Unknown RPC ${fnName}` } };
+      }
+      const p = args?.p_payload || {};
+      const snapStock = structuredClone(Array.from(store.stock_records.entries()));
+      const snapSerials = structuredClone(Array.from(store.battery_serials.entries()));
+      const snapMeta = structuredClone(Array.from(store.battery_metadata.entries()));
+      try {
+        if (p.mode === 'replace') store.stock_records.clear();
+        for (const r of p.stockRecords || []) store.stock_records.set(r.date, structuredClone(r.data));
+        if (p.hasSerials) {
+          if (p.mode === 'replace') store.battery_serials.clear();
+          for (const s of p.batterySerials || []) store.battery_serials.set(s.serialNo, structuredClone(s.data));
+        }
+        for (const m of p.metadataEntries || []) {
+          if (m.key === 'branch_transfers' && failBranchTransfers) {
+            throw new Error('simulated supabase failure');
+          }
+          store.battery_metadata.set(m.key, structuredClone(m.data));
+        }
+        return { data: { ok: true, mode: p.mode }, error: null };
+      } catch (err: any) {
+        store.stock_records = new Map(snapStock);
+        store.battery_serials = new Map(snapSerials);
+        store.battery_metadata = new Map(snapMeta);
+        return { data: null, error: { message: err?.message || 'restore rpc failed' } };
+      }
+    },
     from: (table: string) => ({
       select: () => ({
-        eq: (col: string, val: string) => {
+        eq: (_col: string, val: string) => {
           const hit = store[table].get(val);
           const row = hit !== undefined ? (table === 'stock_records' ? { date: val, data: hit } : table === 'battery_serials' ? { serial_no: val, data: hit } : { key: val, data: hit }) : null;
           return {
@@ -1015,27 +1048,6 @@ test('P0-3 Fallback: Supabase REST mode runs compensating rollback on mid-restor
           error: null,
         }),
       }),
-      delete: () => ({
-        neq: async () => {
-          store[table].clear();
-          return { error: null };
-        },
-        eq: async (_col: string, val: string) => {
-          store[table].delete(val);
-          return { error: null };
-        },
-      }),
-      upsert: async (rows: any) => {
-        const list = Array.isArray(rows) ? rows : [rows];
-        for (const row of list) {
-          if (table === 'battery_metadata' && row.key === 'branch_transfers' && failBranchTransfers) {
-            return { error: { message: 'simulated supabase failure' } };
-          }
-          const k = table === 'stock_records' ? row.date : table === 'battery_serials' ? row.serial_no : row.key;
-          store[table].set(k, structuredClone(row.data));
-        }
-        return { error: null };
-      },
     }),
   });
 
@@ -1049,18 +1061,26 @@ test('P0-3 Fallback: Supabase REST mode runs compensating rollback on mid-restor
   try {
     await assert.rejects(
       () => restoreFullDatabaseSnapshot(buildFull25Snapshot('SUPA'), { mode: 'replace' }),
-      /not cross-instance atomic/i
+      /rolled back cleanly in PostgreSQL/i
     );
-    // Compensating rollback restored original records/serials/transfers
+    // Transaction rolled back cleanly, leaving original records/serials/transfers intact
     assert.deepEqual(Array.from(store.stock_records.keys()), ['main_branch::27-12-2026']);
     assert.deepEqual(Array.from(store.battery_serials.keys()), ['BAT-OLD-1']);
     assert.equal(store.battery_metadata.get('branch_transfers')[0].id, 'tr_OLD_1');
 
-    // When Supabase succeeds, reports explicit best_effort_non_transactional atomicity
+    // Missing RPC fails closed with 503 and zero mutations
+    exposeRpc = false;
+    await assert.rejects(
+      () => restoreFullDatabaseSnapshot(buildFull25Snapshot('SUPA_NORPC'), { mode: 'replace' }),
+      (err: any) => err?.statusCode === 503 && /rpc_restore_full_snapshot/i.test(String(err?.message))
+    );
+    exposeRpc = true;
+
+    // When RPC succeeds, reports postgresql_transaction atomicity
     failBranchTransfers = false;
     const okRes = await restoreFullDatabaseSnapshot(buildFull25Snapshot('SUPA_OK'), { mode: 'replace' });
     assert.equal(okRes.success, true);
-    assert.equal(okRes.atomicity, 'best_effort_non_transactional');
+    assert.equal(okRes.atomicity, 'postgresql_transaction');
     assert.ok(store.stock_records.has('27-12-2026_SUPA_OK'));
   } finally {
     resetAdapters();
@@ -1831,6 +1851,35 @@ test('P0-3 Preflight 12: Remote Supabase REST mode skips local JSON preflight ev
   let readLocalFileStrictCalled = false;
 
   const makeClient = () => ({
+    rpc: async (fnName: string, args: any) => {
+      if (fnName !== 'rpc_restore_full_snapshot') {
+        return { data: null, error: { code: '42883', message: `Unknown RPC ${fnName}` } };
+      }
+      const p = args?.p_payload || {};
+      const snapStock = structuredClone(Array.from(store.stock_records.entries()));
+      const snapSerials = structuredClone(Array.from(store.battery_serials.entries()));
+      const snapMeta = structuredClone(Array.from(store.battery_metadata.entries()));
+      try {
+        if (p.mode === 'replace') store.stock_records.clear();
+        for (const r of p.stockRecords || []) store.stock_records.set(r.date, structuredClone(r.data));
+        if (p.hasSerials) {
+          if (p.mode === 'replace') store.battery_serials.clear();
+          for (const s of p.batterySerials || []) store.battery_serials.set(s.serialNo, structuredClone(s.data));
+        }
+        for (const m of p.metadataEntries || []) {
+          if (m.key === 'branch_transfers' && failBranchTransfers) {
+            throw new Error('simulated supabase failure');
+          }
+          store.battery_metadata.set(m.key, structuredClone(m.data));
+        }
+        return { data: { ok: true, mode: p.mode }, error: null };
+      } catch (err: any) {
+        store.stock_records = new Map(snapStock);
+        store.battery_serials = new Map(snapSerials);
+        store.battery_metadata = new Map(snapMeta);
+        return { data: null, error: { message: err?.message || 'restore rpc failed' } };
+      }
+    },
     from: (table: string) => ({
       select: () => ({
         eq: (_col: string, val: string) => {
@@ -1871,27 +1920,6 @@ test('P0-3 Preflight 12: Remote Supabase REST mode skips local JSON preflight ev
           error: null,
         }),
       }),
-      delete: () => ({
-        neq: async () => {
-          store[table].clear();
-          return { error: null };
-        },
-        eq: async (_col: string, val: string) => {
-          store[table].delete(val);
-          return { error: null };
-        },
-      }),
-      upsert: async (rows: any) => {
-        const list = Array.isArray(rows) ? rows : [rows];
-        for (const row of list) {
-          if (table === 'battery_metadata' && row.key === 'branch_transfers' && failBranchTransfers) {
-            return { error: { message: 'simulated supabase failure' } };
-          }
-          const k = table === 'stock_records' ? row.date : table === 'battery_serials' ? row.serial_no : row.key;
-          store[table].set(k, structuredClone(row.data));
-        }
-        return { error: null };
-      },
     }),
   });
 
@@ -1919,26 +1947,26 @@ test('P0-3 Preflight 12: Remote Supabase REST mode skips local JSON preflight ev
   });
 
   try {
-    // 1. Mid-restore failure triggers existing compensating rollback (not local preflight rejection)
+    // 1. Mid-restore failure rolls back cleanly inside PostgreSQL (not local preflight rejection)
     await assert.rejects(
       () => restoreFullDatabaseSnapshot(buildFull25Snapshot('SUPA_PF_FAIL'), { mode: 'replace' }),
-      /not cross-instance atomic/i
+      /rolled back cleanly in PostgreSQL/i
     );
-    assert.equal(readLocalFileStrictCalled, false, 'Supabase REST mode must skip local JSON preflight');
+    assert.equal(readLocalFileStrictCalled, false, 'Supabase RPC mode must skip local JSON preflight');
     assert.deepEqual(Array.from(store.stock_records.keys()), ['main_branch::27-12-2026']);
     assert.deepEqual(Array.from(store.battery_serials.keys()), ['BAT-SUPA-OLD-1']);
     assert.equal(store.battery_metadata.get('branch_transfers')[0].id, 'tr_SUPA_OLD_1');
     assert.ok(fs.readFileSync(env.activeFile).equals(corruptedBytes), 'Corrupted local file must remain byte-for-byte unchanged after rollback');
 
-    // 2. Valid restore succeeds through Supabase REST path and keeps corrupted local file untouched
+    // 2. Valid restore succeeds through Supabase RPC path and keeps corrupted local file untouched
     failBranchTransfers = false;
     capturedSafetyPayload = null;
     const okRes = await restoreFullDatabaseSnapshot(buildFull25Snapshot('SUPA_PF_NEW'), { mode: 'replace' });
     assert.equal(okRes.success, true);
-    assert.equal(okRes.atomicity, 'best_effort_non_transactional');
+    assert.equal(okRes.atomicity, 'postgresql_transaction');
     assert.equal(okRes.safetyBackupCreated, true);
     assert.equal(okRes.safetyBackupVerified, true);
-    assert.equal(readLocalFileStrictCalled, false, 'Supabase REST mode must never run local JSON preflight');
+    assert.equal(readLocalFileStrictCalled, false, 'Supabase RPC mode must never run local JSON preflight');
     assert.ok(capturedSafetyPayload?.state?.records?.['main_branch::27-12-2026'], 'Safety backup must reflect Supabase state');
     assert.ok(store.stock_records.has('27-12-2026_SUPA_PF_NEW'));
     assert.ok(store.battery_serials.has('BAT-SUPA_PF_NEW-1'));

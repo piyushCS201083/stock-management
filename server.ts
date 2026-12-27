@@ -4213,7 +4213,7 @@ app.post(
         remoteError: result.remoteError,
       });
     } catch (err: any) {
-      const statusCode = err?.statusCode === 503 ? 503 : 400;
+      const statusCode = err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 400;
       res.status(statusCode).json({ success: false, ...getDbResponseMeta(), error: err?.message || 'Manufacturing failed' });
     }
   }
@@ -4274,7 +4274,7 @@ app.post(
         remoteError: result.remoteError,
       });
     } catch (err: any) {
-      const statusCode = err?.statusCode === 503 ? 503 : 400;
+      const statusCode = err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 400;
       res.status(statusCode).json({
         success: false,
         ...getDbResponseMeta(),
