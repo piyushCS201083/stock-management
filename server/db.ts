@@ -8911,38 +8911,216 @@ export async function discardBranchTransfers(
   });
 }
 
+function createHttpError(message: string, statusCode: number): Error & { statusCode: number } {
+  const err = new Error(message) as Error & { statusCode: number };
+  err.statusCode = statusCode;
+  return err;
+}
+
+export interface DeleteBranchTransferActor {
+  loginId: string;
+  role: 'branch' | 'master';
+  allowedBranchIds: string[];
+  allowedCategories: StockCategoryId[];
+}
+
+export interface DeleteBranchTransferOptions {
+  actor?: DeleteBranchTransferActor;
+  requireExisting?: boolean;
+  internalAdminUndo?: boolean;
+}
+
+function hasAssociatedLedgerMovement(
+  ledger: DayRecord | undefined,
+  transfer: BranchTransfer
+): boolean {
+  if (!ledger || !Array.isArray(ledger.transactions) || ledger.transactions.length === 0) {
+    return false;
+  }
+  const transferIdLower = (transfer.id || '').trim().toLowerCase();
+  const toBranchNameLower = (transfer.toBranchName || '').trim().toLowerCase();
+  const createdMs = transfer.createdAt ? Date.parse(transfer.createdAt) : NaN;
+  const transferSerials = new Set<string>();
+  for (const it of transfer.items || []) {
+    for (const sn of it?.serialNos || []) {
+      const clean = String(sn || '').trim().toUpperCase();
+      if (clean) transferSerials.add(clean);
+    }
+  }
+
+  return ledger.transactions.some((tx) => {
+    if (!tx) return false;
+    const isOutward =
+      tx.quantity < 0 ||
+      tx.action === 'out' ||
+      tx.action === 'repair_out' ||
+      tx.action === 'transfer_out';
+    if (!isOutward) return false;
+    if (transferIdLower) {
+      if (String(tx.id || '').toLowerCase().includes(transferIdLower)) return true;
+      if (String(tx.cause || '').toLowerCase().includes(transferIdLower)) return true;
+    }
+    if (transferSerials.size > 0 && Array.isArray(tx.serialNos)) {
+      const sharesSerial = tx.serialNos.some((s) =>
+        transferSerials.has(String(s || '').trim().toUpperCase())
+      );
+      if (sharesSerial) {
+        const txMs = tx.timestamp ? Date.parse(tx.timestamp) : NaN;
+        const mentionsDest =
+          Boolean(toBranchNameLower) &&
+          String(tx.cause || '').toLowerCase().includes(toBranchNameLower);
+        if (mentionsDest || tx.action === 'transfer_out') return true;
+        if (Number.isFinite(createdMs) && Number.isFinite(txMs) && txMs >= createdMs - 5000) {
+          return true;
+        }
+      }
+    }
+    return false;
+  });
+}
+
 export async function deleteBranchTransfer(
-  transferId: string
-): Promise<{ transfers: BranchTransfer[]; persistedToRemote: boolean; remoteError?: string }> {
+  transferId: string,
+  options?: DeleteBranchTransferOptions
+): Promise<{
+  deleted?: BranchTransfer;
+  transfers: BranchTransfer[];
+  persistedToRemote: boolean;
+  remoteError?: string;
+}> {
+  const cleanId = typeof transferId === 'string' ? transferId.trim() : '';
+  if (!cleanId) {
+    throw createHttpError('Transfer ID is required', 400);
+  }
   let fallbackExisting: BranchTransfer[] = [];
   try {
     return await withDbKeyLock('meta:branch_transfers', async () => {
       const existing = await getBranchTransfers();
       fallbackExisting = existing;
-      const target = existing.find((t) => t.id === transferId);
-      const filtered = existing.filter((t) => t.id !== transferId);
+      const target = existing.find((t) => t.id === cleanId);
+
+      if (!target) {
+        if (options?.requireExisting || options?.actor) {
+          throw createHttpError('Transfer entry not found', 404);
+        }
+        return {
+          transfers: existing,
+          persistedToRemote: isRemoteDbConfigured(),
+        };
+      }
+
+      const targetCategory: StockCategoryId = VALID_ADMIN_STOCK_CATEGORIES.includes(
+        target.category as StockCategoryId
+      )
+        ? (target.category as StockCategoryId)
+        : 'battery';
+
+      // Strict role-based authorization using verified auth context ONLY
+      if (options?.actor) {
+        const { actor } = options;
+        const isMaster = actor.role === 'master';
+        if (!isMaster) {
+          const catAllowed = (actor.allowedCategories || []).includes(targetCategory);
+          const isSenderBranch = (actor.allowedBranchIds || []).includes(target.fromBranchId);
+          // Do not disclose transfer ownership/status/items to unauthorized callers
+          if (!catAllowed || !isSenderBranch) {
+            throw createHttpError('Access denied for this transfer', 403);
+          }
+        }
+      }
+
+      // Enforce safe lifecycle rules for all non-admin-undo deletions
+      if (!options?.internalAdminUndo) {
+        if (target.status !== 'pending') {
+          throw createHttpError(
+            'Only pending transfers can be deleted directly. Completed or partially processed transfers require authorized admin undo.',
+            409
+          );
+        }
+        if ((target.items || []).some((it) => it && (it.received || it.discarded))) {
+          throw createHttpError(
+            'Transfers with received or discarded items cannot be deleted directly.',
+            409
+          );
+        }
+        if (target.isFullBoxTransfer || target.boxId || target.boxCode) {
+          throw createHttpError(
+            'Full charger box transfers cannot be deleted directly because box and serial state must be reversed atomically.',
+            409
+          );
+        }
+        if (target.isDiscardReturn || target.returnedFromTransferId) {
+          throw createHttpError(
+            'Discard-return transfers preserve rejection history and cannot be deleted directly.',
+            409
+          );
+        }
+
+        // Prevent raw deletion when outward stock ledger movements are already tied to this transfer
+        if (target.fromBranchId && target.date) {
+          const checkLedger = async () => {
+            const { ledgersMap } = await getCategoryLedgersAndColumnsServer(targetCategory);
+            const ledgerKey = getBatteryRecordKey(target.fromBranchId, target.date);
+            const srcLedger = ledgersMap[ledgerKey];
+            if (hasAssociatedLedgerMovement(srcLedger, target)) {
+              throw createHttpError(
+                'Transfer has associated stock ledger transactions and cannot be deleted directly without reversal.',
+                409
+              );
+            }
+          };
+          if (targetCategory === 'charger') {
+            await withOrderedDbKeyLocks(
+              ['atomic:charger_box_store', 'meta:charger_ledgers'],
+              checkLedger
+            );
+          } else {
+            await checkLedger();
+          }
+        }
+      }
+
+      const filtered = existing.filter((t) => t.id !== cleanId);
       const saveRes = await saveBranchTransfersList(filtered);
       const ok = !isStrictRemoteRequired() || saveRes.persistedToRemote;
-      if (ok && target) {
+      if (ok) {
         try {
           await recordSyncTombstone(
             'transfer',
             target.id,
             target.fromBranchId,
-            (target.category || 'battery') as StockCategoryId
+            targetCategory
           );
         } catch (err: any) {
           if (isStrictRemoteRequired()) {
+            const activeTx = pgTxStorage.getStore();
+            if (activeTx) {
+              activeTx.aborted = true;
+            }
             throw new Error(err?.message || 'Tombstone persistence failed');
           }
         }
+        await logAudit('DELETE_BRANCH_TRANSFER', {
+          transferId: cleanId,
+          category: targetCategory,
+          fromBranchId: target.fromBranchId,
+          toBranchId: target.toBranchId,
+          status: target.status,
+          performedBy: options?.actor?.loginId || (options?.internalAdminUndo ? 'admin' : 'system'),
+          role: options?.actor?.role || (options?.internalAdminUndo ? 'admin' : 'system'),
+        });
       }
-      if (ok) {
-        await logAudit('DELETE_BRANCH_TRANSFER', { transferId });
-      }
-      return saveRes;
+      return { ...saveRes, deleted: ok ? target : undefined };
     });
   } catch (err: any) {
+    // Re-throw explicit HTTP policy/auth/not-found/conflict errors so routes respond accurately
+    if (
+      err &&
+      typeof err.statusCode === 'number' &&
+      [400, 401, 403, 404, 409].includes(err.statusCode)
+    ) {
+      throw err;
+    }
     return {
       transfers: fallbackExisting,
       persistedToRemote: false,
@@ -12191,24 +12369,30 @@ export async function adminDeleteLedgerTransaction(input: {
   };
 }
 
-export async function adminDeleteBranchTransferWithUndo(transferId: string): Promise<{
+export async function adminDeleteBranchTransferWithUndo(
+  transferId: string,
+  actorLoginId?: string
+): Promise<{
   deleted: BranchTransfer;
   category: StockCategoryId;
   transfers: BranchTransfer[];
   updatedRecords: DayRecord[];
   serialUpdates: BatterySerialItem[];
   serialDeletions: string[];
+  updatedChargerBoxes?: Record<string, ChargerBox>;
+  updatedChargerSerials?: Record<string, BatterySerialItem>;
   persistedToRemote: boolean;
   remoteError?: string;
 }> {
   const cleanId = typeof transferId === 'string' ? transferId.trim() : '';
-  if (!cleanId) throw new Error('Transfer ID is required');
+  if (!cleanId) throw createHttpError('Transfer ID is required', 400);
+  const cleanActor = actorLoginId && actorLoginId.trim() ? actorLoginId.trim().toLowerCase() : 'admin';
 
   return withDbKeyLock('meta:branch_transfers', async () => {
   const existing = await getBranchTransfers();
   const target = existing.find((t) => t.id === cleanId);
   if (!target) {
-    throw new Error('Transfer entry not found');
+    throw createHttpError('Transfer entry not found', 404);
   }
 
   const category: StockCategoryId = VALID_ADMIN_STOCK_CATEGORIES.includes(
@@ -12216,6 +12400,257 @@ export async function adminDeleteBranchTransferWithUndo(transferId: string): Pro
   )
     ? (target.category as StockCategoryId)
     : 'battery';
+
+  // Full charger box transfers require atomic box + serial + ledger + transfer consistency
+  if (target.isFullBoxTransfer || target.boxId) {
+    if (
+      target.status !== 'pending' ||
+      (target.items || []).some((it) => it && (it.received || it.discarded))
+    ) {
+      throw createHttpError(
+        'Received or partially processed full charger box transfers cannot be undone directly because completed box movements must remain consistent.',
+        409
+      );
+    }
+
+    const boxId = target.boxId || target.items?.[0]?.boxId || '';
+    const nowIso = new Date().toISOString();
+    const boxUndoRes = await withAtomicChargerBoxStore(
+      'adminUndoPendingFullBoxTransfer',
+      async (store) => {
+        const box = store.chargerBoxes[boxId];
+        if (!box) {
+          throw createHttpError(
+            `Charger box "${target.boxCode || boxId}" not found for transfer undo.`,
+            409
+          );
+        }
+        if (box.activeTransferId && box.activeTransferId !== target.id) {
+          throw createHttpError(
+            `Charger box ${box.boxCode} is linked to a different active transfer and cannot be undone.`,
+            409
+          );
+        }
+        if (box.status !== 'in_transit') {
+          throw createHttpError(
+            `Charger box ${box.boxCode} is no longer in transit (current status: ${box.status}).`,
+            409
+          );
+        }
+
+        const serialNos = (box.serialNos || []).map((s) => normalizeChargerSerial(s));
+        const fromBranchName =
+          BRANCHES.find((b) => b.id === target.fromBranchId)?.name || target.fromBranchName;
+        const toBranchName =
+          BRANCHES.find((b) => b.id === target.toBranchId)?.name || target.toBranchName;
+        const causeStr = `Admin undo of pending full-box transfer ${target.id} (${box.boxCode}); restored ${serialNos.length} chargers to ${fromBranchName}`;
+
+        const nextSerials = { ...store.chargerSerials };
+        const updatedSerialList: BatterySerialItem[] = [];
+        for (const sn of serialNos) {
+          const prevSer = nextSerials[sn];
+          if (!prevSer) continue;
+          const hist: BatteryMovementEvent[] = Array.isArray(prevSer.history)
+            ? [...prevSer.history]
+            : [];
+          hist.push({
+            id: `evt_box_undo_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            timestamp: nowIso,
+            date: target.date || getIndianTodayDateServer(),
+            type: 'in',
+            cause: causeStr,
+            partner: toBranchName,
+            vehicleOrLocation: fromBranchName,
+            branchId: target.fromBranchId,
+            performedBy: cleanActor,
+          });
+          const restored: BatterySerialItem = {
+            ...prevSer,
+            serialNo: sn,
+            branchId: target.fromBranchId,
+            boxId: box.id,
+            boxCode: box.boxCode,
+            status: 'in_stock',
+            outwardDate: undefined,
+            outwardCause: undefined,
+            outwardPartner: undefined,
+            lastUpdatedBy: cleanActor,
+            currentHolderOrLocation: fromBranchName,
+            history: hist,
+          };
+          nextSerials[sn] = restored;
+          updatedSerialList.push(restored);
+        }
+
+        // Reverse source branch outward ledger delta on the transfer date without removing audit history
+        const nextLedgers = { ...store.chargerLedgers };
+        const ledgerDate = target.date || getIndianTodayDateServer();
+        const ledgerKey = getBatteryRecordKey(target.fromBranchId, ledgerDate);
+        const baseLedger = buildOrCarryForwardChargerLedger(
+          nextLedgers,
+          target.fromBranchId,
+          ledgerDate,
+          store.chargerColumns
+        );
+        const prevOut = Number(baseLedger.outStock?.[box.modelId] || 0);
+        const updatedLedger: DayRecord = {
+          ...baseLedger,
+          date: ledgerDate,
+          branchId: target.fromBranchId,
+          outStock: {
+            ...baseLedger.outStock,
+            [box.modelId]: prevOut + serialNos.length,
+          },
+          lastModified: nowIso,
+          lastModifiedBy: cleanActor,
+          transactions: [
+            ...(Array.isArray(baseLedger.transactions) ? baseLedger.transactions : []),
+            {
+              id: `tx_box_undo_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              timestamp: nowIso,
+              date: ledgerDate,
+              branchId: target.fromBranchId,
+              category: 'charger' as const,
+              action: 'in' as const,
+              modelId: box.modelId,
+              modelName: box.modelName,
+              quantity: serialNos.length,
+              cause: causeStr,
+              partner: toBranchName,
+              serialNos,
+              performedBy: cleanActor,
+            },
+          ].slice(-500),
+        };
+        nextLedgers[ledgerKey] = updatedLedger;
+
+        const candidateBox: ChargerBox = {
+          ...box,
+          status: 'full',
+          activeTransferId: undefined,
+          destinationBranchId: undefined,
+          updatedAt: nowIso,
+        };
+        const summary = computeChargerBoxSummary(candidateBox, nextSerials);
+        const updatedBox: ChargerBox = {
+          ...candidateBox,
+          status: summary.status,
+        };
+        const nextBoxes = { ...store.chargerBoxes, [box.id]: updatedBox };
+
+        const undoTx: ChargerBoxTransaction = {
+          id: `btx_undo_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          boxId: box.id,
+          boxCode: box.boxCode,
+          transactionType: 'box_transfer_reject',
+          sourceBranchId: target.fromBranchId,
+          destinationBranchId: target.toBranchId,
+          referenceNumber: target.referenceNumber,
+          transferId: target.id,
+          partner: toBranchName,
+          remarks: causeStr,
+          serialNos,
+          quantity: serialNos.length,
+          date: ledgerDate,
+          performedBy: cleanActor,
+          status: 'completed',
+          createdAt: nowIso,
+        };
+        const nextBoxTx = [undoTx, ...store.chargerBoxTransactions].slice(0, 1000);
+        const nextTransfers = store.branchTransfers.filter((t) => t.id !== target.id);
+
+        return {
+          updates: [
+            { key: 'charger_boxes', value: nextBoxes },
+            { key: 'charger_box_transactions', value: nextBoxTx },
+            { key: 'charger_serials', value: nextSerials },
+            { key: 'charger_ledgers', value: nextLedgers },
+            { key: 'branch_transfers', value: nextTransfers },
+          ],
+          value: {
+            boxes: nextBoxes,
+            boxTransactions: nextBoxTx,
+            serials: nextSerials,
+            updatedSerialList,
+            ledgers: nextLedgers,
+            updatedLedger,
+            transfers: nextTransfers,
+            boxId: box.id,
+            boxCode: box.boxCode,
+          },
+        };
+      }
+    );
+
+    if (isStrictRemoteRequired() && !boxUndoRes.persistedToRemote) {
+      const activeTx = pgTxStorage.getStore();
+      if (activeTx) activeTx.aborted = true;
+      return {
+        deleted: target,
+        category,
+        transfers: existing,
+        updatedRecords: [],
+        serialUpdates: [],
+        serialDeletions: [],
+        persistedToRemote: false,
+        remoteError: boxUndoRes.remoteError || 'Remote database delete failed',
+      };
+    }
+
+    try {
+      await recordSyncTombstone('transfer', target.id, target.fromBranchId, 'charger');
+    } catch (err: any) {
+      if (isStrictRemoteRequired()) {
+        const activeTx = pgTxStorage.getStore();
+        if (activeTx) activeTx.aborted = true;
+        return {
+          deleted: target,
+          category,
+          transfers: existing,
+          updatedRecords: [],
+          serialUpdates: [],
+          serialDeletions: [],
+          persistedToRemote: false,
+          remoteError: err?.message || 'Tombstone persistence failed',
+        };
+      }
+    }
+
+    if (!isStrictRemoteRequired() || boxUndoRes.persistedToRemote) {
+      mirrorToLocalFile((local) => {
+        local.chargerBoxes = boxUndoRes.value.boxes;
+        local.chargerBoxTransactions = boxUndoRes.value.boxTransactions;
+        local.chargerSerials = boxUndoRes.value.serials;
+        local.chargerLedgers = boxUndoRes.value.ledgers;
+        local.branchTransfers = boxUndoRes.value.transfers;
+      });
+      await logAudit('ADMIN_TRANSFER_DELETED_UNDO', {
+        transferId: cleanId,
+        category,
+        fromBranchId: target.fromBranchId,
+        toBranchId: target.toBranchId,
+        date: target.date,
+        isFullBoxTransfer: true,
+        boxId: boxUndoRes.value.boxId,
+        boxCode: boxUndoRes.value.boxCode,
+        updatedLedgerDays: 1,
+        performedBy: cleanActor,
+      });
+    }
+
+    return {
+      deleted: target,
+      category,
+      transfers: boxUndoRes.value.transfers,
+      updatedRecords: [boxUndoRes.value.updatedLedger],
+      serialUpdates: boxUndoRes.value.updatedSerialList,
+      serialDeletions: [],
+      updatedChargerBoxes: boxUndoRes.value.boxes,
+      updatedChargerSerials: boxUndoRes.value.serials,
+      persistedToRemote: boxUndoRes.persistedToRemote,
+      remoteError: boxUndoRes.remoteError,
+    };
+  }
 
   const updatedMap = new Map<string, DayRecord>();
   const serialUpdatesMap = new Map<string, BatterySerialItem>();
@@ -12410,7 +12845,7 @@ export async function adminDeleteBranchTransferWithUndo(transferId: string): Pro
     };
   }
 
-  const delTransferRes = await deleteBranchTransfer(cleanId);
+  const delTransferRes = await deleteBranchTransfer(cleanId, { internalAdminUndo: true });
   if (isStrictRemoteRequired() && !delTransferRes.persistedToRemote) {
     const activeTx = pgTxStorage.getStore();
     if (activeTx) {
@@ -12472,7 +12907,7 @@ export async function adminDeleteBranchTransferWithUndo(transferId: string): Pro
       toBranchId: target.toBranchId,
       date: target.date,
       updatedLedgerDays: updatedRecords.length,
-      performedBy: 'admin',
+      performedBy: cleanActor,
     });
   }
 

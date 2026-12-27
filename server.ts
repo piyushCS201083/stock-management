@@ -1285,13 +1285,13 @@ app.post('/api/admin/transfers/update', requireAdmin, async (req, res) => {
   }
 });
 
-app.delete('/api/admin/transfers/:id', requireAdmin, async (req, res) => {
+app.delete('/api/admin/transfers/:id', requireAdmin, async (req: express.Request & { admin?: AdminTokenClaims }, res) => {
   try {
     const transferId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
     if (!transferId) {
       return res.status(400).json({ success: false, error: 'Transfer ID is required' });
     }
-    const delRes = await adminDeleteBranchTransferWithUndo(transferId);
+    const delRes = await adminDeleteBranchTransferWithUndo(transferId, req.admin?.sub || 'admin');
     const dbMeta = getDbResponseMeta();
     if (isStrictRemoteRequired() && !delRes.persistedToRemote) {
       return res.status(503).json({
@@ -1320,6 +1320,13 @@ app.delete('/api/admin/transfers/:id', requireAdmin, async (req, res) => {
         [rec.branchId || DEFAULT_BRANCH_ID]
       );
     });
+    if (delRes.updatedChargerBoxes) {
+      invalidateCacheTags(['charger_boxes']);
+      broadcastRealtime('CHARGER_BOXES_UPDATED', { boxes: delRes.updatedChargerBoxes }, [
+        delRes.deleted.fromBranchId,
+        delRes.deleted.toBranchId,
+      ]);
+    }
     broadcastRealtime('TRANSFERS_UPDATED', delRes.transfers, [
       delRes.deleted.fromBranchId,
       delRes.deleted.toBranchId,
@@ -1331,8 +1338,13 @@ app.delete('/api/admin/transfers/:id', requireAdmin, async (req, res) => {
       persistedToRemote: dbMeta.storage === 'local_file' ? false : delRes.persistedToRemote,
     });
   } catch (err: any) {
-    const status = /not found/i.test(err?.message || '') ? 404 : err?.statusCode === 503 ? 503 : 500;
-    res.status(status).json({ success: false, error: err.message });
+    const status =
+      typeof err?.statusCode === 'number' && [400, 403, 404, 409, 503].includes(err.statusCode)
+        ? err.statusCode
+        : /not found/i.test(err?.message || '')
+        ? 404
+        : 500;
+    res.status(status).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
@@ -4315,17 +4327,22 @@ app.post('/api/transfers/discard', requireBranchAccess, async (req: express.Requ
 
 app.delete('/api/transfers/:id', requireBranchAccess, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
-    const existing = await getBranchTransfers();
-    const target = existing.find((t) => t.id === req.params.id);
-    if (
-      target &&
-      ((!isBranchAllowed(req.branchAccess, target.fromBranchId) &&
-        !isBranchAllowed(req.branchAccess, target.toBranchId)) ||
-        !isCategoryAllowed(req.branchAccess, target.category || 'battery'))
-    ) {
-      return res.status(403).json({ success: false, error: 'Access denied for this transfer' });
+    const transferId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    if (!transferId) {
+      return res.status(400).json({ success: false, error: 'Transfer ID is required' });
     }
-    const delRes = await deleteBranchTransfer(req.params.id);
+    const access = req.branchAccess!;
+    // Execute existence, verified auth/branch/category scope, lifecycle, box, discard-return,
+    // and associated-ledger safety checks atomically inside the meta:branch_transfers lock.
+    const delRes = await deleteBranchTransfer(transferId, {
+      actor: {
+        loginId: access.loginId,
+        role: access.role,
+        allowedBranchIds: access.allowedBranchIds,
+        allowedCategories: access.allowedCategories,
+      },
+      requireExisting: true,
+    });
     const dbMeta = getDbResponseMeta();
     if (isStrictRemoteRequired() && !delRes.persistedToRemote) {
       return res.status(503).json({
@@ -4335,19 +4352,31 @@ app.delete('/api/transfers/:id', requireBranchAccess, async (req: express.Reques
         error: delRes.remoteError || 'Remote database delete failed',
       });
     }
-    if (target) {
+    if (delRes.deleted) {
       invalidateCacheTags(['transfers']);
-      broadcastRealtime('TRANSFERS_UPDATED', delRes.transfers, [target.fromBranchId, target.toBranchId]);
+      broadcastRealtime('TRANSFERS_UPDATED', delRes.transfers, [
+        delRes.deleted.fromBranchId,
+        delRes.deleted.toBranchId,
+      ]);
     }
+    const filteredTransfers = delRes.transfers.filter(
+      (t) =>
+        (isBranchAllowed(access, t.fromBranchId) || isBranchAllowed(access, t.toBranchId)) &&
+        isCategoryAllowed(access, t.category || 'battery')
+    );
     res.json({
       success: true,
-      data: delRes.transfers,
+      data: filteredTransfers,
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : delRes.persistedToRemote,
       remoteError: delRes.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    const status =
+      typeof err?.statusCode === 'number' && [400, 403, 404, 409, 503].includes(err.statusCode)
+        ? err.statusCode
+        : 500;
+    res.status(status).json({ success: false, ...getDbResponseMeta(), error: err.message });
   }
 });
 
