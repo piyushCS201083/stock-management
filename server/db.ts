@@ -846,7 +846,27 @@ interface PgTxContext {
 }
 
 const pgTxStorage = new AsyncLocalStorage<PgTxContext>();
+const inProcessLockStorage = new AsyncLocalStorage<Set<string>>();
 const dbKeyLockQueues = new Map<string, Promise<void>>();
+
+const CHARGER_DOMAIN_LOCK_ORDER: readonly string[] = [
+  'meta:branch_transfers',
+  'atomic:charger_box_store',
+  'meta:charger_ledgers',
+  'meta:charger_serials',
+];
+
+function sortDbLockKeysCanonical(lockKeys: string[]): string[] {
+  const unique = Array.from(new Set(lockKeys.filter(Boolean)));
+  return unique.sort((a, b) => {
+    const rankA = CHARGER_DOMAIN_LOCK_ORDER.indexOf(a);
+    const rankB = CHARGER_DOMAIN_LOCK_ORDER.indexOf(b);
+    if (rankA !== -1 && rankB !== -1) return rankA - rankB;
+    if (rankA !== -1) return -1;
+    if (rankB !== -1) return 1;
+    return a.localeCompare(b);
+  });
+}
 
 export function hashLockKeyToBigInt(key: string): string {
   return crypto.createHash('sha256').update(String(key)).digest().readBigInt64BE(0).toString();
@@ -926,7 +946,13 @@ async function withDbKeyLock<T>(lockKey: string, fn: () => Promise<T>): Promise<
     });
   }
 
-  // Top-level acquisition: serialize in-process callers on the same key first
+  // Re-entrant acquisition in non-PG (Supabase REST / local JSON) mode
+  const activeInProcessLocks = inProcessLockStorage.getStore();
+  if (activeInProcessLocks && activeInProcessLocks.has(lockKey)) {
+    return fn();
+  }
+
+  // Top-level or nested acquisition: serialize in-process callers on the same key first
   const prev = dbKeyLockQueues.get(lockKey) || Promise.resolve();
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
@@ -938,11 +964,14 @@ async function withDbKeyLock<T>(lockKey: string, fn: () => Promise<T>): Promise<
   await prev.catch(() => undefined);
 
   try {
+    const nextInProcessLocks = new Set(activeInProcessLocks || []);
+    nextInProcessLocks.add(lockKey);
+
     const hasTxPool = Boolean(
       isPostgresConnected && pgPool && typeof (pgPool as any).connect === 'function'
     );
     if (!hasTxPool) {
-      return await fn();
+      return await inProcessLockStorage.run(nextInProcessLocks, fn);
     }
 
     const client = await pgPool!.connect();
@@ -958,7 +987,9 @@ async function withDbKeyLock<T>(lockKey: string, fn: () => Promise<T>): Promise<
       await client.query('BEGIN');
       began = true;
       await client.query('SELECT pg_advisory_xact_lock($1::bigint)', [lockId64]);
-      const result = await pgTxStorage.run(ctx, fn);
+      const result = await pgTxStorage.run(ctx, () =>
+        inProcessLockStorage.run(nextInProcessLocks, fn)
+      );
       if (ctx.aborted) {
         await client.query('ROLLBACK');
       } else {
@@ -979,6 +1010,23 @@ async function withDbKeyLock<T>(lockKey: string, fn: () => Promise<T>): Promise<
       dbKeyLockQueues.delete(lockKey);
     }
   }
+}
+
+async function withOrderedDbKeyLocks<T>(
+  lockKeys: string[],
+  fn: () => Promise<T>
+): Promise<T> {
+  const ordered = sortDbLockKeysCanonical(lockKeys);
+  if (ordered.length === 0) {
+    return fn();
+  }
+  const acquireAt = (index: number): Promise<T> => {
+    if (index >= ordered.length) {
+      return fn();
+    }
+    return withDbKeyLock(ordered[index], () => acquireAt(index + 1));
+  };
+  return acquireAt(0);
 }
 
 async function fetchAllSupabaseRows<T = any>(
@@ -3436,43 +3484,72 @@ export async function saveChargerSerialWithStatus(
   const normalizedSerial = item.serialNo.trim().toUpperCase();
   const normalizedItem: BatterySerialItem = { ...item, serialNo: normalizedSerial };
 
-  return withDbKeyLock('meta:charger_serials', async () => {
-    const existingAll = await getAllChargerSerials();
-    const prevItem = existingAll[normalizedSerial] || existingAll[item.serialNo];
-    const attributedItem = applySerialActorAttribution(normalizedItem, prevItem, actorLoginId);
+  return withOrderedDbKeyLocks(
+    ['atomic:charger_box_store', 'meta:charger_ledgers', 'meta:charger_serials'],
+    async () => {
+      const existingAll = await getAllChargerSerials();
+      const prevItem = existingAll[normalizedSerial] || existingAll[item.serialNo];
+      const attributedItem = applySerialActorAttribution(normalizedItem, prevItem, actorLoginId);
 
-    assertNoActiveSerialConflictServer('charger', [attributedItem], existingAll, options);
-    assertValidOutwardSerialsServer('charger', [attributedItem], existingAll);
-    if (options?.enforceStockCapacity && attributedItem.status !== 'dispatched') {
-      await assertSerialStockCapacityServer('charger', [attributedItem], existingAll);
-    }
-
-    const merged = {
-      ...existingAll,
-      [attributedItem.serialNo]: attributedItem,
-    };
-
-    const res = await writeMetadataValue(
-      'charger_serials',
-      merged,
-      `saveChargerSerial:${attributedItem.serialNo}`
-    );
-    if (!isStrictRemoteRequired() || res.persistedToRemote) {
-      mirrorToLocalFile((local) => {
-        local.chargerSerials = merged;
-      });
-      if (attributedItem.status === 'dispatched' && (!prevItem || prevItem.status !== 'dispatched')) {
-        await syncChargerBoxesForIndividualMovement(
-          [attributedItem],
-          'individual_outward',
-          merged,
-          actorLoginId || attributedItem.outwardBy || 'system',
-          attributedItem.outwardDate || getIndianTodayDateServer()
-        ).catch(() => {});
+      assertNoActiveSerialConflictServer('charger', [attributedItem], existingAll, options);
+      assertValidOutwardSerialsServer('charger', [attributedItem], existingAll);
+      if (options?.enforceStockCapacity && attributedItem.status !== 'dispatched') {
+        await assertSerialStockCapacityServer('charger', [attributedItem], existingAll);
       }
+
+      const merged = {
+        ...existingAll,
+        [attributedItem.serialNo]: attributedItem,
+      };
+
+      const res = await writeMetadataValue(
+        'charger_serials',
+        merged,
+        `saveChargerSerial:${attributedItem.serialNo}`
+      );
+      let persistedToRemote = res.persistedToRemote;
+      let remoteError = res.remoteError;
+      let boxSyncResult: {
+        persistedToRemote: boolean;
+        remoteError?: string;
+        updatedBoxes?: Record<string, ChargerBox>;
+        updatedTransactions?: ChargerBoxTransaction[];
+      } | null = null;
+
+      if (!isStrictRemoteRequired() || res.persistedToRemote) {
+        if (attributedItem.status === 'dispatched' && (!prevItem || prevItem.status !== 'dispatched')) {
+          boxSyncResult = await syncChargerBoxesForIndividualMovement(
+            [attributedItem],
+            'individual_outward',
+            merged,
+            actorLoginId || attributedItem.outwardBy || 'system',
+            attributedItem.outwardDate || getIndianTodayDateServer()
+          );
+          if (!boxSyncResult.persistedToRemote) {
+            persistedToRemote = false;
+            remoteError = remoteError || boxSyncResult.remoteError;
+          }
+        }
+        if (!isStrictRemoteRequired() || persistedToRemote) {
+          mirrorToLocalFile((local) => {
+            local.chargerSerials = merged;
+            if (boxSyncResult?.updatedBoxes) {
+              local.chargerBoxes = boxSyncResult.updatedBoxes;
+            }
+            if (boxSyncResult?.updatedTransactions) {
+              local.chargerBoxTransactions = boxSyncResult.updatedTransactions;
+            }
+          });
+        }
+      } else if (isStrictRemoteRequired() && !res.persistedToRemote) {
+        const activeTx = pgTxStorage.getStore();
+        if (activeTx) {
+          activeTx.aborted = true;
+        }
+      }
+      return { item: attributedItem, persistedToRemote, remoteError };
     }
-    return { item: attributedItem, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
-  });
+  );
 }
 
 export async function saveChargerSerial(
@@ -3496,50 +3573,79 @@ export async function bulkSaveChargerSerialsWithStatus(
     return { items: [], persistedToRemote: isRemoteDbConfigured() };
   }
 
-  return withDbKeyLock('meta:charger_serials', async () => {
-    const existingAll = await getAllChargerSerials();
-    const existingByUpper: Record<string, BatterySerialItem> = {};
-    Object.entries(existingAll).forEach(([k, v]) => {
-      if (v) existingByUpper[(v.serialNo || k).trim().toUpperCase()] = v;
-    });
-    const attributedItems = validItems.map((item) =>
-      applySerialActorAttribution(item, existingByUpper[item.serialNo], actorLoginId)
-    );
-    assertNoActiveSerialConflictServer('charger', attributedItems, existingAll, options);
-    assertValidOutwardSerialsServer('charger', attributedItems, existingAll);
-    if (options?.enforceStockCapacity) {
-      await assertSerialStockCapacityServer('charger', attributedItems, existingAll);
-    }
-    const merged = { ...existingAll };
-    attributedItems.forEach((item) => {
-      merged[item.serialNo] = item;
-    });
-
-    const res = await writeMetadataValue(
-      'charger_serials',
-      merged,
-      `bulkSaveChargerSerials:${attributedItems.length}`
-    );
-    if (!isStrictRemoteRequired() || res.persistedToRemote) {
-      mirrorToLocalFile((local) => {
-        local.chargerSerials = merged;
+  return withOrderedDbKeyLocks(
+    ['atomic:charger_box_store', 'meta:charger_ledgers', 'meta:charger_serials'],
+    async () => {
+      const existingAll = await getAllChargerSerials();
+      const existingByUpper: Record<string, BatterySerialItem> = {};
+      Object.entries(existingAll).forEach(([k, v]) => {
+        if (v) existingByUpper[(v.serialNo || k).trim().toUpperCase()] = v;
       });
-      const newlyDispatched = attributedItems.filter((it) => {
-        const prev = existingByUpper[it.serialNo];
-        return it.status === 'dispatched' && (!prev || prev.status !== 'dispatched');
-      });
-      if (newlyDispatched.length > 0) {
-        await syncChargerBoxesForIndividualMovement(
-          newlyDispatched,
-          'individual_outward',
-          merged,
-          actorLoginId || newlyDispatched[0].outwardBy || 'system',
-          newlyDispatched[0].outwardDate || getIndianTodayDateServer()
-        ).catch(() => {});
+      const attributedItems = validItems.map((item) =>
+        applySerialActorAttribution(item, existingByUpper[item.serialNo], actorLoginId)
+      );
+      assertNoActiveSerialConflictServer('charger', attributedItems, existingAll, options);
+      assertValidOutwardSerialsServer('charger', attributedItems, existingAll);
+      if (options?.enforceStockCapacity) {
+        await assertSerialStockCapacityServer('charger', attributedItems, existingAll);
       }
+      const merged = { ...existingAll };
+      attributedItems.forEach((item) => {
+        merged[item.serialNo] = item;
+      });
+
+      const res = await writeMetadataValue(
+        'charger_serials',
+        merged,
+        `bulkSaveChargerSerials:${attributedItems.length}`
+      );
+      let persistedToRemote = res.persistedToRemote;
+      let remoteError = res.remoteError;
+      let boxSyncResult: {
+        persistedToRemote: boolean;
+        remoteError?: string;
+        updatedBoxes?: Record<string, ChargerBox>;
+        updatedTransactions?: ChargerBoxTransaction[];
+      } | null = null;
+
+      if (!isStrictRemoteRequired() || res.persistedToRemote) {
+        const newlyDispatched = attributedItems.filter((it) => {
+          const prev = existingByUpper[it.serialNo];
+          return it.status === 'dispatched' && (!prev || prev.status !== 'dispatched');
+        });
+        if (newlyDispatched.length > 0) {
+          boxSyncResult = await syncChargerBoxesForIndividualMovement(
+            newlyDispatched,
+            'individual_outward',
+            merged,
+            actorLoginId || newlyDispatched[0].outwardBy || 'system',
+            newlyDispatched[0].outwardDate || getIndianTodayDateServer()
+          );
+          if (!boxSyncResult.persistedToRemote) {
+            persistedToRemote = false;
+            remoteError = remoteError || boxSyncResult.remoteError;
+          }
+        }
+        if (!isStrictRemoteRequired() || persistedToRemote) {
+          mirrorToLocalFile((local) => {
+            local.chargerSerials = merged;
+            if (boxSyncResult?.updatedBoxes) {
+              local.chargerBoxes = boxSyncResult.updatedBoxes;
+            }
+            if (boxSyncResult?.updatedTransactions) {
+              local.chargerBoxTransactions = boxSyncResult.updatedTransactions;
+            }
+          });
+        }
+      } else if (isStrictRemoteRequired() && !res.persistedToRemote) {
+        const activeTx = pgTxStorage.getStore();
+        if (activeTx) {
+          activeTx.aborted = true;
+        }
+      }
+      return { items: attributedItems, persistedToRemote, remoteError };
     }
-    return { items: attributedItems, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
-  });
+  );
 }
 
 export async function bulkSaveChargerSerials(
@@ -3559,7 +3665,7 @@ export async function deleteChargerSerial(serialNo: string): Promise<{
     return { success: false, persistedToRemote: false, remoteError: 'Valid serialNo is required' };
   }
   try {
-    return await withDbKeyLock('meta:charger_serials', async () => {
+    return await withOrderedDbKeyLocks(['atomic:charger_box_store', 'meta:charger_serials'], async () => {
       const existingAll = await getAllChargerSerials();
       const existingItem = existingAll[serialNo];
       if (existingItem) {
@@ -7791,7 +7897,17 @@ export async function createBranchTransfer(
     throw new Error('At least one transfer item is required');
   }
 
-  return withDbKeyLock('meta:branch_transfers', async () => {
+  const transferCategory: StockCategoryId = ALL_FACTORY_CATEGORIES.includes(
+    input.category as StockCategoryId
+  )
+    ? (input.category as StockCategoryId)
+    : 'battery';
+  const transferLockKeys =
+    transferCategory === 'charger'
+      ? ['meta:branch_transfers', 'meta:charger_serials']
+      : ['meta:branch_transfers'];
+
+  return withOrderedDbKeyLocks(transferLockKeys, async () => {
     await assertRemoteDbReadyIfConfigured();
     const existing = await readRawBranchTransfers();
 
@@ -7811,12 +7927,6 @@ export async function createBranchTransfer(
         };
       }
     }
-
-    const transferCategory: StockCategoryId = ALL_FACTORY_CATEGORIES.includes(
-      input.category as StockCategoryId
-    )
-      ? (input.category as StockCategoryId)
-      : 'battery';
 
     const categorySerialsMap =
       transferCategory === 'battery'
@@ -9371,16 +9481,16 @@ async function reverseBranchLedgerDeltaServer(input: {
     return { updatedRecords: [], didReverseDelta: false, persistedToRemote: isRemoteDbConfigured() };
   }
 
-  const lockKey =
+  const lockKeys =
     category === 'battery'
-      ? 'battery_ledgers:admin_undo'
+      ? ['battery_ledgers:admin_undo']
       : category === 'charger'
-      ? 'meta:charger_ledgers'
+      ? ['atomic:charger_box_store', 'meta:charger_ledgers']
       : category === 'vehicle'
-      ? 'meta:vehicle_ledgers'
-      : `meta:${COMPONENT_META_KEYS[isFactoryComponentCategory(category) ? category : 'chassis'].ledgersKey}`;
+      ? ['meta:vehicle_ledgers']
+      : [`meta:${COMPONENT_META_KEYS[isFactoryComponentCategory(category) ? category : 'chassis'].ledgersKey}`];
 
-  return withDbKeyLock(lockKey, async () => {
+  return withOrderedDbKeyLocks(lockKeys, async () => {
     const { ledgersMap, columns } = await getCategoryLedgersAndColumnsServer(category);
     const storageKey = getBatteryRecordKey(branchId, date);
     const existing = ledgersMap[storageKey];
@@ -17242,15 +17352,19 @@ async function withAtomicChargerBoxStore<T>(
   fn: (store: ChargerBoxStoreSnapshot) => Promise<{
     updates: Array<{ key: string; value: any }>;
     value: T;
-  }>
+  }>,
+  options?: { includeBranchTransfers?: boolean }
 ): Promise<{ value: T; persistedToRemote: boolean; remoteError?: string }> {
-  return withDbKeyLock('atomic:charger_box_store', async () => {
+  const lockKeys = options?.includeBranchTransfers
+    ? ['meta:branch_transfers', 'atomic:charger_box_store', 'meta:charger_ledgers', 'meta:charger_serials']
+    : ['atomic:charger_box_store', 'meta:charger_ledgers', 'meta:charger_serials'];
+
+  return withOrderedDbKeyLocks(lockKeys, async () => {
     await assertRemoteDbReadyIfConfigured();
 
-    // Direct PostgreSQL: real ACID transaction + cross-instance advisory lock + FOR UPDATE row locks
+    // Direct PostgreSQL: real ACID transaction + canonical cross-instance advisory locks + FOR UPDATE row locks
     if (isPostgresConnected && pgPool) {
       const runWithClient = async (client: pg.PoolClient) => {
-        await client.query("SELECT pg_advisory_xact_lock(hashtext('volmo_charger_box_store'))");
         const metaKeys = [
           'charger_boxes',
           'charger_box_transactions',
@@ -17471,9 +17585,16 @@ async function syncChargerBoxesForIndividualMovement(
   latestSerialsMap: Record<string, BatterySerialItem>,
   actorLoginId: string,
   date: string
-): Promise<void> {
+): Promise<{
+  persistedToRemote: boolean;
+  remoteError?: string;
+  updatedBoxes?: Record<string, ChargerBox>;
+  updatedTransactions?: ChargerBoxTransaction[];
+}> {
   const boxes = await getChargerBoxes();
-  if (!boxes || Object.keys(boxes).length === 0) return;
+  if (!boxes || Object.keys(boxes).length === 0) {
+    return { persistedToRemote: true };
+  }
 
   const serialToBoxId = new Map<string, string>();
   Object.values(boxes).forEach((box) => {
@@ -17491,7 +17612,9 @@ async function syncChargerBoxesForIndividualMovement(
     list.push(norm);
     affected.set(boxId, list);
   });
-  if (affected.size === 0) return;
+  if (affected.size === 0) {
+    return { persistedToRemote: true };
+  }
 
   const now = new Date().toISOString();
   const nextBoxes = { ...boxes };
@@ -17532,12 +17655,21 @@ async function syncChargerBoxesForIndividualMovement(
     ],
     `syncChargerBoxesForIndividualMovement:${movementType}`
   );
-  if (!isStrictRemoteRequired() || res.persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      local.chargerBoxes = nextBoxes;
-      local.chargerBoxTransactions = trimmedTx;
-    });
+  if (!res.persistedToRemote && (isStrictRemoteRequired() || pgTxStorage.getStore())) {
+    const activeTx = pgTxStorage.getStore();
+    if (activeTx) {
+      activeTx.aborted = true;
+    }
+    throw new Error(
+      res.remoteError || 'Failed to synchronize charger box state after individual charger movement'
+    );
   }
+  return {
+    persistedToRemote: res.persistedToRemote,
+    remoteError: res.remoteError,
+    updatedBoxes: nextBoxes,
+    updatedTransactions: trimmedTx,
+  };
 }
 
 export async function createAndInwardChargerBox(
@@ -18138,7 +18270,9 @@ export async function outwardChargerBox(
     }
   }
 
-  const out = await withAtomicChargerBoxStore('outwardChargerBox', async (store) => {
+  const out = await withAtomicChargerBoxStore(
+    'outwardChargerBox',
+    async (store) => {
     const box = store.chargerBoxes[boxId] || Object.values(store.chargerBoxes).find((b) => b.boxCode === boxId);
     if (!box) {
       const err = new Error(`Charger box "${boxId}" not found.`) as Error & { statusCode: number };
@@ -18374,7 +18508,7 @@ export async function outwardChargerBox(
         serialsMap: nextSerials,
       },
     };
-  });
+  }, { includeBranchTransfers: true });
 
   if (!isStrictRemoteRequired() || out.persistedToRemote) {
     mirrorToLocalFile((local) => {
