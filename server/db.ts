@@ -300,6 +300,12 @@ const DATA_FILE = path.join(DATA_DIR, '.runtime-db-cache.json');
 const LEGACY_DATA_FILE = path.join(DATA_DIR, 'database.json');
 const BRANCH_CREDENTIALS_FILE = path.join(DATA_DIR, 'branch-credentials.json');
 
+let dataFileOverride: string | null = null;
+
+function getActiveDataFile(): string {
+  return dataFileOverride || DATA_FILE;
+}
+
 // Ensure data directory exists
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -392,9 +398,10 @@ export function hasRemoteDbEnvConfigured(): boolean {
 // Persistent local file storage (used ONLY when no remote Supabase/PostgreSQL env is configured)
 function readLocalFile(): DatabaseState {
   try {
-    const sourceFile = fs.existsSync(DATA_FILE)
-      ? DATA_FILE
-      : !hasRemoteDbEnvConfigured() && fs.existsSync(LEGACY_DATA_FILE)
+    const activeDataFile = getActiveDataFile();
+    const sourceFile = fs.existsSync(activeDataFile)
+      ? activeDataFile
+      : !dataFileOverride && !hasRemoteDbEnvConfigured() && fs.existsSync(LEGACY_DATA_FILE)
       ? LEGACY_DATA_FILE
       : null;
     if (sourceFile) {
@@ -619,12 +626,147 @@ function readLocalFile(): DatabaseState {
   return initialState;
 }
 
+export interface AtomicFileFsOps {
+  openSync: typeof fs.openSync;
+  writeSync: typeof fs.writeSync;
+  fsyncSync: typeof fs.fsyncSync;
+  closeSync: typeof fs.closeSync;
+  renameSync: typeof fs.renameSync;
+  unlinkSync: typeof fs.unlinkSync;
+  existsSync: typeof fs.existsSync;
+  readFileSync: typeof fs.readFileSync;
+  mkdirSync: typeof fs.mkdirSync;
+}
+
+const DEFAULT_ATOMIC_FS_OPS: AtomicFileFsOps = {
+  openSync: fs.openSync,
+  writeSync: fs.writeSync,
+  fsyncSync: fs.fsyncSync,
+  closeSync: fs.closeSync,
+  renameSync: fs.renameSync,
+  unlinkSync: fs.unlinkSync,
+  existsSync: fs.existsSync,
+  readFileSync: fs.readFileSync,
+  mkdirSync: fs.mkdirSync,
+};
+
+const DIR_FSYNC_UNSUPPORTED_CODES = new Set([
+  'EINVAL',
+  'ENOTSUP',
+  'EOPNOTSUPP',
+  'EBADF',
+  'EPERM',
+  'EISDIR',
+]);
+
+/**
+ * Atomically replace `targetPath` with `serializedJson`:
+ * 1. Create a uniquely named temp file in the same directory (same filesystem).
+ * 2. Write the complete buffer in a loop (rejects 0-byte short writes).
+ * 3. Flush contents with fsyncSync.
+ * 4. Close the temp file descriptor cleanly.
+ * 5. Atomically rename temp file over targetPath (never delete/truncate target first).
+ * 6. Sync the containing directory where supported for crash durability.
+ * 7. Clean up abandoned temp file on any failure before rename, and rethrow loudly.
+ */
+export function writeJsonFileAtomically(
+  targetPath: string,
+  serializedJson: string,
+  fsOps: AtomicFileFsOps = DEFAULT_ATOMIC_FS_OPS
+): { tmpPath: string; bytesWritten: number } {
+  if (typeof serializedJson !== 'string' || serializedJson.length === 0) {
+    throw new Error('Refusing to atomically write an empty JSON payload');
+  }
+
+  const resolvedTarget = path.resolve(targetPath);
+  const dir = path.dirname(resolvedTarget);
+  if (!fsOps.existsSync(dir)) {
+    fsOps.mkdirSync(dir, { recursive: true });
+  }
+
+  const tmpName = `.${path.basename(resolvedTarget)}.tmp-${process.pid}-${Date.now()}-${crypto
+    .randomBytes(6)
+    .toString('hex')}`;
+  const tmpPath = path.join(dir, tmpName);
+  const payload = Buffer.from(serializedJson, 'utf-8');
+
+  let fd: number | null = null;
+  let fdClosed = false;
+  let renamed = false;
+
+  try {
+    fd = fsOps.openSync(tmpPath, 'wx', 0o600);
+    let offset = 0;
+    while (offset < payload.byteLength) {
+      const written = fsOps.writeSync(fd, payload, offset, payload.byteLength - offset);
+      if (typeof written !== 'number' || written <= 0) {
+        throw new Error(`Atomic temp write stalled at offset ${offset} of ${payload.byteLength} bytes`);
+      }
+      offset += written;
+    }
+
+    fsOps.fsyncSync(fd);
+    fsOps.closeSync(fd);
+    fdClosed = true;
+
+    fsOps.renameSync(tmpPath, resolvedTarget);
+    renamed = true;
+
+    // Best-effort crash durability sync for the containing directory after rename.
+    let dirFd: number | null = null;
+    try {
+      dirFd = fsOps.openSync(dir, 'r');
+      fsOps.fsyncSync(dirFd);
+    } catch (dirErr: any) {
+      if (!DIR_FSYNC_UNSUPPORTED_CODES.has(String(dirErr?.code || ''))) {
+        throw dirErr;
+      }
+    } finally {
+      if (dirFd !== null) {
+        try {
+          fsOps.closeSync(dirFd);
+        } catch {}
+      }
+    }
+
+    return { tmpPath, bytesWritten: payload.byteLength };
+  } catch (err) {
+    if (fd !== null && !fdClosed) {
+      try {
+        fsOps.closeSync(fd);
+      } catch {}
+    }
+    if (!renamed) {
+      try {
+        if (fsOps.existsSync(tmpPath)) {
+          fsOps.unlinkSync(tmpPath);
+        }
+      } catch {}
+    }
+    throw err;
+  }
+}
+
+function readLocalFileStrict(
+  targetPath: string,
+  fsOps: AtomicFileFsOps = DEFAULT_ATOMIC_FS_OPS
+): { rawBytes: Buffer; parsed: DatabaseState } {
+  const rawBuf = fsOps.readFileSync(targetPath);
+  const rawBytes = Buffer.isBuffer(rawBuf) ? rawBuf : Buffer.from(rawBuf as any, 'utf-8');
+  const parsed = JSON.parse(rawBytes.toString('utf-8'));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Local database file root is not a valid JSON object');
+  }
+  return { rawBytes, parsed: parsed as DatabaseState };
+}
+
 function writeLocalFile(state: DatabaseState) {
   if (isStrictRemoteRequired()) {
     return;
   }
   try {
-    fs.writeFileSync(DATA_FILE, JSON.stringify(state, null, 2), 'utf-8');
+    const serialized = JSON.stringify(state, null, 2);
+    writeJsonFileAtomically(getActiveDataFile(), serialized);
   } catch (err) {
     console.error('[DBMS] Error writing to database file:', err);
   }
@@ -7312,6 +7454,7 @@ interface RestoreTestAdapters {
   ) => Promise<BackupIntegrityVerificationResult>;
   beforeCommitHook?: () => Promise<void>;
   postRestoreVerifyHook?: () => Promise<void>;
+  atomicFsOps?: Partial<AtomicFileFsOps>;
 }
 
 let restoreTestAdapters: RestoreTestAdapters = {};
@@ -8088,31 +8231,143 @@ export async function restoreFullDatabaseSnapshot(
         existingMeta
       );
 
-      // Local JSON file mode: single atomic file replacement (tmp + rename)
+      // Local JSON file mode: strictly atomic temp-file + fsync + close + rename + dir-fsync + read-back verification.
+      // Never swallows write errors and never silently initializes an empty database on verification failure.
       if (!isSupabaseReady || !supabaseClient) {
-        const local = readLocalFile();
-        local.records = nextRecords;
-        local.serials = nextSerials;
-        for (const { spec, value } of nextMeta.values()) {
-          (local as any)[spec.stateField] = value;
+        if (isStrictRemoteRequired()) {
+          throw createHttpError(
+            'Local JSON restore is disabled when strict remote database mode is required',
+            503
+          );
         }
-        writeLocalFile(local);
 
-        const afterLocal = readLocalFile();
-        const afterMeta = new Map<string, any>();
-        for (const spec of RESTORE_METADATA_SPECS) {
-          if ((afterLocal as any)[spec.stateField] !== undefined) {
-            afterMeta.set(spec.metaKey, (afterLocal as any)[spec.stateField]);
+        const targetPath = getActiveDataFile();
+        const fsOps: AtomicFileFsOps = {
+          ...DEFAULT_ATOMIC_FS_OPS,
+          ...(restoreTestAdapters.atomicFsOps || {}),
+        };
+
+        let previousRawBytes: Buffer | null = null;
+        let previousLocal: DatabaseState;
+        if (fsOps.existsSync(targetPath)) {
+          try {
+            const loaded = readLocalFileStrict(targetPath, fsOps);
+            previousRawBytes = loaded.rawBytes;
+            previousLocal = loaded.parsed;
+          } catch (readErr: any) {
+            throw createHttpError(
+              `Restore aborted: existing local database file could not be safely read (${readErr?.message || readErr})`,
+              503
+            );
           }
+        } else {
+          previousLocal = {
+            records: {},
+            columns: DEFAULT_BATTERY_COLUMNS,
+            teamMembers: DEFAULT_TEAM_MEMBERS,
+            serials: {},
+            logs: [],
+          };
         }
-        const verifiedCounts = verifyAllCollections(
-          nextRecords,
-          nextSerials,
-          nextMeta,
-          afterLocal.records || {},
-          afterLocal.serials || {},
-          afterMeta
-        );
+
+        const nextLocal: DatabaseState = {
+          ...structuredClone(previousLocal),
+          records: nextRecords,
+          serials: nextSerials,
+        };
+        for (const { spec, value } of nextMeta.values()) {
+          (nextLocal as any)[spec.stateField] = value;
+        }
+        // Explicitly preserve excluded auth/config fields from the prior local file
+        if (previousLocal.adminCredentials !== undefined) {
+          nextLocal.adminCredentials = previousLocal.adminCredentials;
+        }
+        if (previousLocal.branchCredentials !== undefined) {
+          nextLocal.branchCredentials = previousLocal.branchCredentials;
+        }
+        if (previousLocal.sessionSecrets !== undefined) {
+          nextLocal.sessionSecrets = previousLocal.sessionSecrets;
+        }
+        if (previousLocal.resetEpoch !== undefined) {
+          nextLocal.resetEpoch = previousLocal.resetEpoch;
+        }
+        if (previousLocal.resetDateIST !== undefined) {
+          nextLocal.resetDateIST = previousLocal.resetDateIST;
+        }
+
+        // Serialize complete next state BEFORE touching disk or creating any temp file
+        let serializedNext: string;
+        try {
+          serializedNext = JSON.stringify(nextLocal, null, 2);
+        } catch (serErr: any) {
+          throw createHttpError(
+            `Restore aborted: failed to serialize restored local database state (${serErr?.message || serErr})`,
+            500
+          );
+        }
+
+        try {
+          writeJsonFileAtomically(targetPath, serializedNext, fsOps);
+        } catch (writeErr: any) {
+          throw createHttpError(
+            `Local atomic database restore failed; original database file was left untouched (${writeErr?.message || writeErr})`,
+            503
+          );
+        }
+
+        // Strict post-rename read-back verification (never calls readLocalFile(), so it cannot auto-reset to empty).
+        let verifiedCounts: RestoreVerifiedCounts;
+        try {
+          const { parsed: afterLocal } = readLocalFileStrict(targetPath, fsOps);
+          const afterMeta = new Map<string, any>();
+          for (const spec of RESTORE_METADATA_SPECS) {
+            if ((afterLocal as any)[spec.stateField] !== undefined) {
+              afterMeta.set(spec.metaKey, (afterLocal as any)[spec.stateField]);
+            }
+          }
+          verifiedCounts = verifyAllCollections(
+            nextRecords,
+            nextSerials,
+            nextMeta,
+            isPlainObject(afterLocal.records) ? afterLocal.records : {},
+            isPlainObject(afterLocal.serials) ? afterLocal.serials : {},
+            afterMeta
+          );
+          // Verify excluded credential/config fields remained intact
+          for (const field of ['adminCredentials', 'branchCredentials', 'sessionSecrets', 'resetEpoch'] as const) {
+            if (
+              previousLocal[field] !== undefined &&
+              JSON.stringify(afterLocal[field]) !== JSON.stringify(previousLocal[field])
+            ) {
+              throw createHttpError(
+                `Post-restore verification failed: protected field "${field}" changed unexpectedly`,
+                500
+              );
+            }
+          }
+          if (restoreTestAdapters.postRestoreVerifyHook) {
+            await restoreTestAdapters.postRestoreVerifyHook();
+          }
+        } catch (verifyErr: any) {
+          // Real post-rename rollback using preserved pre-restore bytes, verified by read-back
+          let rollbackNote = 'No prior local database file existed before restore.';
+          if (previousRawBytes !== null) {
+            try {
+              writeJsonFileAtomically(targetPath, previousRawBytes.toString('utf-8'), fsOps);
+              const readBackRaw = Buffer.from(fsOps.readFileSync(targetPath));
+              if (!readBackRaw.equals(previousRawBytes)) {
+                throw new Error('rolled-back file bytes did not match pre-restore snapshot');
+              }
+              rollbackNote = 'Original database file was atomically restored and byte-verified from pre-restore state.';
+            } catch (rbErr: any) {
+              rollbackNote = `CRITICAL: Automatic post-rename rollback failed (${rbErr?.message || rbErr}). Recover from verified pre-restore safety backup (sha256: ${safetySha256}).`;
+            }
+          }
+          throw createHttpError(
+            `Local restore post-rename verification failed (${verifyErr?.message || verifyErr}). ${rollbackNote}`,
+            500
+          );
+        }
 
         return {
           success: true,
@@ -19833,6 +20088,13 @@ export function __setRestoreAdaptersForTesting(adapters: RestoreTestAdapters): v
     throw new Error('Test restore adapters are disabled in production.');
   }
   restoreTestAdapters = { ...adapters };
+}
+
+export function __setLocalDataFileForTesting(filePath: string | null): void {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Test local data file override is disabled in production.');
+  }
+  dataFileOverride = filePath ? path.resolve(filePath) : null;
 }
 
 

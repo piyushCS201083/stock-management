@@ -6,11 +6,13 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   __setDbAdaptersForTesting,
+  __setLocalDataFileForTesting,
   __setRestoreAdaptersForTesting,
   hashLockKeyToBigInt,
   restoreFullDatabaseSnapshot,
   saveChargerLedgerWithStatus,
   saveRecordWithStatus,
+  writeJsonFileAtomically,
 } from '../server/db.ts';
 import {
   __setBackupDirForTesting,
@@ -1065,3 +1067,318 @@ test('P0-3 Fallback: Supabase REST mode runs compensating rollback on mid-restor
     env.cleanup();
   }
 });
+
+// =========================================================================
+// V1.4 P0-3 Follow-up — Atomic Local JSON File Restore Verification (A–J)
+// =========================================================================
+
+function setupTempLocalDbEnv() {
+  const backupEnv = setupTempBackupEnv();
+  const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'volmo-p03-localdb-'));
+  const dbFile = path.join(dbDir, '.runtime-db-cache.json');
+  const prevNodeEnv = process.env.NODE_ENV;
+  __setDbAdaptersForTesting({
+    pgPool: null,
+    isPostgresConnected: false,
+    supabaseClient: null,
+    isSupabaseReady: false,
+  });
+  __setLocalDataFileForTesting(dbFile);
+
+  const seedState = {
+    ...buildFull25Snapshot('LOCAL_ORIG').state,
+    adminCredentials: { hash: 'keep-local-admin-hash', salt: 'salt-a', adminLabel: 'Admin', claimedAt: '2026-01-01T00:00:00.000Z' },
+    branchCredentials: { main: { hash: 'keep-local-branch-hash' } },
+    sessionSecrets: { adminSecret: 'sec-a', branchSecret: 'sec-b' },
+    resetEpoch: 'epoch-local-1',
+    logs: [{ action: 'SEEDED', timestamp: '2026-12-27T00:00:00.000Z' }],
+  };
+  const originalJson = JSON.stringify(seedState, null, 2);
+  fs.writeFileSync(dbFile, originalJson, 'utf-8');
+
+  return {
+    dbDir,
+    dbFile,
+    originalJson,
+    backupDir: backupEnv.dir,
+    cleanup: () => {
+      __setLocalDataFileForTesting(null);
+      resetAdapters();
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevNodeEnv;
+      fs.rmSync(dbDir, { recursive: true, force: true });
+      backupEnv.cleanup();
+    },
+  };
+}
+
+function listTempFiles(dir: string): string[] {
+  return fs.readdirSync(dir).filter((name) => name.includes('.tmp-'));
+}
+
+test('P0-3 Local A/G: Successful local restore uses same-dir temp file + fsync + close + atomic rename, verifies all collections, and preserves excluded auth fields', async () => {
+  const localEnv = setupTempLocalDbEnv();
+  const ops: string[] = [];
+  let capturedTmpPath = '';
+
+  try {
+    __setRestoreAdaptersForTesting({
+      atomicFsOps: {
+        openSync: ((p: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+          const pStr = String(p);
+          if (flags === 'wx') {
+            capturedTmpPath = pStr;
+            assert.equal(path.dirname(pStr), localEnv.dbDir, 'Temp file must be created in exact same directory as DATA_FILE');
+            ops.push('open_tmp');
+          } else {
+            ops.push('open_dir');
+          }
+          return fs.openSync(p, flags, mode);
+        }) as typeof fs.openSync,
+        writeSync: ((fd: number, buffer: NodeJS.ArrayBufferView, offset?: number | null, length?: number | null, position?: number | null) => {
+          ops.push('write_tmp');
+          return fs.writeSync(fd, buffer, offset, length, position);
+        }) as typeof fs.writeSync,
+        fsyncSync: ((fd: number) => {
+          ops.push(ops.includes('rename') ? 'fsync_dir' : 'fsync_tmp');
+          return fs.fsyncSync(fd);
+        }) as typeof fs.fsyncSync,
+        closeSync: ((fd: number) => {
+          ops.push(ops.includes('rename') ? 'close_dir' : 'close_tmp');
+          return fs.closeSync(fd);
+        }) as typeof fs.closeSync,
+        renameSync: ((oldPath: fs.PathLike, newPath: fs.PathLike) => {
+          assert.equal(String(oldPath), capturedTmpPath);
+          assert.equal(String(newPath), localEnv.dbFile);
+          assert.ok(fs.existsSync(capturedTmpPath), 'Temp file must exist before rename');
+          ops.push('rename');
+          return fs.renameSync(oldPath, newPath);
+        }) as typeof fs.renameSync,
+      },
+    });
+
+    const incoming = buildFull25Snapshot('LOCAL_NEW');
+    const res = await restoreFullDatabaseSnapshot(incoming, { mode: 'replace' });
+
+    assert.equal(res.success, true);
+    assert.equal(res.atomicity, 'best_effort_non_transactional');
+    assert.equal(res.safetyBackupCreated, true);
+    assert.equal(res.safetyBackupVerified, true);
+
+    // Exact POSIX ordering: open -> write -> fsync -> close -> rename -> open_dir -> fsync_dir -> close_dir
+    assert.ok(ops.indexOf('open_tmp') < ops.indexOf('write_tmp'));
+    assert.ok(ops.indexOf('write_tmp') < ops.indexOf('fsync_tmp'));
+    assert.ok(ops.indexOf('fsync_tmp') < ops.indexOf('close_tmp'));
+    assert.ok(ops.indexOf('close_tmp') < ops.indexOf('rename'));
+    assert.ok(ops.indexOf('rename') < ops.indexOf('fsync_dir'));
+
+    // Zero abandoned temp files left behind
+    assert.deepEqual(listTempFiles(localEnv.dbDir), []);
+
+    // Verify actual on-disk file contents across all 25 collections + excluded fields
+    const onDisk = JSON.parse(fs.readFileSync(localEnv.dbFile, 'utf-8'));
+    assert.deepEqual(Object.keys(onDisk.records), ['27-12-2026_LOCAL_NEW']);
+    assert.deepEqual(Object.keys(onDisk.serials), ['BAT-LOCAL_NEW-1']);
+    assert.ok(onDisk.chargerBoxes.box_LOCAL_NEW_1);
+    assert.equal(onDisk.chargerBoxTransactions[0].id, 'btx_LOCAL_NEW_1');
+    assert.ok(onDisk.chassisSerials['CHS-LOCAL_NEW-1']);
+    assert.ok(onDisk.motorSerials['MTR-LOCAL_NEW-1']);
+    assert.ok(onDisk.controllerSerials['CTL-LOCAL_NEW-1']);
+    assert.ok(onDisk.manufacturingLogs.mfg_LOCAL_NEW_1);
+    assert.equal(onDisk.branchTransfers[0].id, 'tr_LOCAL_NEW_1');
+
+    // Excluded credentials & config preserved on disk
+    assert.equal(onDisk.adminCredentials.hash, 'keep-local-admin-hash');
+    assert.equal(onDisk.branchCredentials.main.hash, 'keep-local-branch-hash');
+    assert.equal(onDisk.sessionSecrets.adminSecret, 'sec-a');
+    assert.equal(onDisk.resetEpoch, 'epoch-local-1');
+
+    // Verified counts match restored collections
+    assert.equal(res.verifiedCounts?.records, 1);
+    assert.equal(res.verifiedCounts?.serials, 1);
+    assert.equal(res.verifiedCounts?.chargerBoxes, 1);
+    assert.equal(res.verifiedCounts?.chargerBoxTransactions, 1);
+    assert.equal(res.verifiedCounts?.transfers, 1);
+  } finally {
+    localEnv.cleanup();
+  }
+});
+
+test('P0-3 Local B/C/D/E/F/H: Temp creation, partial/malformed write, fsync, close, and rename failures leave original DB byte-for-byte intact and clean up temp files', async () => {
+  const localEnv = setupTempLocalDbEnv();
+  const incoming = buildFull25Snapshot('LOCAL_FAIL');
+
+  const scenarios: Array<{
+    name: string;
+    fsOps: Partial<Parameters<typeof writeJsonFileAtomically>[2]>;
+    expectedErr: RegExp;
+  }> = [
+    {
+      name: 'B: temp creation failure (EACCES)',
+      fsOps: {
+        openSync: ((p: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+          if (flags === 'wx') {
+            const e: any = new Error('permission denied');
+            e.code = 'EACCES';
+            throw e;
+          }
+          return fs.openSync(p, flags, mode);
+        }) as typeof fs.openSync,
+      },
+      expectedErr: /permission denied/i,
+    },
+    {
+      name: 'C/H: interrupted partial malformed write (ENOSPC)',
+      fsOps: {
+        writeSync: ((fd: number) => {
+          // Simulate partial malformed JSON written to temp file before disk fills up
+          const partial = Buffer.from('{"records":{"broken":', 'utf-8');
+          fs.writeSync(fd, partial, 0, partial.byteLength);
+          const e: any = new Error('no space left on device');
+          e.code = 'ENOSPC';
+          throw e;
+        }) as unknown as typeof fs.writeSync,
+      },
+      expectedErr: /no space left/i,
+    },
+    {
+      name: 'H: stalled 0-byte write',
+      fsOps: {
+        writeSync: (() => 0) as unknown as typeof fs.writeSync,
+      },
+      expectedErr: /stalled at offset 0/i,
+    },
+    {
+      name: 'D: file fsync failure (EIO)',
+      fsOps: {
+        fsyncSync: (() => {
+          const e: any = new Error('i/o error during fsync');
+          e.code = 'EIO';
+          throw e;
+        }) as typeof fs.fsyncSync,
+      },
+      expectedErr: /i\/o error during fsync/i,
+    },
+    {
+      name: 'F: close failure after fsync',
+      fsOps: {
+        closeSync: ((fd: number) => {
+          fs.closeSync(fd);
+          const e: any = new Error('close failed');
+          e.code = 'EIO';
+          throw e;
+        }) as typeof fs.closeSync,
+      },
+      expectedErr: /close failed/i,
+    },
+    {
+      name: 'E: rename failure (EXDEV)',
+      fsOps: {
+        renameSync: (() => {
+          const e: any = new Error('cross-device link not permitted');
+          e.code = 'EXDEV';
+          throw e;
+        }) as typeof fs.renameSync,
+      },
+      expectedErr: /cross-device link/i,
+    },
+  ];
+
+  try {
+    for (const sc of scenarios) {
+      __setRestoreAdaptersForTesting({ atomicFsOps: sc.fsOps });
+      await assert.rejects(
+        () => restoreFullDatabaseSnapshot(incoming, { mode: 'replace' }),
+        sc.expectedErr,
+        sc.name
+      );
+
+      // Original DB file MUST remain byte-for-byte identical and valid JSON
+      const actualAfter = fs.readFileSync(localEnv.dbFile, 'utf-8');
+      assert.equal(actualAfter, localEnv.originalJson, `${sc.name}: original file must remain untouched`);
+      const parsedAfter = JSON.parse(actualAfter);
+      assert.ok(parsedAfter.records['27-12-2026_LOCAL_ORIG'], `${sc.name}: original records intact`);
+
+      // Zero abandoned temp files left behind
+      assert.deepEqual(listTempFiles(localEnv.dbDir), [], `${sc.name}: temp files must be cleaned up`);
+    }
+  } finally {
+    localEnv.cleanup();
+  }
+});
+
+test('P0-3 Local Post-Rename Verification Failure: Atomically rolls back to exact pre-restore bytes without silently initializing empty DB', async () => {
+  const localEnv = setupTempLocalDbEnv();
+  try {
+    __setRestoreAdaptersForTesting({
+      postRestoreVerifyHook: async () => {
+        throw new Error('simulated post-rename invariant mismatch');
+      },
+    });
+
+    await assert.rejects(
+      () => restoreFullDatabaseSnapshot(buildFull25Snapshot('LOCAL_BAD_VERIFY'), { mode: 'replace' }),
+      /atomically restored and byte-verified from pre-restore state/i
+    );
+
+    // Exact original bytes restored (NOT empty DB, NOT partial restore)
+    const afterRollback = fs.readFileSync(localEnv.dbFile, 'utf-8');
+    assert.equal(afterRollback, localEnv.originalJson);
+    assert.deepEqual(listTempFiles(localEnv.dbDir), []);
+
+    // Also test read-back corruption returning malformed JSON triggers rollback
+    __setRestoreAdaptersForTesting({
+      atomicFsOps: {
+        readFileSync: ((p: fs.PathLike, enc?: any) => {
+          const stack = new Error().stack || '';
+          if (String(p) === localEnv.dbFile && stack.includes('readLocalFileStrict')) {
+            // Return valid JSON only for the pre-restore read; corrupt the first post-rename read
+            if (!(globalThis as any).__p03_corrupted_once) {
+              (globalThis as any).__p03_corrupted_once = 'seen_pre';
+              return fs.readFileSync(p, enc);
+            }
+            if ((globalThis as any).__p03_corrupted_once === 'seen_pre') {
+              (globalThis as any).__p03_corrupted_once = 'corrupted';
+              return Buffer.from('{corrupted-json', 'utf-8');
+            }
+          }
+          return fs.readFileSync(p, enc);
+        }) as typeof fs.readFileSync,
+      },
+    });
+    delete (globalThis as any).__p03_corrupted_once;
+
+    await assert.rejects(
+      () => restoreFullDatabaseSnapshot(buildFull25Snapshot('LOCAL_CORRUPT_READ'), { mode: 'replace' }),
+      /post-rename verification failed.*atomically restored/i
+    );
+    assert.equal(fs.readFileSync(localEnv.dbFile, 'utf-8'), localEnv.originalJson);
+    delete (globalThis as any).__p03_corrupted_once;
+  } finally {
+    delete (globalThis as any).__p03_corrupted_once;
+    localEnv.cleanup();
+  }
+});
+
+test('P0-3 Local I: Normal local database persistence continues working with atomic file replacement', async () => {
+  const localEnv = setupTempLocalDbEnv();
+  try {
+    const res = await saveRecordWithStatus({
+      date: '30-12-2026',
+      branchId: 'main_branch',
+      stock: { b1: 11 },
+      inStock: { b1: 11 },
+      outStock: {},
+      lastModified: new Date().toISOString(),
+    } as any);
+    assert.ok(res.record && res.record.date === '30-12-2026');
+
+    const onDisk = JSON.parse(fs.readFileSync(localEnv.dbFile, 'utf-8'));
+    assert.ok(onDisk.records['main_branch::30-12-2026'] || onDisk.records['30-12-2026']);
+    assert.ok(onDisk.records['27-12-2026_LOCAL_ORIG'], 'Existing local records preserved');
+    assert.deepEqual(listTempFiles(localEnv.dbDir), []);
+  } finally {
+    localEnv.cleanup();
+  }
+});
+
