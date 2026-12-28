@@ -10,6 +10,7 @@ import {
   __setDbAdaptersForTesting,
   __setLocalDataFileForTesting,
   __setReconciliationAdaptersForTesting,
+  __setRestoreAdaptersForTesting,
   __withPgSavepointForTesting,
   ConcurrentWriteConflictError,
   PgTxAbortedError,
@@ -17,15 +18,23 @@ import {
   ReconciliationConflictError,
   ReconciliationRollbackError,
   ReconciliationStaleReportError,
+  RemoteDbUnavailableError,
   applyReconciliationWithReport,
   approveAndApplyReconciliationCorrection,
+  backupPermanentCodebase,
+  factoryResetAllData,
+  factoryResetBranchData,
+  factoryResetCategoryData,
   generateReconciliationReport,
+  purgeSerialLessStockServer,
+  reconcileZeroStockAndExcessSerialsServer,
   recordSyncTombstone,
+  restoreAndVerifySupabaseIndividualSerial,
+  restoreFullDatabaseSnapshot,
   saveChargerSerialWithStatus,
   saveRecordWithStatus,
   saveSerialWithStatus,
   __callRemoteRpcForTesting,
-  restoreAndVerifySupabaseIndividualSerial,
 } from '../server/db.ts';
 import {
   DEFAULT_BATTERY_COLUMNS,
@@ -176,8 +185,12 @@ function createSimulatedSupabaseWithAtomicRpc(opts: {
   initialStockRecords?: Record<string, any>;
   initialMetadata?: Record<string, any>;
   failRpcAt?: 'serial_update' | 'stock_upsert' | 'audit_insert' | 'tombstone_first' | 'tombstone_second' | 'missing_rpc';
+  failIndividualRpcAt?: 'audit_insert' | 'tombstone_insert';
+  failRestoreRpcAt?: 'metadata_write' | 'count_mismatch' | 'maintenance_lock';
+  failFactoryResetAt?: 'maintenance_lock' | 'infra_error';
   onBeforeRpcCommit?: (payload: any, stores: any) => void;
   onBetweenValidationAndMutation?: (payload: any, stores: any) => void;
+  onBeforeMaintenanceRpc?: (fnName: string, payload: any, stores: any) => Promise<void> | void;
 }) {
   const serialStore = new Map<string, any>(Object.entries(clone(opts.initialBatterySerials || {})));
   const stockStore = new Map<string, any>(Object.entries(clone(opts.initialStockRecords || {})));
@@ -185,16 +198,52 @@ function createSimulatedSupabaseWithAtomicRpc(opts: {
   const auditStore: any[] = [];
   const tombstoneStore: any[] = [];
   const rpcCalls: any[] = [];
+  const rpcHistory: Array<{ fnName: string; args: any }> = [];
+  const directTableMutations: Array<{ table: string; op: string }> = [];
 
   const state = {
     failRpcAt: opts.failRpcAt || null,
+    failIndividualRpcAt: opts.failIndividualRpcAt || null,
+    failRestoreRpcAt: opts.failRestoreRpcAt || null,
+    failFactoryResetAt: opts.failFactoryResetAt || null,
     concurrentHookFired: false,
     betweenHookFired: false,
+    maintenanceLockActive: false,
+  };
+
+  const maintenanceLockError = () => ({
+    code: '40001',
+    message: 'Maintenance lock active (system:maintenance)',
+    details: 'MAINTENANCE_LOCK_ACTIVE',
+  });
+
+  const snapshotAllStores = () => ({
+    serials: clone(Array.from(serialStore.entries())),
+    stocks: clone(Array.from(stockStore.entries())),
+    metas: clone(Array.from(metaStore.entries())),
+    audits: clone(auditStore),
+    tombs: clone(tombstoneStore),
+  });
+
+  const restoreAllStores = (snap: ReturnType<typeof snapshotAllStores>) => {
+    serialStore.clear();
+    for (const [k, v] of snap.serials) serialStore.set(k, v);
+    stockStore.clear();
+    for (const [k, v] of snap.stocks) stockStore.set(k, v);
+    metaStore.clear();
+    for (const [k, v] of snap.metas) metaStore.set(k, v);
+    auditStore.length = 0;
+    auditStore.push(...snap.audits);
+    tombstoneStore.length = 0;
+    tombstoneStore.push(...snap.tombs);
   };
 
   const client: any = {
     rpc: async (fnName: string, args: any) => {
+      rpcHistory.push({ fnName, args: clone(args) });
+
       if (fnName === 'rpc_conditional_write_stock_record') {
+        if (state.maintenanceLockActive) return { data: null, error: maintenanceLockError() };
         const { p_date, p_expected_exists, p_expected_data, p_data } = args || {};
         if (p_expected_exists) {
           if (!stockStore.has(p_date) || !stableEquals(stockStore.get(p_date), p_expected_data)) {
@@ -217,6 +266,7 @@ function createSimulatedSupabaseWithAtomicRpc(opts: {
       }
 
       if (fnName === 'rpc_conditional_delete_stock_record') {
+        if (state.maintenanceLockActive) return { data: null, error: maintenanceLockError() };
         const { p_date, p_expected_data } = args || {};
         if (stockStore.has(p_date)) {
           if (!stableEquals(stockStore.get(p_date), p_expected_data)) {
@@ -232,6 +282,7 @@ function createSimulatedSupabaseWithAtomicRpc(opts: {
       }
 
       if (fnName === 'rpc_conditional_write_battery_serial') {
+        if (state.maintenanceLockActive) return { data: null, error: maintenanceLockError() };
         const { p_serial_no, p_expected_exists, p_expected_data, p_data } = args || {};
         if (p_expected_exists) {
           if (!serialStore.has(p_serial_no) || !stableEquals(serialStore.get(p_serial_no), p_expected_data)) {
@@ -254,6 +305,7 @@ function createSimulatedSupabaseWithAtomicRpc(opts: {
       }
 
       if (fnName === 'rpc_conditional_delete_battery_serial') {
+        if (state.maintenanceLockActive) return { data: null, error: maintenanceLockError() };
         const { p_serial_no, p_expected_data } = args || {};
         if (serialStore.has(p_serial_no)) {
           if (!stableEquals(serialStore.get(p_serial_no), p_expected_data)) {
@@ -269,6 +321,7 @@ function createSimulatedSupabaseWithAtomicRpc(opts: {
       }
 
       if (fnName === 'rpc_conditional_bulk_write_battery_serials') {
+        if (state.maintenanceLockActive) return { data: null, error: maintenanceLockError() };
         const items: any[] = args?.p_items || [];
         const snap = clone(Array.from(serialStore.entries()));
         for (const it of items) {
@@ -295,6 +348,7 @@ function createSimulatedSupabaseWithAtomicRpc(opts: {
       }
 
       if (fnName === 'rpc_conditional_write_metadata') {
+        if (state.maintenanceLockActive) return { data: null, error: maintenanceLockError() };
         const { p_key, p_expected_exists, p_expected_data, p_data } = args || {};
         if (p_expected_exists) {
           if (!metaStore.has(p_key) || !stableEquals(metaStore.get(p_key), p_expected_data)) {
@@ -317,6 +371,7 @@ function createSimulatedSupabaseWithAtomicRpc(opts: {
       }
 
       if (fnName === 'rpc_conditional_write_metadata_batch') {
+        if (state.maintenanceLockActive) return { data: null, error: maintenanceLockError() };
         const items: any[] = args?.p_items || [];
         const snap = clone(Array.from(metaStore.entries()));
         for (const it of items) {
@@ -343,49 +398,198 @@ function createSimulatedSupabaseWithAtomicRpc(opts: {
       }
 
       if (fnName === 'rpc_apply_individual_reconciliation_correction') {
+        if (state.maintenanceLockActive) return { data: null, error: maintenanceLockError() };
         const p = args?.p_payload || args;
-        const { targetKey, expectedData, newData, operation, auditRecord, tombstone } = p;
-        if (!serialStore.has(targetKey) || !stableEquals(serialStore.get(targetKey), expectedData)) {
-          return {
-            data: null,
-            error: { code: '40001', message: `Stale or concurrently modified serial: ${targetKey}`, details: 'CONFLICT_STALE_DATA' },
-          };
+        const { category, targetKey, metaKey, expectedData, newData, operation, auditRecord, tombstone } = p;
+        const snap = snapshotAllStores();
+        try {
+          if (auditRecord && auditStore.some((a) => a.report_id === auditRecord.reportId && a.discrepancy_id === auditRecord.discrepancyId)) {
+            return {
+              data: null,
+              error: { code: '23505', message: 'Duplicate reconciliation correction audit', details: 'DUPLICATE_RECONCILIATION_CORRECTION' },
+            };
+          }
+          if (category === 'battery' || !metaKey) {
+            if (!serialStore.has(targetKey) || !stableEquals(serialStore.get(targetKey), expectedData)) {
+              return {
+                data: null,
+                error: { code: '40001', message: `Stale or concurrently modified serial: ${targetKey}`, details: 'CONFLICT_STALE_DATA' },
+              };
+            }
+            if (operation === 'delete') {
+              serialStore.delete(targetKey);
+            } else if (newData) {
+              serialStore.set(targetKey, clone(newData));
+            }
+          } else {
+            if (!metaStore.has(metaKey) || !stableEquals(metaStore.get(metaKey), expectedData)) {
+              return {
+                data: null,
+                error: { code: '40001', message: `Stale or concurrently modified metadata key: ${metaKey}`, details: 'CONFLICT_STALE_DATA' },
+              };
+            }
+            metaStore.set(metaKey, clone(newData));
+          }
+          if (state.failIndividualRpcAt === 'audit_insert') {
+            throw { code: '53300', message: 'Simulated individual audit insert failure inside RPC' };
+          }
+          if (auditRecord) {
+            auditStore.push({
+              correction_id: auditRecord.correctionId,
+              report_id: auditRecord.reportId,
+              discrepancy_id: auditRecord.discrepancyId,
+            });
+          }
+          if (state.failIndividualRpcAt === 'tombstone_insert') {
+            throw { code: '53300', message: 'Simulated individual tombstone insert failure inside RPC' };
+          }
+          let tombstoneId: number | undefined;
+          if (tombstone) {
+            tombstoneId = tombstoneStore.length + 1;
+            tombstoneStore.push(clone(tombstone));
+          }
+          return { data: { ok: true, corrected: true, tombstoneId }, error: null };
+        } catch (err: any) {
+          restoreAllStores(snap);
+          return { data: null, error: err };
         }
-        if (operation === 'delete') {
-          serialStore.delete(targetKey);
-        } else if (newData) {
-          serialStore.set(targetKey, clone(newData));
-        }
-        if (auditRecord) auditStore.push(auditRecord);
-        if (tombstone) tombstoneStore.push(tombstone);
-        return { data: { ok: true, corrected: true }, error: null };
       }
 
       if (fnName === 'rpc_restore_full_snapshot') {
+        if (state.maintenanceLockActive || state.failRestoreRpcAt === 'maintenance_lock') {
+          return { data: null, error: maintenanceLockError() };
+        }
         const p = args?.p_payload || args;
-        if (p.expectedStockCount !== undefined && p.stockRecords && p.stockRecords.length !== p.expectedStockCount) {
-          return {
-            data: null,
-            error: { code: 'P0001', message: 'Restoration count verification failed.' },
-          };
+        const snap = snapshotAllStores();
+        state.maintenanceLockActive = true;
+        try {
+          if (opts.onBeforeMaintenanceRpc) {
+            await opts.onBeforeMaintenanceRpc(fnName, p, { serialStore, stockStore, metaStore, auditStore, tombstoneStore });
+          }
+          if (p.mode === 'replace') {
+            stockStore.clear();
+          }
+          for (const sr of p.stockRecords || []) {
+            stockStore.set(sr.date, clone(sr.data));
+          }
+          if (p.hasSerials) {
+            if (p.mode === 'replace') {
+              serialStore.clear();
+            }
+            for (const s of p.batterySerials || []) {
+              serialStore.set(s.serialNo, clone(s.data));
+            }
+          }
+          for (const m of p.metadataEntries || []) {
+            if (state.failRestoreRpcAt === 'metadata_write') {
+              throw { code: '53300', message: 'Simulated metadata write failure during atomic restore' };
+            }
+            metaStore.set(m.key, clone(m.data));
+          }
+          if (
+            state.failRestoreRpcAt === 'count_mismatch' ||
+            (p.expectedStockCount !== undefined && stockStore.size !== p.expectedStockCount) ||
+            (p.hasSerials && p.expectedSerialCount !== undefined && serialStore.size !== p.expectedSerialCount)
+          ) {
+            throw { code: 'P0001', message: 'Restoration count verification failed.' };
+          }
+          return { data: { ok: true, stockWritten: stockStore.size, serialsWritten: serialStore.size }, error: null };
+        } catch (err: any) {
+          restoreAllStores(snap);
+          return { data: null, error: err };
+        } finally {
+          state.maintenanceLockActive = false;
         }
-        stockStore.clear();
-        for (const sr of p.stockRecords || []) {
-          stockStore.set(sr.date, clone(sr.data));
-        }
-        return { data: { ok: true, stockWritten: stockStore.size }, error: null };
       }
 
       if (fnName === 'rpc_factory_reset_branch' || fnName === 'rpc_factory_reset_category' || fnName === 'rpc_factory_reset_all') {
-        return { data: { ok: true, reset: true }, error: null };
+        if (state.failFactoryResetAt === 'infra_error') {
+          return { data: null, error: { code: '08006', message: 'Connection refused ECONNREFUSED' } };
+        }
+        if (state.maintenanceLockActive || state.failFactoryResetAt === 'maintenance_lock') {
+          return { data: null, error: maintenanceLockError() };
+        }
+        const p = args?.p_payload || args;
+        const snap = snapshotAllStores();
+        state.maintenanceLockActive = true;
+        try {
+          if (opts.onBeforeMaintenanceRpc) {
+            await opts.onBeforeMaintenanceRpc(fnName, p, { serialStore, stockStore, metaStore, auditStore, tombstoneStore });
+          }
+          if (fnName === 'rpc_factory_reset_all') {
+            stockStore.clear();
+            for (const sr of p.stockRecords || []) stockStore.set(sr.date, clone(sr.data));
+            serialStore.clear();
+            for (const m of p.metadataEntries || []) metaStore.set(m.key, clone(m.data));
+          } else if (fnName === 'rpc_factory_reset_branch') {
+            const bId = p.branchId;
+            for (const [k, v] of Array.from(stockStore.entries())) {
+              const recBranch = v?.branchId || (k.includes('::') ? k.split('::')[0] : 'chandravadni_naka');
+              if (recBranch === bId) stockStore.delete(k);
+            }
+            if (p.freshBatteryRecord && p.freshKey) {
+              stockStore.set(p.freshKey, clone(p.freshBatteryRecord));
+            }
+            for (const [sn, s] of Array.from(serialStore.entries())) {
+              if ((s?.branchId || 'chandravadni_naka') === bId) serialStore.delete(sn);
+            }
+            const pruneLedgerMap = (metaKey: string, freshRec?: any) => {
+              const cur = metaStore.get(metaKey) || {};
+              const next: Record<string, any> = {};
+              for (const [k, v] of Object.entries(cur)) {
+                const rb = (v as any)?.branchId || (k.includes('::') ? k.split('::')[0] : 'chandravadni_naka');
+                if (rb !== bId) next[k] = v;
+              }
+              if (freshRec && p.freshKey) next[p.freshKey] = clone(freshRec);
+              metaStore.set(metaKey, next);
+            };
+            pruneLedgerMap('charger_ledgers', p.freshChargerRecord);
+            pruneLedgerMap('vehicle_ledgers', p.freshVehicleRecord);
+            for (const serKey of ['charger_serials', 'vehicle_serials']) {
+              const cur = metaStore.get(serKey) || {};
+              const next: Record<string, any> = {};
+              for (const [sn, s] of Object.entries(cur)) {
+                if (((s as any)?.branchId || 'chandravadni_naka') !== bId) next[sn] = s;
+              }
+              metaStore.set(serKey, next);
+            }
+            if (Array.isArray(metaStore.get('branch_transfers'))) {
+              metaStore.set(
+                'branch_transfers',
+                (metaStore.get('branch_transfers') as any[]).filter(
+                  (t) => t.fromBranchId !== bId && t.toBranchId !== bId
+                )
+              );
+            }
+          } else if (fnName === 'rpc_factory_reset_category') {
+            if (p.category === 'battery') {
+              stockStore.clear();
+              for (const sr of p.freshBatteryRecords || []) stockStore.set(sr.date, clone(sr.data));
+              serialStore.clear();
+            }
+            for (const m of p.metadataEntries || []) {
+              metaStore.set(m.key, clone(m.data));
+            }
+          }
+          return { data: { ok: true, reset: true }, error: null };
+        } catch (err: any) {
+          restoreAllStores(snap);
+          return { data: null, error: err };
+        } finally {
+          state.maintenanceLockActive = false;
+        }
       }
 
       if (fnName === 'rpc_cleanup_negative_stock_battery') {
+        if (state.maintenanceLockActive) return { data: null, error: maintenanceLockError() };
         return { data: { ok: true, cleaned: true }, error: null };
       }
 
       if (fnName !== 'rpc_apply_reconciliation_bulk') {
         return { data: null, error: { code: '42883', message: `Unknown RPC ${fnName}` } };
+      }
+      if (state.maintenanceLockActive) {
+        return { data: null, error: maintenanceLockError() };
       }
       const p = args?.p_payload;
       rpcCalls.push(clone(p));
@@ -660,6 +864,7 @@ function createSimulatedSupabaseWithAtomicRpc(opts: {
         },
         update: (payload: any) => ({
           eq: async (k: string, v: any) => {
+            directTableMutations.push({ table, op: 'update' });
             if (table === 'battery_serials' && k === 'serial_no') {
               serialStore.set(v, clone(payload.data));
             }
@@ -668,6 +873,7 @@ function createSimulatedSupabaseWithAtomicRpc(opts: {
         }),
         upsert: (payload: any) => {
           const exec = async () => {
+            directTableMutations.push({ table, op: 'upsert' });
             const rows = Array.isArray(payload) ? payload : [payload];
             for (const row of rows) {
               if (table === 'battery_serials') serialStore.set(row.serial_no, clone(row.data));
@@ -683,11 +889,13 @@ function createSimulatedSupabaseWithAtomicRpc(opts: {
         },
         delete: () => ({
           eq: async (k: string, v: any) => {
+            directTableMutations.push({ table, op: 'delete' });
             if (table === 'battery_serials' && k === 'serial_no') serialStore.delete(v);
             if (table === 'battery_metadata' && k === 'key') metaStore.delete(v);
             return { data: null, error: null };
           },
           in: async (k: string, vals: any[]) => {
+            directTableMutations.push({ table, op: 'delete' });
             if (table === 'battery_serials' && k === 'serial_no') {
               for (const v of vals) serialStore.delete(v);
             }
@@ -729,7 +937,18 @@ function createSimulatedSupabaseWithAtomicRpc(opts: {
     },
   };
 
-  return { client, serialStore, stockStore, metaStore, auditStore, tombstoneStore, rpcCalls, state };
+  return {
+    client,
+    serialStore,
+    stockStore,
+    metaStore,
+    auditStore,
+    tombstoneStore,
+    rpcCalls,
+    rpcHistory,
+    directTableMutations,
+    state,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -2365,15 +2584,13 @@ test('P0-4.3 #31 [SIMULATED SUPABASE RPC]: Individual reconciliation correction 
       { id: 'e2', timestamp: '2026-12-21T10:00:00.000Z', date: '21-12-2026', type: 'out', cause: 'sale', branchId: 'chandravadni_naka' },
     ],
   });
-  const ctx = setupIsolatedEnv({
-    serials: { 'BAT-IND-31': original },
-    records: {
+  const ctx = setupIsolatedEnv();
+  const sb = createSimulatedSupabaseWithAtomicRpc({
+    initialBatterySerials: { 'BAT-IND-31': original },
+    initialStockRecords: {
       '20-12-2026': makeBatteryDayRecord({ stock: { '60x24_flat': 1 }, inStock: { '60x24_flat': 1 } }),
       '21-12-2026': makeBatteryDayRecord({ date: '21-12-2026', stock: { '60x24_flat': 0 }, outStock: { '60x24_flat': 1 } }),
     },
-  });
-  const sb = createSimulatedSupabaseWithAtomicRpc({
-    initialBatterySerials: { 'BAT-IND-31': original },
   });
 
   try {
@@ -2388,9 +2605,10 @@ test('P0-4.3 #31 [SIMULATED SUPABASE RPC]: Individual reconciliation correction 
     const discrepancy = report.discrepancies.find((d) => d.serialNo === 'BAT-IND-31');
     assert.ok(discrepancy);
 
+    const competing = { ...original, status: 'dispatched', outwardPartner: 'CompetingInstance' };
     __setReconciliationAdaptersForTesting({
-      beforeApplyWrite: async () => {
-        sb.serialStore.set('BAT-IND-31', { ...original, status: 'dispatched' });
+      beforeRpcApply: async () => {
+        sb.serialStore.set('BAT-IND-31', competing);
       },
     });
 
@@ -2406,6 +2624,8 @@ test('P0-4.3 #31 [SIMULATED SUPABASE RPC]: Individual reconciliation correction 
         }),
       (err: any) => err instanceof ConcurrentWriteConflictError && err.statusCode === 409
     );
+    assert.equal(sb.serialStore.get('BAT-IND-31').outwardPartner, 'CompetingInstance');
+    assert.equal(sb.auditStore.length, 0);
   } finally {
     ctx.cleanup();
   }
@@ -2415,14 +2635,24 @@ test('P0-4.3 #31 [SIMULATED SUPABASE RPC]: Individual reconciliation correction 
 // 32. Individual reconciliation correction versus concurrent metadata update
 // ---------------------------------------------------------------------------
 test('P0-4.3 #32 [SIMULATED SUPABASE RPC]: Individual reconciliation correction versus concurrent metadata update raises 409 conflict', async () => {
-  const serialsMap = { 'CHG-32': makeSerial({ serialNo: 'CHG-32', status: 'active' }) };
-  const ctx = setupIsolatedEnv({
-    chargerSerials: serialsMap,
+  const chargerOrig = makeSerial({
+    serialNo: 'CHG-32',
+    modelId: '48v_chg',
+    modelName: '48V Charger',
+    status: 'dispatched',
+    history: [
+      { id: 'c1', timestamp: '2026-12-20T10:00:00.000Z', date: '20-12-2026', type: 'in', cause: 'inward', branchId: 'chandravadni_naka' },
+    ],
   });
+  const ctx = setupIsolatedEnv();
   const sb = createSimulatedSupabaseWithAtomicRpc({
-    initialMetadata: { charger_serials: serialsMap },
+    initialMetadata: {
+      charger_serials: { 'CHG-32': chargerOrig },
+      charger_ledgers: {
+        'chandravadni_naka::20-12-2026': makeBatteryDayRecord({ stock: { '48v_chg': 1 }, inStock: { '48v_chg': 1 } }),
+      },
+    },
   });
-  sb.metaStore.set('charger_serials', { 'CHG-32': { ...serialsMap['CHG-32'], status: 'dispatched' } });
 
   try {
     __setDbAdaptersForTesting({
@@ -2433,8 +2663,18 @@ test('P0-4.3 #32 [SIMULATED SUPABASE RPC]: Individual reconciliation correction 
     });
 
     const report = await generateReconciliationReport({ categories: ['charger'] });
-    const discrepancy = report.discrepancies.find((d) => d.actionability === 'correctable');
+    const discrepancy = report.discrepancies.find((d) => d.serialNo === 'CHG-32' && d.actionability === 'correctable');
     assert.ok(discrepancy);
+
+    // Competing metadata update after report validation, right before RPC runs
+    __setReconciliationAdaptersForTesting({
+      beforeRpcApply: async () => {
+        sb.metaStore.set('charger_serials', {
+          'CHG-32': { ...chargerOrig, notes: 'Updated concurrently before RPC' },
+          'CHG-OTHER': makeSerial({ serialNo: 'CHG-OTHER', modelId: '48v_chg', modelName: '48V Charger' }),
+        });
+      },
+    });
 
     await assert.rejects(
       () =>
@@ -2448,18 +2688,36 @@ test('P0-4.3 #32 [SIMULATED SUPABASE RPC]: Individual reconciliation correction 
         }),
       (err: any) => err instanceof ConcurrentWriteConflictError && err.statusCode === 409
     );
+    assert.ok(sb.metaStore.get('charger_serials')['CHG-OTHER']);
+    assert.equal(sb.metaStore.get('charger_serials')['CHG-32'].notes, 'Updated concurrently before RPC');
+    assert.equal(sb.auditStore.length, 0);
   } finally {
     ctx.cleanup();
   }
 });
 
 // ---------------------------------------------------------------------------
-// 33. Restoration cannot overwrite a newer serial record
+// 33. Restoration cannot overwrite a newer serial record / backup sync & restore isolation
 // ---------------------------------------------------------------------------
-test('P0-4.3 #33 [SIMULATED PG RPC]: Full snapshot restoration respects system:maintenance exclusive lock and count verification', async () => {
+test('P0-4.3 #33 [SIMULATED RESTORE + CONCURRENCY]: Atomic full restoration enforces maintenance lock & backup sync cannot overwrite newer serial', async () => {
   const ctx = setupIsolatedEnv();
+  const newerSerial = makeSerial({
+    serialNo: 'BAT-33',
+    status: 'dispatched',
+    outwardDate: '25-12-2026',
+    history: [
+      { id: 'e1', timestamp: '2026-12-20T10:00:00.000Z', date: '20-12-2026', type: 'in', cause: 'inward', branchId: 'chandravadni_naka' },
+      { id: 'e2', timestamp: '2026-12-25T10:00:00.000Z', date: '25-12-2026', type: 'out', cause: 'sale', branchId: 'chandravadni_naka' },
+    ],
+  });
+  const staleSerialFromClient = makeSerial({
+    serialNo: 'BAT-33',
+    status: 'in_stock',
+    inwardDate: '20-12-2026',
+  });
   const sb = createSimulatedSupabaseWithAtomicRpc({
-    initialBatterySerials: { 'BAT-33': makeSerial({ serialNo: 'BAT-33' }) },
+    initialBatterySerials: { 'BAT-33': newerSerial },
+    initialStockRecords: { '25-12-2026': makeBatteryDayRecord({ date: '25-12-2026', stock: { '60x24_flat': 0 } }) },
   });
 
   try {
@@ -2470,20 +2728,70 @@ test('P0-4.3 #33 [SIMULATED PG RPC]: Full snapshot restoration respects system:m
       isSupabaseReady: true,
     });
 
-    const res = await __callRemoteRpcForTesting('rpc_restore_full_snapshot', {
-      mode: 'replace',
-      hasSerials: true,
-      safetyBackupSha256: 'sha256_mock',
-      stockRecords: [{ date: '20-12-2026', data: makeBatteryDayRecord() }],
-      batterySerials: [{ serialNo: 'BAT-33', data: makeSerial({ serialNo: 'BAT-33', status: 'active' }) }],
-      metadataEntries: [],
-      expectedStockCount: 1,
-      expectedSerialCount: 1,
-      tombstones: [],
+    // Older serial uploaded via backupPermanentCodebase must NOT overwrite newer server serial
+    const bkpRes = await backupPermanentCodebase(undefined, { 'BAT-33': staleSerialFromClient as any });
+    assert.equal(bkpRes.success, true);
+    assert.equal(sb.serialStore.get('BAT-33').status, 'dispatched');
+    assert.equal(sb.rpcHistory.length, 0);
+
+    // Full snapshot restore atomically updates stock + serials + metadata with count verification and maintenance lock
+    let concurrentWriteErr: any = null;
+    const sbWithHook = createSimulatedSupabaseWithAtomicRpc({
+      initialBatterySerials: { 'BAT-33': newerSerial },
+      initialStockRecords: { '25-12-2026': makeBatteryDayRecord({ date: '25-12-2026' }) },
+      onBeforeMaintenanceRpc: async () => {
+        try {
+          await saveSerialWithStatus(makeSerial({ serialNo: 'BAT-33-RACE' }) as any);
+        } catch (err) {
+          concurrentWriteErr = err;
+        }
+      },
     });
-    assert.equal(res.ok, true);
-    assert.equal(res.stockWritten, 1);
+    __setDbAdaptersForTesting({
+      pgPool: null,
+      isPostgresConnected: false,
+      supabaseClient: sbWithHook.client,
+      isSupabaseReady: true,
+    });
+    __setRestoreAdaptersForTesting({
+      uploadSafetyBackup: async () => ({
+        success: true,
+        cloudUrl: 'mock://safety',
+        cloudinaryConfigured: false,
+        uploadedToCloudinary: false,
+        uploadedExcelToCloudinary: false,
+        localBackupPath: '',
+        timestamp: new Date().toISOString(),
+      }),
+      verifySafetyBackup: async () => ({
+        verified: true,
+        source: 'cloudinary',
+        bytes: 1,
+        sha256: 'mock',
+      }),
+    });
+
+    const restoreRes = await restoreFullDatabaseSnapshot(
+      {
+        version: 1,
+        app: 'battery-stock-register',
+        state: {
+          records: { '26-12-2026': makeBatteryDayRecord({ date: '26-12-2026', stock: { '60x24_flat': 2 } }) },
+          serials: {
+            'BAT-33-RESTORED': makeSerial({ serialNo: 'BAT-33-RESTORED' }),
+          },
+        },
+      },
+      { mode: 'replace' }
+    );
+    assert.equal(restoreRes.success, true);
+    assert.equal(restoreRes.verifiedCounts?.records, 1);
+    assert.equal(restoreRes.verifiedCounts?.serials, 1);
+    assert.ok(concurrentWriteErr instanceof ConcurrentWriteConflictError && concurrentWriteErr.statusCode === 409);
+    assert.equal(sbWithHook.serialStore.has('BAT-33-RACE'), false);
+    assert.ok(sbWithHook.serialStore.has('BAT-33-RESTORED'));
   } finally {
+    __setRestoreAdaptersForTesting({});
     ctx.cleanup();
   }
 });
@@ -2491,7 +2799,7 @@ test('P0-4.3 #33 [SIMULATED PG RPC]: Full snapshot restoration respects system:m
 // ---------------------------------------------------------------------------
 // 34. Factory reset cannot race with an inventory writer
 // ---------------------------------------------------------------------------
-test('P0-4.3 #34 [SIMULATED MAINTENANCE LOCK]: Normal writer fails fast with MAINTENANCE_LOCK_ACTIVE when factory reset holds exclusive maintenance lock', async () => {
+test('P0-4.3 #34 [SIMULATED MAINTENANCE LOCK]: Overlapping inventory & reconciliation writers fail fast with 409 when factoryResetAllData holds exclusive maintenance lock', async () => {
   const original = makeSerial({
     serialNo: 'BAT-MAINT-34',
     status: 'in_stock',
@@ -2501,23 +2809,30 @@ test('P0-4.3 #34 [SIMULATED MAINTENANCE LOCK]: Normal writer fails fast with MAI
     ],
   });
   const ctx = setupIsolatedEnv();
+  let racingRecordErr: any = null;
+  let racingSerialErr: any = null;
+
   const sb = createSimulatedSupabaseWithAtomicRpc({
     initialBatterySerials: { 'BAT-MAINT-34': original },
     initialStockRecords: {
       '20-12-2026': makeBatteryDayRecord({ stock: { '60x24_flat': 1 }, inStock: { '60x24_flat': 1 } }),
       '21-12-2026': makeBatteryDayRecord({ date: '21-12-2026', stock: { '60x24_flat': 0 }, outStock: { '60x24_flat': 1 } }),
     },
+    onBeforeMaintenanceRpc: async () => {
+      try {
+        await saveRecordWithStatus(
+          makeBatteryDayRecord({ date: '22-12-2026', stock: { '60x24_flat': 3 } }) as any
+        );
+      } catch (err) {
+        racingRecordErr = err;
+      }
+      try {
+        await saveSerialWithStatus(makeSerial({ serialNo: 'BAT-RACING-34' }) as any);
+      } catch (err) {
+        racingSerialErr = err;
+      }
+    },
   });
-  const baseRpc = sb.client.rpc;
-  sb.client.rpc = async (fnName: string, args: any) => {
-    if (fnName === 'rpc_apply_individual_reconciliation_correction') {
-      return {
-        data: null,
-        error: { code: '40001', message: 'Maintenance lock active', details: 'MAINTENANCE_LOCK_ACTIVE' },
-      };
-    }
-    return baseRpc(fnName, args);
-  };
 
   try {
     __setDbAdaptersForTesting({
@@ -2526,24 +2841,12 @@ test('P0-4.3 #34 [SIMULATED MAINTENANCE LOCK]: Normal writer fails fast with MAI
       supabaseClient: sb.client,
       isSupabaseReady: true,
     });
-    const report = await generateReconciliationReport({ categories: ['battery'] });
-    const discrepancy = report.discrepancies.find((d) => d.serialNo === 'BAT-MAINT-34');
-    assert.ok(discrepancy);
-
-    await assert.rejects(
-      () =>
-        approveAndApplyReconciliationCorrection({
-          reportId: report.reportId!,
-          discrepancyId: discrepancy.id,
-          action: discrepancy.proposedCorrection!.action,
-          expectedRecordVersion: discrepancy.recordVersion!,
-          confirmedByAdmin: true,
-          adminUserId: 'admin',
-        }),
-      (err: any) => err instanceof ConcurrentWriteConflictError && err.statusCode === 409
-    );
-    assert.equal(sb.serialStore.get('BAT-MAINT-34').status, 'in_stock');
-    assert.equal(sb.auditStore.length, 0);
+    const resetRes = await factoryResetAllData();
+    assert.equal(resetRes.success, true);
+    assert.ok(racingRecordErr instanceof ConcurrentWriteConflictError && racingRecordErr.statusCode === 409);
+    assert.ok(racingSerialErr instanceof ConcurrentWriteConflictError && racingSerialErr.statusCode === 409);
+    assert.equal(sb.serialStore.has('BAT-RACING-34'), false);
+    assert.equal(sb.stockStore.has('22-12-2026'), false);
   } finally {
     ctx.cleanup();
   }
@@ -2552,14 +2855,42 @@ test('P0-4.3 #34 [SIMULATED MAINTENANCE LOCK]: Normal writer fails fast with MAI
 // ---------------------------------------------------------------------------
 // 35. Branch reset cannot overwrite concurrent branch inventory
 // ---------------------------------------------------------------------------
-test('P0-4.3 #35 [SIMULATED BRANCH RESET]: Factory reset branch RPC preserves other branches data', async () => {
+test('P0-4.3 #35 [SIMULATED BRANCH RESET]: factoryResetBranchData preserves other branches and rejects overlapping branch writes with 409', async () => {
   const ctx = setupIsolatedEnv();
   const chargerLedgers = {
     'chandravadni_naka::20-12-2026': makeBatteryDayRecord({ branchId: 'chandravadni_naka' }),
-    'gwalior_branch::20-12-2026': makeBatteryDayRecord({ branchId: 'gwalior_branch' }),
+    'gwalior_branch::20-12-2026': makeBatteryDayRecord({ branchId: 'gwalior_branch', stock: { '48v_chg': 4 } }),
   };
+  const gwaliorBat = makeSerial({ serialNo: 'BAT-GWL-35', branchId: 'gwalior_branch' });
+  const chnBat = makeSerial({ serialNo: 'BAT-CHN-35', branchId: 'chandravadni_naka' });
+  const transfers = [
+    { id: 'tr-chn', category: 'battery', fromBranchId: 'chandravadni_naka', toBranchId: 'gwalior_branch' },
+    { id: 'tr-other', category: 'battery', fromBranchId: 'gwalior_branch', toBranchId: 'morena_branch' },
+  ];
+  let racingErr: any = null;
+
   const sb = createSimulatedSupabaseWithAtomicRpc({
-    initialMetadata: { charger_ledgers: chargerLedgers },
+    initialStockRecords: {
+      'chandravadni_naka::20-12-2026': makeBatteryDayRecord({ branchId: 'chandravadni_naka', stock: { '60x24_flat': 1 } }),
+      'gwalior_branch::20-12-2026': makeBatteryDayRecord({ branchId: 'gwalior_branch', stock: { '60x24_flat': 7 } }),
+    },
+    initialBatterySerials: {
+      'BAT-CHN-35': chnBat,
+      'BAT-GWL-35': gwaliorBat,
+    },
+    initialMetadata: {
+      charger_ledgers: chargerLedgers,
+      branch_transfers: transfers,
+    },
+    onBeforeMaintenanceRpc: async () => {
+      try {
+        await saveRecordWithStatus(
+          makeBatteryDayRecord({ branchId: 'gwalior_branch', date: '21-12-2026', stock: { '60x24_flat': 9 } }) as any
+        );
+      } catch (err) {
+        racingErr = err;
+      }
+    },
   });
 
   try {
@@ -2570,21 +2901,20 @@ test('P0-4.3 #35 [SIMULATED BRANCH RESET]: Factory reset branch RPC preserves ot
       isSupabaseReady: true,
     });
 
-    const res = await __callRemoteRpcForTesting('rpc_factory_reset_branch', {
-      branchId: 'chandravadni_naka',
-      branchName: 'Chandravadni Naka',
-      todayIST: '20-12-2026',
-      freshKey: 'chandravadni_naka::20-12-2026',
-      isFactory: false,
-      nowIso: new Date().toISOString(),
-      freshBatteryRecord: makeBatteryDayRecord({ branchId: 'chandravadni_naka' }),
-      freshChargerRecord: makeBatteryDayRecord({ branchId: 'chandravadni_naka' }),
-      freshVehicleRecord: makeBatteryDayRecord({ branchId: 'chandravadni_naka' }),
-      freshChassisLedgers: {},
-      freshMotorLedgers: {},
-      freshControllerLedgers: {},
-    });
-    assert.equal(res.ok, true);
+    const res = await factoryResetBranchData('chandravadni_naka');
+    assert.equal(res.success, true);
+    assert.equal(res.branchId, 'chandravadni_naka');
+    // Overlapping writer failed safely with 409
+    assert.ok(racingErr instanceof ConcurrentWriteConflictError && racingErr.statusCode === 409);
+    // Unaffected branch data strictly preserved
+    assert.equal(sb.stockStore.get('gwalior_branch::20-12-2026')?.stock?.['60x24_flat'], 7);
+    assert.equal(sb.serialStore.has('BAT-GWL-35'), true);
+    assert.equal(sb.serialStore.has('BAT-CHN-35'), false);
+    assert.equal(sb.metaStore.get('charger_ledgers')['gwalior_branch::20-12-2026']?.stock?.['48v_chg'], 4);
+    assert.deepEqual(
+      sb.metaStore.get('branch_transfers').map((t: any) => t.id),
+      ['tr-other']
+    );
   } finally {
     ctx.cleanup();
   }
@@ -2593,14 +2923,33 @@ test('P0-4.3 #35 [SIMULATED BRANCH RESET]: Factory reset branch RPC preserves ot
 // ---------------------------------------------------------------------------
 // 36. Category reset cannot overwrite concurrent inventory
 // ---------------------------------------------------------------------------
-test('P0-4.3 #36 [SIMULATED CATEGORY RESET]: Factory reset category RPC preserves other category branch transfers', async () => {
+test('P0-4.3 #36 [SIMULATED CATEGORY RESET]: factoryResetCategoryData preserves other category data and rejects overlapping category writes with 409', async () => {
   const ctx = setupIsolatedEnv();
   const transfers = [
-    { id: 't1', category: 'battery', fromBranchId: 'chandravadni_naka', toBranchId: 'gwalior_branch' },
-    { id: 't2', category: 'charger', fromBranchId: 'chandravadni_naka', toBranchId: 'gwalior_branch' },
+    { id: 't-bat', category: 'battery', fromBranchId: 'chandravadni_naka', toBranchId: 'gwalior_branch' },
+    { id: 't-chg', category: 'charger', fromBranchId: 'chandravadni_naka', toBranchId: 'gwalior_branch' },
   ];
+  const chgSerial = makeSerial({ serialNo: 'CHG-KEEP-36', modelId: '48v_chg' });
+  let racingErr: any = null;
+
   const sb = createSimulatedSupabaseWithAtomicRpc({
-    initialMetadata: { branch_transfers: transfers },
+    initialStockRecords: {
+      'chandravadni_naka::20-12-2026': makeBatteryDayRecord({ stock: { '60x24_flat': 5 } }),
+    },
+    initialBatterySerials: {
+      'BAT-OLD-36': makeSerial({ serialNo: 'BAT-OLD-36' }),
+    },
+    initialMetadata: {
+      branch_transfers: transfers,
+      charger_serials: { 'CHG-KEEP-36': chgSerial },
+    },
+    onBeforeMaintenanceRpc: async () => {
+      try {
+        await saveChargerSerialWithStatus(makeSerial({ serialNo: 'CHG-RACE-36', modelId: '48v_chg' }) as any);
+      } catch (err) {
+        racingErr = err;
+      }
+    },
   });
 
   try {
@@ -2611,14 +2960,18 @@ test('P0-4.3 #36 [SIMULATED CATEGORY RESET]: Factory reset category RPC preserve
       isSupabaseReady: true,
     });
 
-    const res = await __callRemoteRpcForTesting('rpc_factory_reset_category', {
-      category: 'battery',
-      todayIST: '20-12-2026',
-      nowIso: new Date().toISOString(),
-      freshBatteryRecords: [{ date: 'chandravadni_naka::20-12-2026', data: makeBatteryDayRecord() }],
-      metadataEntries: [],
-    });
-    assert.equal(res.ok, true);
+    const res = await factoryResetCategoryData('battery');
+    assert.equal(res.success, true);
+    assert.equal(res.category, 'battery');
+    assert.ok(racingErr instanceof ConcurrentWriteConflictError && racingErr.statusCode === 409);
+    // Battery serials cleared, charger serials & charger transfers strictly preserved
+    assert.equal(sb.serialStore.size, 0);
+    assert.equal(sb.metaStore.get('charger_serials')['CHG-KEEP-36']?.serialNo, 'CHG-KEEP-36');
+    assert.equal(sb.metaStore.get('charger_serials')['CHG-RACE-36'], undefined);
+    assert.deepEqual(
+      sb.metaStore.get('branch_transfers').map((t: any) => t.id),
+      ['t-chg']
+    );
   } finally {
     ctx.cleanup();
   }
@@ -2627,10 +2980,21 @@ test('P0-4.3 #36 [SIMULATED CATEGORY RESET]: Factory reset category RPC preserve
 // ---------------------------------------------------------------------------
 // 37. Failed full backup restoration leaves all original tables unchanged
 // ---------------------------------------------------------------------------
-test('P0-4.3 #37 [SIMULATED RESTORE FAILURE]: Failed full backup restoration rolls back or rejects safely', async () => {
+test('P0-4.3 #37 [SIMULATED RESTORE FAILURE]: Failed restoreFullDatabaseSnapshot rolls back stock, serials, and metadata across ALL tables', async () => {
   const ctx = setupIsolatedEnv();
+  const origStock = makeBatteryDayRecord({ date: '20-12-2026', stock: { '60x24_flat': 4 } });
+  const origSerial = makeSerial({ serialNo: 'BAT-37', status: 'in_stock' });
+  const origChargers = { 'CHG-37': makeSerial({ serialNo: 'CHG-37', modelId: '48v_chg' }) };
+  const origTransfers = [{ id: 'tr-37', category: 'battery', fromBranchId: 'chandravadni_naka', toBranchId: 'gwalior_branch' }];
+
   const sb = createSimulatedSupabaseWithAtomicRpc({
-    initialBatterySerials: { 'BAT-37': makeSerial({ serialNo: 'BAT-37' }) },
+    initialStockRecords: { '20-12-2026': origStock },
+    initialBatterySerials: { 'BAT-37': origSerial },
+    initialMetadata: {
+      charger_serials: origChargers,
+      branch_transfers: origTransfers,
+    },
+    failRestoreRpcAt: 'metadata_write',
   });
 
   try {
@@ -2640,23 +3004,50 @@ test('P0-4.3 #37 [SIMULATED RESTORE FAILURE]: Failed full backup restoration rol
       supabaseClient: sb.client,
       isSupabaseReady: true,
     });
+    __setRestoreAdaptersForTesting({
+      uploadSafetyBackup: async () => ({
+        success: true,
+        cloudUrl: 'mock://safety',
+        cloudinaryConfigured: false,
+        uploadedToCloudinary: false,
+        uploadedExcelToCloudinary: false,
+        localBackupPath: '',
+        timestamp: new Date().toISOString(),
+      }),
+      verifySafetyBackup: async () => ({
+        verified: true,
+        source: 'cloudinary',
+        bytes: 1,
+        sha256: 'mock',
+      }),
+    });
 
     await assert.rejects(
       () =>
-        __callRemoteRpcForTesting('rpc_restore_full_snapshot', {
-          mode: 'replace',
-          hasSerials: true,
-          safetyBackupSha256: 'sha',
-          stockRecords: [],
-          batterySerials: [],
-          metadataEntries: [],
-          expectedStockCount: 999,
-          expectedSerialCount: 0,
-          tombstones: [],
-        }),
-      (err: any) => err instanceof Error
+        restoreFullDatabaseSnapshot(
+          {
+            version: 1,
+            app: 'battery-stock-register',
+            state: {
+              records: { '25-12-2026': makeBatteryDayRecord({ date: '25-12-2026', stock: { '60x24_flat': 9 } }) },
+              serials: { 'BAT-NEW-37': makeSerial({ serialNo: 'BAT-NEW-37' }) },
+              chargerSerials: { 'CHG-NEW-37': makeSerial({ serialNo: 'CHG-NEW-37', modelId: '48v_chg' }) },
+              branchTransfers: [],
+            },
+          },
+          { mode: 'replace' }
+        ),
+      (err: any) => (err?.statusCode === 503 || err instanceof Error)
     );
+
+    // Every table MUST match pre-restore baseline identically
+    assert.deepEqual(Array.from(sb.stockStore.keys()), ['20-12-2026']);
+    assert.equal(sb.stockStore.get('20-12-2026').stock['60x24_flat'], 4);
+    assert.deepEqual(Array.from(sb.serialStore.keys()), ['BAT-37']);
+    assert.deepEqual(sb.metaStore.get('charger_serials'), origChargers);
+    assert.deepEqual(sb.metaStore.get('branch_transfers'), origTransfers);
   } finally {
+    __setRestoreAdaptersForTesting({});
     ctx.cleanup();
   }
 });
@@ -2664,21 +3055,29 @@ test('P0-4.3 #37 [SIMULATED RESTORE FAILURE]: Failed full backup restoration rol
 // ---------------------------------------------------------------------------
 // 38. Concurrent writer during backup restoration is rejected or safely serialized
 // ---------------------------------------------------------------------------
-test('P0-4.3 #38 [SIMULATED RESTORE CONCURRENCY]: Maintenance lock serializes or rejects writes during restoration', async () => {
+test('P0-4.3 #38 [SIMULATED RESTORE CONCURRENCY]: Maintenance lock rejects overlapping stock & serial writers during restoreFullDatabaseSnapshot with 409', async () => {
   const ctx = setupIsolatedEnv();
+  let stockWriteErr: any = null;
+  let serialWriteErr: any = null;
+
   const sb = createSimulatedSupabaseWithAtomicRpc({
-    initialStockRecords: { '20-12-2026': makeBatteryDayRecord() },
+    initialStockRecords: { '20-12-2026': makeBatteryDayRecord({ stock: { '60x24_flat': 1 } }) },
+    initialBatterySerials: { 'BAT-ORIG-38': makeSerial({ serialNo: 'BAT-ORIG-38' }) },
+    onBeforeMaintenanceRpc: async () => {
+      try {
+        await saveRecordWithStatus(
+          makeBatteryDayRecord({ date: '21-12-2026', stock: { '60x24_flat': 5 } }) as any
+        );
+      } catch (err) {
+        stockWriteErr = err;
+      }
+      try {
+        await saveSerialWithStatus(makeSerial({ serialNo: 'BAT-RACE-38' }) as any);
+      } catch (err) {
+        serialWriteErr = err;
+      }
+    },
   });
-  const baseRpc = sb.client.rpc;
-  sb.client.rpc = async (fnName: string, args: any) => {
-    if (fnName === 'rpc_conditional_write_stock_record') {
-      return {
-        data: null,
-        error: { code: '40001', message: 'Maintenance lock active', details: 'MAINTENANCE_LOCK_ACTIVE' },
-      };
-    }
-    return baseRpc(fnName, args);
-  };
 
   try {
     __setDbAdaptersForTesting({
@@ -2687,14 +3086,43 @@ test('P0-4.3 #38 [SIMULATED RESTORE CONCURRENCY]: Maintenance lock serializes or
       supabaseClient: sb.client,
       isSupabaseReady: true,
     });
-    await assert.rejects(
-      () =>
-        saveRecordWithStatus(
-          makeBatteryDayRecord({ date: '21-12-2026', stock: { '60x24_flat': 5 } }) as any
-        ),
-      (err: any) => err instanceof ConcurrentWriteConflictError || err?.statusCode === 409
+    __setRestoreAdaptersForTesting({
+      uploadSafetyBackup: async () => ({
+        success: true,
+        cloudUrl: 'mock://safety',
+        cloudinaryConfigured: false,
+        uploadedToCloudinary: false,
+        uploadedExcelToCloudinary: false,
+        localBackupPath: '',
+        timestamp: new Date().toISOString(),
+      }),
+      verifySafetyBackup: async () => ({
+        verified: true,
+        source: 'cloudinary',
+        bytes: 1,
+        sha256: 'mock',
+      }),
+    });
+
+    const res = await restoreFullDatabaseSnapshot(
+      {
+        version: 1,
+        app: 'battery-stock-register',
+        state: {
+          records: { '27-12-2026': makeBatteryDayRecord({ date: '27-12-2026', stock: { '60x24_flat': 2 } }) },
+          serials: { 'BAT-REST-38': makeSerial({ serialNo: 'BAT-REST-38' }) },
+        },
+      },
+      { mode: 'replace' }
     );
+    assert.equal(res.success, true);
+    assert.ok(stockWriteErr instanceof ConcurrentWriteConflictError && stockWriteErr.statusCode === 409);
+    assert.ok(serialWriteErr instanceof ConcurrentWriteConflictError && serialWriteErr.statusCode === 409);
+    assert.equal(sb.stockStore.has('21-12-2026'), false);
+    assert.equal(sb.serialStore.has('BAT-RACE-38'), false);
+    assert.ok(sb.serialStore.has('BAT-REST-38'));
   } finally {
+    __setRestoreAdaptersForTesting({});
     ctx.cleanup();
   }
 });
@@ -2702,14 +3130,20 @@ test('P0-4.3 #38 [SIMULATED RESTORE CONCURRENCY]: Maintenance lock serializes or
 // ---------------------------------------------------------------------------
 // 39. Failed individual correction rollback cannot overwrite newer data
 // ---------------------------------------------------------------------------
-test('P0-4.3 #39 [SIMULATED ROLLBACK ISOLATION]: Failed individual correction rollback verifies current row version before restoring', async () => {
+test('P0-4.3 #39 [SIMULATED ROLLBACK ISOLATION]: Failed individual correction rollback checks post-mutation state against third newer state (battery & charger)', async () => {
   const ctx = setupIsolatedEnv();
   const original = makeSerial({ serialNo: 'BAT-39', status: 'in_stock' });
-  const modified = makeSerial({ serialNo: 'BAT-39', status: 'dispatched' });
+  const mutatedByReconcile = makeSerial({ serialNo: 'BAT-39', status: 'dispatched', outwardPartner: 'ReconcileStep' });
+  const thirdNewerState = makeSerial({ serialNo: 'BAT-39', status: 'in_repair', outwardPartner: 'ThirdWriter' });
+
+  const chgOrig = makeSerial({ serialNo: 'CHG-39', modelId: '48v_chg', status: 'in_stock' });
+  const chgMutated = makeSerial({ serialNo: 'CHG-39', modelId: '48v_chg', status: 'dispatched' });
+  const chgThirdNewer = { 'CHG-39': { ...chgMutated, status: 'in_repair' }, 'CHG-OTHER': makeSerial({ serialNo: 'CHG-OTHER', modelId: '48v_chg' }) };
+
   const sb = createSimulatedSupabaseWithAtomicRpc({
-    initialBatterySerials: { 'BAT-39': original },
+    initialBatterySerials: { 'BAT-39': thirdNewerState },
+    initialMetadata: { charger_serials: chgThirdNewer },
   });
-  sb.serialStore.set('BAT-39', modified);
 
   try {
     __setDbAdaptersForTesting({
@@ -2726,13 +3160,33 @@ test('P0-4.3 #39 [SIMULATED ROLLBACK ISOLATION]: Failed individual correction ro
           targetKey: 'BAT-39',
           wasDelete: false,
           originalSerial: original as any,
-          expectedPostMutationSerial: original as any,
-          previousSerialsSnapshot: {},
+          expectedPostMutationSerial: mutatedByReconcile as any,
+          previousSerialsSnapshot: { 'BAT-39': original as any },
           auditRecord: { correctionId: 'c39', reportId: 'r39', discrepancyId: 'd39' } as any,
           auditErr: new Error('audit failed'),
         }),
       (err: any) => err instanceof ReconciliationRollbackError && err.failedSteps.some((s) => /concurrently modified/i.test(s))
     );
+    assert.equal(sb.serialStore.get('BAT-39').outwardPartner, 'ThirdWriter');
+
+    await assert.rejects(
+      () =>
+        restoreAndVerifySupabaseIndividualSerial({
+          category: 'charger',
+          targetKey: 'CHG-39',
+          metaKey: 'charger_serials',
+          wasDelete: false,
+          originalSerial: chgOrig as any,
+          expectedPostMutationSerial: chgMutated as any,
+          previousSerialsSnapshot: { 'CHG-39': chgOrig as any },
+          expectedPostMutationSnapshot: { 'CHG-39': chgMutated as any },
+          auditRecord: { correctionId: 'c39b', reportId: 'r39b', discrepancyId: 'd39b' } as any,
+          auditErr: new Error('audit failed'),
+        }),
+      (err: any) => err instanceof ReconciliationRollbackError && err.failedSteps.some((s) => /concurrently modified/i.test(s))
+    );
+    assert.ok(sb.metaStore.get('charger_serials')['CHG-OTHER']);
+    assert.equal(sb.metaStore.get('charger_serials')['CHG-39'].status, 'in_repair');
   } finally {
     ctx.cleanup();
   }
@@ -2741,13 +3195,28 @@ test('P0-4.3 #39 [SIMULATED ROLLBACK ISOLATION]: Failed individual correction ro
 // ---------------------------------------------------------------------------
 // 40. All deferred audit/tombstone effects remain consistent after failed operations
 // ---------------------------------------------------------------------------
-test('P0-4.3 #40 [SIMULATED CONSISTENCY]: Failed individual and bulk RPC operations leave audits and tombstones untouched', async () => {
+test('P0-4.3 #40 [SIMULATED CONSISTENCY]: Failed individual AND bulk RPC operations leave inventory, audits, and tombstones untouched', async () => {
   const ctx = setupIsolatedEnv();
-  const orphan = makeSerial({ serialNo: 'BAT-CONSIST-40' });
+  const orphanBulk = makeSerial({ serialNo: 'BAT-CONSIST-40' });
+  const healInd = makeSerial({
+    serialNo: 'BAT-IND-40',
+    status: 'in_stock',
+    history: [
+      { id: 'h1', timestamp: '2026-12-20T10:00:00.000Z', date: '20-12-2026', type: 'in', cause: 'inward', branchId: 'chandravadni_naka' },
+      { id: 'h2', timestamp: '2026-12-21T10:00:00.000Z', date: '21-12-2026', type: 'out', cause: 'sale', branchId: 'chandravadni_naka' },
+    ],
+  });
   const sb = createSimulatedSupabaseWithAtomicRpc({
-    initialBatterySerials: { 'BAT-CONSIST-40': orphan },
-    initialStockRecords: { '20-12-2026': makeBatteryDayRecord() },
-    failRpcAt: 'audit_insert',
+    initialBatterySerials: {
+      'BAT-CONSIST-40': orphanBulk,
+      'BAT-IND-40': healInd,
+    },
+    initialStockRecords: {
+      '20-12-2026': makeBatteryDayRecord({ stock: { '60x24_flat': 0 } }),
+      '21-12-2026': makeBatteryDayRecord({ date: '21-12-2026', stock: { '60x24_flat': 0 } }),
+    },
+    failRpcAt: 'tombstone_first',
+    failIndividualRpcAt: 'audit_insert',
   });
 
   try {
@@ -2758,6 +3227,27 @@ test('P0-4.3 #40 [SIMULATED CONSISTENCY]: Failed individual and bulk RPC operati
       isSupabaseReady: true,
     });
     const report = await generateReconciliationReport({ categories: ['battery'] });
+    const indDisc = report.discrepancies.find((d) => d.serialNo === 'BAT-IND-40');
+    assert.ok(indDisc);
+
+    // Individual correction atomic RPC failure
+    await assert.rejects(
+      () =>
+        approveAndApplyReconciliationCorrection({
+          reportId: report.reportId!,
+          discrepancyId: indDisc.id,
+          action: indDisc.proposedCorrection!.action,
+          expectedRecordVersion: indDisc.recordVersion!,
+          confirmedByAdmin: true,
+          adminUserId: 'admin',
+        }),
+      (err: any) => err instanceof ReconciliationAuditError
+    );
+    assert.equal(sb.serialStore.get('BAT-IND-40').status, 'in_stock');
+    assert.equal(sb.auditStore.length, 0);
+    assert.equal(sb.tombstoneStore.length, 0);
+
+    // Bulk correction atomic RPC failure (tombstone failure)
     await assert.rejects(
       () =>
         applyReconciliationWithReport({
@@ -2777,3 +3267,319 @@ test('P0-4.3 #40 [SIMULATED CONSISTENCY]: Failed individual and bulk RPC operati
     ctx.cleanup();
   }
 });
+
+// ---------------------------------------------------------------------------
+// 41. reconcileZeroStockAndExcessSerialsServer uses conditional RPCs & rejects stale writes (409)
+// ---------------------------------------------------------------------------
+test('P0-4.3 #41 [SIMULATED RECONCILE-ZERO-STOCK]: Uses conditional RPCs for battery & charger and rejects stale concurrent modification with 409 (no silent retry)', async () => {
+  const ctx = setupIsolatedEnv();
+  const healBat = makeSerial({
+    serialNo: 'BAT-HEAL-41',
+    status: 'in_stock',
+    history: [
+      { id: 'h1', timestamp: '2026-12-20T10:00:00.000Z', date: '20-12-2026', type: 'in', cause: 'inward', branchId: 'chandravadni_naka' },
+      { id: 'h2', timestamp: '2026-12-21T10:00:00.000Z', date: '21-12-2026', type: 'out', cause: 'sale', branchId: 'chandravadni_naka' },
+    ],
+  });
+  const excessBat = makeSerial({ serialNo: 'BAT-EXCESS-41', status: 'in_stock' });
+  const excessChg = makeSerial({ serialNo: 'CHG-EXCESS-41', modelId: '48v_chg', status: 'in_stock' });
+
+  // Case A: clean run uses conditional RPCs with ZERO direct REST table update/delete/upsert calls
+  const sbClean = createSimulatedSupabaseWithAtomicRpc({
+    initialBatterySerials: {
+      'BAT-HEAL-41': healBat,
+      'BAT-EXCESS-41': excessBat,
+    },
+    initialStockRecords: {
+      '21-12-2026': makeBatteryDayRecord({ date: '21-12-2026', stock: { '60x24_flat': 0 } }),
+    },
+    initialMetadata: {
+      charger_serials: { 'CHG-EXCESS-41': excessChg },
+      charger_ledgers: {
+        'chandravadni_naka::21-12-2026': makeBatteryDayRecord({ date: '21-12-2026', stock: { '48v_chg': 0 } }),
+      },
+    },
+  });
+
+  try {
+    __setDbAdaptersForTesting({
+      pgPool: null,
+      isPostgresConnected: false,
+      supabaseClient: sbClean.client,
+      isSupabaseReady: true,
+    });
+    const res = await reconcileZeroStockAndExcessSerialsServer({
+      confirmedByAdmin: true,
+      categories: ['battery', 'charger'],
+      deferEffects: true,
+    });
+    assert.equal(res.removedCount, 2);
+    assert.equal(sbClean.serialStore.get('BAT-HEAL-41').status, 'dispatched');
+    assert.equal(sbClean.serialStore.has('BAT-EXCESS-41'), false);
+    assert.equal(sbClean.metaStore.get('charger_serials')['CHG-EXCESS-41'], undefined);
+    assert.equal(sbClean.directTableMutations.length, 0);
+    assert.ok(sbClean.rpcHistory.some((r) => r.fnName === 'rpc_conditional_bulk_write_battery_serials'));
+    assert.ok(sbClean.rpcHistory.some((r) => r.fnName === 'rpc_conditional_delete_battery_serial'));
+    assert.ok(sbClean.rpcHistory.some((r) => r.fnName === 'rpc_conditional_write_metadata'));
+
+    // Case B: concurrent serial modification before delete raises 409 without silent retry
+    const sbRace = createSimulatedSupabaseWithAtomicRpc({
+      initialBatterySerials: { 'BAT-EXCESS-41': excessBat },
+      initialStockRecords: {
+        '21-12-2026': makeBatteryDayRecord({ date: '21-12-2026', stock: { '60x24_flat': 0 } }),
+      },
+    });
+    __setDbAdaptersForTesting({
+      pgPool: null,
+      isPostgresConnected: false,
+      supabaseClient: sbRace.client,
+      isSupabaseReady: true,
+    });
+    __setReconciliationAdaptersForTesting({
+      beforeRestWrite: async ({ key }) => {
+        if (key === 'BAT-EXCESS-41') {
+          sbRace.serialStore.set('BAT-EXCESS-41', { ...excessBat, notes: 'Modified concurrently' });
+        }
+      },
+    });
+    await assert.rejects(
+      () => reconcileZeroStockAndExcessSerialsServer({ confirmedByAdmin: true, categories: ['battery'], deferEffects: true }),
+      (err: any) => err instanceof ConcurrentWriteConflictError && err.statusCode === 409
+    );
+    assert.equal(sbRace.serialStore.get('BAT-EXCESS-41').notes, 'Modified concurrently');
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 42. purgeSerialLessStockServer uses conditional RPCs across serials, ledgers & transfers (409 on race)
+// ---------------------------------------------------------------------------
+test('P0-4.3 #42 [SIMULATED PURGE-SERIAL-LESS]: Uses conditional RPCs for synthetic serials, ledgers, & transfers and rejects concurrent modification with 409', async () => {
+  const ctx = setupIsolatedEnv();
+  const synthBat = makeSerial({ serialNo: 'AUTO-RCV-001', autoGenerated: true });
+  const unserialedRec = makeBatteryDayRecord({
+    date: '20-12-2026',
+    stock: { '60x24_flat': 0 },
+    inStock: { '60x24_flat': 3 },
+  });
+  const pendingTransfers = [
+    {
+      id: 'tr-42',
+      category: 'battery',
+      fromBranchId: 'chandravadni_naka',
+      toBranchId: 'gwalior_branch',
+      items: [{ modelId: '60x24_flat', quantity: 1, received: false, serialNos: ['AUTO-RCV-999'], serialDetails: [] }],
+    },
+  ];
+
+  const sb = createSimulatedSupabaseWithAtomicRpc({
+    initialBatterySerials: { 'AUTO-RCV-001': synthBat },
+    initialStockRecords: { '20-12-2026': unserialedRec },
+    initialMetadata: { branch_transfers: pendingTransfers },
+  });
+
+  try {
+    __setDbAdaptersForTesting({
+      pgPool: null,
+      isPostgresConnected: false,
+      supabaseClient: sb.client,
+      isSupabaseReady: true,
+    });
+    const purgeRes = await purgeSerialLessStockServer({
+      confirmedByAdmin: true,
+      categories: ['battery'],
+      deferEffects: true,
+    });
+    assert.equal(purgeRes.removedSyntheticSerials.length, 1);
+    assert.equal(purgeRes.purgedStockEntries.length, 1);
+    assert.equal(purgeRes.cleanedTransferItems, 1);
+    assert.equal(sb.directTableMutations.length, 0);
+    assert.ok(sb.rpcHistory.some((r) => r.fnName === 'rpc_conditional_delete_battery_serial'));
+    assert.ok(sb.rpcHistory.some((r) => r.fnName === 'rpc_conditional_write_stock_record'));
+    assert.ok(sb.rpcHistory.some((r) => r.fnName === 'rpc_conditional_write_metadata'));
+
+    // Concurrent ledger modification raises 409 without clobbering
+    const sbRace = createSimulatedSupabaseWithAtomicRpc({
+      initialStockRecords: { '20-12-2026': unserialedRec },
+    });
+    __setDbAdaptersForTesting({
+      pgPool: null,
+      isPostgresConnected: false,
+      supabaseClient: sbRace.client,
+      isSupabaseReady: true,
+    });
+    __setReconciliationAdaptersForTesting({
+      beforeRestWrite: async ({ table, key }) => {
+        if (table === 'stock_records' && key === '20-12-2026') {
+          sbRace.stockStore.set(key, { ...unserialedRec, notes: 'Concurrent ledger write' });
+        }
+      },
+    });
+    await assert.rejects(
+      () => purgeSerialLessStockServer({ confirmedByAdmin: true, categories: ['battery'], deferEffects: true }),
+      (err: any) => err instanceof ConcurrentWriteConflictError && err.statusCode === 409
+    );
+    assert.equal(sbRace.stockStore.get('20-12-2026').notes, 'Concurrent ledger write');
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 43. reconcileZeroStockAndExcessSerialsServer & purgeSerialLessStockServer enforce maintenance lock
+// ---------------------------------------------------------------------------
+test('P0-4.3 #43 [SIMULATED MAINTENANCE LOCK]: reconcileZeroStockAndExcessSerialsServer & purgeSerialLessStockServer reject 409 during active maintenance', async () => {
+  const ctx = setupIsolatedEnv();
+  const sb = createSimulatedSupabaseWithAtomicRpc({
+    initialBatterySerials: {
+      'BAT-EXCESS-43': makeSerial({ serialNo: 'BAT-EXCESS-43' }),
+      'AUTO-RCV-43': makeSerial({ serialNo: 'AUTO-RCV-43', autoGenerated: true }),
+    },
+    initialStockRecords: {
+      'chandravadni_naka::20-12-2026': makeBatteryDayRecord({ stock: { '60x24_flat': 0 } }),
+    },
+  });
+  sb.state.maintenanceLockActive = true;
+
+  try {
+    __setDbAdaptersForTesting({
+      pgPool: null,
+      isPostgresConnected: false,
+      supabaseClient: sb.client,
+      isSupabaseReady: true,
+    });
+    await assert.rejects(
+      () => reconcileZeroStockAndExcessSerialsServer({ confirmedByAdmin: true, categories: ['battery'], deferEffects: true }),
+      (err: any) => err instanceof ConcurrentWriteConflictError && err.statusCode === 409
+    );
+    await assert.rejects(
+      () => purgeSerialLessStockServer({ confirmedByAdmin: true, categories: ['battery'], deferEffects: true }),
+      (err: any) => err instanceof ConcurrentWriteConflictError && err.statusCode === 409
+    );
+    assert.ok(sb.serialStore.has('BAT-EXCESS-43'));
+    assert.ok(sb.serialStore.has('AUTO-RCV-43'));
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 44. backupPermanentCodebase read-only fast path & conditional delta protection
+// ---------------------------------------------------------------------------
+test('P0-4.3 #44 [SIMULATED BACKUP SYNC]: backupPermanentCodebase skips DB writes on stale/equal data, uses conditional RPCs for newer deltas, and rejects 409 on race', async () => {
+  const ctx = setupIsolatedEnv();
+  const newerRec = makeBatteryDayRecord({
+    date: '20-12-2026',
+    lastModified: '2026-12-26T12:00:00.000Z',
+    stock: { '60x24_flat': 8 },
+  });
+  const staleClientRec = makeBatteryDayRecord({
+    date: '20-12-2026',
+    lastModified: '2026-12-25T10:00:00.000Z',
+    stock: { '60x24_flat': 1 },
+  });
+  const sb = createSimulatedSupabaseWithAtomicRpc({
+    initialStockRecords: { '20-12-2026': newerRec },
+  });
+
+  try {
+    __setDbAdaptersForTesting({
+      pgPool: null,
+      isPostgresConnected: false,
+      supabaseClient: sb.client,
+      isSupabaseReady: true,
+    });
+
+    // Stale payload triggers read-only fast path: zero RPC calls, zero direct upserts, newer server stock preserved
+    const staleRes = await backupPermanentCodebase({ '20-12-2026': staleClientRec as any }, undefined);
+    assert.equal(staleRes.success, true);
+    assert.equal(sb.rpcHistory.length, 0);
+    assert.equal(sb.stockStore.get('20-12-2026').stock['60x24_flat'], 8);
+
+    // Strictly newer delta uses conditional RPC and detects concurrent modification with 409
+    const evenNewerRec = { ...newerRec, lastModified: '2026-12-27T12:00:00.000Z', stock: { '60x24_flat': 10 } };
+    __setReconciliationAdaptersForTesting({
+      beforeRestWrite: async ({ table, key }) => {
+        if (table === 'stock_records' && key === '20-12-2026') {
+          sb.stockStore.set(key, { ...newerRec, stock: { '60x24_flat': 99 } });
+        }
+      },
+    });
+    await assert.rejects(
+      () => backupPermanentCodebase({ '20-12-2026': evenNewerRec as any }, undefined),
+      (err: any) => err instanceof ConcurrentWriteConflictError && err.statusCode === 409
+    );
+    assert.equal(sb.directTableMutations.length, 0);
+    assert.equal(sb.stockStore.get('20-12-2026').stock['60x24_flat'], 99);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 45. factoryReset* preserve HTTP 409 (ConcurrentWriteConflictError) vs HTTP 503 outage
+// ---------------------------------------------------------------------------
+test('P0-4.3 #45 [SIMULATED ERROR MAPPING]: factoryReset* preserve HTTP 409 on lock conflict across PG & Supabase while real outages still return HTTP 503', async () => {
+  const ctx = setupIsolatedEnv();
+  try {
+    // 1. Supabase RPC lock conflict -> 409 ConcurrentWriteConflictError
+    const sbConflict = createSimulatedSupabaseWithAtomicRpc({ failFactoryResetAt: 'maintenance_lock' });
+    __setDbAdaptersForTesting({
+      pgPool: null,
+      isPostgresConnected: false,
+      supabaseClient: sbConflict.client,
+      isSupabaseReady: true,
+    });
+    for (const fn of [
+      () => factoryResetAllData(),
+      () => factoryResetBranchData('chandravadni_naka'),
+      () => factoryResetCategoryData('battery'),
+    ]) {
+      await assert.rejects(fn, (err: any) => err instanceof ConcurrentWriteConflictError && err.statusCode === 409);
+    }
+
+    // 2. Supabase real infra outage -> 503 RemoteDbUnavailableError
+    for (const fn of [
+      () => factoryResetAllData(),
+      () => factoryResetBranchData('chandravadni_naka'),
+      () => factoryResetCategoryData('battery'),
+    ]) {
+      const sbInfra = createSimulatedSupabaseWithAtomicRpc({ failFactoryResetAt: 'infra_error' });
+      __setDbAdaptersForTesting({
+        pgPool: null,
+        isPostgresConnected: false,
+        supabaseClient: sbInfra.client,
+        isSupabaseReady: true,
+      });
+      await assert.rejects(fn, (err: any) => err instanceof RemoteDbUnavailableError && err.statusCode === 503);
+    }
+
+    // 3. PG SQLSTATE 55P03 (lock timeout) -> 409 ConcurrentWriteConflictError
+    const mockPgPool = {
+      query: async (sql: string) => {
+        if (/SELECT public\.rpc_factory_reset_/i.test(sql)) {
+          throw Object.assign(new Error('canceling statement due to lock timeout'), { code: '55P03' });
+        }
+        return { rows: [], rowCount: 0 };
+      },
+      connect: async () => ({
+        query: async () => ({ rows: [], rowCount: 0 }),
+        release: () => {},
+      }),
+    };
+    __setDbAdaptersForTesting({
+      pgPool: mockPgPool as any,
+      isPostgresConnected: true,
+      supabaseClient: null,
+      isSupabaseReady: false,
+    });
+    await assert.rejects(
+      () => factoryResetBranchData('chandravadni_naka'),
+      (err: any) => err instanceof ConcurrentWriteConflictError && err.statusCode === 409
+    );
+  } finally {
+    ctx.cleanup();
+  }
+});
+
