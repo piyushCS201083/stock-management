@@ -8030,6 +8030,7 @@ const EXCLUDED_RESTORE_METADATA_KEYS = new Set<string>([
   'branch_credentials',
   'admin_credentials',
   'session_secrets',
+  'session_signing_secrets',
   'backup_schedule_meta',
   'reset_epoch',
 ]);
@@ -15418,6 +15419,8 @@ export async function factoryResetAllData(): Promise<{
     chargerLedgers: freshChargerLedgers,
     chargerColumns: DEFAULT_CHARGER_COLUMNS,
     chargerSerials: {},
+    chargerBoxes: {},
+    chargerBoxTransactions: [],
     vehicleLedgers: freshVehicleLedgers,
     vehicleColumns: DEFAULT_VEHICLE_COLUMNS,
     vehicleSerials: {},
@@ -15480,6 +15483,8 @@ export async function factoryResetAllData(): Promise<{
         ['charger_ledgers', freshChargerLedgers],
         ['charger_columns', DEFAULT_CHARGER_COLUMNS],
         ['charger_serials', {}],
+        ['charger_boxes', {}],
+        ['charger_box_transactions', []],
         ['vehicle_ledgers', freshVehicleLedgers],
         ['vehicle_columns', DEFAULT_VEHICLE_COLUMNS],
         ['vehicle_serials', {}],
@@ -15531,6 +15536,8 @@ export async function factoryResetAllData(): Promise<{
       serials: 0,
       chargerLedgers: Object.keys(freshChargerLedgers).length,
       chargerSerials: 0,
+      chargerBoxes: 0,
+      chargerBoxTransactions: 0,
       vehicleLedgers: Object.keys(freshVehicleLedgers).length,
       vehicleSerials: 0,
       chargers: 0,
@@ -15545,6 +15552,8 @@ export async function factoryResetAllData(): Promise<{
       chargerLedgers: freshChargerLedgers,
       chargerColumns: DEFAULT_CHARGER_COLUMNS,
       chargerSerials: {},
+      chargerBoxes: {},
+      chargerBoxTransactions: [],
       vehicleLedgers: freshVehicleLedgers,
       vehicleColumns: DEFAULT_VEHICLE_COLUMNS,
       vehicleSerials: {},
@@ -15868,6 +15877,8 @@ export async function factoryResetCategoryData(category: StockCategoryId): Promi
       ['charger_ledgers', freshChargerLedgers],
       ['charger_columns', DEFAULT_CHARGER_COLUMNS],
       ['charger_serials', {}],
+      ['charger_boxes', {}],
+      ['charger_box_transactions', []],
       ['charger_records', {}]
     );
   } else if (category === 'vehicle') {
@@ -15929,6 +15940,8 @@ export async function factoryResetCategoryData(category: StockCategoryId): Promi
       local.chargerLedgers = freshChargerLedgers;
       local.chargerColumns = DEFAULT_CHARGER_COLUMNS;
       local.chargerSerials = {};
+      local.chargerBoxes = {};
+      local.chargerBoxTransactions = [];
       local.chargerRecords = {};
     } else if (category === 'vehicle' && freshVehicleLedgers) {
       local.vehicleLedgers = freshVehicleLedgers;

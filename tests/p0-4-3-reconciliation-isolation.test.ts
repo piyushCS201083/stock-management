@@ -3993,6 +3993,22 @@ function createHighFidelitySimulatedPgPool(options?: {
         await options.onRpcInsideLock(rpcName, payload);
       }
       if (rpcName === 'rpc_factory_reset_all') {
+        const protectedKeys = new Set([
+          'admin_credentials',
+          'branch_credentials',
+          'session_secrets',
+          'session_signing_secrets',
+          'backup_meta',
+          'backup_schedule_meta',
+        ]);
+        for (const e of payload.metadataEntries || []) {
+          if (protectedKeys.has(String(e.key))) {
+            throw Object.assign(
+              new Error(`Factory reset is not allowed to overwrite protected metadata key: ${e.key}`),
+              { code: '22023' }
+            );
+          }
+        }
         stock_records.clear();
         battery_serials.clear();
         for (const r of payload.stockRecords || []) {
@@ -4001,6 +4017,8 @@ function createHighFidelitySimulatedPgPool(options?: {
         for (const e of payload.metadataEntries || []) {
           battery_metadata.set(String(e.key), clone(e.data));
         }
+        battery_metadata.set('charger_boxes', {});
+        battery_metadata.set('charger_box_transactions', []);
       } else if (rpcName === 'rpc_factory_reset_branch') {
         const bId = String(payload.branchId || '');
         for (const [k, v] of Array.from(stock_records.entries())) {
@@ -4602,5 +4620,127 @@ test('P0-4.3 #52 [SIMULATED PG]: Shared and exclusive system:maintenance locks r
     ctx.cleanup();
   }
 });
+
+test('P0-4.3 #53 [SIMULATED PG]: factoryResetAllData clears charger_boxes, charger_box_transactions, and all inventory metadata while preserving protected config keys', async () => {
+  const ctx = setupIsolatedEnv();
+  try {
+    const pool = createHighFidelitySimulatedPgPool({ lockTimeoutMs: 100 });
+    // Seed inventory rows & all inventory metadata including charger_boxes & charger_box_transactions
+    pool.stock_records.set('27-12-2026', { date: '27-12-2026', branchId: 'chandravadni_naka', inStock: { m1: 3 } });
+    pool.battery_serials.set('BAT-OLD-53', { serialNo: 'BAT-OLD-53', modelId: 'm1', branchId: 'chandravadni_naka' });
+    pool.battery_metadata.set('charger_boxes', {
+      box_53: { id: 'box_53', boxCode: 'BX-53', branchId: 'chandravadni_naka', status: 'full', serials: ['CHG-53'] },
+    });
+    pool.battery_metadata.set('charger_box_transactions', [
+      { id: 'btx_53', boxId: 'box_53', type: 'create', createdAt: '2026-12-27T00:00:00.000Z' },
+    ]);
+    pool.battery_metadata.set('charger_serials', { 'CHG-53': { serialNo: 'CHG-53', modelId: 'c1' } });
+    pool.battery_metadata.set('charger_records', { 'chandravadni_naka::27-12-2026': { id: 'cr_53' } });
+    pool.battery_metadata.set('vehicle_serials', { 'VEH-53': { serialNo: 'VEH-53', modelId: 'v1' } });
+    pool.battery_metadata.set('vehicle_records', { 'chandravadni_naka::27-12-2026': { id: 'vr_53' } });
+    pool.battery_metadata.set('chassis_serials', { 'CHS-53': { serialNo: 'CHS-53' } });
+    pool.battery_metadata.set('motor_serials', { 'MTR-53': { serialNo: 'MTR-53' } });
+    pool.battery_metadata.set('controller_serials', { 'CTL-53': { serialNo: 'CTL-53' } });
+    pool.battery_metadata.set('manufacturing_logs', { mfg_53: { id: 'mfg_53' } });
+    pool.battery_metadata.set('branch_transfers', [{ id: 'tr_53', category: 'charger' }]);
+
+    // Seed protected configuration & auth keys (MUST survive untouched)
+    const protectedState: Record<string, any> = {
+      admin_credentials: { hash: 'admin-secret-hash', updatedAt: '2026-12-01T00:00:00.000Z' },
+      branch_credentials: { chandravadni_naka: { hash: 'branch-secret-hash' } },
+      session_signing_secrets: { current: 'signing-secret-53', previous: [] },
+      backup_meta: { lastBackupAt: '2026-12-27T00:00:00.000Z' },
+      backup_schedule_meta: { lastRunMonth: '2026-12' },
+    };
+    for (const [k, v] of Object.entries(protectedState)) {
+      pool.battery_metadata.set(k, clone(v));
+    }
+
+    __setDbAdaptersForTesting({
+      pgPool: pool as any,
+      isPostgresConnected: true,
+      supabaseClient: null,
+      isSupabaseReady: false,
+    });
+
+    const res = await factoryResetAllData();
+    assert.equal(res.success, true);
+
+    // Verify charger_boxes and charger_box_transactions are explicitly included in the RPC payload
+    const rpcCall = pool.queryLog.find((q) => /SELECT\s+public\.rpc_factory_reset_all/i.test(q.sql));
+    assert.ok(rpcCall, 'Expected rpc_factory_reset_all to be invoked');
+    const rpcPayload = JSON.parse(String(rpcCall.params[0]));
+    const payloadMeta = new Map<string, any>((rpcPayload.metadataEntries || []).map((e: any) => [e.key, e.data]));
+    assert.deepEqual(payloadMeta.get('charger_boxes'), {});
+    assert.deepEqual(payloadMeta.get('charger_box_transactions'), []);
+
+    // Verify all cleared inventory keys in simulated DB
+    assert.equal(pool.battery_serials.size, 0);
+    assert.deepEqual(pool.battery_metadata.get('charger_boxes'), {});
+    assert.deepEqual(pool.battery_metadata.get('charger_box_transactions'), []);
+    assert.deepEqual(pool.battery_metadata.get('charger_serials'), {});
+    assert.deepEqual(pool.battery_metadata.get('charger_records'), {});
+    assert.deepEqual(pool.battery_metadata.get('vehicle_serials'), {});
+    assert.deepEqual(pool.battery_metadata.get('vehicle_records'), {});
+    assert.deepEqual(pool.battery_metadata.get('chassis_serials'), {});
+    assert.deepEqual(pool.battery_metadata.get('motor_serials'), {});
+    assert.deepEqual(pool.battery_metadata.get('controller_serials'), {});
+    assert.deepEqual(pool.battery_metadata.get('manufacturing_logs'), {});
+    assert.deepEqual(pool.battery_metadata.get('branch_transfers'), []);
+
+    // Verify NO protected key was sent in payload and ALL survived verbatim
+    for (const [k, v] of Object.entries(protectedState)) {
+      assert.equal(payloadMeta.has(k), false, `Protected key ${k} must NOT be sent in reset payload`);
+      assert.deepEqual(pool.battery_metadata.get(k), v, `Protected key ${k} must survive factoryResetAllData`);
+    }
+
+    assert.equal(pool.getTotalActiveLocks(), 0);
+    assert.equal(pool.checkedOutCount, 0);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('P0-4.3 #54 [SIMULATED PG]: factoryResetCategoryData(charger) clears charger_boxes and charger_box_transactions while preserving other categories and protected keys', async () => {
+  const ctx = setupIsolatedEnv();
+  try {
+    const pool = createHighFidelitySimulatedPgPool({ lockTimeoutMs: 100 });
+    pool.battery_metadata.set('charger_boxes', {
+      box_54: { id: 'box_54', boxCode: 'BX-54', branchId: 'chandravadni_naka', status: 'full', serials: ['CHG-54'] },
+    });
+    pool.battery_metadata.set('charger_box_transactions', [
+      { id: 'btx_54', boxId: 'box_54', type: 'create', createdAt: '2026-12-27T00:00:00.000Z' },
+    ]);
+    pool.battery_metadata.set('charger_serials', { 'CHG-54': { serialNo: 'CHG-54', modelId: 'c1' } });
+    pool.battery_metadata.set('vehicle_serials', { 'VEH-54': { serialNo: 'VEH-54', modelId: 'v1' } });
+    pool.stock_records.set('27-12-2026', { date: '27-12-2026', branchId: 'chandravadni_naka', inStock: { m1: 4 } });
+    pool.battery_metadata.set('admin_credentials', { hash: 'keep-admin-54' });
+    pool.battery_metadata.set('session_signing_secrets', { current: 'keep-signing-54' });
+
+    __setDbAdaptersForTesting({
+      pgPool: pool as any,
+      isPostgresConnected: true,
+      supabaseClient: null,
+      isSupabaseReady: false,
+    });
+
+    const res = await factoryResetCategoryData('charger');
+    assert.equal(res.success, true);
+
+    assert.deepEqual(pool.battery_metadata.get('charger_boxes'), {});
+    assert.deepEqual(pool.battery_metadata.get('charger_box_transactions'), []);
+    assert.deepEqual(pool.battery_metadata.get('charger_serials'), {});
+    // Other categories and protected keys untouched
+    assert.deepEqual(pool.battery_metadata.get('vehicle_serials'), { 'VEH-54': { serialNo: 'VEH-54', modelId: 'v1' } });
+    assert.equal(pool.stock_records.get('27-12-2026')?.inStock?.m1, 4);
+    assert.deepEqual(pool.battery_metadata.get('admin_credentials'), { hash: 'keep-admin-54' });
+    assert.deepEqual(pool.battery_metadata.get('session_signing_secrets'), { current: 'keep-signing-54' });
+    assert.equal(pool.getTotalActiveLocks(), 0);
+    assert.equal(pool.checkedOutCount, 0);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
 
 
