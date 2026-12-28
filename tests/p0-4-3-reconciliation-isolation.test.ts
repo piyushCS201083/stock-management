@@ -4989,7 +4989,9 @@ test('P0-4.3 #55 [SIMULATED PG + LOCAL JSON]: backup_meta and all protected meta
       branchCredentials: { chandravadni_naka: { hash: 'local-branch-55' } },
       sessionSecrets: { legacy: 'local-legacy-55' },
       sessionSigningSecrets: { current: 'local-signing-55' },
+      // Actual storage key used by readBackupScheduleMeta() in local JSON mode is backupMeta
       backupMeta: { lastBackupAt: '2026-12-27T18:00:00.000Z', cloudKey: 'local-backup-55' },
+      backupScheduleMeta: { lastRunMonth: '2026-12', lastStatus: 'ok' },
       resetEpoch: '2026-12-01T00:00:00.000Z',
       resetDateIST: '01-12-2026',
     };
@@ -5014,6 +5016,8 @@ test('P0-4.3 #55 [SIMULATED PG + LOCAL JSON]: backup_meta and all protected meta
         sessionSecrets: { legacy: 'evil' },
         sessionSigningSecrets: { current: 'evil' },
         backupMeta: { lastBackupAt: '1999-01-01T00:00:00.000Z', cloudKey: 'evil' },
+        backupScheduleMeta: { lastRunMonth: '1999-01', lastStatus: 'evil' },
+        backup_schedule_meta: { lastRunMonth: '1999-01', lastStatus: 'evil' },
         resetEpoch: '1999-01-01T00:00:00.000Z',
         resetDateIST: '01-01-1999',
       },
@@ -5024,6 +5028,16 @@ test('P0-4.3 #55 [SIMULATED PG + LOCAL JSON]: backup_meta and all protected meta
       assert.equal(r.success, true, `Local ${mode} restore should succeed while ignoring protected keys`);
       const after = JSON.parse(fs.readFileSync(dbPath, 'utf-8'));
       assert.deepEqual(after.backupMeta, initialLocal.backupMeta, `Local ${mode} restore must preserve backupMeta`);
+      assert.deepEqual(
+        after.backupScheduleMeta,
+        initialLocal.backupScheduleMeta,
+        `Local ${mode} restore must preserve backupScheduleMeta`
+      );
+      assert.equal(
+        after.backup_schedule_meta,
+        undefined,
+        `Local ${mode} restore must not inject backup_schedule_meta`
+      );
       assert.deepEqual(after.adminCredentials, initialLocal.adminCredentials);
       assert.deepEqual(after.branchCredentials, initialLocal.branchCredentials);
       assert.deepEqual(after.sessionSecrets, initialLocal.sessionSecrets);

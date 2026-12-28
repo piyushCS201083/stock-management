@@ -9118,6 +9118,9 @@ export async function restoreFullDatabaseSnapshot(
         if ((previousLocal as any).backupMeta !== undefined) {
           (nextLocal as any).backupMeta = (previousLocal as any).backupMeta;
         }
+        if ((previousLocal as any).backupScheduleMeta !== undefined) {
+          (nextLocal as any).backupScheduleMeta = (previousLocal as any).backupScheduleMeta;
+        }
         if ((previousLocal as any).sessionSigningSecrets !== undefined) {
           (nextLocal as any).sessionSigningSecrets = (previousLocal as any).sessionSigningSecrets;
         }
@@ -9161,7 +9164,7 @@ export async function restoreFullDatabaseSnapshot(
             afterMeta
           );
           // Verify excluded credential/config fields remained intact
-          for (const field of ['adminCredentials', 'branchCredentials', 'sessionSecrets', 'sessionSigningSecrets', 'backupMeta', 'resetEpoch', 'resetDateIST'] as const) {
+          for (const field of ['adminCredentials', 'branchCredentials', 'sessionSecrets', 'sessionSigningSecrets', 'backupMeta', 'backupScheduleMeta', 'resetEpoch', 'resetDateIST'] as const) {
             if (
               (previousLocal as any)[field] !== undefined &&
               JSON.stringify((afterLocal as any)[field]) !== JSON.stringify((previousLocal as any)[field])
