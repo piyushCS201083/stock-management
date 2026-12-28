@@ -107,12 +107,46 @@ function createIsolatedChargerMockPool() {
       return { rows, rowCount: rows.length };
     }
 
+    const canonicalJson = (v: any): string => {
+      if (v === null || v === undefined) return 'null';
+      const parsed = JSON.parse(JSON.stringify(v));
+      const sort = (x: any): any => {
+        if (Array.isArray(x)) return x.map(sort);
+        if (x && typeof x === 'object') {
+          const out: Record<string, any> = {};
+          for (const k of Object.keys(x).sort()) out[k] = sort(x[k]);
+          return out;
+        }
+        return x;
+      };
+      return JSON.stringify(sort(parsed));
+    };
+
+    if (q.includes('UPDATE battery_metadata') && q.includes('WHERE key = $1')) {
+      const key = String(params[0]);
+      const rawData = params[1];
+      const nextParsed = typeof rawData === 'string' ? JSON.parse(rawData) : structuredClone(rawData);
+      const cur = targetMeta.get(key);
+      if (!cur) return { rows: [], rowCount: 0 };
+      if (q.includes('IS NOT DISTINCT FROM $3')) {
+        const expParsed = typeof params[2] === 'string' ? JSON.parse(params[2]) : params[2];
+        if (canonicalJson(cur.data) !== canonicalJson(expParsed)) {
+          return { rows: [], rowCount: 0 };
+        }
+      }
+      targetMeta.set(key, { key, data: nextParsed, updated_at: nextIso() });
+      return { rows: [{ key }], rowCount: 1 };
+    }
+
     if (q.includes('INSERT INTO battery_metadata')) {
       const key = String(params[0]);
       const rawData = params[1];
       const parsed = typeof rawData === 'string' ? JSON.parse(rawData) : structuredClone(rawData);
+      if (q.includes('DO NOTHING') && targetMeta.has(key)) {
+        return { rows: [], rowCount: 0 };
+      }
       targetMeta.set(key, { key, data: parsed, updated_at: nextIso() });
-      return { rows: [], rowCount: 1 };
+      return { rows: [{ key }], rowCount: 1 };
     }
 
     if (q.includes('FROM stock_records') && q.includes('WHERE (updated_at, date::text) >')) {

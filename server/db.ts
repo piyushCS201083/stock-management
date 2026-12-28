@@ -276,6 +276,48 @@ function recordSupabaseMetaReadSnapshot(key: string, exists: boolean, rawData: a
   });
 }
 
+function isPgConcurrencyConflictError(err: any): boolean {
+  const code = String(err?.code || '');
+  const msg = String(err?.message || '');
+  const detail = String(err?.details || err?.detail || '');
+  return (
+    code === '40001' ||
+    code === '55P03' ||
+    /CONFLICT_STALE_DATA|CONFLICT_CONCURRENT_INSERT|MAINTENANCE_LOCK_ACTIVE|lock timeout|could not serialize/i.test(
+      `${detail} ${msg}`
+    )
+  );
+}
+
+function maybeRethrowPgConflictError(err: any, targetLabel: string): void {
+  if (err instanceof ConcurrentWriteConflictError) {
+    throw err;
+  }
+  if (isPgConcurrencyConflictError(err)) {
+    const code = String(err?.code || '');
+    const msg = String(err?.message || '');
+    throw new ConcurrentWriteConflictError(
+      targetLabel,
+      code === '55P03' || /MAINTENANCE_LOCK_ACTIVE|lock timeout/i.test(msg)
+        ? `Maintenance operation is currently in progress (${targetLabel}). Refresh and retry shortly.`
+        : `Concurrent write conflict detected on "${targetLabel}". Refresh the latest data and retry.`
+    );
+  }
+}
+
+async function readPgMetadataEntryStrict(
+  client: pg.PoolClient | pg.Pool,
+  key: string
+): Promise<SupabaseExpectedSnapshot> {
+  const res = await client.query('SELECT data FROM battery_metadata WHERE key = $1', [key]);
+  if (!res.rows || res.rows.length === 0) {
+    return { exists: false, data: null };
+  }
+  const raw = res.rows[0].data;
+  const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  return { exists: true, data: deepCloneJson(parsed) };
+}
+
 async function callSupabaseConditionalWriteRpc(
   fnName:
     | 'rpc_conditional_write_stock_record'
@@ -1202,7 +1244,11 @@ const dbKeyLockQueues = new Map<string, Promise<void>>();
 let localJsonWriteQueue: Promise<void> = Promise.resolve();
 let nonPgRestoreBarrier: Promise<void> | null = null;
 
+const SYSTEM_MAINTENANCE_LOCK_KEY = 'system:maintenance';
+const SYSTEM_MAINTENANCE_SHARED_TRACK_KEY = 'system:maintenance:shared';
+
 const CHARGER_DOMAIN_LOCK_ORDER: readonly string[] = [
+  SYSTEM_MAINTENANCE_LOCK_KEY,
   'system:full_restore',
   'meta:branch_transfers',
   'atomic:charger_box_store',
@@ -1211,6 +1257,7 @@ const CHARGER_DOMAIN_LOCK_ORDER: readonly string[] = [
 ];
 
 const FULL_RESTORE_LOCK_KEYS: readonly string[] = [
+  SYSTEM_MAINTENANCE_LOCK_KEY,
   'system:full_restore',
   'meta:branch_transfers',
   'atomic:charger_box_store',
@@ -1244,6 +1291,103 @@ function sortDbLockKeysCanonical(lockKeys: string[]): string[] {
 
 export function hashLockKeyToBigInt(key: string): string {
   return crypto.createHash('sha256').update(String(key)).digest().readBigInt64BE(0).toString();
+}
+
+const SYSTEM_MAINTENANCE_LOCK_ID = hashLockKeyToBigInt(SYSTEM_MAINTENANCE_LOCK_KEY);
+
+async function ensurePgSharedMaintenanceLock(
+  client: pg.PoolClient,
+  ctx?: PgTxContext | null,
+  targetLabel?: string
+): Promise<void> {
+  if (
+    ctx &&
+    (ctx.heldLocks.has(SYSTEM_MAINTENANCE_LOCK_KEY) ||
+      ctx.heldLocks.has(SYSTEM_MAINTENANCE_SHARED_TRACK_KEY))
+  ) {
+    return;
+  }
+  try {
+    await client.query('SELECT pg_advisory_xact_lock_shared($1::bigint)', [
+      SYSTEM_MAINTENANCE_LOCK_ID,
+    ]);
+    if (ctx) {
+      ctx.heldLocks.add(SYSTEM_MAINTENANCE_SHARED_TRACK_KEY);
+    }
+  } catch (err: any) {
+    if (ctx) {
+      ctx.aborted = true;
+      if (ctx.abortError === undefined) ctx.abortError = err;
+    }
+    maybeRethrowPgConflictError(err, targetLabel || SYSTEM_MAINTENANCE_LOCK_KEY);
+    throw err;
+  }
+}
+
+async function runInPgMaintenanceTx<T>(
+  targetLabel: string,
+  fn: (client: pg.PoolClient, ctx: PgTxContext) => Promise<T>
+): Promise<T> {
+  const existingCtx = pgTxStorage.getStore();
+  if (existingCtx) {
+    return withPgSavepoint(async () => {
+      await ensurePgSharedMaintenanceLock(existingCtx.client, existingCtx, targetLabel);
+      return fn(existingCtx.client, existingCtx);
+    });
+  }
+  if (!pgPool) {
+    throw new Error('PostgreSQL pool unavailable');
+  }
+  const client = await pgPool.connect();
+  let began = false;
+  const ctx: PgTxContext = {
+    client,
+    heldLocks: new Set<string>(),
+    savepointSeq: 0,
+    aborted: false,
+    abortError: undefined,
+    pendingTombstones: [],
+  };
+  const runBody = async () => {
+    await client.query('BEGIN');
+    began = true;
+    await ensurePgSharedMaintenanceLock(client, ctx, targetLabel);
+    const result = await pgTxStorage.run(ctx, () => fn(client, ctx));
+    if (ctx.aborted) {
+      ctx.pendingTombstones.length = 0;
+      await client.query('ROLLBACK').catch(() => {});
+      const underlying = ctx.abortError;
+      const detail =
+        underlying instanceof Error
+          ? underlying.message
+          : typeof underlying === 'string' && underlying.trim()
+          ? underlying
+          : '';
+      throw new PgTxAbortedError(
+        detail
+          ? `PostgreSQL transaction was aborted and rolled back: ${detail}`
+          : 'PostgreSQL transaction was aborted and rolled back; operation did not commit.',
+        underlying !== undefined ? { cause: underlying } : undefined
+      );
+    }
+    await client.query('COMMIT');
+    return result;
+  };
+  try {
+    const existingSnapStore = supabaseMetaReadSnapshots.getStore();
+    if (!existingSnapStore) {
+      return await supabaseMetaReadSnapshots.run(new Map(), runBody);
+    }
+    return await runBody();
+  } catch (err) {
+    ctx.pendingTombstones.length = 0;
+    if (began) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 export function buildPgSslConfig(
@@ -1285,6 +1429,10 @@ async function withPgSavepoint<T>(fn: () => Promise<T>): Promise<T> {
   const prevAbortError = ctx.abortError;
   const prevHeldLocks = new Set(ctx.heldLocks);
   const prevPendingTombstoneCount = ctx.pendingTombstones.length;
+  const snapStore = supabaseMetaReadSnapshots.getStore();
+  const prevSnapEntries = snapStore
+    ? Array.from(snapStore.entries()).map(([k, v]) => [k, { exists: v.exists, data: deepCloneJson(v.data) }] as const)
+    : null;
   await ctx.client.query(`SAVEPOINT ${spName}`);
   try {
     const result = await fn();
@@ -1298,6 +1446,12 @@ async function withPgSavepoint<T>(fn: () => Promise<T>): Promise<T> {
       ctx.abortError = prevAbortError;
       ctx.heldLocks = prevHeldLocks;
       ctx.pendingTombstones.length = prevPendingTombstoneCount;
+      if (snapStore && prevSnapEntries) {
+        snapStore.clear();
+        for (const [k, v] of prevSnapEntries) {
+          snapStore.set(k, v);
+        }
+      }
     } catch (rbErr) {
       ctx.aborted = true;
       ctx.abortError = ctx.abortError ?? rbErr ?? err;
@@ -1315,6 +1469,9 @@ async function withDbKeyLock<T>(
 
   // Re-entrant acquisition of a lock already held in the current PostgreSQL transaction
   if (activeCtx && activeCtx.heldLocks.has(lockKey)) {
+    if (lockKey !== SYSTEM_MAINTENANCE_LOCK_KEY) {
+      await ensurePgSharedMaintenanceLock(activeCtx.client, activeCtx, lockKey);
+    }
     return fn();
   }
 
@@ -1323,8 +1480,14 @@ async function withDbKeyLock<T>(
   if (activeCtx) {
     const lockId64 = hashLockKeyToBigInt(lockKey);
     return withPgSavepoint(async () => {
+      if (lockKey !== SYSTEM_MAINTENANCE_LOCK_KEY) {
+        await ensurePgSharedMaintenanceLock(activeCtx.client, activeCtx, lockKey);
+      }
       await activeCtx.client.query('SELECT pg_advisory_xact_lock($1::bigint)', [lockId64]);
       activeCtx.heldLocks.add(lockKey);
+      if (lockKey === SYSTEM_MAINTENANCE_LOCK_KEY) {
+        activeCtx.heldLocks.add(SYSTEM_MAINTENANCE_SHARED_TRACK_KEY);
+      }
       return fn();
     });
   }
@@ -1336,7 +1499,12 @@ async function withDbKeyLock<T>(
   }
 
   // Wait for any active in-process full restore barrier on top-level non-restore operations
-  if (nonPgRestoreBarrier && !activeInProcessLocks?.has('system:full_restore') && lockKey !== 'system:full_restore') {
+  if (
+    nonPgRestoreBarrier &&
+    !activeInProcessLocks?.has('system:full_restore') &&
+    lockKey !== 'system:full_restore' &&
+    lockKey !== SYSTEM_MAINTENANCE_LOCK_KEY
+  ) {
     await nonPgRestoreBarrier.catch(() => undefined);
   }
 
@@ -1386,10 +1554,21 @@ async function withDbKeyLock<T>(
     try {
       await client.query('BEGIN');
       began = true;
-      await client.query('SELECT pg_advisory_xact_lock($1::bigint)', [lockId64]);
-      const result = await pgTxStorage.run(ctx, () =>
-        inProcessLockStorage.run(nextInProcessLocks, fn)
-      );
+      // Canonical Rank 0: acquire shared system:maintenance lock FIRST on every ordinary PG writer TX
+      // (exclusive system:maintenance lock when lockKey === 'system:maintenance').
+      if (lockKey === SYSTEM_MAINTENANCE_LOCK_KEY) {
+        await client.query('SELECT pg_advisory_xact_lock($1::bigint)', [lockId64]);
+        ctx.heldLocks.add(SYSTEM_MAINTENANCE_SHARED_TRACK_KEY);
+      } else {
+        await ensurePgSharedMaintenanceLock(client, ctx, lockKey);
+        await client.query('SELECT pg_advisory_xact_lock($1::bigint)', [lockId64]);
+      }
+      const existingSnapStore = supabaseMetaReadSnapshots.getStore();
+      const executeInTx = () =>
+        pgTxStorage.run(ctx, () => inProcessLockStorage.run(nextInProcessLocks, fn));
+      const result = existingSnapStore
+        ? await executeInTx()
+        : await supabaseMetaReadSnapshots.run(new Map(), executeInTx);
       if (ctx.aborted) {
         // Discard ALL deferred effects (tombstones, etc.) and ROLLBACK.
         // NEVER return a successful business result for an aborted transaction.
@@ -2429,15 +2608,28 @@ export async function saveRecordWithStatus(
 
   if (isPostgresConnected && pgPool) {
     try {
-      const pgRes = await pgQueryWithRetry(
-        `INSERT INTO stock_records (date, data, updated_at)
-         VALUES ($1, $2, NOW())
-         ON CONFLICT (date) DO UPDATE SET data = $2, updated_at = NOW()
-         RETURNING date`,
-        [storageKey, JSON.stringify(updatedRecord)]
-      );
-      if ((pgRes.rowCount || 0) < 1) {
-        throw new Error('PostgreSQL write confirmation returned 0 rows');
+      const pgRes = expectedStockSnapshot.exists
+        ? await pgQueryWithRetry(
+            `UPDATE stock_records
+             SET data = $2::jsonb, updated_at = NOW()
+             WHERE date = $1 AND data IS NOT DISTINCT FROM $3::jsonb
+             RETURNING date`,
+            [storageKey, JSON.stringify(updatedRecord), JSON.stringify(expectedStockSnapshot.data)]
+          )
+        : await pgQueryWithRetry(
+            `INSERT INTO stock_records (date, data, updated_at)
+             VALUES ($1, $2::jsonb, NOW())
+             ON CONFLICT (date) DO NOTHING
+             RETURNING date`,
+            [storageKey, JSON.stringify(updatedRecord)]
+          );
+      if ((pgRes.rowCount || 0) !== 1) {
+        throw new ConcurrentWriteConflictError(
+          `stock_records:${storageKey}`,
+          expectedStockSnapshot.exists
+            ? `Stale write rejected for stock record "${storageKey}" because it was modified concurrently. Refresh and retry.`
+            : `A competing writer inserted stock record "${storageKey}" concurrently. Refresh and retry.`
+        );
       }
 
       await withPgSavepoint(() =>
@@ -2456,6 +2648,7 @@ export async function saveRecordWithStatus(
       lastVerifiedAt = new Date().toISOString();
       supabaseLastError = '';
     } catch (err: any) {
+      maybeRethrowPgConflictError(err, `stock_records:${storageKey}`);
       remoteError = markRemoteDbFailure('postgresql', err);
       console.error('[DBMS] PG saveRecord error:', remoteError);
     }
@@ -2574,13 +2767,28 @@ export async function deleteRecord(date: string): Promise<{
 
       if (isPostgresConnected && pgPool) {
         try {
-          await pgQueryWithRetry('DELETE FROM stock_records WHERE date = $1', [date]);
+          const existingRecord = await getRecord(date);
+          if (existingRecord !== null) {
+            const delRes = await pgQueryWithRetry(
+              `DELETE FROM stock_records
+               WHERE date = $1 AND data IS NOT DISTINCT FROM $2::jsonb
+               RETURNING date`,
+              [date, JSON.stringify(existingRecord)]
+            );
+            if ((delRes.rowCount || 0) !== 1) {
+              throw new ConcurrentWriteConflictError(
+                `stock_records:${date}`,
+                `Stock record "${date}" was concurrently modified or deleted before delete. Refresh and retry.`
+              );
+            }
+          }
           await persistTombstoneInsideTx();
           lastVerifiedAt = new Date().toISOString();
           supabaseLastError = '';
           scheduleCloudSpaceBackup(`deleteRecord:${date}`);
           return { success: true, persistedToRemote: true };
         } catch (err: any) {
+          maybeRethrowPgConflictError(err, `stock_records:${date}`);
           if (isStrictRemoteRequired() && /tombstone/i.test(String(err?.message || ''))) {
             throw err;
           }
@@ -2649,6 +2857,9 @@ export async function deleteRecord(date: string): Promise<{
       return { success: true, persistedToRemote: false };
     });
   } catch (err: any) {
+    if (err instanceof ConcurrentWriteConflictError) {
+      throw err;
+    }
     return {
       success: false,
       persistedToRemote: false,
@@ -2692,6 +2903,7 @@ export async function getColumns(): Promise<BatteryColumn[]> {
 
   if (isPostgresConnected && pgPool) {
     const res = await pgQueryWithRetry("SELECT data FROM battery_metadata WHERE key = 'columns'");
+    recordSupabaseMetaReadSnapshot('columns', res.rows.length > 0, res.rows[0]?.data);
     if (res.rows.length > 0 && res.rows[0].data) {
       const cols = typeof res.rows[0].data === 'string' ? JSON.parse(res.rows[0].data) : res.rows[0].data;
       if (Array.isArray(cols) && cols.length > 0) return stripLeadAcid(cols);
@@ -2746,6 +2958,7 @@ export async function getTeamMembers(): Promise<TeamMember[]> {
 
   if (isPostgresConnected && pgPool) {
     const res = await pgQueryWithRetry("SELECT data FROM battery_metadata WHERE key = 'team_members'");
+    recordSupabaseMetaReadSnapshot('team_members', res.rows.length > 0, res.rows[0]?.data);
     if (res.rows.length > 0 && res.rows[0].data) {
       const team = typeof res.rows[0].data === 'string' ? JSON.parse(res.rows[0].data) : res.rows[0].data;
       if (Array.isArray(team)) return team;
@@ -3046,20 +3259,38 @@ export async function saveSerialWithStatus(
 
     if (isPostgresConnected && pgPool) {
       try {
-        const pgRes = await pgQueryWithRetry(
-          `INSERT INTO battery_serials (serial_no, data, updated_at)
-           VALUES ($1, $2, NOW())
-           ON CONFLICT (serial_no) DO UPDATE SET data = $2, updated_at = NOW()
-           RETURNING serial_no`,
-          [attributedItem.serialNo, JSON.stringify(attributedItem)]
-        );
-        if ((pgRes.rowCount || 0) < 1) {
-          throw new Error('PostgreSQL saveSerial returned 0 rows');
+        const pgRes = expectedSerialSnapshot.exists
+          ? await pgQueryWithRetry(
+              `UPDATE battery_serials
+               SET data = $2::jsonb, updated_at = NOW()
+               WHERE serial_no = $1 AND data IS NOT DISTINCT FROM $3::jsonb
+               RETURNING serial_no`,
+              [
+                attributedItem.serialNo,
+                JSON.stringify(attributedItem),
+                JSON.stringify(expectedSerialSnapshot.data),
+              ]
+            )
+          : await pgQueryWithRetry(
+              `INSERT INTO battery_serials (serial_no, data, updated_at)
+               VALUES ($1, $2::jsonb, NOW())
+               ON CONFLICT (serial_no) DO NOTHING
+               RETURNING serial_no`,
+              [attributedItem.serialNo, JSON.stringify(attributedItem)]
+            );
+        if ((pgRes.rowCount || 0) !== 1) {
+          throw new ConcurrentWriteConflictError(
+            `battery_serials:${attributedItem.serialNo}`,
+            expectedSerialSnapshot.exists
+              ? `Stale write rejected for battery serial "${attributedItem.serialNo}" because it was modified concurrently. Refresh and retry.`
+              : `A competing writer inserted battery serial "${attributedItem.serialNo}" concurrently. Refresh and retry.`
+          );
         }
         persistedToRemote = true;
         lastVerifiedAt = new Date().toISOString();
         supabaseLastError = '';
       } catch (err: any) {
+        maybeRethrowPgConflictError(err, `battery_serials:${attributedItem.serialNo}`);
         remoteError = markRemoteDbFailure('postgresql', err);
         console.error('[DBMS] PG saveSerial error:', remoteError);
       }
@@ -3148,57 +3379,49 @@ export async function bulkSaveSerialsWithStatus(
     let remoteError: string | undefined;
 
     if (isPostgresConnected && pgPool) {
-      const activeTx = pgTxStorage.getStore();
-      if (activeTx) {
-        try {
-          await withPgSavepoint(async () => {
-            for (const item of attributedItems) {
-              const pgRes = await activeTx.client.query(
-                `INSERT INTO battery_serials (serial_no, data, updated_at)
-                 VALUES ($1, $2, NOW())
-                 ON CONFLICT (serial_no) DO UPDATE SET data = $2, updated_at = NOW()
-                 RETURNING serial_no`,
-                [item.serialNo, JSON.stringify(item)]
-              );
-              if ((pgRes.rowCount || 0) < 1) {
-                throw new Error(`PostgreSQL bulkSaveSerials failed for ${item.serialNo}`);
-              }
-            }
-          });
-          persistedToRemote = true;
-          lastVerifiedAt = new Date().toISOString();
-          supabaseLastError = '';
-        } catch (err: any) {
-          remoteError = markRemoteDbFailure('postgresql', err);
-          console.error('[DBMS] PG bulkSaveSerials error:', remoteError);
-        }
-      } else {
-        const client = await pgPool.connect();
-        try {
-          await client.query('BEGIN');
-          for (const item of attributedItems) {
-            const pgRes = await client.query(
-              `INSERT INTO battery_serials (serial_no, data, updated_at)
-               VALUES ($1, $2, NOW())
-               ON CONFLICT (serial_no) DO UPDATE SET data = $2, updated_at = NOW()
-               RETURNING serial_no`,
-              [item.serialNo, JSON.stringify(item)]
+      const writeBulkItemsPg = async (client: pg.PoolClient) => {
+        for (const item of attributedItems) {
+          const prevExact = Object.prototype.hasOwnProperty.call(existingAll, item.serialNo)
+            ? existingAll[item.serialNo]
+            : undefined;
+          const pgRes =
+            prevExact !== undefined
+              ? await client.query(
+                  `UPDATE battery_serials
+                   SET data = $2::jsonb, updated_at = NOW()
+                   WHERE serial_no = $1 AND data IS NOT DISTINCT FROM $3::jsonb
+                   RETURNING serial_no`,
+                  [item.serialNo, JSON.stringify(item), JSON.stringify(prevExact)]
+                )
+              : await client.query(
+                  `INSERT INTO battery_serials (serial_no, data, updated_at)
+                   VALUES ($1, $2::jsonb, NOW())
+                   ON CONFLICT (serial_no) DO NOTHING
+                   RETURNING serial_no`,
+                  [item.serialNo, JSON.stringify(item)]
+                );
+          if ((pgRes.rowCount || 0) !== 1) {
+            throw new ConcurrentWriteConflictError(
+              `battery_serials:${item.serialNo}`,
+              prevExact !== undefined
+                ? `Stale bulk write rejected for battery serial "${item.serialNo}" because it was modified concurrently. Refresh and retry.`
+                : `A competing writer inserted battery serial "${item.serialNo}" concurrently. Refresh and retry.`
             );
-            if ((pgRes.rowCount || 0) < 1) {
-              throw new Error(`PostgreSQL bulkSaveSerials failed for ${item.serialNo}`);
-            }
           }
-          await client.query('COMMIT');
-          persistedToRemote = true;
-          lastVerifiedAt = new Date().toISOString();
-          supabaseLastError = '';
-        } catch (err: any) {
-          await client.query('ROLLBACK').catch(() => {});
-          remoteError = markRemoteDbFailure('postgresql', err);
-          console.error('[DBMS] PG bulkSaveSerials error:', remoteError);
-        } finally {
-          client.release();
         }
+      };
+
+      try {
+        await runInPgMaintenanceTx('battery_serials:bulk', async (client) => {
+          await writeBulkItemsPg(client);
+        });
+        persistedToRemote = true;
+        lastVerifiedAt = new Date().toISOString();
+        supabaseLastError = '';
+      } catch (err: any) {
+        maybeRethrowPgConflictError(err, 'battery_serials:bulk');
+        remoteError = markRemoteDbFailure('postgresql', err);
+        console.error('[DBMS] PG bulkSaveSerials error:', remoteError);
       }
     } else if (isSupabaseReady && supabaseClient) {
       try {
@@ -3274,15 +3497,8 @@ export async function deleteSerial(
     return await withDbKeyLock(`serial:${serialNo.trim()}`, async () => {
       await assertRemoteDbReadyIfConfigured();
 
-      let resolvedBranch = branchIdHint;
-      if (!resolvedBranch) {
-        try {
-          const existing = await getSerial(serialNo);
-          resolvedBranch = existing?.branchId || undefined;
-        } catch {
-          resolvedBranch = undefined;
-        }
-      }
+      const existingSerial = await getSerial(serialNo);
+      let resolvedBranch = branchIdHint || existingSerial?.branchId || undefined;
 
       let tombstoneErrorThrown = false;
       const persistTombstoneInsideTx = async () => {
@@ -3298,8 +3514,19 @@ export async function deleteSerial(
 
       if (isPostgresConnected && pgPool) {
         try {
-          const delRes = await pgQueryWithRetry('DELETE FROM battery_serials WHERE serial_no = $1', [serialNo]);
-          if ((delRes.rowCount ?? 0) > 0) {
+          if (existingSerial !== null) {
+            const delRes = await pgQueryWithRetry(
+              `DELETE FROM battery_serials
+               WHERE serial_no = $1 AND data IS NOT DISTINCT FROM $2::jsonb
+               RETURNING serial_no`,
+              [serialNo, JSON.stringify(existingSerial)]
+            );
+            if ((delRes.rowCount ?? 0) !== 1) {
+              throw new ConcurrentWriteConflictError(
+                `battery_serials:${serialNo}`,
+                `Battery serial "${serialNo}" was concurrently modified or deleted before delete. Refresh and retry.`
+              );
+            }
             await persistTombstoneInsideTx();
           }
           lastVerifiedAt = new Date().toISOString();
@@ -3307,6 +3534,7 @@ export async function deleteSerial(
           scheduleCloudSpaceBackup(`deleteSerial:${serialNo}`);
           return { success: true, persistedToRemote: true };
         } catch (err: any) {
+          maybeRethrowPgConflictError(err, `battery_serials:${serialNo}`);
           if (isStrictRemoteRequired() && (tombstoneErrorThrown || /tombstone/i.test(String(err?.message || '')))) {
             throw err;
           }
@@ -3321,7 +3549,6 @@ export async function deleteSerial(
 
       if (isSupabaseReady && supabaseClient) {
         try {
-          const existingSerial = await getSerial(serialNo);
           if (existingSerial !== null) {
             if (process.env.NODE_ENV !== 'production' && reconciliationTestAdapters.beforeRestWrite) {
               await reconciliationTestAdapters.beforeRestWrite({
@@ -3375,6 +3602,9 @@ export async function deleteSerial(
       return { success: true, persistedToRemote: false };
     });
   } catch (err: any) {
+    if (err instanceof ConcurrentWriteConflictError) {
+      throw err;
+    }
     return {
       success: false,
       persistedToRemote: false,
@@ -3394,6 +3624,7 @@ async function readMetadataMap<T>(key: string): Promise<Record<string, T> | null
     try {
       const res = await pgQueryWithRetry('SELECT data FROM battery_metadata WHERE key = $1', [key]);
       lastVerifiedAt = new Date().toISOString();
+      recordSupabaseMetaReadSnapshot(key, res.rows.length > 0, res.rows[0]?.data);
       if (res.rows.length > 0 && res.rows[0].data) {
         return typeof res.rows[0].data === 'string'
           ? JSON.parse(res.rows[0].data)
@@ -3437,20 +3668,44 @@ async function writeMetadataValue(
 
   if (isPostgresConnected && pgPool) {
     try {
-      const pgRes = await pgQueryWithRetry(
-        `INSERT INTO battery_metadata (key, data, updated_at)
-         VALUES ($1, $2, NOW())
-         ON CONFLICT (key) DO UPDATE SET data = $2, updated_at = NOW()
-         RETURNING key`,
-        [key, JSON.stringify(value)]
-      );
-      if ((pgRes.rowCount || 0) < 1) {
-        throw new Error(`PostgreSQL writeMetadataValue(${key}) returned 0 rows`);
-      }
+      await runInPgMaintenanceTx(`battery_metadata:${key}`, async (client) => {
+        const snapStore = supabaseMetaReadSnapshots.getStore();
+        const expected =
+          options?.expected ??
+          snapStore?.get(key) ??
+          (await readPgMetadataEntryStrict(client, key));
+        const pgRes = expected.exists
+          ? await client.query(
+              `UPDATE battery_metadata
+               SET data = $2::jsonb, updated_at = NOW()
+               WHERE key = $1 AND data IS NOT DISTINCT FROM $3::jsonb
+               RETURNING key`,
+              [key, JSON.stringify(value), JSON.stringify(expected.data)]
+            )
+          : await client.query(
+              `INSERT INTO battery_metadata (key, data, updated_at)
+               VALUES ($1, $2::jsonb, NOW())
+               ON CONFLICT (key) DO NOTHING
+               RETURNING key`,
+              [key, JSON.stringify(value)]
+            );
+        if ((pgRes.rowCount || 0) !== 1) {
+          throw new ConcurrentWriteConflictError(
+            `battery_metadata:${key}`,
+            expected.exists
+              ? `Stale write rejected for metadata "${key}" because it was modified concurrently. Refresh and retry.`
+              : `A competing writer inserted metadata "${key}" concurrently. Refresh and retry.`
+          );
+        }
+        if (snapStore) {
+          snapStore.set(key, { exists: true, data: deepCloneJson(value) });
+        }
+      });
       persistedToRemote = true;
       lastVerifiedAt = new Date().toISOString();
       supabaseLastError = '';
     } catch (err: any) {
+      maybeRethrowPgConflictError(err, `battery_metadata:${key}`);
       remoteError = markRemoteDbFailure('postgresql', err);
       console.error(`[DBMS] PG writeMetadataValue(${key}) error:`, remoteError);
       if (options?.strictErrors) {
@@ -3507,7 +3762,7 @@ async function writeMetadataValue(
 }
 
 async function writeMetadataBatch(
-  entries: Array<{ key: string; value: any }>,
+  entries: Array<{ key: string; value: any; expected?: SupabaseExpectedSnapshot }>,
   reason: string
 ): Promise<{ persistedToRemote: boolean; remoteError?: string }> {
   await assertRemoteDbReadyIfConfigured();
@@ -3519,57 +3774,49 @@ async function writeMetadataBatch(
   let remoteError: string | undefined;
 
   if (isPostgresConnected && pgPool) {
-    const activeTx = pgTxStorage.getStore();
-    if (activeTx) {
-      try {
-        await withPgSavepoint(async () => {
-          for (const entry of entries) {
-            const pgRes = await activeTx.client.query(
-              `INSERT INTO battery_metadata (key, data, updated_at)
-               VALUES ($1, $2, NOW())
-               ON CONFLICT (key) DO UPDATE SET data = $2, updated_at = NOW()
-               RETURNING key`,
-              [entry.key, JSON.stringify(entry.value)]
-            );
-            if ((pgRes.rowCount || 0) < 1) {
-              throw new Error(`PostgreSQL writeMetadataBatch(${entry.key}) returned 0 rows`);
-            }
-          }
-        });
-        persistedToRemote = true;
-        lastVerifiedAt = new Date().toISOString();
-        supabaseLastError = '';
-      } catch (err: any) {
-        remoteError = markRemoteDbFailure('postgresql', err);
-        console.error(`[DBMS] PG writeMetadataBatch(${reason}) error:`, remoteError);
-      }
-    } else {
-      const client = await pgPool.connect();
-      try {
-        await client.query('BEGIN');
+    try {
+      await runInPgMaintenanceTx(`battery_metadata:batch(${reason})`, async (client) => {
+        const snapStore = supabaseMetaReadSnapshots.getStore();
         for (const entry of entries) {
-          const pgRes = await client.query(
-            `INSERT INTO battery_metadata (key, data, updated_at)
-             VALUES ($1, $2, NOW())
-             ON CONFLICT (key) DO UPDATE SET data = $2, updated_at = NOW()
-             RETURNING key`,
-            [entry.key, JSON.stringify(entry.value)]
-          );
-          if ((pgRes.rowCount || 0) < 1) {
-            throw new Error(`PostgreSQL writeMetadataBatch(${entry.key}) returned 0 rows`);
+          const expected =
+            entry.expected ??
+            snapStore?.get(entry.key) ??
+            (await readPgMetadataEntryStrict(client, entry.key));
+          const pgRes = expected.exists
+            ? await client.query(
+                `UPDATE battery_metadata
+                 SET data = $2::jsonb, updated_at = NOW()
+                 WHERE key = $1 AND data IS NOT DISTINCT FROM $3::jsonb
+                 RETURNING key`,
+                [entry.key, JSON.stringify(entry.value), JSON.stringify(expected.data)]
+              )
+            : await client.query(
+                `INSERT INTO battery_metadata (key, data, updated_at)
+                 VALUES ($1, $2::jsonb, NOW())
+                 ON CONFLICT (key) DO NOTHING
+                 RETURNING key`,
+                [entry.key, JSON.stringify(entry.value)]
+              );
+          if ((pgRes.rowCount || 0) !== 1) {
+            throw new ConcurrentWriteConflictError(
+              `battery_metadata:${entry.key}`,
+              expected.exists
+                ? `Stale batch write rejected for metadata "${entry.key}" because it was modified concurrently. Refresh and retry.`
+                : `A competing writer inserted metadata "${entry.key}" concurrently. Refresh and retry.`
+            );
+          }
+          if (snapStore) {
+            snapStore.set(entry.key, { exists: true, data: deepCloneJson(entry.value) });
           }
         }
-        await client.query('COMMIT');
-        persistedToRemote = true;
-        lastVerifiedAt = new Date().toISOString();
-        supabaseLastError = '';
-      } catch (err: any) {
-        await client.query('ROLLBACK').catch(() => {});
-        remoteError = markRemoteDbFailure('postgresql', err);
-        console.error(`[DBMS] PG writeMetadataBatch(${reason}) error:`, remoteError);
-      } finally {
-        client.release();
-      }
+      });
+      persistedToRemote = true;
+      lastVerifiedAt = new Date().toISOString();
+      supabaseLastError = '';
+    } catch (err: any) {
+      maybeRethrowPgConflictError(err, `battery_metadata:batch(${reason})`);
+      remoteError = markRemoteDbFailure('postgresql', err);
+      console.error(`[DBMS] PG writeMetadataBatch(${reason}) error:`, remoteError);
     }
   } else if (isSupabaseReady && supabaseClient) {
     try {
@@ -3577,7 +3824,9 @@ async function writeMetadataBatch(
       const itemsPayload = await Promise.all(
         entries.map(async (entry) => {
           const expected =
-            snapStore?.get(entry.key) ?? (await readSupabaseMetadataEntryStrict(entry.key));
+            entry.expected ??
+            snapStore?.get(entry.key) ??
+            (await readSupabaseMetadataEntryStrict(entry.key));
           return {
             key: entry.key,
             expectedExists: expected.exists,
@@ -3626,6 +3875,7 @@ export async function getChargerColumns(): Promise<BatteryColumn[]> {
 
   if (isPostgresConnected && pgPool) {
     const res = await pgQueryWithRetry("SELECT data FROM battery_metadata WHERE key = 'charger_columns'");
+    recordSupabaseMetaReadSnapshot('charger_columns', res.rows.length > 0, res.rows[0]?.data);
     if (res.rows.length > 0 && res.rows[0].data) {
       const parsed = typeof res.rows[0].data === 'string' ? JSON.parse(res.rows[0].data) : res.rows[0].data;
       if (Array.isArray(parsed) && parsed.length > 0) return parsed;
@@ -4243,6 +4493,7 @@ export async function getVehicleColumns(): Promise<BatteryColumn[]> {
 
   if (isPostgresConnected && pgPool) {
     const res = await pgQueryWithRetry("SELECT data FROM battery_metadata WHERE key = 'vehicle_columns'");
+    recordSupabaseMetaReadSnapshot('vehicle_columns', res.rows.length > 0, res.rows[0]?.data);
     if (res.rows.length > 0 && res.rows[0].data) {
       const parsed = typeof res.rows[0].data === 'string' ? JSON.parse(res.rows[0].data) : res.rows[0].data;
       if (Array.isArray(parsed) && parsed.length > 0) return parsed;
@@ -4904,6 +5155,7 @@ export async function getComponentColumns(
       `SELECT data FROM battery_metadata WHERE key = $1`,
       [cfg.columnsKey]
     );
+    recordSupabaseMetaReadSnapshot(cfg.columnsKey, res.rows.length > 0, res.rows[0]?.data);
     if (res.rows.length > 0 && res.rows[0].data) {
       const parsed =
         typeof res.rows[0].data === 'string' ? JSON.parse(res.rows[0].data) : res.rows[0].data;
@@ -8286,12 +8538,16 @@ export async function restoreFullDatabaseSnapshot(
       // cannot race with the safety backup snapshot, restore writes, or post-restore verification.
       if (usePgTx && activeTx) {
         try {
+          if (!activeTx.heldLocks.has(SYSTEM_MAINTENANCE_LOCK_KEY)) {
+            await activeTx.client.query(
+              'SELECT pg_advisory_xact_lock($1::bigint)',
+              [SYSTEM_MAINTENANCE_LOCK_ID]
+            );
+            activeTx.heldLocks.add(SYSTEM_MAINTENANCE_LOCK_KEY);
+            activeTx.heldLocks.add(SYSTEM_MAINTENANCE_SHARED_TRACK_KEY);
+          }
           await activeTx.client.query(
             'LOCK TABLE stock_records, battery_serials, battery_metadata IN SHARE ROW EXCLUSIVE MODE'
-          );
-          await activeTx.client.query(
-            'SELECT pg_advisory_xact_lock($1::bigint)',
-            [hashLockKeyToBigInt('system:maintenance')]
           );
         } catch (lockErr: any) {
           activeTx.aborted = true;
@@ -9228,15 +9484,9 @@ export async function backupPermanentCodebase(
     await withOrderedDbKeyLocks(lockKeys, async () => {
       if (isPostgresConnected && pgPool) {
         try {
-          const maintLockRes = await pgQueryWithRetry(
-            'SELECT pg_try_advisory_xact_lock_shared($1::bigint) AS acquired',
-            [hashLockKeyToBigInt('system:maintenance')]
-          );
-          if (maintLockRes.rows?.[0]?.acquired === false) {
-            throw new ConcurrentWriteConflictError(
-              'system:maintenance',
-              'Maintenance operation is currently in progress. Retry backup sync shortly.'
-            );
+          const activeTx = pgTxStorage.getStore();
+          if (activeTx) {
+            await ensurePgSharedMaintenanceLock(activeTx.client, activeTx, 'backupPermanentCodebase');
           }
           for (const d of recordDeltas) {
             if (d.expectedExists) {
@@ -9556,6 +9806,7 @@ async function readRawBranchTransfers(): Promise<BranchTransfer[]> {
 
   if (isPostgresConnected && pgPool) {
     const res = await pgQueryWithRetry("SELECT data FROM battery_metadata WHERE key = 'branch_transfers'");
+    recordSupabaseMetaReadSnapshot('branch_transfers', res.rows.length > 0, res.rows[0]?.data);
     if (res.rows.length > 0 && res.rows[0].data) {
       const parsed = typeof res.rows[0].data === 'string' ? JSON.parse(res.rows[0].data) : res.rows[0].data;
       return Array.isArray(parsed) ? parsed : [];
@@ -9590,7 +9841,7 @@ export async function getBranchTransfers(): Promise<BranchTransfer[]> {
 
 async function saveBranchTransfersList(
   transfers: BranchTransfer[],
-  options?: { strictErrors?: boolean; deferBackup?: boolean }
+  options?: { strictErrors?: boolean; deferBackup?: boolean; expected?: SupabaseExpectedSnapshot }
 ): Promise<{ transfers: BranchTransfer[]; persistedToRemote: boolean; remoteError?: string }> {
   const res = await writeMetadataValue('branch_transfers', transfers, 'saveTransfers', options);
   if (options?.strictErrors && isRemoteDbConfigured() && !res.persistedToRemote) {
@@ -10957,20 +11208,35 @@ async function overwriteSerialExact(
 
       if (isPostgresConnected && pgPool) {
         try {
-          const pgRes = await pgQueryWithRetry(
-            `INSERT INTO battery_serials (serial_no, data, updated_at)
-             VALUES ($1, $2, NOW())
-             ON CONFLICT (serial_no) DO UPDATE SET data = $2, updated_at = NOW()
-             RETURNING serial_no`,
-            [item.serialNo, JSON.stringify(item)]
-          );
-          if ((pgRes.rowCount || 0) < 1) {
-            throw new Error('PostgreSQL overwriteSerialExact returned 0 rows');
+          const prevExact = await getSerial(item.serialNo);
+          const pgRes = prevExact !== null
+            ? await pgQueryWithRetry(
+                `UPDATE battery_serials
+                 SET data = $2::jsonb, updated_at = NOW()
+                 WHERE serial_no = $1 AND data IS NOT DISTINCT FROM $3::jsonb
+                 RETURNING serial_no`,
+                [item.serialNo, JSON.stringify(item), JSON.stringify(prevExact)]
+              )
+            : await pgQueryWithRetry(
+                `INSERT INTO battery_serials (serial_no, data, updated_at)
+                 VALUES ($1, $2::jsonb, NOW())
+                 ON CONFLICT (serial_no) DO NOTHING
+                 RETURNING serial_no`,
+                [item.serialNo, JSON.stringify(item)]
+              );
+          if ((pgRes.rowCount || 0) !== 1) {
+            throw new ConcurrentWriteConflictError(
+              `battery_serials:${item.serialNo}`,
+              prevExact !== null
+                ? `Stale write rejected for battery serial "${item.serialNo}" because it was modified concurrently. Refresh and retry.`
+                : `A competing writer inserted battery serial "${item.serialNo}" concurrently. Refresh and retry.`
+            );
           }
           persistedToRemote = true;
           lastVerifiedAt = new Date().toISOString();
           supabaseLastError = '';
         } catch (err: any) {
+          maybeRethrowPgConflictError(err, `battery_serials:${item.serialNo}`);
           remoteError = markRemoteDbFailure('postgresql', err);
         }
       } else if (isSupabaseReady && supabaseClient) {
@@ -11314,20 +11580,38 @@ async function overwriteBatteryRecordsExact(
       let persistedOne = false;
       if (isPostgresConnected && pgPool) {
         try {
-          const pgRes = await pgQueryWithRetry(
-            `INSERT INTO stock_records (date, data, updated_at)
-             VALUES ($1, $2, NOW())
-             ON CONFLICT (date) DO UPDATE SET data = $2, updated_at = NOW()
-             RETURNING date`,
-            [key, JSON.stringify(record)]
-          );
-          if ((pgRes.rowCount || 0) < 1) {
-            throw new Error('PostgreSQL overwriteBatteryRecordsExact returned 0 rows');
+          const hasSnapshot = Boolean(options?.expectedSnapshots?.has(key));
+          const prevExact = hasSnapshot
+            ? options!.expectedSnapshots!.get(key) ?? null
+            : await getRecord(key);
+          const pgRes = prevExact !== null
+            ? await pgQueryWithRetry(
+                `UPDATE stock_records
+                 SET data = $2::jsonb, updated_at = NOW()
+                 WHERE date = $1 AND data IS NOT DISTINCT FROM $3::jsonb
+                 RETURNING date`,
+                [key, JSON.stringify(record), JSON.stringify(prevExact)]
+              )
+            : await pgQueryWithRetry(
+                `INSERT INTO stock_records (date, data, updated_at)
+                 VALUES ($1, $2::jsonb, NOW())
+                 ON CONFLICT (date) DO NOTHING
+                 RETURNING date`,
+                [key, JSON.stringify(record)]
+              );
+          if ((pgRes.rowCount || 0) !== 1) {
+            throw new ConcurrentWriteConflictError(
+              `stock_records:${key}`,
+              prevExact !== null
+                ? `Stale write rejected for stock record "${key}" because it was modified concurrently. Refresh and retry.`
+                : `A competing writer inserted stock record "${key}" concurrently. Refresh and retry.`
+            );
           }
           persistedOne = true;
           lastVerifiedAt = new Date().toISOString();
           supabaseLastError = '';
         } catch (err: any) {
+          maybeRethrowPgConflictError(err, `stock_records:${key}`);
           lastError = markRemoteDbFailure('postgresql', err);
           if (options?.strictErrors) {
             throw err instanceof Error ? err : new Error(lastError || `PG stock_records write failed for ${key}`);
@@ -12834,16 +13118,28 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
         const healUpdates = healedItems.filter(({ key }) => !keysToRemove.includes(key));
         if (healUpdates.length > 0) {
           if (isPostgresConnected && pgPool) {
-            for (const { key, item } of healUpdates) {
-              const updRes = await pgQueryWithRetry(
-                `UPDATE battery_serials SET data = $2, updated_at = NOW() WHERE serial_no = $1`,
-                [key, JSON.stringify(item)]
-              );
-              if (options?.strictErrors && (updRes.rowCount || 0) !== 1) {
-                throw new ReconciliationStaleReportError(
-                  `Battery serial "${key}" changed or disappeared during reconciliation update.`
+            try {
+              for (const { key, item } of healUpdates) {
+                const updRes = await pgQueryWithRetry(
+                  `UPDATE battery_serials
+                   SET data = $2::jsonb, updated_at = NOW()
+                   WHERE serial_no = $1 AND data IS NOT DISTINCT FROM $3::jsonb
+                   RETURNING serial_no`,
+                  [key, JSON.stringify(item), JSON.stringify(serialsMap[key])]
                 );
+                if ((updRes.rowCount || 0) !== 1) {
+                  throw new ConcurrentWriteConflictError(
+                    `battery_serials:${key}`,
+                    `Battery serial "${key}" was concurrently modified or deleted before reconciliation update. Refresh and retry.`
+                  );
+                }
               }
+            } catch (healErr: any) {
+              maybeRethrowPgConflictError(healErr, 'battery_serials:reconcile_heal');
+              markRemoteDbFailure('postgresql', healErr);
+              throw healErr instanceof Error
+                ? healErr
+                : new Error(healErr?.message || 'Failed to conditionally heal battery serials in PostgreSQL');
             }
           } else if (isSupabaseReady && supabaseClient) {
             try {
@@ -12880,14 +13176,27 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
         }
         if (keysToRemove.length > 0) {
           if (isPostgresConnected && pgPool) {
-            const delRes = await pgQueryWithRetry(
-              'DELETE FROM battery_serials WHERE serial_no = ANY($1::text[])',
-              [keysToRemove]
-            );
-            if (options?.strictErrors && (delRes.rowCount || 0) !== keysToRemove.length) {
-              throw new ReconciliationStaleReportError(
-                'One or more battery serial rows changed or disappeared during reconciliation delete.'
-              );
+            for (const key of keysToRemove) {
+              try {
+                const delRes = await pgQueryWithRetry(
+                  `DELETE FROM battery_serials
+                   WHERE serial_no = $1 AND data IS NOT DISTINCT FROM $2::jsonb
+                   RETURNING serial_no`,
+                  [key, JSON.stringify(serialsMap[key])]
+                );
+                if ((delRes.rowCount || 0) !== 1) {
+                  throw new ConcurrentWriteConflictError(
+                    `battery_serials:${key}`,
+                    `Battery serial "${key}" was concurrently deleted or modified before reconciliation delete. Refresh and retry.`
+                  );
+                }
+              } catch (err: any) {
+                maybeRethrowPgConflictError(err, `battery_serials:${key}`);
+                markRemoteDbFailure('postgresql', err);
+                throw err instanceof Error
+                  ? err
+                  : new Error(err?.message || `Failed to conditionally delete battery serial ${key}`);
+              }
             }
             lastVerifiedAt = new Date().toISOString();
             supabaseLastError = '';
@@ -12964,11 +13273,20 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
             : category === 'vehicle'
             ? 'vehicle_serials'
             : COMPONENT_META_KEYS[category as FactoryComponentCategoryId].serialsKey;
+        const metaExpected =
+          supabaseMetaReadSnapshots.getStore()?.get(metaKey) ?? {
+            exists: Object.keys(serialsMap || {}).length > 0,
+            data: Object.keys(serialsMap || {}).length > 0 ? deepCloneJson(serialsMap) : null,
+          };
         const writeRes = await writeMetadataValue(
           metaKey,
           remaining,
           `reconcileSerials:${category}:${keysToRemove.length}`,
-          { strictErrors: options?.strictErrors, deferBackup: Boolean(options?.deferEffects) }
+          {
+            strictErrors: options?.strictErrors,
+            deferBackup: Boolean(options?.deferEffects),
+            expected: metaExpected,
+          }
         );
         if ((isStrictRemoteRequired() || (options?.strictErrors && isRemoteDbConfigured())) && !writeRes.persistedToRemote) {
           throw new Error(writeRes.remoteError || `Failed to persist reconciled ${category} serials`);
@@ -13144,14 +13462,27 @@ export async function purgeSerialLessStockServer(options?: {
 
         if (category === 'battery') {
           if (isPostgresConnected && pgPool) {
-            const delRes = await pgQueryWithRetry(
-              'DELETE FROM battery_serials WHERE serial_no = ANY($1::text[])',
-              [keysToDelete]
-            );
-            if (options?.strictErrors && (delRes.rowCount || 0) !== keysToDelete.length) {
-              throw new ReconciliationStaleReportError(
-                'One or more synthetic battery serials changed or disappeared during purge.'
-              );
+            for (const key of keysToDelete) {
+              try {
+                const delRes = await pgQueryWithRetry(
+                  `DELETE FROM battery_serials
+                   WHERE serial_no = $1 AND data IS NOT DISTINCT FROM $2::jsonb
+                   RETURNING serial_no`,
+                  [key, JSON.stringify(serialsMap[key])]
+                );
+                if ((delRes.rowCount || 0) !== 1) {
+                  throw new ConcurrentWriteConflictError(
+                    `battery_serials:${key}`,
+                    `Synthetic battery serial "${key}" was concurrently modified or deleted before purge. Refresh and retry.`
+                  );
+                }
+              } catch (delErr: any) {
+                maybeRethrowPgConflictError(delErr, `battery_serials:${key}`);
+                markRemoteDbFailure('postgresql', delErr);
+                throw delErr instanceof Error
+                  ? delErr
+                  : new Error(delErr?.message || `Failed to conditionally delete synthetic serial ${key}`);
+              }
             }
           } else if (isSupabaseReady && supabaseClient) {
             for (const key of keysToDelete) {
@@ -13213,11 +13544,20 @@ export async function purgeSerialLessStockServer(options?: {
             : category === 'vehicle'
             ? 'vehicle_serials'
             : COMPONENT_META_KEYS[category as FactoryComponentCategoryId].serialsKey;
+        const metaExpected =
+          supabaseMetaReadSnapshots.getStore()?.get(metaKey) ?? {
+            exists: Object.keys(serialsMap || {}).length > 0,
+            data: Object.keys(serialsMap || {}).length > 0 ? deepCloneJson(serialsMap) : null,
+          };
         const writeRes = await writeMetadataValue(
           metaKey,
           remaining,
           `purgeSyntheticSerials:${category}:${keysToDelete.length}`,
-          { strictErrors: options?.strictErrors, deferBackup: Boolean(options?.deferEffects) }
+          {
+            strictErrors: options?.strictErrors,
+            deferBackup: Boolean(options?.deferEffects),
+            expected: metaExpected,
+          }
         );
         if (options?.strictErrors && isRemoteDbConfigured() && !writeRes.persistedToRemote) {
           throw new Error(writeRes.remoteError || `Failed to persist purged ${category} serials`);
@@ -13561,11 +13901,20 @@ export async function purgeSerialLessStockServer(options?: {
             : category === 'vehicle'
             ? 'vehicle_ledgers'
             : COMPONENT_META_KEYS[category as FactoryComponentCategoryId].ledgersKey;
+        const metaExpected =
+          supabaseMetaReadSnapshots.getStore()?.get(metaKey) ?? {
+            exists: Object.keys(ledgersMap || {}).length > 0,
+            data: Object.keys(ledgersMap || {}).length > 0 ? deepCloneJson(ledgersMap) : null,
+          };
         const writeRes = await writeMetadataValue(
           metaKey,
           mergedLedgers,
           `purgeSerialLessStock:${category}:${changedRecords.size}`,
-          { strictErrors: options?.strictErrors, deferBackup: Boolean(options?.deferEffects) }
+          {
+            strictErrors: options?.strictErrors,
+            deferBackup: Boolean(options?.deferEffects),
+            expected: metaExpected,
+          }
         );
         if (options?.strictErrors && isRemoteDbConfigured() && !writeRes.persistedToRemote) {
           throw new Error(writeRes.remoteError || `Failed to persist purged ${category} ledgers`);
@@ -13615,6 +13964,11 @@ export async function purgeSerialLessStockServer(options?: {
     supabaseMetaReadSnapshots.run(new Map(), async () => {
       await assertRemoteDbReadyIfConfigured();
       const rawTransfers = await readRawBranchTransfers();
+      const origTransfersExpected =
+        supabaseMetaReadSnapshots.getStore()?.get('branch_transfers') ?? {
+          exists: rawTransfers.length > 0,
+          data: rawTransfers.length > 0 ? deepCloneJson(rawTransfers) : null,
+        };
       let changed = false;
       const cleaned = rawTransfers.map((trf) => {
         if (!trf || !Array.isArray(trf.items)) return trf;
@@ -13641,6 +13995,7 @@ export async function purgeSerialLessStockServer(options?: {
         await saveBranchTransfersList(cleaned, {
           strictErrors: options?.strictErrors,
           deferBackup: Boolean(options?.deferEffects),
+          expected: origTransfersExpected,
         });
       }
     })
@@ -21150,84 +21505,84 @@ export async function approveAndApplyReconciliationCorrection(options: {
     // 4. Persist correction + strict audit with strongest available atomicity
     if (isPostgresConnected && pgPool) {
       // Runs inside active BEGIN...COMMIT transaction opened by withOrderedDbKeyLocks!
-      const maintLockRes = await pgQueryWithRetry(
-        "SELECT pg_try_advisory_xact_lock_shared(public.hash_lock_key_to_bigint('system:maintenance')) AS acquired"
-      );
-      if (maintLockRes.rows.length > 0 && maintLockRes.rows[0]?.acquired === false) {
-        throw new ConcurrentWriteConflictError(
-          proposed.targetKey,
-          'System maintenance (restore/reset) is currently in progress. Retry after maintenance completes.'
-        );
-      }
+      try {
+        const activeCtx = pgTxStorage.getStore();
+        if (activeCtx) {
+          await ensurePgSharedMaintenanceLock(activeCtx.client, activeCtx, proposed.targetKey);
+        }
 
-      if (category === 'battery') {
-        if (nextItem) {
-          const updRes = await pgQueryWithRetry(
-            `UPDATE battery_serials
+        if (category === 'battery') {
+          if (nextItem) {
+            const updRes = await pgQueryWithRetry(
+              `UPDATE battery_serials
+               SET data = $2::jsonb, updated_at = $3
+               WHERE serial_no = $1
+                 AND data IS NOT DISTINCT FROM $4::jsonb`,
+              [proposed.targetKey, JSON.stringify(nextItem), correctedAt, JSON.stringify(currentItem)]
+            );
+            if ((updRes.rowCount || 0) < 1) {
+              throw new ConcurrentWriteConflictError(
+                proposed.targetKey,
+                `Inventory serial "${proposed.targetKey}" was modified concurrently. Refresh and retry.`
+              );
+            }
+          } else {
+            const delRes = await pgQueryWithRetry(
+              `DELETE FROM battery_serials
+               WHERE serial_no = $1
+                 AND data IS NOT DISTINCT FROM $2::jsonb`,
+              [proposed.targetKey, JSON.stringify(currentItem)]
+            );
+            if ((delRes.rowCount || 0) < 1) {
+              throw new ConcurrentWriteConflictError(
+                proposed.targetKey,
+                `Inventory serial "${proposed.targetKey}" was modified concurrently before deletion. Refresh and retry.`
+              );
+            }
+          }
+        } else if (catLocks.serialMetaKey && nextSerialsMap) {
+          const metaUpdRes = await pgQueryWithRetry(
+            `UPDATE battery_metadata
              SET data = $2::jsonb, updated_at = $3
-             WHERE serial_no = $1
+             WHERE key = $1
                AND data IS NOT DISTINCT FROM $4::jsonb`,
-            [proposed.targetKey, JSON.stringify(nextItem), correctedAt, JSON.stringify(currentItem)]
+            [catLocks.serialMetaKey, JSON.stringify(nextSerialsMap), correctedAt, JSON.stringify(serialsMap)]
           );
-          if ((updRes.rowCount || 0) < 1) {
+          if ((metaUpdRes.rowCount || 0) < 1) {
             throw new ConcurrentWriteConflictError(
-              proposed.targetKey,
-              `Inventory serial "${proposed.targetKey}" was modified concurrently. Refresh and retry.`
-            );
-          }
-        } else {
-          const delRes = await pgQueryWithRetry(
-            `DELETE FROM battery_serials
-             WHERE serial_no = $1
-               AND data IS NOT DISTINCT FROM $2::jsonb`,
-            [proposed.targetKey, JSON.stringify(currentItem)]
-          );
-          if ((delRes.rowCount || 0) < 1) {
-            throw new ConcurrentWriteConflictError(
-              proposed.targetKey,
-              `Inventory serial "${proposed.targetKey}" was modified concurrently before deletion. Refresh and retry.`
+              catLocks.serialMetaKey,
+              `Metadata map "${catLocks.serialMetaKey}" was modified concurrently. Refresh and retry.`
             );
           }
         }
-      } else if (catLocks.serialMetaKey && nextSerialsMap) {
-        const metaUpdRes = await pgQueryWithRetry(
-          `UPDATE battery_metadata
-           SET data = $2::jsonb, updated_at = $3
-           WHERE key = $1
-             AND data IS NOT DISTINCT FROM $4::jsonb`,
-          [catLocks.serialMetaKey, JSON.stringify(nextSerialsMap), correctedAt, JSON.stringify(serialsMap)]
-        );
-        if ((metaUpdRes.rowCount || 0) < 1) {
-          throw new ConcurrentWriteConflictError(
-            catLocks.serialMetaKey,
-            `Metadata map "${catLocks.serialMetaKey}" was modified concurrently. Refresh and retry.`
+
+        await insertRemoteReconciliationAuditStrict(correctionAudit);
+
+        if (removedSerialNo) {
+          const tombstoneKey =
+            category === 'vehicle' || isFactoryComponentCategory(category)
+              ? removedSerialNo.trim().toUpperCase()
+              : removedSerialNo;
+          await recordSyncTombstone(
+            getSerialTombstoneEntityType(category),
+            tombstoneKey,
+            effectiveBranch || undefined,
+            category,
+            { strictErrors: true, deferInMemory: true, strictTableOnly: true }
           );
         }
+
+        if (reconciliationTestAdapters.afterCorrectionMutation) {
+          await reconciliationTestAdapters.afterCorrectionMutation({ reportId, discrepancyId });
+        }
+
+        persistedToRemote = true;
+        lastVerifiedAt = new Date().toISOString();
+        supabaseLastError = '';
+      } catch (pgErr: any) {
+        maybeRethrowPgConflictError(pgErr, proposed.targetKey);
+        throw pgErr;
       }
-
-      await insertRemoteReconciliationAuditStrict(correctionAudit);
-
-      if (removedSerialNo) {
-        const tombstoneKey =
-          category === 'vehicle' || isFactoryComponentCategory(category)
-            ? removedSerialNo.trim().toUpperCase()
-            : removedSerialNo;
-        await recordSyncTombstone(
-          getSerialTombstoneEntityType(category),
-          tombstoneKey,
-          effectiveBranch || undefined,
-          category,
-          { strictErrors: true, deferInMemory: true, strictTableOnly: true }
-        );
-      }
-
-      if (reconciliationTestAdapters.afterCorrectionMutation) {
-        await reconciliationTestAdapters.afterCorrectionMutation({ reportId, discrepancyId });
-      }
-
-      persistedToRemote = true;
-      lastVerifiedAt = new Date().toISOString();
-      supabaseLastError = '';
     } else if (isSupabaseReady && supabaseClient) {
       const sb = supabaseClient;
       const dupCheck = await checkDuplicateCorrectionAuditExists(reportId, discrepancyId);
@@ -23765,7 +24120,8 @@ async function withAtomicChargerBoxStore<T>(
 
     // Direct PostgreSQL: real ACID transaction + canonical cross-instance advisory locks + FOR UPDATE row locks
     if (isPostgresConnected && pgPool) {
-      const runWithClient = async (client: pg.PoolClient) => {
+      const runWithClient = async (client: pg.PoolClient, ctx?: PgTxContext | null) => {
+        await ensurePgSharedMaintenanceLock(client, ctx, `charger_box:${reason}`);
         const metaKeys = [
           'charger_boxes',
           'charger_box_transactions',
@@ -23820,17 +24176,22 @@ async function withAtomicChargerBoxStore<T>(
 
       const activeTx = pgTxStorage.getStore();
       if (activeTx) {
-        const out = await withPgSavepoint(() => runWithClient(activeTx.client));
-        lastVerifiedAt = new Date().toISOString();
-        supabaseLastError = '';
-        scheduleCloudSpaceBackup(reason);
-        return { value: out.value, persistedToRemote: true };
+        try {
+          const out = await withPgSavepoint(() => runWithClient(activeTx.client, activeTx));
+          lastVerifiedAt = new Date().toISOString();
+          supabaseLastError = '';
+          scheduleCloudSpaceBackup(reason);
+          return { value: out.value, persistedToRemote: true };
+        } catch (err: any) {
+          maybeRethrowPgConflictError(err, `charger_box:${reason}`);
+          throw err;
+        }
       }
 
       const client = await pgPool.connect();
       try {
         await client.query('BEGIN');
-        const out = await runWithClient(client);
+        const out = await runWithClient(client, null);
         await client.query('COMMIT');
         lastVerifiedAt = new Date().toISOString();
         supabaseLastError = '';
@@ -23838,6 +24199,7 @@ async function withAtomicChargerBoxStore<T>(
         return { value: out.value, persistedToRemote: true };
       } catch (err: any) {
         await client.query('ROLLBACK').catch(() => {});
+        maybeRethrowPgConflictError(err, `charger_box:${reason}`);
         throw err;
       } finally {
         client.release();
@@ -23894,6 +24256,7 @@ export async function getChargerBoxTransactions(): Promise<ChargerBoxTransaction
     const res = await pgQueryWithRetry(
       "SELECT data FROM battery_metadata WHERE key = 'charger_box_transactions'"
     );
+    recordSupabaseMetaReadSnapshot('charger_box_transactions', res.rows.length > 0, res.rows[0]?.data);
     if (res.rows.length > 0 && res.rows[0].data) {
       const parsed = typeof res.rows[0].data === 'string' ? JSON.parse(res.rows[0].data) : res.rows[0].data;
       return Array.isArray(parsed) ? parsed : [];
@@ -23907,6 +24270,7 @@ export async function getChargerBoxTransactions(): Promise<ChargerBoxTransaction
       .eq('key', 'charger_box_transactions')
       .maybeSingle();
     if (error) throw new Error(error.message || 'Failed to read charger_box_transactions');
+    recordSupabaseMetaReadSnapshot('charger_box_transactions', Boolean(data?.data), data?.data);
     if (!data?.data) return [];
     const parsed = typeof data.data === 'string' ? JSON.parse(data.data) : data.data;
     return Array.isArray(parsed) ? parsed : [];

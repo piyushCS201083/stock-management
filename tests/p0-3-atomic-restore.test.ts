@@ -135,9 +135,41 @@ class TransactionalRestoreMockPgPool {
   private execQuery(sql: string, params: any[] = [], clientId: number, inTx: boolean): { rows: any[]; rowCount: number } {
     const trimmed = sql.trim();
 
+    const canonicalJson = (v: any): string => {
+      if (v === null || v === undefined) return 'null';
+      const parsed = JSON.parse(JSON.stringify(v));
+      const sort = (x: any): any => {
+        if (Array.isArray(x)) return x.map(sort);
+        if (x && typeof x === 'object') {
+          const out: Record<string, any> = {};
+          for (const k of Object.keys(x).sort()) out[k] = sort(x[k]);
+          return out;
+        }
+        return x;
+      };
+      return JSON.stringify(sort(parsed));
+    };
+
+    if (/^UPDATE\s+stock_records\s+SET\s+data\s*=\s*\$2(?:::jsonb)?,\s*updated_at\s*=\s*NOW\(\)\s+WHERE\s+date\s*=\s*\$1/i.test(trimmed)) {
+      this.writeClientIds.add(clientId);
+      const key = String(params[0]);
+      if (!this.stock_records.has(key)) return { rows: [], rowCount: 0 };
+      if (/IS NOT DISTINCT FROM \$3/i.test(trimmed)) {
+        const exp = typeof params[2] === 'string' ? JSON.parse(params[2]) : params[2];
+        if (canonicalJson(this.stock_records.get(key)) !== canonicalJson(exp)) {
+          return { rows: [], rowCount: 0 };
+        }
+      }
+      const data = typeof params[1] === 'string' ? JSON.parse(params[1]) : params[1];
+      this.stock_records.set(key, structuredClone(data));
+      return { rows: [{ date: key }], rowCount: 1 };
+    }
     if (/^INSERT INTO stock_records/i.test(trimmed)) {
       this.writeClientIds.add(clientId);
       const key = String(params[0]);
+      if (/DO NOTHING/i.test(trimmed) && this.stock_records.has(key)) {
+        return { rows: [], rowCount: 0 };
+      }
       const data = typeof params[1] === 'string' ? JSON.parse(params[1]) : params[1];
       this.stock_records.set(key, structuredClone(data));
       return { rows: [{ date: key }], rowCount: 1 };
@@ -159,9 +191,26 @@ class TransactionalRestoreMockPgPool {
       const val = this.stock_records.get(String(params[0]));
       return val ? { rows: [{ data: structuredClone(val) }], rowCount: 1 } : { rows: [], rowCount: 0 };
     }
+    if (/^UPDATE\s+battery_serials\s+SET\s+data\s*=\s*\$2(?:::jsonb)?,\s*updated_at\s*=\s*NOW\(\)\s+WHERE\s+serial_no\s*=\s*\$1/i.test(trimmed)) {
+      this.writeClientIds.add(clientId);
+      const sn = String(params[0]);
+      if (!this.battery_serials.has(sn)) return { rows: [], rowCount: 0 };
+      if (/IS NOT DISTINCT FROM \$3/i.test(trimmed)) {
+        const exp = typeof params[2] === 'string' ? JSON.parse(params[2]) : params[2];
+        if (canonicalJson(this.battery_serials.get(sn)) !== canonicalJson(exp)) {
+          return { rows: [], rowCount: 0 };
+        }
+      }
+      const data = typeof params[1] === 'string' ? JSON.parse(params[1]) : params[1];
+      this.battery_serials.set(sn, structuredClone(data));
+      return { rows: [{ serial_no: sn }], rowCount: 1 };
+    }
     if (/^INSERT INTO battery_serials/i.test(trimmed)) {
       this.writeClientIds.add(clientId);
       const sn = String(params[0]);
+      if (/DO NOTHING/i.test(trimmed) && this.battery_serials.has(sn)) {
+        return { rows: [], rowCount: 0 };
+      }
       const data = typeof params[1] === 'string' ? JSON.parse(params[1]) : params[1];
       this.battery_serials.set(sn, structuredClone(data));
       return { rows: [{ serial_no: sn }], rowCount: 1 };
@@ -179,9 +228,26 @@ class TransactionalRestoreMockPgPool {
       }));
       return { rows, rowCount: rows.length };
     }
+    if (/^UPDATE\s+battery_metadata\s+SET\s+data\s*=\s*\$2(?:::jsonb)?,\s*updated_at\s*=\s*NOW\(\)\s+WHERE\s+key\s*=\s*\$1/i.test(trimmed)) {
+      this.writeClientIds.add(clientId);
+      const key = String(params[0]);
+      if (!this.battery_metadata.has(key)) return { rows: [], rowCount: 0 };
+      if (/IS NOT DISTINCT FROM \$3/i.test(trimmed)) {
+        const exp = typeof params[2] === 'string' ? JSON.parse(params[2]) : params[2];
+        if (canonicalJson(this.battery_metadata.get(key)) !== canonicalJson(exp)) {
+          return { rows: [], rowCount: 0 };
+        }
+      }
+      const data = typeof params[1] === 'string' ? JSON.parse(params[1]) : params[1];
+      this.battery_metadata.set(key, structuredClone(data));
+      return { rows: [{ key }], rowCount: 1 };
+    }
     if (/^INSERT INTO battery_metadata/i.test(trimmed)) {
       this.writeClientIds.add(clientId);
       const key = String(params[0]);
+      if (/DO NOTHING/i.test(trimmed) && this.battery_metadata.has(key)) {
+        return { rows: [], rowCount: 0 };
+      }
       const data = typeof params[1] === 'string' ? JSON.parse(params[1]) : params[1];
       this.battery_metadata.set(key, structuredClone(data));
       return { rows: [{ key }], rowCount: 1 };
@@ -288,7 +354,7 @@ class TransactionalRestoreMockPgPool {
           this.tableWriteLockOwner = clientId;
           return { rows: [], rowCount: 0 };
         }
-        if (/^SELECT pg_advisory_xact_lock\(/i.test(trimmed)) {
+        if (/^SELECT pg_advisory_xact_lock(?:_shared)?\(/i.test(trimmed)) {
           const lockId = String(params[0]);
           if (inTx) {
             await this.acquireAdvisoryLock(clientId, lockId);
@@ -891,10 +957,12 @@ test('P0-3 P/Q: Concurrent restore & stock mutations and dual restores serialize
     assert.equal(r2.success, true);
     assert.equal(maxActiveInside, 1, 'Two concurrent restores MUST serialize exclusively');
 
-    // Verify canonical lock order puts system:full_restore first
+    // Verify canonical lock order puts system:maintenance (Rank 0) first, then system:full_restore (Rank 1)
+    const maintLockId = hashLockKeyToBigInt('system:maintenance');
     const restoreLockId = hashLockKeyToBigInt('system:full_restore');
-    const firstAdvisory = pool.queryLog.find((q) => /^SELECT pg_advisory_xact_lock\(/i.test(q.sql));
-    assert.equal(String(firstAdvisory?.params?.[0]), restoreLockId);
+    const advisoryCalls = pool.queryLog.filter((q) => /^SELECT pg_advisory_xact_lock\(/i.test(q.sql));
+    assert.equal(String(advisoryCalls[0]?.params?.[0]), maintLockId);
+    assert.equal(String(advisoryCalls[1]?.params?.[0]), restoreLockId);
 
     // P: Concurrent charger ledger mutation & battery record write serialize behind restore
     const events: string[] = [];

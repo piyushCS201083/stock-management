@@ -242,11 +242,43 @@ class ChargerConcurrencyMockPgPool {
       return { rows: [{ data: structuredClone(this.battery_metadata.get(key)) }], rowCount: 1 };
     }
 
-    // battery_metadata UPSERT
+    const canonicalJson = (v: any): string => {
+      if (v === null || v === undefined) return 'null';
+      const parsed = JSON.parse(JSON.stringify(v));
+      const sort = (x: any): any => {
+        if (Array.isArray(x)) return x.map(sort);
+        if (x && typeof x === 'object') {
+          const out: Record<string, any> = {};
+          for (const k of Object.keys(x).sort()) out[k] = sort(x[k]);
+          return out;
+        }
+        return x;
+      };
+      return JSON.stringify(sort(parsed));
+    };
+
+    // battery_metadata conditional UPDATE
+    if (/^UPDATE battery_metadata SET data = \$2(?:::jsonb)?, updated_at = NOW\(\) WHERE key = \$1/i.test(trimmed)) {
+      const key = String(params?.[0] ?? '');
+      if (!this.battery_metadata.has(key)) return { rows: [], rowCount: 0 };
+      const cur = this.battery_metadata.get(key);
+      if (/IS NOT DISTINCT FROM \$3/i.test(trimmed)) {
+        const exp = typeof params?.[2] === 'string' ? JSON.parse(params[2]) : params?.[2];
+        if (canonicalJson(cur) !== canonicalJson(exp)) return { rows: [], rowCount: 0 };
+      }
+      const next = typeof params?.[1] === 'string' ? JSON.parse(params[1]) : params?.[1];
+      this.battery_metadata.set(key, structuredClone(next));
+      return { rows: [{ key }], rowCount: 1 };
+    }
+
+    // battery_metadata INSERT / UPSERT
     if (/^INSERT INTO battery_metadata \(key, data, updated_at\)/i.test(trimmed)) {
       const key = String(params?.[0] ?? '');
       const rawData = params?.[1];
       const parsed = typeof rawData === 'string' ? JSON.parse(rawData) : rawData;
+      if (/DO NOTHING/i.test(trimmed) && this.battery_metadata.has(key)) {
+        return { rows: [], rowCount: 0 };
+      }
       this.battery_metadata.set(key, structuredClone(parsed));
       return { rows: [{ key }], rowCount: 1 };
     }
@@ -909,7 +941,7 @@ test('P0-1 Test G: Failures during box sync or box transfer roll back ALL writes
     const targetSn = preSyncSerials['RB-001'];
 
     pool.failOnSql = (sql, params) => {
-      if (sql.includes('INSERT INTO battery_metadata') && params?.[0] === 'charger_boxes') {
+      if (/(?:INSERT INTO|UPDATE)\s+battery_metadata/i.test(sql) && params?.[0] === 'charger_boxes') {
         return new Error('Simulated PostgreSQL failure syncing charger_boxes');
       }
       return null;
@@ -957,7 +989,7 @@ test('P0-1 Test G: Failures during box sync or box transfer roll back ALL writes
 
     // G3: Forced PG failure while writing branch_transfers during full-box transfer
     pool.failOnSql = (sql, params) => {
-      if (sql.includes('INSERT INTO battery_metadata') && params?.[0] === 'branch_transfers') {
+      if (/(?:INSERT INTO|UPDATE)\s+battery_metadata/i.test(sql) && params?.[0] === 'branch_transfers') {
         return new Error('Simulated PostgreSQL failure writing branch_transfers');
       }
       return null;

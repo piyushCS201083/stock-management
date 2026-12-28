@@ -199,9 +199,39 @@ class TransferDeleteMockPgPool {
       if (!this.battery_metadata.has(key)) return { rows: [], rowCount: 0 };
       return { rows: [{ data: structuredClone(this.battery_metadata.get(key)) }], rowCount: 1 };
     }
+    const canonicalJson = (v: any): string => {
+      if (v === null || v === undefined) return 'null';
+      const parsed = JSON.parse(JSON.stringify(v));
+      const sort = (x: any): any => {
+        if (Array.isArray(x)) return x.map(sort);
+        if (x && typeof x === 'object') {
+          const out: Record<string, any> = {};
+          for (const k of Object.keys(x).sort()) out[k] = sort(x[k]);
+          return out;
+        }
+        return x;
+      };
+      return JSON.stringify(sort(parsed));
+    };
+    if (/^UPDATE battery_metadata SET data = \$2(?:::jsonb)?, updated_at = NOW\(\) WHERE key = \$1/i.test(trimmed)) {
+      const key = String(params?.[0] ?? '');
+      if (!this.battery_metadata.has(key)) return { rows: [], rowCount: 0 };
+      if (/IS NOT DISTINCT FROM \$3/i.test(trimmed)) {
+        const exp = typeof params?.[2] === 'string' ? JSON.parse(params[2]) : params?.[2];
+        if (canonicalJson(this.battery_metadata.get(key)) !== canonicalJson(exp)) {
+          return { rows: [], rowCount: 0 };
+        }
+      }
+      const parsed = typeof params?.[1] === 'string' ? JSON.parse(params[1]) : params?.[1];
+      this.battery_metadata.set(key, structuredClone(parsed));
+      return { rows: [{ key }], rowCount: 1 };
+    }
     if (/^INSERT INTO battery_metadata \(key, data, updated_at\)/i.test(trimmed)) {
       const key = String(params?.[0] ?? '');
       const parsed = typeof params?.[1] === 'string' ? JSON.parse(params[1]) : params?.[1];
+      if (/DO NOTHING/i.test(trimmed) && this.battery_metadata.has(key)) {
+        return { rows: [], rowCount: 0 };
+      }
       this.battery_metadata.set(key, structuredClone(parsed));
       return { rows: [{ key }], rowCount: 1 };
     }
@@ -221,22 +251,61 @@ class TransferDeleteMockPgPool {
       const rows = Array.from(this.battery_serials.values()).map((v) => ({ data: structuredClone(v) }));
       return { rows, rowCount: rows.length };
     }
-    if (/^INSERT INTO stock_records/i.test(trimmed)) {
+    if (/^UPDATE stock_records SET data = \$2(?:::jsonb)?, updated_at = NOW\(\) WHERE date = \$1/i.test(trimmed)) {
       const date = String(params?.[0] ?? '');
+      if (!this.stock_records.has(date)) return { rows: [], rowCount: 0 };
+      if (/IS NOT DISTINCT FROM \$3/i.test(trimmed)) {
+        const exp = typeof params?.[2] === 'string' ? JSON.parse(params[2]) : params?.[2];
+        if (canonicalJson(this.stock_records.get(date)) !== canonicalJson(exp)) {
+          return { rows: [], rowCount: 0 };
+        }
+      }
       const parsed = typeof params?.[1] === 'string' ? JSON.parse(params[1]) : params?.[1];
       this.stock_records.set(date, structuredClone(parsed));
       return { rows: [{ date }], rowCount: 1 };
     }
+    if (/^INSERT INTO stock_records/i.test(trimmed)) {
+      const date = String(params?.[0] ?? '');
+      const parsed = typeof params?.[1] === 'string' ? JSON.parse(params[1]) : params?.[1];
+      if (/DO NOTHING/i.test(trimmed) && this.stock_records.has(date)) {
+        return { rows: [], rowCount: 0 };
+      }
+      this.stock_records.set(date, structuredClone(parsed));
+      return { rows: [{ date }], rowCount: 1 };
+    }
+    if (/^UPDATE battery_serials SET data = \$2(?:::jsonb)?, updated_at = NOW\(\) WHERE serial_no = \$1/i.test(trimmed)) {
+      const sn = String(params?.[0] ?? '');
+      if (!this.battery_serials.has(sn)) return { rows: [], rowCount: 0 };
+      if (/IS NOT DISTINCT FROM \$3/i.test(trimmed)) {
+        const exp = typeof params?.[2] === 'string' ? JSON.parse(params[2]) : params?.[2];
+        if (canonicalJson(this.battery_serials.get(sn)) !== canonicalJson(exp)) {
+          return { rows: [], rowCount: 0 };
+        }
+      }
+      const parsed = typeof params?.[1] === 'string' ? JSON.parse(params[1]) : params?.[1];
+      this.battery_serials.set(sn, structuredClone(parsed));
+      return { rows: [{ serial_no: sn }], rowCount: 1 };
+    }
     if (/^INSERT INTO battery_serials/i.test(trimmed)) {
       const serialNo = String(params?.[0] ?? '');
       const parsed = typeof params?.[1] === 'string' ? JSON.parse(params[1]) : params?.[1];
+      if (/DO NOTHING/i.test(trimmed) && this.battery_serials.has(serialNo)) {
+        return { rows: [], rowCount: 0 };
+      }
       this.battery_serials.set(serialNo, structuredClone(parsed));
       return { rows: [{ serial_no: serialNo }], rowCount: 1 };
     }
     if (/^DELETE FROM battery_serials WHERE serial_no = \$1/i.test(trimmed)) {
       const sn = String(params?.[0] ?? '');
-      const existed = this.battery_serials.delete(sn);
-      return { rows: existed ? [{ serial_no: sn }] : [], rowCount: existed ? 1 : 0 };
+      if (!this.battery_serials.has(sn)) return { rows: [], rowCount: 0 };
+      if (/IS NOT DISTINCT FROM \$2/i.test(trimmed)) {
+        const exp = typeof params?.[1] === 'string' ? JSON.parse(params[1]) : params?.[1];
+        if (canonicalJson(this.battery_serials.get(sn)) !== canonicalJson(exp)) {
+          return { rows: [], rowCount: 0 };
+        }
+      }
+      this.battery_serials.delete(sn);
+      return { rows: [{ serial_no: sn }], rowCount: 1 };
     }
     if (/^SELECT to_regclass/i.test(trimmed)) {
       return { rows: [{ tbl: 'sync_tombstones' }], rowCount: 1 };

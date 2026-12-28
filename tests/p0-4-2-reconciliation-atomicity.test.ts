@@ -471,9 +471,15 @@ test('P0-4.2 #1 [SIMULATED PG ADAPTER]: Bulk audit failure inside applyReconcili
         }
         return { rows: [], rowCount: deleted };
       }
+      if (/DELETE FROM battery_serials WHERE serial_no = \$1/i.test(q)) {
+        const sn = String(params[0] ?? '');
+        if (!serialRows.has(sn)) return { rows: [], rowCount: 0 };
+        serialRows.delete(sn);
+        return { rows: [{ serial_no: sn }], rowCount: 1 };
+      }
       if (/UPDATE battery_serials/i.test(q)) {
         serialRows.set(params[0], JSON.parse(params[1]));
-        return { rows: [], rowCount: 1 };
+        return { rows: [{ serial_no: params[0] }], rowCount: 1 };
       }
       if (/SELECT .* FROM battery_serials/i.test(q)) {
         return {

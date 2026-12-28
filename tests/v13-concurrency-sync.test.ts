@@ -167,7 +167,7 @@ class TransactionalMockPgPool {
       return { rows: [{ '?column?': 1 }], rowCount: 1 };
     }
 
-    if (/^SELECT pg_advisory_xact_lock\(/i.test(trimmed)) {
+    if (/^SELECT pg_advisory_xact_lock(?:_shared)?\(/i.test(trimmed)) {
       let lockId = String(params?.[0] ?? '');
       const hashMatch = trimmed.match(/hashtext\('([^']+)'\)/i);
       if (!lockId && hashMatch) {
@@ -181,6 +181,21 @@ class TransactionalMockPgPool {
       return { rows: [{ pg_advisory_xact_lock: '' }], rowCount: 1 };
     }
 
+    const canonicalJson = (v: any): string => {
+      if (v === null || v === undefined) return 'null';
+      const parsed = JSON.parse(JSON.stringify(v));
+      const sort = (x: any): any => {
+        if (Array.isArray(x)) return x.map(sort);
+        if (x && typeof x === 'object') {
+          const out: Record<string, any> = {};
+          for (const k of Object.keys(x).sort()) out[k] = sort(x[k]);
+          return out;
+        }
+        return x;
+      };
+      return JSON.stringify(sort(parsed));
+    };
+
     // stock_records
     if (/^SELECT data FROM stock_records WHERE date = \$1/i.test(trimmed)) {
       const row = this.stock_records.get(params![0]);
@@ -193,15 +208,39 @@ class TransactionalMockPgPool {
       }));
       return { rows, rowCount: rows.length };
     }
+    if (/^UPDATE stock_records SET data = \$2(?:::jsonb)?, updated_at = NOW\(\) WHERE date = \$1/i.test(trimmed)) {
+      const key = params![0];
+      if (!this.stock_records.has(key)) return { rows: [], rowCount: 0 };
+      if (/IS NOT DISTINCT FROM \$3/i.test(trimmed)) {
+        const exp = typeof params![2] === 'string' ? JSON.parse(params![2]) : params![2];
+        if (canonicalJson(this.stock_records.get(key)) !== canonicalJson(exp)) {
+          return { rows: [], rowCount: 0 };
+        }
+      }
+      const data = typeof params![1] === 'string' ? JSON.parse(params![1]) : params![1];
+      this.stock_records.set(key, structuredClone(data));
+      return { rows: [{ date: key }], rowCount: 1 };
+    }
     if (/^INSERT INTO stock_records/i.test(trimmed)) {
       const key = params![0];
+      if (/DO NOTHING/i.test(trimmed) && this.stock_records.has(key)) {
+        return { rows: [], rowCount: 0 };
+      }
       const data = typeof params![1] === 'string' ? JSON.parse(params![1]) : params![1];
       this.stock_records.set(key, structuredClone(data));
       return { rows: [{ date: key }], rowCount: 1 };
     }
     if (/^DELETE FROM stock_records WHERE date = \$1/i.test(trimmed)) {
-      const existed = this.stock_records.delete(params![0]);
-      return { rows: [], rowCount: existed ? 1 : 0 };
+      const key = params![0];
+      if (!this.stock_records.has(key)) return { rows: [], rowCount: 0 };
+      if (/IS NOT DISTINCT FROM \$2/i.test(trimmed)) {
+        const exp = typeof params![1] === 'string' ? JSON.parse(params![1]) : params![1];
+        if (canonicalJson(this.stock_records.get(key)) !== canonicalJson(exp)) {
+          return { rows: [], rowCount: 0 };
+        }
+      }
+      this.stock_records.delete(key);
+      return { rows: [{ date: key }], rowCount: 1 };
     }
 
     // battery_serials
@@ -218,6 +257,9 @@ class TransactionalMockPgPool {
     }
     if (/^INSERT INTO battery_serials/i.test(trimmed)) {
       const sn = params![0];
+      if (/DO NOTHING/i.test(trimmed) && this.battery_serials.has(sn)) {
+        return { rows: [], rowCount: 0 };
+      }
       const data = typeof params![1] === 'string' ? JSON.parse(params![1]) : params![1];
       this.battery_serials.set(sn, structuredClone(data));
       return { rows: [{ serial_no: sn }], rowCount: 1 };
@@ -226,12 +268,26 @@ class TransactionalMockPgPool {
       const sn = params![0];
       const data = typeof params![1] === 'string' ? JSON.parse(params![1]) : params![1];
       if (!this.battery_serials.has(sn)) return { rows: [], rowCount: 0 };
+      if (/IS NOT DISTINCT FROM \$3/i.test(trimmed)) {
+        const exp = typeof params![2] === 'string' ? JSON.parse(params![2]) : params![2];
+        if (canonicalJson(this.battery_serials.get(sn)) !== canonicalJson(exp)) {
+          return { rows: [], rowCount: 0 };
+        }
+      }
       this.battery_serials.set(sn, structuredClone(data));
       return { rows: [{ serial_no: sn }], rowCount: 1 };
     }
     if (/^DELETE FROM battery_serials WHERE serial_no = \$1/i.test(trimmed)) {
-      const existed = this.battery_serials.delete(params![0]);
-      return { rows: [], rowCount: existed ? 1 : 0 };
+      const sn = params![0];
+      if (!this.battery_serials.has(sn)) return { rows: [], rowCount: 0 };
+      if (/IS NOT DISTINCT FROM \$2/i.test(trimmed)) {
+        const exp = typeof params![1] === 'string' ? JSON.parse(params![1]) : params![1];
+        if (canonicalJson(this.battery_serials.get(sn)) !== canonicalJson(exp)) {
+          return { rows: [], rowCount: 0 };
+        }
+      }
+      this.battery_serials.delete(sn);
+      return { rows: [{ serial_no: sn }], rowCount: 1 };
     }
     if (/^DELETE FROM battery_serials WHERE serial_no = ANY/i.test(trimmed)) {
       let deleted = 0;
@@ -258,15 +314,34 @@ class TransactionalMockPgPool {
         .map((key) => ({ key, data: structuredClone(this.battery_metadata.get(key)) }));
       return { rows, rowCount: rows.length };
     }
+    if (/^UPDATE battery_metadata SET data = \$2(?:::jsonb)?, updated_at = NOW\(\) WHERE key = \$1/i.test(trimmed)) {
+      const key = params![0];
+      if (!this.battery_metadata.has(key)) return { rows: [], rowCount: 0 };
+      if (/IS NOT DISTINCT FROM \$3/i.test(trimmed)) {
+        const exp = typeof params![2] === 'string' ? JSON.parse(params![2]) : params![2];
+        if (canonicalJson(this.battery_metadata.get(key)) !== canonicalJson(exp)) {
+          return { rows: [], rowCount: 0 };
+        }
+      }
+      const data = typeof params![1] === 'string' ? JSON.parse(params![1]) : params![1];
+      this.battery_metadata.set(key, structuredClone(data));
+      return { rows: [{ key }], rowCount: 1 };
+    }
     const metaInsertLit = trimmed.match(/^INSERT INTO battery_metadata\s*\([^)]+\)\s*VALUES\s*\('([^']+)',\s*\$1/i);
     if (metaInsertLit) {
       const key = metaInsertLit[1];
+      if (/DO NOTHING/i.test(trimmed) && this.battery_metadata.has(key)) {
+        return { rows: [], rowCount: 0 };
+      }
       const data = typeof params![0] === 'string' ? JSON.parse(params![0]) : params![0];
       this.battery_metadata.set(key, structuredClone(data));
       return { rows: [{ key }], rowCount: 1 };
     }
     if (/^INSERT INTO battery_metadata/i.test(trimmed)) {
       const key = params![0];
+      if (/DO NOTHING/i.test(trimmed) && this.battery_metadata.has(key)) {
+        return { rows: [], rowCount: 0 };
+      }
       const data = typeof params![1] === 'string' ? JSON.parse(params![1]) : params![1];
       this.battery_metadata.set(key, structuredClone(data));
       return { rows: [{ key }], rowCount: 1 };

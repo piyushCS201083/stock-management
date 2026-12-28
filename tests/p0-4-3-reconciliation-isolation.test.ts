@@ -26,14 +26,18 @@ import {
   factoryResetBranchData,
   factoryResetCategoryData,
   generateReconciliationReport,
+  hashLockKeyToBigInt,
   purgeSerialLessStockServer,
   reconcileZeroStockAndExcessSerialsServer,
   recordSyncTombstone,
   restoreAndVerifySupabaseIndividualSerial,
   restoreFullDatabaseSnapshot,
+  saveChargerColumnsWithStatus,
   saveChargerSerialWithStatus,
+  saveColumnsWithStatus,
   saveRecordWithStatus,
   saveSerialWithStatus,
+  saveVehicleSerialWithStatus,
   __callRemoteRpcForTesting,
 } from '../server/db.ts';
 import {
@@ -1469,10 +1473,12 @@ test('P0-4.3 #13 [SIMULATED PG ADAPTER]: Every mutating query during bulk reconc
       if (/INSERT INTO public\.reconciliation_correction_audits/i.test(q)) return { rows: [], rowCount: 1 };
       if (/INSERT INTO sync_tombstones/i.test(q)) return { rows: [{ id: 1, cursor_ts: new Date().toISOString() }], rowCount: 1 };
       if (/DELETE FROM battery_serials/i.test(q)) {
-        const list: string[] = params[0] || [];
-        let deleted = 0;
-        for (const sn of list) if (serialRows.delete(sn)) deleted++;
-        return { rows: [], rowCount: deleted };
+        const list: string[] = Array.isArray(params[0]) ? params[0] : params[0] ? [String(params[0])] : [];
+        const deletedRows: Array<{ serial_no: string }> = [];
+        for (const sn of list) {
+          if (serialRows.delete(sn)) deletedRows.push({ serial_no: sn });
+        }
+        return { rows: deletedRows, rowCount: deletedRows.length };
       }
       if (/SELECT .* FROM battery_serials/i.test(q)) {
         return {
@@ -1583,10 +1589,12 @@ test('P0-4.3 #14 [SIMULATED PG ADAPTER]: Tombstone failure rolls back serials + 
         throw e;
       }
       if (/DELETE FROM battery_serials/i.test(q)) {
-        const list: string[] = params[0] || [];
-        let deleted = 0;
-        for (const sn of list) if (serialRows.delete(sn)) deleted++;
-        return { rows: [], rowCount: deleted };
+        const list: string[] = Array.isArray(params[0]) ? params[0] : params[0] ? [String(params[0])] : [];
+        const deletedRows: Array<{ serial_no: string }> = [];
+        for (const sn of list) {
+          if (serialRows.delete(sn)) deletedRows.push({ serial_no: sn });
+        }
+        return { rows: deletedRows, rowCount: deletedRows.length };
       }
       if (/SELECT .* FROM battery_serials/i.test(q)) {
         return {
@@ -3582,4 +3590,1017 @@ test('P0-4.3 #45 [SIMULATED ERROR MAPPING]: factoryReset* preserve HTTP 409 on l
     ctx.cleanup();
   }
 });
+
+// =========================================================================
+// Fifth Independent Review — [SIMULATED PG] Concurrency Regression Suite
+// Tests #46–#52 run strictly against an in-memory simulated PostgreSQL pool
+// (NOT a live PostgreSQL or Supabase server).
+// =========================================================================
+
+function createHighFidelitySimulatedPgPool(options?: {
+  lockTimeoutMs?: number;
+  onBeforeQuery?: (sql: string, params: any[], clientId: number) => Promise<void> | void;
+  onRpcInsideLock?: (rpcName: string, payload: any) => Promise<void> | void;
+  failOnSql?: (sql: string, params: any[], clientId: number) => Error | null;
+}) {
+  const lockTimeoutMs = options?.lockTimeoutMs ?? 80;
+  const stock_records = new Map<string, any>();
+  const battery_serials = new Map<string, any>();
+  const battery_metadata = new Map<string, any>();
+  let sync_tombstones: any[] = [];
+  let audit_logs: any[] = [];
+  let nextTombstoneId = 1;
+  let nextClientId = 10;
+  let checkedOutCount = 0;
+  let commits = 0;
+  let rollbacks = 0;
+  const queryLog: Array<{ clientId: number; sql: string; params: any[]; inTx: boolean }> = [];
+
+  // Real SHARED vs EXCLUSIVE advisory lock tables
+  const exclusiveLocks = new Map<string, number>(); // lockId -> clientId
+  const sharedLocks = new Map<string, Set<number>>(); // lockId -> Set<clientId>
+  const lockWaiters = new Map<string, Array<() => void>>();
+
+  let tableWriteLockOwner: number | null = null;
+  const tableWriteWaiters: Array<() => void> = [];
+
+  const canonicalJson = (v: any): string => {
+    if (v === null || v === undefined) return 'null';
+    const parsed = JSON.parse(JSON.stringify(v));
+    const sort = (x: any): any => {
+      if (Array.isArray(x)) return x.map(sort);
+      if (x && typeof x === 'object') {
+        const out: Record<string, any> = {};
+        for (const k of Object.keys(x).sort()) out[k] = sort(x[k]);
+        return out;
+      }
+      return x;
+    };
+    return JSON.stringify(sort(parsed));
+  };
+
+  const wakeWaiters = (lockId: string) => {
+    const list = lockWaiters.get(lockId);
+    if (!list || list.length === 0) return;
+    lockWaiters.delete(lockId);
+    for (const wake of list) wake();
+  };
+
+  const waitForLockEvent = (lockId: string, remainingMs: number): Promise<boolean> => {
+    if (remainingMs <= 0) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        resolve(false);
+      }, remainingMs);
+      const wake = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(true);
+      };
+      const list = lockWaiters.get(lockId) || [];
+      list.push(wake);
+      lockWaiters.set(lockId, list);
+    });
+  };
+
+  const canAcquireExclusive = (clientId: number, lockId: string): boolean => {
+    const exOwner = exclusiveLocks.get(lockId);
+    if (exOwner !== undefined && exOwner !== clientId) return false;
+    const sh = sharedLocks.get(lockId);
+    if (sh) {
+      for (const owner of sh) {
+        if (owner !== clientId) return false;
+      }
+    }
+    return true;
+  };
+
+  const canAcquireShared = (clientId: number, lockId: string): boolean => {
+    const exOwner = exclusiveLocks.get(lockId);
+    return exOwner === undefined || exOwner === clientId;
+  };
+
+  const acquireLock = async (clientId: number, lockId: string, mode: 'exclusive' | 'shared') => {
+    const deadline = Date.now() + lockTimeoutMs;
+    while (
+      mode === 'exclusive'
+        ? !canAcquireExclusive(clientId, lockId)
+        : !canAcquireShared(clientId, lockId)
+    ) {
+      const remaining = deadline - Date.now();
+      const woke = await waitForLockEvent(lockId, remaining);
+      if (!woke && (mode === 'exclusive' ? !canAcquireExclusive(clientId, lockId) : !canAcquireShared(clientId, lockId))) {
+        throw Object.assign(new Error('canceling statement due to lock timeout'), {
+          code: '55P03',
+        });
+      }
+    }
+    if (mode === 'exclusive') {
+      exclusiveLocks.set(lockId, clientId);
+    } else {
+      let set = sharedLocks.get(lockId);
+      if (!set) {
+        set = new Set();
+        sharedLocks.set(lockId, set);
+      }
+      set.add(clientId);
+    }
+  };
+
+  const releaseAllLocksForClient = (clientId: number) => {
+    for (const [lockId, owner] of Array.from(exclusiveLocks.entries())) {
+      if (owner === clientId) {
+        exclusiveLocks.delete(lockId);
+        wakeWaiters(lockId);
+      }
+    }
+    for (const [lockId, owners] of Array.from(sharedLocks.entries())) {
+      if (owners.delete(clientId)) {
+        if (owners.size === 0) sharedLocks.delete(lockId);
+        wakeWaiters(lockId);
+      }
+    }
+    if (tableWriteLockOwner === clientId) {
+      tableWriteLockOwner = null;
+      const waiters = tableWriteWaiters.splice(0);
+      for (const w of waiters) w();
+    }
+  };
+
+  const waitForTableWriteLock = async (clientId: number) => {
+    const deadline = Date.now() + lockTimeoutMs;
+    while (tableWriteLockOwner !== null && tableWriteLockOwner !== clientId) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw Object.assign(new Error('canceling statement due to lock timeout'), {
+          code: '55P03',
+        });
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, remaining);
+        tableWriteWaiters.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+  };
+
+  type Snap = {
+    stock_records: Map<string, any>;
+    battery_serials: Map<string, any>;
+    battery_metadata: Map<string, any>;
+    sync_tombstones: any[];
+    audit_logs: any[];
+    nextTombstoneId: number;
+    clientExLocks: Set<string>;
+    clientShLocks: Set<string>;
+  };
+
+  const takeSnap = (clientId: number): Snap => {
+    const clientExLocks = new Set<string>();
+    const clientShLocks = new Set<string>();
+    for (const [k, v] of exclusiveLocks.entries()) {
+      if (v === clientId) clientExLocks.add(k);
+    }
+    for (const [k, s] of sharedLocks.entries()) {
+      if (s.has(clientId)) clientShLocks.add(k);
+    }
+    return {
+      stock_records: new Map(Array.from(stock_records.entries()).map(([k, v]) => [k, clone(v)])),
+      battery_serials: new Map(Array.from(battery_serials.entries()).map(([k, v]) => [k, clone(v)])),
+      battery_metadata: new Map(Array.from(battery_metadata.entries()).map(([k, v]) => [k, clone(v)])),
+      sync_tombstones: clone(sync_tombstones),
+      audit_logs: clone(audit_logs),
+      nextTombstoneId,
+      clientExLocks,
+      clientShLocks,
+    };
+  };
+
+  const restoreSnap = (snap: Snap, clientId?: number) => {
+    stock_records.clear();
+    for (const [k, v] of snap.stock_records.entries()) stock_records.set(k, v);
+    battery_serials.clear();
+    for (const [k, v] of snap.battery_serials.entries()) battery_serials.set(k, v);
+    battery_metadata.clear();
+    for (const [k, v] of snap.battery_metadata.entries()) battery_metadata.set(k, v);
+    sync_tombstones = snap.sync_tombstones;
+    audit_logs = snap.audit_logs;
+    nextTombstoneId = snap.nextTombstoneId;
+    if (clientId !== undefined) {
+      for (const [lockId, owner] of Array.from(exclusiveLocks.entries())) {
+        if (owner === clientId && !snap.clientExLocks.has(lockId)) {
+          exclusiveLocks.delete(lockId);
+          wakeWaiters(lockId);
+        }
+      }
+      for (const [lockId, owners] of Array.from(sharedLocks.entries())) {
+        if (owners.has(clientId) && !snap.clientShLocks.has(lockId)) {
+          owners.delete(clientId);
+          if (owners.size === 0) sharedLocks.delete(lockId);
+          wakeWaiters(lockId);
+        }
+      }
+    }
+  };
+
+  const activeTxSnaps = new Set<Snap>();
+  const externalDeleteBatterySerial = (sn: string) => {
+    battery_serials.delete(sn);
+    for (const s of activeTxSnaps) s.battery_serials.delete(sn);
+  };
+  const externalSetBatterySerial = (sn: string, data: any) => {
+    battery_serials.set(sn, clone(data));
+    for (const s of activeTxSnaps) s.battery_serials.set(sn, clone(data));
+  };
+
+  const parseJson = (v: any) => (typeof v === 'string' ? JSON.parse(v) : v);
+
+  const execSql = (sql: string, params: any[] = [], inTx: boolean) => {
+    const trimmed = sql.trim();
+
+    // stock_records
+    if (/^SELECT\s+date,\s*data\s+FROM\s+stock_records/i.test(trimmed)) {
+      const rows = Array.from(stock_records.entries()).map(([date, data]) => ({ date, data: clone(data) }));
+      return { rows, rowCount: rows.length };
+    }
+    if (/^SELECT\s+data\s+FROM\s+stock_records\s+WHERE\s+date\s*=\s*\$1/i.test(trimmed)) {
+      const key = String(params[0]);
+      if (!stock_records.has(key)) return { rows: [], rowCount: 0 };
+      return { rows: [{ data: clone(stock_records.get(key)) }], rowCount: 1 };
+    }
+    if (/^UPDATE\s+stock_records\s+SET\s+data\s*=\s*\$2(?:::jsonb)?,\s*updated_at\s*=\s*NOW\(\)\s+WHERE\s+date\s*=\s*\$1/i.test(trimmed)) {
+      const key = String(params[0]);
+      if (!stock_records.has(key)) return { rows: [], rowCount: 0 };
+      if (/IS NOT DISTINCT FROM\s+\$3/i.test(trimmed)) {
+        if (canonicalJson(stock_records.get(key)) !== canonicalJson(parseJson(params[2]))) {
+          return { rows: [], rowCount: 0 };
+        }
+      }
+      stock_records.set(key, clone(parseJson(params[1])));
+      return { rows: [{ date: key }], rowCount: 1 };
+    }
+    if (/^INSERT\s+INTO\s+stock_records/i.test(trimmed)) {
+      const key = String(params[0]);
+      if (/DO NOTHING/i.test(trimmed) && stock_records.has(key)) {
+        return { rows: [], rowCount: 0 };
+      }
+      stock_records.set(key, clone(parseJson(params[1])));
+      return { rows: [{ date: key }], rowCount: 1 };
+    }
+    if (/^DELETE\s+FROM\s+stock_records$/i.test(trimmed)) {
+      const n = stock_records.size;
+      stock_records.clear();
+      return { rows: [], rowCount: n };
+    }
+    if (/^DELETE\s+FROM\s+stock_records\s+WHERE\s+date\s*=\s*\$1/i.test(trimmed)) {
+      const key = String(params[0]);
+      if (!stock_records.has(key)) return { rows: [], rowCount: 0 };
+      if (/IS NOT DISTINCT FROM\s+\$2/i.test(trimmed)) {
+        if (canonicalJson(stock_records.get(key)) !== canonicalJson(parseJson(params[1]))) {
+          return { rows: [], rowCount: 0 };
+        }
+      }
+      stock_records.delete(key);
+      return { rows: [{ date: key }], rowCount: 1 };
+    }
+
+    // battery_serials
+    if (/^SELECT\s+serial_no,\s*data\s+FROM\s+battery_serials/i.test(trimmed)) {
+      const rows = Array.from(battery_serials.entries()).map(([serial_no, data]) => ({
+        serial_no,
+        data: clone(data),
+      }));
+      return { rows, rowCount: rows.length };
+    }
+    if (/^SELECT\s+data\s+FROM\s+battery_serials\s+WHERE\s+serial_no\s*=\s*\$1/i.test(trimmed)) {
+      const sn = String(params[0]);
+      if (!battery_serials.has(sn)) return { rows: [], rowCount: 0 };
+      return { rows: [{ data: clone(battery_serials.get(sn)) }], rowCount: 1 };
+    }
+    if (/^UPDATE\s+battery_serials\s+SET\s+data\s*=\s*\$2(?:::jsonb)?,\s*updated_at\s*=\s*NOW\(\)\s+WHERE\s+serial_no\s*=\s*\$1/i.test(trimmed)) {
+      const sn = String(params[0]);
+      if (!battery_serials.has(sn)) return { rows: [], rowCount: 0 };
+      if (/IS NOT DISTINCT FROM\s+\$3/i.test(trimmed)) {
+        if (canonicalJson(battery_serials.get(sn)) !== canonicalJson(parseJson(params[2]))) {
+          return { rows: [], rowCount: 0 };
+        }
+      }
+      battery_serials.set(sn, clone(parseJson(params[1])));
+      return { rows: [{ serial_no: sn }], rowCount: 1 };
+    }
+    if (/^INSERT\s+INTO\s+battery_serials/i.test(trimmed)) {
+      const sn = String(params[0]);
+      if (/DO NOTHING/i.test(trimmed) && battery_serials.has(sn)) {
+        return { rows: [], rowCount: 0 };
+      }
+      battery_serials.set(sn, clone(parseJson(params[1])));
+      return { rows: [{ serial_no: sn }], rowCount: 1 };
+    }
+    if (/^DELETE\s+FROM\s+battery_serials$/i.test(trimmed)) {
+      const n = battery_serials.size;
+      battery_serials.clear();
+      return { rows: [], rowCount: n };
+    }
+    if (/^DELETE\s+FROM\s+battery_serials\s+WHERE\s+serial_no\s*=\s*\$1/i.test(trimmed)) {
+      const sn = String(params[0]);
+      if (!battery_serials.has(sn)) return { rows: [], rowCount: 0 };
+      if (/IS NOT DISTINCT FROM\s+\$2/i.test(trimmed)) {
+        if (canonicalJson(battery_serials.get(sn)) !== canonicalJson(parseJson(params[1]))) {
+          return { rows: [], rowCount: 0 };
+        }
+      }
+      battery_serials.delete(sn);
+      return { rows: [{ serial_no: sn }], rowCount: 1 };
+    }
+
+    // battery_metadata
+    if (/^SELECT\s+key,\s*data\s+FROM\s+battery_metadata\s+WHERE\s+key\s*=\s*ANY/i.test(trimmed)) {
+      const keys = Array.isArray(params[0]) ? params[0].map(String) : [];
+      const rows = keys
+        .filter((k) => battery_metadata.has(k))
+        .map((k) => ({ key: k, data: clone(battery_metadata.get(k)) }));
+      return { rows, rowCount: rows.length };
+    }
+    if (/^SELECT\s+key,\s*data\s+FROM\s+battery_metadata/i.test(trimmed)) {
+      const rows = Array.from(battery_metadata.entries()).map(([key, data]) => ({ key, data: clone(data) }));
+      return { rows, rowCount: rows.length };
+    }
+    if (/^SELECT\s+data\s+FROM\s+battery_metadata\s+WHERE\s+key\s*=\s*\$1/i.test(trimmed)) {
+      const key = String(params[0]);
+      if (!battery_metadata.has(key)) return { rows: [], rowCount: 0 };
+      return { rows: [{ data: clone(battery_metadata.get(key)) }], rowCount: 1 };
+    }
+    if (/^UPDATE\s+battery_metadata\s+SET\s+data\s*=\s*\$2(?:::jsonb)?,\s*updated_at\s*=\s*NOW\(\)\s+WHERE\s+key\s*=\s*\$1/i.test(trimmed)) {
+      const key = String(params[0]);
+      if (!battery_metadata.has(key)) return { rows: [], rowCount: 0 };
+      if (/IS NOT DISTINCT FROM\s+\$3/i.test(trimmed)) {
+        if (canonicalJson(battery_metadata.get(key)) !== canonicalJson(parseJson(params[2]))) {
+          return { rows: [], rowCount: 0 };
+        }
+      }
+      battery_metadata.set(key, clone(parseJson(params[1])));
+      return { rows: [{ key }], rowCount: 1 };
+    }
+    if (/^INSERT\s+INTO\s+battery_metadata/i.test(trimmed)) {
+      const key = String(params[0]);
+      if (/DO NOTHING/i.test(trimmed) && battery_metadata.has(key)) {
+        return { rows: [], rowCount: 0 };
+      }
+      battery_metadata.set(key, clone(parseJson(params[1])));
+      return { rows: [{ key }], rowCount: 1 };
+    }
+    if (/^INSERT\s+INTO\s+sync_tombstones/i.test(trimmed)) {
+      const row = {
+        id: nextTombstoneId++,
+        entity_type: params[0],
+        entity_id: params[1],
+        category: params[2],
+        branch_id: params[3],
+        deleted_at: new Date().toISOString(),
+        inTx,
+      };
+      sync_tombstones.push(row);
+      return { rows: [{ id: row.id }], rowCount: 1 };
+    }
+    if (/^INSERT\s+INTO\s+audit_logs/i.test(trimmed)) {
+      audit_logs.push({ params: clone(params), inTx });
+      return { rows: [{ id: audit_logs.length }], rowCount: 1 };
+    }
+    if (/^SELECT\s+1/i.test(trimmed)) {
+      return { rows: [{ '?column?': 1 }], rowCount: 1 };
+    }
+    return { rows: [], rowCount: 0 };
+  };
+
+  const handleRpc = async (sql: string, params: any[]) => {
+    const m = sql.match(/SELECT\s+public\.(rpc_factory_reset_(?:all|branch|category))\(/i);
+    if (!m) return null;
+    const rpcName = m[1];
+    const payload = parseJson(params[0]);
+    const maintLockId = hashLockKeyToBigInt('system:maintenance');
+    const rpcClientId = nextClientId++;
+    // PostgreSQL RPC acquires exclusive system:maintenance lock inside its own transaction
+    await acquireLock(rpcClientId, maintLockId, 'exclusive');
+    const snap = takeSnap(rpcClientId);
+    try {
+      if (options?.onRpcInsideLock) {
+        await options.onRpcInsideLock(rpcName, payload);
+      }
+      if (rpcName === 'rpc_factory_reset_all') {
+        stock_records.clear();
+        battery_serials.clear();
+        for (const r of payload.stockRecords || []) {
+          stock_records.set(String(r.date), clone(r.data));
+        }
+        for (const e of payload.metadataEntries || []) {
+          battery_metadata.set(String(e.key), clone(e.data));
+        }
+      } else if (rpcName === 'rpc_factory_reset_branch') {
+        const bId = String(payload.branchId || '');
+        for (const [k, v] of Array.from(stock_records.entries())) {
+          if (v?.branchId === bId) stock_records.delete(k);
+        }
+        for (const [k, v] of Array.from(battery_serials.entries())) {
+          if (v?.branchId === bId) battery_serials.delete(k);
+        }
+        for (const e of payload.metadataEntries || []) {
+          battery_metadata.set(String(e.key), clone(e.data));
+        }
+      } else if (rpcName === 'rpc_factory_reset_category') {
+        if (payload.category === 'battery') {
+          stock_records.clear();
+          battery_serials.clear();
+          for (const r of payload.freshBatteryRecords || []) {
+            stock_records.set(String(r.date), clone(r.data));
+          }
+        }
+        for (const e of payload.metadataEntries || []) {
+          battery_metadata.set(String(e.key), clone(e.data));
+        }
+      }
+      return { rows: [{ res: { ok: true } }], rowCount: 1 };
+    } catch (err) {
+      restoreSnap(snap, rpcClientId);
+      throw err;
+    } finally {
+      releaseAllLocksForClient(rpcClientId);
+    }
+  };
+
+  return {
+    stock_records,
+    battery_serials,
+    battery_metadata,
+    sync_tombstones,
+    audit_logs,
+    queryLog,
+    externalDeleteBatterySerial,
+    externalSetBatterySerial,
+    get commits() {
+      return commits;
+    },
+    get rollbacks() {
+      return rollbacks;
+    },
+    get checkedOutCount() {
+      return checkedOutCount;
+    },
+    getActiveExclusiveLocks: () => Array.from(exclusiveLocks.entries()),
+    getActiveSharedLocks: () =>
+      Array.from(sharedLocks.entries()).map(([k, s]) => [k, Array.from(s)] as [string, number[]]),
+    getTotalActiveLocks: () => exclusiveLocks.size + sharedLocks.size,
+    query: async (sql: string, params: any[] = []) => {
+      const trimmed = sql.trim();
+      queryLog.push({ clientId: 0, sql: trimmed, params, inTx: false });
+      const err = options?.failOnSql?.(trimmed, params, 0);
+      if (err) throw err;
+      const rpcRes = await handleRpc(trimmed, params);
+      if (rpcRes) return rpcRes;
+      if (options?.onBeforeQuery) await options.onBeforeQuery(trimmed, params, 0);
+      if (/^(INSERT|UPDATE|DELETE)/i.test(trimmed)) {
+        await waitForTableWriteLock(-1);
+      }
+      return execSql(trimmed, params, false);
+    },
+    connect: async () => {
+      const clientId = nextClientId++;
+      checkedOutCount++;
+      let inTx = false;
+      let txSnap: Snap | null = null;
+      const savepoints = new Map<string, Snap>();
+      let released = false;
+      return {
+        query: async (sql: string, params: any[] = []) => {
+          const trimmed = sql.trim();
+          queryLog.push({ clientId, sql: trimmed, params, inTx });
+          const err = options?.failOnSql?.(trimmed, params, clientId);
+          if (err) throw err;
+          const rpcRes = await handleRpc(trimmed, params);
+          if (rpcRes) return rpcRes;
+
+          if (trimmed === 'BEGIN') {
+            inTx = true;
+            txSnap = takeSnap(clientId);
+            activeTxSnaps.add(txSnap);
+            savepoints.clear();
+            return { rows: [], rowCount: 0 };
+          }
+          if (trimmed === 'COMMIT') {
+            inTx = false;
+            if (txSnap) activeTxSnaps.delete(txSnap);
+            txSnap = null;
+            savepoints.clear();
+            commits++;
+            releaseAllLocksForClient(clientId);
+            return { rows: [], rowCount: 0 };
+          }
+          if (trimmed === 'ROLLBACK') {
+            if (txSnap) {
+              activeTxSnaps.delete(txSnap);
+              restoreSnap(txSnap, clientId);
+            }
+            inTx = false;
+            txSnap = null;
+            savepoints.clear();
+            rollbacks++;
+            releaseAllLocksForClient(clientId);
+            return { rows: [], rowCount: 0 };
+          }
+          const spMatch = trimmed.match(/^SAVEPOINT\s+([a-zA-Z0-9_]+)$/i);
+          if (spMatch) {
+            savepoints.set(spMatch[1], takeSnap(clientId));
+            return { rows: [], rowCount: 0 };
+          }
+          const rbSpMatch = trimmed.match(/^ROLLBACK TO SAVEPOINT\s+([a-zA-Z0-9_]+)$/i);
+          if (rbSpMatch) {
+            const snap = savepoints.get(rbSpMatch[1]);
+            if (snap) restoreSnap(snap, clientId);
+            return { rows: [], rowCount: 0 };
+          }
+          const relSpMatch = trimmed.match(/^RELEASE SAVEPOINT\s+([a-zA-Z0-9_]+)$/i);
+          if (relSpMatch) {
+            savepoints.delete(relSpMatch[1]);
+            return { rows: [], rowCount: 0 };
+          }
+          if (/^LOCK\s+TABLE\s+stock_records,\s*battery_serials,\s*battery_metadata\s+IN\s+SHARE\s+ROW\s+EXCLUSIVE\s+MODE$/i.test(trimmed)) {
+            await waitForTableWriteLock(clientId);
+            tableWriteLockOwner = clientId;
+            return { rows: [], rowCount: 0 };
+          }
+          if (/^SELECT\s+pg_advisory_xact_lock_shared\(/i.test(trimmed)) {
+            const lockId = String(params[0]);
+            if (inTx) await acquireLock(clientId, lockId, 'shared');
+            return { rows: [{ pg_advisory_xact_lock_shared: '' }], rowCount: 1 };
+          }
+          if (/^SELECT\s+pg_advisory_xact_lock\(/i.test(trimmed)) {
+            const lockId = String(params[0]);
+            if (inTx) await acquireLock(clientId, lockId, 'exclusive');
+            return { rows: [{ pg_advisory_xact_lock: '' }], rowCount: 1 };
+          }
+
+          if (options?.onBeforeQuery) await options.onBeforeQuery(trimmed, params, clientId);
+          if (/^(INSERT|UPDATE|DELETE)/i.test(trimmed)) {
+            await waitForTableWriteLock(clientId);
+          }
+          return execSql(trimmed, params, inTx);
+        },
+        release: () => {
+          if (released) return;
+          released = true;
+          if (inTx && txSnap) {
+            activeTxSnaps.delete(txSnap);
+            restoreSnap(txSnap, clientId);
+            inTx = false;
+          }
+          releaseAllLocksForClient(clientId);
+          checkedOutCount--;
+        },
+      };
+    },
+  };
+}
+
+test('P0-4.3 #46 [SIMULATED PG]: Individual serial writer vs reconciliation deletion rejects stale write with HTTP 409', async () => {
+  const ctx = setupIsolatedEnv();
+  try {
+    let injectedDelete = false;
+    const staleSerial = {
+      serialNo: 'BAT-SIM-46',
+      modelId: 'm1',
+      modelName: 'Model 1',
+      branchId: 'chandravadni_naka',
+      status: 'in_stock' as const,
+      inwardDate: '27-12-2026',
+      history: [],
+    };
+    const pool = createHighFidelitySimulatedPgPool({
+      onBeforeQuery: async (sql, params) => {
+        // Right before conditional UPDATE on battery_serials executes, simulate another instance deleting the serial
+        if (
+          !injectedDelete &&
+          /^UPDATE\s+battery_serials/i.test(sql) &&
+          params?.[0] === 'BAT-SIM-46'
+        ) {
+          injectedDelete = true;
+          // Simulate another committed PG instance deleting the serial concurrently
+          pool.externalDeleteBatterySerial('BAT-SIM-46');
+        }
+      },
+    });
+    pool.stock_records.set('chandravadni_naka::27-12-2026', {
+      date: '27-12-2026',
+      branchId: 'chandravadni_naka',
+      inStock: { m1: 0 },
+      outStock: {},
+      stock: { m1: 0 },
+    });
+    pool.battery_serials.set('BAT-SIM-46', clone(staleSerial));
+
+    __setDbAdaptersForTesting({
+      pgPool: pool as any,
+      isPostgresConnected: true,
+      supabaseClient: null,
+      isSupabaseReady: false,
+    });
+
+    await assert.rejects(
+      () =>
+        saveSerialWithStatus({
+          ...staleSerial,
+          status: 'dispatched',
+          outwardDate: '27-12-2026',
+          outwardCause: 'Stale writer after reconciliation delete',
+        }),
+      (err: any) => err instanceof ConcurrentWriteConflictError && err.statusCode === 409
+    );
+
+    assert.equal(injectedDelete, true);
+    assert.equal(pool.battery_serials.has('BAT-SIM-46'), false, 'Reconciliation deletion must not be resurrected by stale writer');
+    assert.equal(pool.getTotalActiveLocks(), 0);
+    assert.equal(pool.checkedOutCount, 0);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('P0-4.3 #47 [SIMULATED PG]: Individual serial writer vs purge deletion rejects stale write with HTTP 409', async () => {
+  const ctx = setupIsolatedEnv();
+  try {
+    let injectedModify = false;
+    const pool = createHighFidelitySimulatedPgPool({
+      onBeforeQuery: async (sql, params) => {
+        // Right before purgeSerialLessStockServer executes conditional DELETE, simulate a competing committed writer modifying the synthetic serial
+        if (
+          !injectedModify &&
+          /^DELETE\s+FROM\s+battery_serials/i.test(sql) &&
+          params?.[0] === 'AUTO-RCV-47'
+        ) {
+          injectedModify = true;
+          const cur = pool.battery_serials.get('AUTO-RCV-47');
+          pool.externalSetBatterySerial('AUTO-RCV-47', {
+            ...cur,
+            notes: 'modified_by_competing_serial_writer',
+            lastModified: '2026-12-28T00:00:00.000Z',
+          });
+        }
+      },
+    });
+    pool.stock_records.set('chandravadni_naka::27-12-2026', {
+      date: '27-12-2026',
+      branchId: 'chandravadni_naka',
+      inStock: { m1: 1 },
+      outStock: {},
+      stock: { m1: 0 },
+    });
+    pool.battery_serials.set('AUTO-RCV-47', makeSerial({ serialNo: 'AUTO-RCV-47', autoGenerated: true }));
+
+    __setDbAdaptersForTesting({
+      pgPool: pool as any,
+      isPostgresConnected: true,
+      supabaseClient: null,
+      isSupabaseReady: false,
+    });
+
+    await assert.rejects(
+      () =>
+        purgeSerialLessStockServer({
+          confirmedByAdmin: true,
+          categories: ['battery'],
+          deferEffects: true,
+        }),
+      (err: any) => err instanceof ConcurrentWriteConflictError && err.statusCode === 409
+    );
+
+    assert.equal(injectedModify, true);
+    assert.equal(pool.battery_serials.get('AUTO-RCV-47')?.notes, 'modified_by_competing_serial_writer');
+    assert.equal(pool.getTotalActiveLocks(), 0);
+    assert.equal(pool.checkedOutCount, 0);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('P0-4.3 #48 [SIMULATED PG]: Stock writer vs factoryResetAllData blocks behind exclusive system:maintenance lock and rejects with HTTP 409', async () => {
+  const ctx = setupIsolatedEnv();
+  try {
+    let writerErr: any = null;
+    const pool = createHighFidelitySimulatedPgPool({
+      lockTimeoutMs: 70,
+      onRpcInsideLock: async (rpcName) => {
+        assert.equal(rpcName, 'rpc_factory_reset_all');
+        try {
+          await saveRecordWithStatus({
+            date: '28-12-2026',
+            branchId: 'chandravadni_naka',
+            inStock: { m1: 5 },
+            outStock: {},
+            stock: { m1: 5 },
+            lastModified: new Date().toISOString(),
+          } as any);
+        } catch (err) {
+          writerErr = err;
+        }
+      },
+    });
+    pool.stock_records.set('chandravadni_naka::27-12-2026', {
+      date: '27-12-2026',
+      branchId: 'chandravadni_naka',
+      inStock: { m1: 2 },
+      outStock: {},
+      stock: { m1: 2 },
+    });
+
+    __setDbAdaptersForTesting({
+      pgPool: pool as any,
+      isPostgresConnected: true,
+      supabaseClient: null,
+      isSupabaseReady: false,
+    });
+
+    await factoryResetAllData();
+    assert.ok(writerErr instanceof ConcurrentWriteConflictError, `Expected ConcurrentWriteConflictError, got ${writerErr}`);
+    assert.equal(writerErr.statusCode, 409);
+    assert.equal(pool.stock_records.has('chandravadni_naka::28-12-2026'), false);
+    assert.equal(pool.getTotalActiveLocks(), 0);
+    assert.equal(pool.checkedOutCount, 0);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('P0-4.3 #49 [SIMULATED PG]: Metadata writer vs factoryResetBranchData blocks behind exclusive system:maintenance lock and rejects with HTTP 409', async () => {
+  const ctx = setupIsolatedEnv();
+  try {
+    let writerErr: any = null;
+    const pool = createHighFidelitySimulatedPgPool({
+      lockTimeoutMs: 70,
+      onRpcInsideLock: async (rpcName) => {
+        assert.equal(rpcName, 'rpc_factory_reset_branch');
+        try {
+          await saveColumnsWithStatus([
+            ...DEFAULT_BATTERY_COLUMNS,
+            { id: 'sim_col_49', name: 'Should Block 49' },
+          ]);
+        } catch (err) {
+          writerErr = err;
+        }
+      },
+    });
+    pool.battery_metadata.set('columns', clone(DEFAULT_BATTERY_COLUMNS));
+
+    __setDbAdaptersForTesting({
+      pgPool: pool as any,
+      isPostgresConnected: true,
+      supabaseClient: null,
+      isSupabaseReady: false,
+    });
+
+    await factoryResetBranchData('chandravadni_naka');
+    assert.ok(writerErr instanceof ConcurrentWriteConflictError, `Expected ConcurrentWriteConflictError, got ${writerErr}`);
+    assert.equal(writerErr.statusCode, 409);
+    assert.equal(
+      pool.battery_metadata.get('columns').some((c: any) => c.id === 'sim_col_49'),
+      false
+    );
+    assert.equal(pool.getTotalActiveLocks(), 0);
+    assert.equal(pool.checkedOutCount, 0);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('P0-4.3 #50 [SIMULATED PG]: Inventory writers vs factoryResetCategoryData block behind exclusive system:maintenance lock and reject with HTTP 409', async () => {
+  const ctx = setupIsolatedEnv();
+  try {
+    let chgWriterErr: any = null;
+    let vehWriterErr: any = null;
+    let colWriterErr: any = null;
+    const pool = createHighFidelitySimulatedPgPool({
+      lockTimeoutMs: 60,
+      onRpcInsideLock: async (rpcName) => {
+        assert.equal(rpcName, 'rpc_factory_reset_category');
+        await saveChargerSerialWithStatus({
+          serialNo: 'CHG-SIM-50',
+          modelId: 'c1',
+          branchId: 'chandravadni_naka',
+          status: 'in_stock',
+          inwardDate: '28-12-2026',
+        } as any).catch((e) => { chgWriterErr = e; });
+        await saveVehicleSerialWithStatus({
+          serialNo: 'VEH-SIM-50',
+          modelId: 'v1',
+          branchId: 'chandravadni_naka',
+          status: 'in_stock',
+          inwardDate: '28-12-2026',
+        } as any).catch((e) => { vehWriterErr = e; });
+        await saveChargerColumnsWithStatus([
+          ...DEFAULT_CHARGER_COLUMNS,
+          { id: 'chg_col_50', name: 'Blocked Col' },
+        ]).catch((e) => { colWriterErr = e; });
+      },
+    });
+    pool.battery_metadata.set('charger_columns', clone(DEFAULT_CHARGER_COLUMNS));
+    pool.battery_metadata.set('vehicle_columns', clone(DEFAULT_VEHICLE_COLUMNS));
+
+    __setDbAdaptersForTesting({
+      pgPool: pool as any,
+      isPostgresConnected: true,
+      supabaseClient: null,
+      isSupabaseReady: false,
+    });
+
+    await factoryResetCategoryData('battery');
+    for (const [label, err] of [
+      ['charger serial writer', chgWriterErr],
+      ['vehicle serial writer', vehWriterErr],
+      ['charger columns metadata writer', colWriterErr],
+    ] as const) {
+      assert.ok(err instanceof ConcurrentWriteConflictError, `${label} expected 409, got ${err}`);
+      assert.equal(err.statusCode, 409);
+    }
+    assert.equal(pool.getTotalActiveLocks(), 0);
+    assert.equal(pool.checkedOutCount, 0);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('P0-4.3 #51 [SIMULATED PG]: Ordinary inventory writer vs restoreFullDatabaseSnapshot blocks behind exclusive system:maintenance lock and rejects with HTTP 409', async () => {
+  const ctx = setupIsolatedEnv();
+  try {
+    let writerErr: any = null;
+    const pool = createHighFidelitySimulatedPgPool({
+      lockTimeoutMs: 70,
+    });
+    pool.stock_records.set('chandravadni_naka::27-12-2026', {
+      date: '27-12-2026',
+      branchId: 'chandravadni_naka',
+      inStock: { m1: 1 },
+      outStock: {},
+      stock: { m1: 1 },
+    });
+
+    __setDbAdaptersForTesting({
+      pgPool: pool as any,
+      isPostgresConnected: true,
+      supabaseClient: null,
+      isSupabaseReady: false,
+    });
+    __setRestoreAdaptersForTesting({
+      beforeCommitHook: async () => {
+        // Confirm exclusive system:maintenance lock is held during restore
+        const maintLockId = hashLockKeyToBigInt('system:maintenance');
+        assert.ok(
+          pool.getActiveExclusiveLocks().some(([k]) => k === maintLockId),
+          'restoreFullDatabaseSnapshot must hold exclusive system:maintenance lock'
+        );
+        // Hold exclusive lock long enough for the independent concurrent writer to time out with 55P03
+        await new Promise((r) => setTimeout(r, 120));
+      },
+    });
+
+    const restorePromise = restoreFullDatabaseSnapshot(
+      {
+        version: 1,
+        app: 'battery-stock-register',
+        state: {
+          records: {
+            'chandravadni_naka::27-12-2026': {
+              date: '27-12-2026',
+              branchId: 'chandravadni_naka',
+              inStock: { m1: 10 },
+              outStock: {},
+              stock: { m1: 10 },
+            },
+          },
+          serials: {},
+          columns: DEFAULT_BATTERY_COLUMNS,
+        },
+      },
+      { mode: 'replace' }
+    );
+
+    // Launch competing ordinary writer independently (outside restore's AsyncLocalStorage TX context)
+    await new Promise((r) => setTimeout(r, 15));
+    const writerPromise = saveRecordWithStatus({
+      date: '29-12-2026',
+      branchId: 'chandravadni_naka',
+      inStock: { m1: 4 },
+      outStock: {},
+      stock: { m1: 4 },
+      lastModified: new Date().toISOString(),
+    } as any).catch((err) => {
+      writerErr = err;
+    });
+
+    await Promise.all([restorePromise, writerPromise]);
+
+    assert.ok(writerErr instanceof ConcurrentWriteConflictError, `Expected 409, got ${writerErr}`);
+    assert.equal(writerErr.statusCode, 409);
+    assert.equal(pool.stock_records.has('chandravadni_naka::29-12-2026'), false);
+    assert.equal(pool.stock_records.get('chandravadni_naka::27-12-2026')?.inStock?.m1, 10);
+    assert.equal(pool.getTotalActiveLocks(), 0);
+    assert.equal(pool.checkedOutCount, 0);
+  } finally {
+    __setRestoreAdaptersForTesting({});
+    ctx.cleanup();
+  }
+});
+
+test('P0-4.3 #52 [SIMULATED PG]: Shared and exclusive system:maintenance locks release cleanly on ROLLBACK so subsequent operations succeed', async () => {
+  const ctx = setupIsolatedEnv();
+  try {
+    let failWriteOnce = true;
+    const pool = createHighFidelitySimulatedPgPool({
+      lockTimeoutMs: 120,
+      failOnSql: (sql) => {
+        if (failWriteOnce && /^INSERT\s+INTO\s+stock_records/i.test(sql)) {
+          failWriteOnce = false;
+          return new Error('Simulated mid-transaction failure for rollback lock-release test');
+        }
+        return null;
+      },
+    });
+
+    __setDbAdaptersForTesting({
+      pgPool: pool as any,
+      isPostgresConnected: true,
+      supabaseClient: null,
+      isSupabaseReady: false,
+    });
+
+    // 1. Ordinary writer acquires shared system:maintenance lock, fails mid-TX, and rolls back
+    const rollbacksBeforeShared = pool.rollbacks;
+    await assert.rejects(
+      () =>
+        saveRecordWithStatus({
+          date: '28-12-2026',
+          branchId: 'chandravadni_naka',
+          inStock: { m1: 3 },
+          outStock: {},
+          stock: { m1: 3 },
+          lastModified: new Date().toISOString(),
+        } as any),
+      /Simulated mid-transaction failure/
+    );
+    assert.ok(pool.rollbacks > rollbacksBeforeShared, 'Failed writer must execute ROLLBACK');
+    assert.equal(pool.getTotalActiveLocks(), 0, 'Shared system:maintenance lock must be released on ROLLBACK');
+    assert.equal(pool.checkedOutCount, 0);
+
+    // 2. Exclusive maintenance operation (factoryResetAllData) acquires exclusive lock immediately after rollback
+    await factoryResetAllData();
+    assert.equal(pool.getTotalActiveLocks(), 0, 'Exclusive system:maintenance lock must be released after reset');
+
+    // 3. Failed exclusive maintenance operation (restoreFullDatabaseSnapshot rollback) releases exclusive lock
+    const rollbacksBeforeEx = pool.rollbacks;
+    __setRestoreAdaptersForTesting({
+      beforeCommitHook: async () => {
+        throw new Error('Simulated restore failure before commit');
+      },
+    });
+    await assert.rejects(
+      () =>
+        restoreFullDatabaseSnapshot(
+          {
+            version: 1,
+            app: 'battery-stock-register',
+            state: { records: {}, serials: {}, columns: DEFAULT_BATTERY_COLUMNS },
+          },
+          { mode: 'replace' }
+        ),
+      /Simulated restore failure before commit/
+    );
+    assert.ok(pool.rollbacks > rollbacksBeforeEx, 'Failed restore must execute ROLLBACK');
+    assert.equal(pool.getTotalActiveLocks(), 0, 'Exclusive system:maintenance lock must be released on ROLLBACK');
+    assert.equal(pool.checkedOutCount, 0);
+
+    // 4. Subsequent ordinary writer now succeeds cleanly without hanging or 409
+    __setRestoreAdaptersForTesting({});
+    const saved = await saveRecordWithStatus({
+      date: '28-12-2026',
+      branchId: 'chandravadni_naka',
+      inStock: { m1: 7 },
+      outStock: {},
+      stock: { m1: 7 },
+      lastModified: new Date().toISOString(),
+    } as any);
+    assert.equal(saved.persistedToRemote, true);
+    const persisted52 =
+      pool.stock_records.get('28-12-2026') ||
+      pool.stock_records.get('chandravadni_naka::28-12-2026');
+    assert.equal(persisted52?.inStock?.m1, 7);
+    assert.equal(pool.getTotalActiveLocks(), 0);
+    assert.equal(pool.checkedOutCount, 0);
+  } finally {
+    __setRestoreAdaptersForTesting({});
+    ctx.cleanup();
+  }
+});
+
 
