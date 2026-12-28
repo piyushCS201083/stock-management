@@ -995,7 +995,7 @@ BEGIN
     SELECT elem FROM jsonb_array_elements(COALESCE(p_payload->'metadataEntries', '[]'::jsonb)) AS elem
   LOOP
     v_key := v_item->>'key';
-    IF v_key IN ('admin_credentials', 'branch_credentials', 'session_secrets', 'session_signing_secrets', 'backup_meta', 'backup_schedule_meta') THEN
+    IF v_key IN ('admin_credentials', 'branch_credentials', 'session_secrets', 'backup_meta') THEN
       RAISE EXCEPTION 'Factory reset is not allowed to overwrite protected metadata key: %', v_key
         USING ERRCODE = '22023';
     END IF;
@@ -1034,15 +1034,6 @@ BEGIN
       SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at;
     v_meta_count := v_meta_count + 1;
   END LOOP;
-
-  -- Explicitly ensure charger box inventory and transaction logs are cleared atomically
-  -- even if omitted by a caller.
-  INSERT INTO public.battery_metadata (key, data, updated_at)
-  VALUES
-    ('charger_boxes', '{}'::jsonb, v_now),
-    ('charger_box_transactions', '[]'::jsonb, v_now)
-  ON CONFLICT (key) DO UPDATE
-    SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at;
 
   INSERT INTO public.audit_logs (action, details)
   VALUES ('FACTORY_RESET', jsonb_build_object('resetEpoch', v_reset_epoch, 'todayIST', v_today_ist));
@@ -1257,7 +1248,7 @@ BEGIN
     SELECT elem FROM jsonb_array_elements(COALESCE(p_payload->'metadataEntries', '[]'::jsonb)) AS elem
   LOOP
     v_key := v_item->>'key';
-    IF v_key IN ('admin_credentials', 'branch_credentials', 'session_secrets', 'session_signing_secrets', 'backup_meta', 'backup_schedule_meta', 'branch_transfers') THEN
+    IF v_key IN ('admin_credentials', 'branch_credentials', 'session_secrets', 'backup_meta', 'branch_transfers') THEN
       RAISE EXCEPTION 'Category reset cannot overwrite protected/managed metadata key directly: %', v_key
         USING ERRCODE = '22023';
     END IF;
@@ -1371,7 +1362,7 @@ BEGIN
     SELECT elem FROM jsonb_array_elements(COALESCE(p_payload->'metadataEntries', '[]'::jsonb)) AS elem
   LOOP
     v_key := v_item->>'key';
-    IF v_key IN ('admin_credentials', 'branch_credentials', 'session_secrets', 'session_signing_secrets', 'reset_epoch', 'reset_date_ist', 'backup_meta', 'backup_schedule_meta') THEN
+    IF v_key IN ('admin_credentials', 'branch_credentials', 'session_secrets', 'reset_epoch', 'reset_date_ist', 'backup_meta') THEN
       RAISE EXCEPTION 'Restore is not allowed to overwrite protected metadata key: %', v_key
         USING ERRCODE = '22023';
     END IF;

@@ -8031,8 +8031,10 @@ const EXCLUDED_RESTORE_METADATA_KEYS = new Set<string>([
   'admin_credentials',
   'session_secrets',
   'session_signing_secrets',
+  'backup_meta',
   'backup_schedule_meta',
   'reset_epoch',
+  'reset_date_ist',
 ]);
 
 interface RestoreSnapshotMetaSpec {
@@ -9113,6 +9115,12 @@ export async function restoreFullDatabaseSnapshot(
         if (previousLocal.resetDateIST !== undefined) {
           nextLocal.resetDateIST = previousLocal.resetDateIST;
         }
+        if ((previousLocal as any).backupMeta !== undefined) {
+          (nextLocal as any).backupMeta = (previousLocal as any).backupMeta;
+        }
+        if ((previousLocal as any).sessionSigningSecrets !== undefined) {
+          (nextLocal as any).sessionSigningSecrets = (previousLocal as any).sessionSigningSecrets;
+        }
 
         // Serialize complete next state BEFORE touching disk or creating any temp file
         let serializedNext: string;
@@ -9153,10 +9161,10 @@ export async function restoreFullDatabaseSnapshot(
             afterMeta
           );
           // Verify excluded credential/config fields remained intact
-          for (const field of ['adminCredentials', 'branchCredentials', 'sessionSecrets', 'resetEpoch'] as const) {
+          for (const field of ['adminCredentials', 'branchCredentials', 'sessionSecrets', 'sessionSigningSecrets', 'backupMeta', 'resetEpoch', 'resetDateIST'] as const) {
             if (
-              previousLocal[field] !== undefined &&
-              JSON.stringify(afterLocal[field]) !== JSON.stringify(previousLocal[field])
+              (previousLocal as any)[field] !== undefined &&
+              JSON.stringify((afterLocal as any)[field]) !== JSON.stringify((previousLocal as any)[field])
             ) {
               throw createHttpError(
                 `Post-restore verification failed: protected field "${field}" changed unexpectedly`,
@@ -15911,7 +15919,9 @@ export async function factoryResetCategoryData(category: StockCategoryId): Promi
 
   if (isPostgresConnected && pgPool || (isSupabaseReady && supabaseClient)) {
     try {
-      const metadataEntries = metaPairs.map(([key, data]) => ({ key, data }));
+      const metadataEntries = metaPairs
+        .filter(([key]) => key !== 'branch_transfers')
+        .map(([key, data]) => ({ key, data }));
       await callRemoteRpc('rpc_factory_reset_category', {
         category,
         todayIST,

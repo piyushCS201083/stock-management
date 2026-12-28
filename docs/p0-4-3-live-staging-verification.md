@@ -4,8 +4,8 @@
 
 ## Prerequisites
 1. Provision a disposable staging Supabase/PostgreSQL database matching production PostgreSQL major version.
-2. Apply migrations in order, ending with the updated `supabase/migrations/20261227030000_atomic_maintenance_and_individual_reconciliation_rpc.sql` (re-run safely via `CREATE OR REPLACE FUNCTION` if previously applied).
-3. Verify RPC presence and `service_role`-only grants using the read-only verification query at the bottom of `20261227030000_atomic_maintenance_and_individual_reconciliation_rpc.sql`.
+2. Apply migrations in order through `20261227030000_atomic_maintenance_and_individual_reconciliation_rpc.sql`, then apply the new forward migration `supabase/migrations/20261228000000_factory_reset_charger_boxes_and_protected_keys.sql` (confirming a staging DB that already applied `20261227030000` cleanly upgrades to `20261228000000`).
+3. Verify RPC definitions, protected-key guards (`session_signing_secrets`, `backup_schedule_meta`, `backup_meta`), `charger_boxes` reset behavior, and `service_role`-only grants (`anon_exec = false`, `auth_exec = false`, `service_role_exec = true`) using the read-only `VERIFICATION SQL` query at the bottom of `20261228000000_factory_reset_charger_boxes_and_protected_keys.sql`.
 4. Confirm two **independent** database sessions/connections (`Conn A` and `Conn B` via `psql` or two separate `pg.Client` connections) pointed at `STAGING_DATABASE_URL`.
 
 ## Helper: Seed Synthetic Staging Data
