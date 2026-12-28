@@ -4,7 +4,7 @@ services:
     name: battery-register-backend
     env: node
     plan: free
-    buildCommand: npm install --legacy-peer-deps
+    buildCommand: npm ci
     startCommand: npm start
     envVars:
       - key: NODE_ENV
