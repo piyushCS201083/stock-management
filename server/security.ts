@@ -134,6 +134,74 @@ export function createRateLimiter(options: RateLimitOptions) {
   };
 }
 
+/**
+ * Resolves the client IP using Express's trust-proxy-verified req.ip
+ * (matching Render's single reverse proxy hop when app.set('trust proxy', 1) is enabled).
+ * Never parses arbitrary client-supplied X-Forwarded-For headers directly.
+ */
+export function resolveTrustedClientIp(req: Request): string {
+  const candidate =
+    (typeof req.ip === 'string' && req.ip.trim()) ||
+    (typeof req.socket?.remoteAddress === 'string' && req.socket.remoteAddress.trim()) ||
+    'unknown';
+  return candidate.slice(0, 64);
+}
+
+export interface PersistentRateLimitCheckResult {
+  allowed: boolean;
+  count: number;
+  retryAfterSeconds: number;
+  resetAt?: string;
+}
+
+export interface PersistentRateLimitOptions {
+  windowMs: number;
+  maxRequests: number;
+  keyPrefix: string;
+  keyFn?: (req: Request) => string;
+  message?: string;
+  consume: (
+    bucketKey: string,
+    windowMs: number,
+    maxRequests: number
+  ) => Promise<PersistentRateLimitCheckResult>;
+}
+
+/**
+ * Cross-instance persistent rate limiter backed by PostgreSQL / Supabase RPC
+ * (or atomic local JSON file in local-only dev/test mode).
+ * Fails securely with HTTP 503 if the persistent rate-limit check cannot complete.
+ */
+export function createPersistentRateLimiter(options: PersistentRateLimitOptions) {
+  return async (req: Request, res: Response, next: NextFunction) => {
+    const clientIp = resolveTrustedClientIp(req);
+    const ipHash = computeSha256Hex(clientIp);
+    const extraRaw = options.keyFn ? options.keyFn(req) : '';
+    const extraPart = extraRaw ? `:${computeSha256Hex(extraRaw).slice(0, 16)}` : '';
+    const bucketKey = `${options.keyPrefix}:${ipHash}${extraPart}`.slice(0, 160);
+
+    try {
+      const result = await options.consume(bucketKey, options.windowMs, options.maxRequests);
+      const retryAfterSec = Math.max(1, Math.ceil(Number(result.retryAfterSeconds) || 1));
+      if (!result.allowed) {
+        res.setHeader('Retry-After', String(retryAfterSec));
+        return res.status(429).json({
+          success: false,
+          error: options.message || 'Too many requests. Please wait before trying again.',
+          retryAfterSeconds: retryAfterSec,
+        });
+      }
+      return next();
+    } catch {
+      return res.status(503).json({
+        success: false,
+        error: 'Request throttling service is temporarily unavailable. Please try again later.',
+      });
+    }
+  };
+}
+
 export function computeSha256Hex(input: Buffer | string): string {
   return crypto.createHash('sha256').update(input).digest('hex');
 }
+

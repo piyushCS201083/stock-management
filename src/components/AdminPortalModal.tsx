@@ -445,8 +445,8 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
   const handleFirstRunClaim = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
-    if (password.length < 8) {
-      setAuthError('Admin password must be at least 8 characters long.');
+    if (password.length < 10) {
+      setAuthError('Admin password must be at least 10 characters long.');
       return;
     }
     if (password !== confirmPassword) {
@@ -682,8 +682,8 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     e.preventDefault();
     if (!adminToken) return;
     setActionMessage(null);
-    if (newPwd.length < 8) {
-      setActionMessage({ type: 'err', text: 'New password must be at least 8 characters.' });
+    if (newPwd.length < 10) {
+      setActionMessage({ type: 'err', text: 'New password must be at least 10 characters.' });
       return;
     }
     if (newPwd !== confirmNewPwd) {
@@ -697,7 +697,10 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
       setCurPwd('');
       setNewPwd('');
       setConfirmNewPwd('');
-      setActionMessage({ type: 'ok', text: 'Admin password updated successfully.' });
+      setAnalytics(null);
+      setBackups([]);
+      onSignedOut();
+      onShowToast('Admin password updated. All previous sessions were signed out; please sign in with your new password.');
     } else {
       setActionMessage({ type: 'err', text: res.error || 'Failed to update password.' });
     }
@@ -1659,13 +1662,13 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
 
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">
-                    Create Admin Password (min 8 characters)
+                    Create Admin Password (min 10 characters)
                   </label>
                   <div className="relative">
                     <input
                       type={showPassword ? 'text' : 'password'}
                       required
-                      minLength={8}
+                      minLength={10}
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder="Enter strong admin password"
@@ -1689,7 +1692,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                   <input
                     type={showPassword ? 'text' : 'password'}
                     required
-                    minLength={8}
+                    minLength={10}
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     placeholder="Re-enter password"
@@ -5370,12 +5373,12 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                           <div>
                             <label className="block font-semibold text-slate-700 mb-1">
-                              New Password (min 8 chars)
+                              New Password (min 10 chars)
                             </label>
                             <input
                               type="password"
                               required
-                              minLength={8}
+                              minLength={10}
                               value={newPwd}
                               onChange={(e) => setNewPwd(e.target.value)}
                               className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white"
@@ -5388,7 +5391,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                             <input
                               type="password"
                               required
-                              minLength={8}
+                              minLength={10}
                               value={confirmNewPwd}
                               onChange={(e) => setConfirmNewPwd(e.target.value)}
                               className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white"

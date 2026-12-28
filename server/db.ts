@@ -105,6 +105,8 @@ export interface AdminCredentialsRecord {
   adminLabel: string;
   claimedAt: string;
   updatedAt?: string;
+  sessionVersion?: number;
+  sessionsInvalidatedAt?: number;
 }
 
 export interface BranchCredentialRecord {
@@ -154,6 +156,8 @@ interface DatabaseState {
   adminCredentials?: AdminCredentialsRecord;
   branchCredentials?: Record<string, BranchCredentialRecord>;
   sessionSecrets?: { adminSecret: string; branchSecret: string; updatedAt?: string };
+  revokedAdminTokens?: Record<string, string>;
+  apiRateLimits?: Record<string, { count: number; resetAt: number }>;
   reconciliationCorrectionAudits?: ReconciliationCorrectionAuditRecord[];
   logs: any[];
 }
@@ -9124,6 +9128,12 @@ export async function restoreFullDatabaseSnapshot(
         if ((previousLocal as any).sessionSigningSecrets !== undefined) {
           (nextLocal as any).sessionSigningSecrets = (previousLocal as any).sessionSigningSecrets;
         }
+        if (previousLocal.revokedAdminTokens !== undefined) {
+          nextLocal.revokedAdminTokens = previousLocal.revokedAdminTokens;
+        }
+        if (previousLocal.apiRateLimits !== undefined) {
+          nextLocal.apiRateLimits = previousLocal.apiRateLimits;
+        }
 
         // Serialize complete next state BEFORE touching disk or creating any temp file
         let serializedNext: string;
@@ -9164,7 +9174,7 @@ export async function restoreFullDatabaseSnapshot(
             afterMeta
           );
           // Verify excluded credential/config fields remained intact
-          for (const field of ['adminCredentials', 'branchCredentials', 'sessionSecrets', 'sessionSigningSecrets', 'backupMeta', 'backupScheduleMeta', 'resetEpoch', 'resetDateIST'] as const) {
+          for (const field of ['adminCredentials', 'branchCredentials', 'sessionSecrets', 'sessionSigningSecrets', 'backupMeta', 'backupScheduleMeta', 'resetEpoch', 'resetDateIST', 'revokedAdminTokens', 'apiRateLimits'] as const) {
             if (
               (previousLocal as any)[field] !== undefined &&
               JSON.stringify((afterLocal as any)[field]) !== JSON.stringify((previousLocal as any)[field])
@@ -15476,6 +15486,9 @@ export async function factoryResetAllData(): Promise<{
     resetDateIST: todayIST,
     adminCredentials: prevLocal.adminCredentials,
     branchCredentials: prevLocal.branchCredentials,
+    sessionSecrets: prevLocal.sessionSecrets,
+    revokedAdminTokens: prevLocal.revokedAdminTokens,
+    apiRateLimits: prevLocal.apiRateLimits,
     logs: [
       {
         action: 'FACTORY_RESET',
@@ -15990,6 +16003,38 @@ export async function factoryResetCategoryData(category: StockCategoryId): Promi
 // Admin Authentication Credentials (scrypt + env ADMIN_PASSCODE override)
 // =========================================================================
 
+export const MIN_ADMIN_PASSWORD_LENGTH = 10;
+
+export class AuthStoreUnavailableError extends Error {
+  statusCode = 503;
+  constructor(message = 'Authentication security store is temporarily unavailable') {
+    super(message);
+    this.name = 'AuthStoreUnavailableError';
+  }
+}
+
+export function hashTokenJti(jti: string): string {
+  return crypto.createHash('sha256').update(jti, 'utf8').digest('hex');
+}
+
+async function runWithLocalAuthFileMutex<T>(fn: () => Promise<T> | T): Promise<T> {
+  if (localJsonLockStorage.getStore()) {
+    return await fn();
+  }
+  const prevFile = localJsonWriteQueue;
+  let releaseFile!: () => void;
+  const fileGate = new Promise<void>((resolve) => {
+    releaseFile = resolve;
+  });
+  localJsonWriteQueue = prevFile.catch(() => undefined).then(() => fileGate);
+  await prevFile.catch(() => undefined);
+  try {
+    return await localJsonLockStorage.run(true, async () => await fn());
+  } finally {
+    releaseFile();
+  }
+}
+
 function hashPasswordWithScrypt(password: string, saltHex: string): string {
   return crypto.scryptSync(password, saltHex, 64).toString('hex');
 }
@@ -15998,6 +16043,63 @@ function constantTimeCompareStrings(a: string, b: string): boolean {
   const hashA = crypto.createHash('sha256').update(a).digest();
   const hashB = crypto.createHash('sha256').update(b).digest();
   return crypto.timingSafeEqual(hashA, hashB);
+}
+
+/**
+ * Strict credential reader used for session verification.
+ * Fails closed (throws AuthStoreUnavailableError) when a configured remote DB
+ * cannot be queried, rather than silently returning null or falling back to local files.
+ */
+export async function getStoredAdminCredentialsStrict(): Promise<AdminCredentialsRecord | null> {
+  if (isPostgresConnected && pgPool) {
+    try {
+      const res = await pgQueryWithRetry(
+        "SELECT data FROM battery_metadata WHERE key = 'admin_credentials'"
+      );
+      if (res.rows.length > 0 && res.rows[0].data) {
+        const parsed =
+          typeof res.rows[0].data === 'string'
+            ? JSON.parse(res.rows[0].data)
+            : res.rows[0].data;
+        if (parsed?.passwordHash && parsed?.salt) return parsed as AdminCredentialsRecord;
+      }
+      return null;
+    } catch (err: any) {
+      throw new AuthStoreUnavailableError(
+        `Failed to verify admin session credentials in PostgreSQL: ${err?.message || err}`
+      );
+    }
+  }
+
+  if (isSupabaseReady && supabaseClient) {
+    try {
+      const { data, error } = await supabaseClient
+        .from('battery_metadata')
+        .select('data')
+        .eq('key', 'admin_credentials')
+        .maybeSingle();
+      if (error) throw error;
+      if (data?.data) {
+        const parsed = typeof data.data === 'string' ? JSON.parse(data.data) : data.data;
+        if (parsed?.passwordHash && parsed?.salt) return parsed as AdminCredentialsRecord;
+      }
+      return null;
+    } catch (err: any) {
+      throw new AuthStoreUnavailableError(
+        `Failed to verify admin session credentials in Supabase: ${err?.message || err}`
+      );
+    }
+  }
+
+  if (isStrictRemoteRequired() || isRemoteDbConfigured()) {
+    throw new AuthStoreUnavailableError('Remote authentication store is unavailable');
+  }
+
+  const local = readLocalFile();
+  if (local.adminCredentials?.passwordHash && local.adminCredentials?.salt) {
+    return local.adminCredentials;
+  }
+  return null;
 }
 
 async function getStoredAdminCredentials(): Promise<AdminCredentialsRecord | null> {
@@ -16034,11 +16136,263 @@ async function getStoredAdminCredentials(): Promise<AdminCredentialsRecord | nul
     }
   }
 
+  if (isStrictRemoteRequired() || isRemoteDbConfigured()) {
+    return null;
+  }
+
   const local = readLocalFile();
   if (local.adminCredentials?.passwordHash && local.adminCredentials?.salt) {
     return local.adminCredentials;
   }
   return null;
+}
+
+/**
+ * Persists a revoked admin token JTI hash (never stores the plaintext token or raw JTI).
+ * Works across restarts and multiple backend instances.
+ * Fails closed (throws AuthStoreUnavailableError) if the persistent store cannot be written.
+ */
+export async function revokeAdminTokenPersistent(
+  jti: string,
+  expiresAtMs: number,
+  reason = 'logout'
+): Promise<void> {
+  if (!jti || typeof jti !== 'string') {
+    throw new Error('Invalid token identifier');
+  }
+  const jtiHash = hashTokenJti(jti);
+  const safeExpiresMs =
+    Number.isFinite(expiresAtMs) && expiresAtMs > Date.now()
+      ? expiresAtMs
+      : Date.now() + 12 * 60 * 60 * 1000;
+  const expiresAtIso = new Date(safeExpiresMs).toISOString();
+  const safeReason = String(reason || 'logout').trim().slice(0, 40) || 'logout';
+
+  if (isPostgresConnected && pgPool) {
+    try {
+      await pgQueryWithRetry(
+        `INSERT INTO public.admin_revoked_tokens (jti_hash, expires_at, reason, revoked_at)
+         VALUES ($1, $2::timestamptz, $3, NOW())
+         ON CONFLICT (jti_hash) DO UPDATE
+           SET expires_at = GREATEST(public.admin_revoked_tokens.expires_at, EXCLUDED.expires_at),
+               reason = EXCLUDED.reason,
+               revoked_at = EXCLUDED.revoked_at`,
+        [jtiHash, expiresAtIso, safeReason]
+      );
+      await pgQueryWithRetry(
+        `DELETE FROM public.admin_revoked_tokens
+         WHERE jti_hash IN (
+           SELECT jti_hash FROM public.admin_revoked_tokens
+           WHERE expires_at < NOW()
+           ORDER BY expires_at ASC
+           LIMIT 100
+         )`
+      ).catch(() => {});
+      return;
+    } catch (err: any) {
+      throw new AuthStoreUnavailableError(
+        `Failed to persist admin token revocation in PostgreSQL: ${err?.message || err}`
+      );
+    }
+  }
+
+  if (isSupabaseReady && supabaseClient) {
+    try {
+      const { error } = await supabaseClient.rpc('rpc_revoke_admin_token', {
+        p_jti_hash: jtiHash,
+        p_expires_at: expiresAtIso,
+        p_reason: safeReason,
+      });
+      if (error) throw error;
+      return;
+    } catch (err: any) {
+      throw new AuthStoreUnavailableError(
+        `Failed to persist admin token revocation in Supabase: ${err?.message || err}`
+      );
+    }
+  }
+
+  if (isStrictRemoteRequired() || isRemoteDbConfigured()) {
+    throw new AuthStoreUnavailableError('Remote revocation store is unavailable');
+  }
+
+  await runWithLocalAuthFileMutex(() => {
+    const local = readLocalFile();
+    const now = Date.now();
+    const nextMap: Record<string, string> = {};
+    const existing = local.revokedAdminTokens || {};
+    for (const [k, expIso] of Object.entries(existing)) {
+      const parsed = Date.parse(expIso);
+      if (Number.isFinite(parsed) && parsed > now) {
+        nextMap[k] = expIso;
+      }
+    }
+    nextMap[jtiHash] = expiresAtIso;
+    local.revokedAdminTokens = nextMap;
+    writeLocalFile(local);
+  });
+}
+
+/**
+ * Checks whether an admin token JTI hash is persistently revoked.
+ * Fails closed (throws AuthStoreUnavailableError) if the persistent check cannot complete.
+ */
+export async function isAdminTokenRevokedPersistent(jti: string): Promise<boolean> {
+  if (!jti || typeof jti !== 'string') {
+    return true;
+  }
+  const jtiHash = hashTokenJti(jti);
+
+  if (isPostgresConnected && pgPool) {
+    try {
+      const res = await pgQueryWithRetry(
+        `SELECT 1 FROM public.admin_revoked_tokens
+         WHERE jti_hash = $1 AND expires_at > NOW()
+         LIMIT 1`,
+        [jtiHash]
+      );
+      return Boolean(res.rows && res.rows.length > 0);
+    } catch (err: any) {
+      throw new AuthStoreUnavailableError(
+        `Failed to verify admin token revocation in PostgreSQL: ${err?.message || err}`
+      );
+    }
+  }
+
+  if (isSupabaseReady && supabaseClient) {
+    try {
+      const { data, error } = await supabaseClient.rpc('rpc_check_admin_token_revoked', {
+        p_jti_hash: jtiHash,
+      });
+      if (error) throw error;
+      if (!data || typeof data.revoked !== 'boolean') {
+        throw new Error('Malformed revocation check response');
+      }
+      return data.revoked;
+    } catch (err: any) {
+      throw new AuthStoreUnavailableError(
+        `Failed to verify admin token revocation in Supabase: ${err?.message || err}`
+      );
+    }
+  }
+
+  if (isStrictRemoteRequired() || isRemoteDbConfigured()) {
+    throw new AuthStoreUnavailableError('Remote revocation store is unavailable');
+  }
+
+  const local = readLocalFile();
+  const entry = local.revokedAdminTokens?.[jtiHash];
+  if (!entry) return false;
+  const parsed = Date.parse(entry);
+  return Number.isFinite(parsed) && parsed > Date.now();
+}
+
+/**
+ * Atomically checks and increments a persistent distributed rate-limit bucket.
+ * Survives restarts and coordinates across multiple backend instances.
+ */
+export async function consumePersistentRateLimit(
+  bucketKey: string,
+  windowMs: number,
+  maxRequests: number
+): Promise<{ allowed: boolean; count: number; retryAfterSeconds: number; resetAt: string }> {
+  const safeKey = String(bucketKey || '').slice(0, 160);
+  const safeWindowMs = Math.max(1000, Math.min(86400000, Math.floor(windowMs)));
+  const safeMax = Math.max(1, Math.min(10000, Math.floor(maxRequests)));
+
+  if (isPostgresConnected && pgPool) {
+    try {
+      const res = await pgQueryWithRetry(
+        `INSERT INTO public.api_rate_limits (bucket_key, window_count, reset_at, updated_at)
+         VALUES ($1, 1, NOW() + ($2::bigint * interval '1 millisecond'), NOW())
+         ON CONFLICT (bucket_key) DO UPDATE
+           SET window_count = CASE
+                 WHEN public.api_rate_limits.reset_at <= NOW() THEN 1
+                 ELSE public.api_rate_limits.window_count + 1
+               END,
+               reset_at = CASE
+                 WHEN public.api_rate_limits.reset_at <= NOW()
+                   THEN NOW() + ($2::bigint * interval '1 millisecond')
+                 ELSE public.api_rate_limits.reset_at
+               END,
+               updated_at = NOW()
+         RETURNING window_count, reset_at,
+           GREATEST(1, CEIL(EXTRACT(EPOCH FROM (reset_at - NOW()))))::int AS retry_after_seconds`,
+        [safeKey, safeWindowMs]
+      );
+      const row = res.rows[0];
+      const count = Number(row?.window_count || 1);
+      const retryAfterSeconds = Math.max(1, Number(row?.retry_after_seconds || 1));
+      const resetAt = row?.reset_at
+        ? new Date(row.reset_at).toISOString()
+        : new Date(Date.now() + safeWindowMs).toISOString();
+      return {
+        allowed: count <= safeMax,
+        count,
+        retryAfterSeconds,
+        resetAt,
+      };
+    } catch (err: any) {
+      throw new AuthStoreUnavailableError(
+        `Failed to evaluate persistent rate limit in PostgreSQL: ${err?.message || err}`
+      );
+    }
+  }
+
+  if (isSupabaseReady && supabaseClient) {
+    try {
+      const { data, error } = await supabaseClient.rpc('rpc_check_rate_limit', {
+        p_bucket_key: safeKey,
+        p_window_ms: safeWindowMs,
+        p_max_requests: safeMax,
+      });
+      if (error) throw error;
+      if (!data || typeof data.allowed !== 'boolean') {
+        throw new Error('Malformed rate limit response');
+      }
+      return {
+        allowed: data.allowed,
+        count: Number(data.count || 1),
+        retryAfterSeconds: Math.max(1, Number(data.retryAfterSeconds || 1)),
+        resetAt: String(data.resetAt || new Date(Date.now() + safeWindowMs).toISOString()),
+      };
+    } catch (err: any) {
+      throw new AuthStoreUnavailableError(
+        `Failed to evaluate persistent rate limit in Supabase: ${err?.message || err}`
+      );
+    }
+  }
+
+  if (isStrictRemoteRequired() || isRemoteDbConfigured()) {
+    throw new AuthStoreUnavailableError('Remote rate limit store is unavailable');
+  }
+
+  return await runWithLocalAuthFileMutex(() => {
+    const now = Date.now();
+    const local = readLocalFile();
+    const buckets: Record<string, { count: number; resetAt: number }> = {};
+    for (const [k, v] of Object.entries(local.apiRateLimits || {})) {
+      if (v && Number.isFinite(v.resetAt) && v.resetAt > now) {
+        buckets[k] = { count: Number(v.count || 0), resetAt: Number(v.resetAt) };
+      }
+    }
+    let entry = buckets[safeKey];
+    if (!entry || entry.resetAt <= now) {
+      entry = { count: 1, resetAt: now + safeWindowMs };
+    } else {
+      entry = { count: entry.count + 1, resetAt: entry.resetAt };
+    }
+    buckets[safeKey] = entry;
+    local.apiRateLimits = buckets;
+    writeLocalFile(local);
+    const retryAfterSeconds = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+    return {
+      allowed: entry.count <= safeMax,
+      count: entry.count,
+      retryAfterSeconds,
+      resetAt: new Date(entry.resetAt).toISOString(),
+    };
+  });
 }
 
 async function persistAdminCredentials(creds: AdminCredentialsRecord): Promise<void> {
@@ -16110,6 +16464,8 @@ async function syncEnvAdminPasscodeToDb(): Promise<void> {
       adminLabel: existing?.adminLabel || 'Piyush Shivhare (Owner & Admin)',
       claimedAt: existing?.claimedAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
+      sessionVersion: existing?.sessionVersion ?? 1,
+      sessionsInvalidatedAt: existing?.sessionsInvalidatedAt ?? 0,
     };
     await persistAdminCredentials(creds);
     console.log('[DBMS] Synced scrypt-hashed admin credentials to database');
@@ -16142,7 +16498,7 @@ export async function getAdminConfigStatus(): Promise<{
 export async function claimFirstRunAdminPassword(
   password: string,
   adminLabel?: string
-): Promise<{ success: boolean; adminLabel: string }> {
+): Promise<{ success: boolean; adminLabel: string; sessionVersion: number }> {
   const envPasscode = cleanPasscodeEnvValue(process.env.ADMIN_PASSCODE);
   if (envPasscode) {
     throw new Error('Admin password is already managed via ADMIN_PASSCODE environment secret');
@@ -16151,8 +16507,8 @@ export async function claimFirstRunAdminPassword(
   if (existing?.passwordHash) {
     throw new Error('Admin password has already been claimed');
   }
-  if (typeof password !== 'string' || password.length < 8) {
-    throw new Error('Admin password must be at least 8 characters long');
+  if (typeof password !== 'string' || password.length < MIN_ADMIN_PASSWORD_LENGTH) {
+    throw new Error(`Admin password must be at least ${MIN_ADMIN_PASSWORD_LENGTH} characters long`);
   }
 
   const salt = crypto.randomBytes(16).toString('hex');
@@ -16167,24 +16523,28 @@ export async function claimFirstRunAdminPassword(
     salt,
     adminLabel: label,
     claimedAt: new Date().toISOString(),
+    sessionVersion: 1,
+    sessionsInvalidatedAt: 0,
   };
 
   await persistAdminCredentials(creds);
   await logAudit('ADMIN_PASSWORD_CLAIMED', {
     adminLabel: label,
     claimedAt: creds.claimedAt,
+    sessionVersion: 1,
   });
 
-  return { success: true, adminLabel: label };
+  return { success: true, adminLabel: label, sessionVersion: 1 };
 }
 
 export async function verifyAdminPassword(password: string): Promise<{
   valid: boolean;
   mode: 'env' | 'claimed' | 'unclaimed';
   adminLabel: string;
+  sessionVersion: number;
 }> {
   if (typeof password !== 'string' || !password) {
-    return { valid: false, mode: 'unclaimed', adminLabel: 'Owner & Admin' };
+    return { valid: false, mode: 'unclaimed', adminLabel: 'Owner & Admin', sessionVersion: 0 };
   }
 
   const envPasscode = cleanPasscodeEnvValue(process.env.ADMIN_PASSCODE);
@@ -16194,12 +16554,13 @@ export async function verifyAdminPassword(password: string): Promise<{
       valid,
       mode: 'env',
       adminLabel: 'Owner & Admin (Secret)',
+      sessionVersion: 0,
     };
   }
 
   const stored = await getStoredAdminCredentials();
   if (!stored?.passwordHash || !stored?.salt) {
-    return { valid: false, mode: 'unclaimed', adminLabel: 'Owner & Admin' };
+    return { valid: false, mode: 'unclaimed', adminLabel: 'Owner & Admin', sessionVersion: 0 };
   }
 
   const computedHash = hashPasswordWithScrypt(password, stored.salt);
@@ -16212,36 +16573,215 @@ export async function verifyAdminPassword(password: string): Promise<{
     valid,
     mode: 'claimed',
     adminLabel: stored.adminLabel || 'Owner & Admin',
+    sessionVersion: Number(stored.sessionVersion || 1),
   };
 }
 
 export async function changeClaimedAdminPassword(
   currentPassword: string,
-  newPassword: string
-): Promise<{ success: boolean }> {
+  newPassword: string,
+  callerToken?: { jti?: string; exp?: number }
+): Promise<{ success: boolean; sessionVersion: number; sessionsInvalidatedAt: number }> {
   const envPasscode = cleanPasscodeEnvValue(process.env.ADMIN_PASSCODE);
   if (envPasscode) {
     throw new Error('Cannot change password here while ADMIN_PASSCODE environment secret is active');
   }
-  const check = await verifyAdminPassword(currentPassword);
-  if (!check.valid) {
+  if (typeof currentPassword !== 'string' || !currentPassword) {
     throw new Error('Current admin password is incorrect');
   }
-  if (typeof newPassword !== 'string' || newPassword.length < 8) {
-    throw new Error('New admin password must be at least 8 characters long');
+  if (typeof newPassword !== 'string' || newPassword.length < MIN_ADMIN_PASSWORD_LENGTH) {
+    throw new Error(`New admin password must be at least ${MIN_ADMIN_PASSWORD_LENGTH} characters long`);
   }
-  const existing = await getStoredAdminCredentials();
+
+  const existing = await getStoredAdminCredentialsStrict();
+  if (!existing?.passwordHash || !existing?.salt) {
+    throw new Error('Current admin password is incorrect');
+  }
+  const checkHash = hashPasswordWithScrypt(currentPassword, existing.salt);
+  const checkA = Buffer.from(checkHash, 'hex');
+  const checkB = Buffer.from(existing.passwordHash, 'hex');
+  const validCurrent = checkA.length === checkB.length && crypto.timingSafeEqual(checkA, checkB);
+  if (!validCurrent) {
+    throw new Error('Current admin password is incorrect');
+  }
+
   const salt = crypto.randomBytes(16).toString('hex');
   const passwordHash = hashPasswordWithScrypt(newPassword, salt);
-  await persistAdminCredentials({
+  const nowMs = Date.now();
+  const nextSessionVersion = Number(existing.sessionVersion || 1) + 1;
+  const newCreds: AdminCredentialsRecord = {
     passwordHash,
     salt,
-    adminLabel: existing?.adminLabel || 'Piyush Shivhare (Owner & Admin)',
-    claimedAt: existing?.claimedAt || new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+    adminLabel: existing.adminLabel || 'Piyush Shivhare (Owner & Admin)',
+    claimedAt: existing.claimedAt || new Date(nowMs).toISOString(),
+    updatedAt: new Date(nowMs).toISOString(),
+    sessionVersion: nextSessionVersion,
+    sessionsInvalidatedAt: nowMs,
+  };
+  const callerJtiHash = callerToken?.jti ? hashTokenJti(callerToken.jti) : null;
+  const callerExpiresIso = callerJtiHash
+    ? new Date(
+        callerToken?.exp && Number.isFinite(callerToken.exp) && callerToken.exp > nowMs
+          ? callerToken.exp
+          : nowMs + 12 * 60 * 60 * 1000
+      ).toISOString()
+    : null;
+
+  if (isPostgresConnected && pgPool) {
+    const client = await pgPool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query("SET LOCAL lock_timeout = '5s'");
+      // Dedicated auth lock (independent of system:maintenance to avoid deadlocks with P0-4.3)
+      await client.query(
+        'SELECT pg_advisory_xact_lock($1::bigint)',
+        [hashLockKeyToBigInt('auth:admin_credentials')]
+      );
+      const lockedRes = await client.query(
+        "SELECT data FROM public.battery_metadata WHERE key = 'admin_credentials' FOR UPDATE"
+      );
+      if (!lockedRes.rows.length || !lockedRes.rows[0].data) {
+        const conflict: any = new Error('Admin credentials were concurrently modified');
+        conflict.statusCode = 409;
+        throw conflict;
+      }
+      const lockedData =
+        typeof lockedRes.rows[0].data === 'string'
+          ? JSON.parse(lockedRes.rows[0].data)
+          : lockedRes.rows[0].data;
+      if (lockedData?.passwordHash !== existing.passwordHash) {
+        const conflict: any = new Error('Admin credentials were concurrently modified');
+        conflict.statusCode = 409;
+        throw conflict;
+      }
+      const txNextVersion = Number(lockedData?.sessionVersion || 1) + 1;
+      const txCreds: AdminCredentialsRecord = {
+        ...newCreds,
+        sessionVersion: txNextVersion,
+      };
+      await client.query(
+        `UPDATE public.battery_metadata
+         SET data = $1, updated_at = NOW()
+         WHERE key = 'admin_credentials'`,
+        [JSON.stringify(txCreds)]
+      );
+      if (callerJtiHash && callerExpiresIso) {
+        await client.query(
+          `INSERT INTO public.admin_revoked_tokens (jti_hash, expires_at, reason, revoked_at)
+           VALUES ($1, $2::timestamptz, 'password_change', NOW())
+           ON CONFLICT (jti_hash) DO UPDATE
+             SET expires_at = GREATEST(public.admin_revoked_tokens.expires_at, EXCLUDED.expires_at),
+                 reason = EXCLUDED.reason,
+                 revoked_at = EXCLUDED.revoked_at`,
+          [callerJtiHash, callerExpiresIso]
+        );
+      }
+      await client.query(
+        `INSERT INTO public.audit_logs (action, details)
+         VALUES ('ADMIN_PASSWORD_CHANGED', $1)`,
+        [
+          JSON.stringify({
+            timestamp: txCreds.updatedAt,
+            sessionVersion: txNextVersion,
+            sessionsInvalidated: true,
+          }),
+        ]
+      );
+      await client.query('COMMIT');
+      return {
+        success: true,
+        sessionVersion: txNextVersion,
+        sessionsInvalidatedAt: nowMs,
+      };
+    } catch (err: any) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {}
+      if (err?.statusCode === 409) throw err;
+      throw new AuthStoreUnavailableError(
+        `Failed to change admin password and invalidate sessions: ${err?.message || err}`
+      );
+    } finally {
+      client.release();
+    }
+  }
+
+  if (isSupabaseReady && supabaseClient) {
+    try {
+      const { data, error } = await supabaseClient.rpc('rpc_change_admin_password_and_revoke', {
+        p_expected_hash: existing.passwordHash,
+        p_new_creds: newCreds,
+        p_caller_jti_hash: callerJtiHash,
+        p_caller_expires_at: callerExpiresIso,
+      });
+      if (error) {
+        if (error.code === '40001') {
+          const conflict: any = new Error('Admin credentials were concurrently modified');
+          conflict.statusCode = 409;
+          throw conflict;
+        }
+        throw error;
+      }
+      return {
+        success: true,
+        sessionVersion: Number(data?.sessionVersion || nextSessionVersion),
+        sessionsInvalidatedAt: Number(data?.sessionsInvalidatedAt || nowMs),
+      };
+    } catch (err: any) {
+      if (err?.statusCode === 409) throw err;
+      throw new AuthStoreUnavailableError(
+        `Failed to change admin password and invalidate sessions: ${err?.message || err}`
+      );
+    }
+  }
+
+  if (isStrictRemoteRequired() || isRemoteDbConfigured()) {
+    throw new AuthStoreUnavailableError('Remote authentication store is unavailable');
+  }
+
+  return await runWithLocalAuthFileMutex(() => {
+    const local = readLocalFile();
+    const live = local.adminCredentials;
+    if (!live?.passwordHash || live.passwordHash !== existing.passwordHash) {
+      const conflict: any = new Error('Admin credentials were concurrently modified');
+      conflict.statusCode = 409;
+      throw conflict;
+    }
+    const localNextVersion = Number(live.sessionVersion || 1) + 1;
+    const localCreds: AdminCredentialsRecord = {
+      ...newCreds,
+      sessionVersion: localNextVersion,
+    };
+    local.adminCredentials = localCreds;
+    if (callerJtiHash && callerExpiresIso) {
+      const nextRevoked: Record<string, string> = {};
+      for (const [k, expIso] of Object.entries(local.revokedAdminTokens || {})) {
+        const parsed = Date.parse(expIso);
+        if (Number.isFinite(parsed) && parsed > nowMs) {
+          nextRevoked[k] = expIso;
+        }
+      }
+      nextRevoked[callerJtiHash] = callerExpiresIso;
+      local.revokedAdminTokens = nextRevoked;
+    }
+    local.logs = Array.isArray(local.logs) ? local.logs : [];
+    local.logs.unshift({
+      action: 'ADMIN_PASSWORD_CHANGED',
+      timestamp: localCreds.updatedAt,
+      details: {
+        timestamp: localCreds.updatedAt,
+        sessionVersion: localNextVersion,
+        sessionsInvalidated: true,
+      },
+    });
+    if (local.logs.length > 500) local.logs = local.logs.slice(0, 500);
+    writeLocalFile(local);
+    return {
+      success: true,
+      sessionVersion: localNextVersion,
+      sessionsInvalidatedAt: nowMs,
+    };
   });
-  await logAudit('ADMIN_PASSWORD_CHANGED', { timestamp: new Date().toISOString() });
-  return { success: true };
 }
 
 // =========================================================================
