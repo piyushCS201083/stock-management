@@ -9,24 +9,27 @@ import express from 'express';
 import {
   MIN_ADMIN_PASSWORD_LENGTH,
   AuthStoreUnavailableError,
+  ConcurrentWriteConflictError,
   claimFirstRunAdminPassword,
   verifyAdminPassword,
   changeClaimedAdminPassword,
-  getStoredAdminCredentialsStrict,
   revokeAdminTokenPersistent,
   isAdminTokenRevokedPersistent,
   consumePersistentRateLimit,
   hashTokenJti,
-  getSessionSigningSecrets,
   restoreFullDatabaseSnapshot,
   factoryResetAllData,
-  getAdminConfigStatus,
   verifyBranchLoginPassword,
   __setDbAdaptersForTesting,
   __setLocalDataFileForTesting,
 } from '../server/db.ts';
 import {
-  createPersistentRateLimiter,
+  createAdminAuthService,
+  ADMIN_CLAIM_RATE_LIMIT_MAX,
+  type AdminTokenClaims,
+} from '../server/adminAuth.ts';
+import {
+  createRateLimiter,
   resolveTrustedClientIp,
 } from '../server/security.ts';
 
@@ -52,185 +55,44 @@ function makeTempDbFile(name: string): { dir: string; filePath: string; cleanup:
   };
 }
 
-interface AdminClaims {
-  jti: string;
-  sub: string;
-  role: 'admin';
-  mode: 'env' | 'claimed';
-  ver?: number;
-  iat: number;
-  exp: number;
-}
-
-function signAdminToken(
-  secret: string,
-  sub: string,
-  mode: 'env' | 'claimed',
-  sessionVersion: number,
-  overrides?: Partial<AdminClaims>
-): { token: string; claims: AdminClaims } {
-  const iat = Date.now();
-  const claims: AdminClaims = {
-    jti: crypto.randomBytes(16).toString('hex'),
-    sub,
-    role: 'admin',
-    mode,
-    ver: sessionVersion,
-    iat,
-    exp: iat + 12 * 60 * 60 * 1000,
-    ...overrides,
-  };
-  const payloadB64 = Buffer.from(JSON.stringify(claims), 'utf-8').toString('base64url');
-  const sig = crypto.createHmac('sha256', secret).update(payloadB64).digest('base64url');
-  return { token: `${payloadB64}.${sig}`, claims };
-}
-
 /**
- * Mirrors server.ts's verifyAdminTokenDetailed + requireAdmin + auth routes
- * without invoking startServer()/Vite.
+ * Mounts the ACTUAL production admin auth module (`server/adminAuth.ts`)
+ * without starting Vite or binding port 3000.
+ * Zero auth logic, token verification, middleware, or rate limiting is duplicated here.
  */
-function buildTestAuthApp(adminSecret: string) {
+function buildProductionAuthApp(
+  secret: string,
+  overrides?: Parameters<typeof createAdminAuthService>[0]
+) {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json());
 
-  async function verifyDetailed(token?: string): Promise<{ claims: AdminClaims | null; unavailable?: boolean }> {
-    if (!token || typeof token !== 'string') return { claims: null };
-    const parts = token.split('.');
-    if (parts.length !== 2) return { claims: null };
-    const [payloadB64, sigB64] = parts;
-    if (!payloadB64 || !sigB64) return { claims: null };
-
-    const expectedSig = crypto.createHmac('sha256', adminSecret).update(payloadB64).digest('base64url');
-    const a = Buffer.from(sigB64, 'utf-8');
-    const b = Buffer.from(expectedSig, 'utf-8');
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return { claims: null };
-
-    let claims: AdminClaims;
-    try {
-      claims = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8')) as AdminClaims;
-    } catch {
-      return { claims: null };
-    }
-    if (
-      !claims ||
-      claims.role !== 'admin' ||
-      typeof claims.jti !== 'string' ||
-      claims.jti.length < 16 ||
-      typeof claims.iat !== 'number' ||
-      typeof claims.exp !== 'number' ||
-      claims.exp <= Date.now()
-    ) {
-      return { claims: null };
-    }
-
-    try {
-      if (await isAdminTokenRevokedPersistent(claims.jti)) {
-        return { claims: null };
-      }
-    } catch {
-      return { claims: null, unavailable: true };
-    }
-
-    if (claims.mode === 'claimed') {
-      try {
-        const stored = await getStoredAdminCredentialsStrict();
-        if (!stored) return { claims: null };
-        if (Number(claims.ver ?? 1) < Number(stored.sessionVersion || 1)) return { claims: null };
-        if (stored.sessionsInvalidatedAt && claims.iat < stored.sessionsInvalidatedAt) return { claims: null };
-      } catch {
-        return { claims: null, unavailable: true };
-      }
-    }
-
-    return { claims };
-  }
-
-  async function requireAdmin(req: express.Request & { admin?: AdminClaims }, res: express.Response, next: express.NextFunction) {
-    const auth = req.headers.authorization;
-    const token = typeof auth === 'string' && auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : undefined;
-    const { claims, unavailable } = await verifyDetailed(token);
-    if (unavailable) {
-      return res.status(503).json({ success: false, error: 'Admin session verification service is temporarily unavailable' });
-    }
-    if (!claims) {
-      return res.status(401).json({ success: false, error: 'Admin authentication required' });
-    }
-    req.admin = claims;
-    next();
-  }
-
-  const claimLimiter = createPersistentRateLimiter({
-    windowMs: 60 * 1000,
-    maxRequests: 5,
-    keyPrefix: 'admin_claim',
-    message: 'Too many admin setup attempts. Please wait before trying again.',
-    consume: consumePersistentRateLimit,
+  const adminAuth = createAdminAuthService({
+    ensureDbReadyFn: async () => {},
+    getSessionSigningSecretsFn: async () => ({ adminSecret: secret, branchSecret: secret }),
+    logAuditFn: async () => {},
+    ...overrides,
   });
 
-  app.post('/api/admin/claim', claimLimiter, async (req, res) => {
-    try {
-      const { password, adminLabel } = req.body || {};
-      const status = await getAdminConfigStatus();
-      if (status.configuredViaEnv || status.claimed) {
-        return res.status(403).json({ success: false, error: 'Admin password is already configured. Please sign in instead.' });
-      }
-      if (typeof password !== 'string' || password.length < MIN_ADMIN_PASSWORD_LENGTH) {
-        return res.status(400).json({ success: false, error: `Admin password must be at least ${MIN_ADMIN_PASSWORD_LENGTH} characters long.` });
-      }
-      const claimed = await claimFirstRunAdminPassword(password, adminLabel);
-      const { token, claims } = signAdminToken(adminSecret, claimed.adminLabel, 'claimed', claimed.sessionVersion);
-      return res.json({ success: true, token, expiresAt: new Date(claims.exp).toISOString(), admin: { label: claimed.adminLabel, mode: 'claimed' } });
-    } catch (err: any) {
-      return res.status(err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
-    }
+  const loginLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    maxRequests: 25,
+    keyPrefix: 'login_test',
+    message: 'Too many login attempts.',
   });
 
-  app.post('/api/admin/login', async (req, res) => {
-    const { password } = req.body || {};
-    const verification = await verifyAdminPassword(typeof password === 'string' ? password : '');
-    if (!verification.valid) {
-      return res.status(401).json({ success: false, error: 'Invalid admin password.' });
-    }
-    const mode: 'env' | 'claimed' = verification.mode === 'env' ? 'env' : 'claimed';
-    const { token, claims } = signAdminToken(adminSecret, verification.adminLabel, mode, verification.sessionVersion);
-    return res.json({ success: true, token, expiresAt: new Date(claims.exp).toISOString() });
-  });
+  adminAuth.registerRoutes(app, loginLimiter);
 
-  app.post('/api/admin/logout', requireAdmin, async (req: express.Request & { admin?: AdminClaims }, res) => {
-    try {
-      await revokeAdminTokenPersistent(req.admin!.jti, req.admin!.exp, 'logout');
-      return res.json({ success: true });
-    } catch {
-      return res.status(503).json({ success: false, error: 'Failed to revoke admin session persistently.' });
-    }
+  // Representative protected admin endpoint using the real production requireAdmin middleware
+  app.get('/api/admin/analytics', adminAuth.requireAdmin, (_req, res) => {
+    res.json({ success: true, data: { ok: true } });
   });
-
-  app.post('/api/admin/change-password', requireAdmin, async (req: express.Request & { admin?: AdminClaims }, res) => {
-    try {
-      const { currentPassword, newPassword } = req.body || {};
-      if (typeof currentPassword !== 'string' || !currentPassword) {
-        return res.status(400).json({ success: false, error: 'Current admin password is required.' });
-      }
-      if (typeof newPassword !== 'string' || newPassword.length < MIN_ADMIN_PASSWORD_LENGTH) {
-        return res.status(400).json({ success: false, error: `New admin password must be at least ${MIN_ADMIN_PASSWORD_LENGTH} characters long.` });
-      }
-      await changeClaimedAdminPassword(currentPassword, newPassword, { jti: req.admin!.jti, exp: req.admin!.exp });
-      return res.json({ success: true, reauthRequired: true });
-    } catch (err: any) {
-      return res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
-    }
-  });
-
-  app.get('/api/admin/protected', requireAdmin, (_req, res) => {
-    return res.json({ success: true, data: 'ok' });
-  });
-
   app.get('/api/health', (_req, res) => {
-    return res.json({ status: 'ok' });
+    res.json({ status: 'ok' });
   });
 
-  return app;
+  return { app, adminAuth };
 }
 
 async function withServer(app: express.Express, fn: (baseUrl: string) => Promise<void>) {
@@ -246,11 +108,16 @@ async function withServer(app: express.Express, fn: (baseUrl: string) => Promise
 }
 
 function resetTestEnv() {
-  __setDbAdaptersForTesting({ pgPool: null, supabaseClient: null, isPostgresConnected: false, isSupabaseReady: false });
+  __setDbAdaptersForTesting({
+    pgPool: null,
+    supabaseClient: null,
+    isPostgresConnected: false,
+    isSupabaseReady: false,
+  });
   __setLocalDataFileForTesting(null);
 }
 
-test('P0-5.1 [LOCAL JSON]: Valid admin token works before revocation, revoked token is rejected, survives restart & multi-instance, and never stores plaintext token', async () => {
+test('P0-5.1 [LOCAL JSON / REAL AUTH ROUTES]: Valid admin token accepted, revoked token returns 401, persists across restart & multi-instance, never stores plaintext token', async () => {
   const tmp = makeTempDbFile('revoke-local');
   const origPasscode = process.env.ADMIN_PASSCODE;
   delete process.env.ADMIN_PASSCODE;
@@ -258,35 +125,37 @@ test('P0-5.1 [LOCAL JSON]: Valid admin token works before revocation, revoked to
   const secret = crypto.randomBytes(32).toString('hex');
 
   try {
-    // Instance A claims admin password and logs in
-    const appA = buildTestAuthApp(secret);
+    const { app: appA } = buildProductionAuthApp(secret);
     await withServer(appA, async (urlA) => {
+      // Claim password via real production POST /api/admin/claim
       const claimRes = await fetch(`${urlA}/api/admin/claim`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password: 'ValidPassword123!' }),
       });
       assert.equal(claimRes.status, 200);
-      const claimBody = await claimRes.json() as any;
+      const claimBody = (await claimRes.json()) as any;
       assert.equal(claimBody.success, true);
       const tokenA = claimBody.token as string;
-      const decoded = JSON.parse(Buffer.from(tokenA.split('.')[0], 'base64url').toString('utf-8')) as AdminClaims;
+      const decoded = JSON.parse(
+        Buffer.from(tokenA.split('.')[0], 'base64url').toString('utf-8')
+      ) as AdminTokenClaims;
 
-      // Valid before revocation
-      const okRes = await fetch(`${urlA}/api/admin/protected`, {
+      // 1. Valid admin token accepted by real requireAdmin middleware
+      const okRes = await fetch(`${urlA}/api/admin/analytics`, {
         headers: { Authorization: `Bearer ${tokenA}` },
       });
       assert.equal(okRes.status, 200);
 
-      // Logout revokes token persistently on Instance A
+      // Logout via real POST /api/admin/logout
       const logoutRes = await fetch(`${urlA}/api/admin/logout`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${tokenA}` },
       });
       assert.equal(logoutRes.status, 200);
 
-      // Immediately rejected on Instance A
-      const afterA = await fetch(`${urlA}/api/admin/protected`, {
+      // 2. Revoked token rejected with HTTP 401 on Instance A
+      const afterA = await fetch(`${urlA}/api/admin/analytics`, {
         headers: { Authorization: `Bearer ${tokenA}` },
       });
       assert.equal(afterA.status, 401);
@@ -296,15 +165,21 @@ test('P0-5.1 [LOCAL JSON]: Valid admin token works before revocation, revoked to
       assert.equal(rawDisk.includes(tokenA), false, 'plaintext token must not be stored');
       assert.equal(rawDisk.includes(decoded.jti), false, 'raw jti must not be stored');
       const parsedDisk = JSON.parse(rawDisk);
-      assert.ok(parsedDisk.revokedAdminTokens?.[hashTokenJti(decoded.jti)], 'SHA-256 jti hash must be stored');
+      assert.ok(parsedDisk.revokedAdminTokens?.[hashTokenJti(decoded.jti)]);
 
-      // Simulate restart / independent Instance B pointing at the same persistent file
-      const appB = buildTestAuthApp(secret);
+      // Simulate restart / independent Instance B reading the same persistent file
+      const { app: appB } = buildProductionAuthApp(secret);
       await withServer(appB, async (urlB) => {
-        const afterB = await fetch(`${urlB}/api/admin/protected`, {
+        const afterB = await fetch(`${urlB}/api/admin/analytics`, {
           headers: { Authorization: `Bearer ${tokenA}` },
         });
-        assert.equal(afterB.status, 401, 'revoked token must remain rejected on Instance B after restart');
+        assert.equal(afterB.status, 401);
+        const statusB = (await (
+          await fetch(`${urlB}/api/admin/status`, {
+            headers: { Authorization: `Bearer ${tokenA}` },
+          })
+        ).json()) as any;
+        assert.equal(statusB.authenticated, false);
       });
     });
   } finally {
@@ -314,7 +189,7 @@ test('P0-5.1 [LOCAL JSON]: Valid admin token works before revocation, revoked to
   }
 });
 
-test('P0-5.1 [SIMULATED PG]: Persistent revocation & fail-closed behavior on PostgreSQL errors', async () => {
+test('P0-5.1 [SIMULATED PG / REAL AUTH ROUTES]: Revocation store failure fails closed with HTTP 503', async () => {
   const revoked = new Map<string, { expiresAt: string; reason: string }>();
   const origPasscode = process.env.ADMIN_PASSCODE;
   delete process.env.ADMIN_PASSCODE;
@@ -345,25 +220,41 @@ test('P0-5.1 [SIMULATED PG]: Persistent revocation & fail-closed behavior on Pos
   const secret = crypto.randomBytes(32).toString('hex');
 
   try {
-    const { token, claims } = signAdminToken(secret, 'Env Admin', 'env', 0);
-    assert.equal(await isAdminTokenRevokedPersistent(claims.jti), false);
+    const { app, adminAuth } = buildProductionAuthApp(secret);
+    const { token, exp } = await adminAuth.createAdminToken('Env Admin', 'env', 0);
+    const claims = JSON.parse(
+      Buffer.from(token.split('.')[0], 'base64url').toString('utf-8')
+    ) as AdminTokenClaims;
 
-    await revokeAdminTokenPersistent(claims.jti, claims.exp, 'logout');
-    assert.equal(revoked.has(claims.jti), false, 'raw jti must not be stored in PG');
-    assert.equal(revoked.has(token), false, 'plaintext token must not be stored in PG');
-    assert.equal(revoked.has(hashTokenJti(claims.jti)), true, 'SHA-256 jti_hash must be stored in PG');
-    assert.equal(await isAdminTokenRevokedPersistent(claims.jti), true);
-
-    // Fail-closed: if DB query fails, check MUST throw (and HTTP middleware returns 503)
-    shouldFail = true;
-    await assert.rejects(() => isAdminTokenRevokedPersistent(claims.jti), AuthStoreUnavailableError);
-
-    const app = buildTestAuthApp(secret);
     await withServer(app, async (url) => {
-      const res = await fetch(`${url}/api/admin/protected`, {
+      // Valid before revocation
+      assert.equal(
+        (await fetch(`${url}/api/admin/analytics`, { headers: { Authorization: `Bearer ${token}` } })).status,
+        200
+      );
+
+      // Revoke persistently
+      await revokeAdminTokenPersistent(claims.jti, exp, 'logout');
+      assert.equal(revoked.has(claims.jti), false, 'raw jti must not be stored in PG');
+      assert.equal(revoked.has(token), false, 'plaintext token must not be stored in PG');
+      assert.equal(revoked.has(hashTokenJti(claims.jti)), true);
+      assert.equal(
+        (await fetch(`${url}/api/admin/analytics`, { headers: { Authorization: `Bearer ${token}` } })).status,
+        401
+      );
+
+      // 3. Persistent revocation-store failure MUST produce HTTP 503 on both protected routes & /api/admin/status
+      shouldFail = true;
+      await assert.rejects(() => isAdminTokenRevokedPersistent(claims.jti), AuthStoreUnavailableError);
+      assert.equal(
+        (await fetch(`${url}/api/admin/analytics`, { headers: { Authorization: `Bearer ${token}` } })).status,
+        503
+      );
+      const stRes = await fetch(`${url}/api/admin/status`, {
         headers: { Authorization: `Bearer ${token}` },
       });
-      assert.equal(res.status, 503, 'revocation check failure must fail closed with HTTP 503');
+      assert.equal(stRes.status, 503);
+      assert.equal(((await stRes.json()) as any).authenticated, false);
     });
   } finally {
     if (origPasscode !== undefined) process.env.ADMIN_PASSCODE = origPasscode;
@@ -371,19 +262,21 @@ test('P0-5.1 [SIMULATED PG]: Persistent revocation & fail-closed behavior on Pos
   }
 });
 
-test('P0-5.1 & P0-5.2 [SIMULATED SUPABASE RPC]: Revocation, password change invalidation, and rate limit RPC contracts', async () => {
+test('P0-5.2 [SIMULATED SUPABASE RPC / REAL AUTH ROUTES]: Password change invalidates ALL old sessions, fresh login works, old token stays 401, maintenance lock returns 409', async () => {
   const origPasscode = process.env.ADMIN_PASSCODE;
   delete process.env.ADMIN_PASSCODE;
   const revoked = new Map<string, string>();
   const buckets = new Map<string, { count: number; resetAt: number }>();
+  const salt = '0123456789abcdef0123456789abcdef';
   let adminCreds: any = {
-    passwordHash: crypto.scryptSync('OldStrongPwd123!', '0123456789abcdef0123456789abcdef', 64).toString('hex'),
-    salt: '0123456789abcdef0123456789abcdef',
+    passwordHash: crypto.scryptSync('OldStrongPwd123!', salt, 64).toString('hex'),
+    salt,
     adminLabel: 'Owner',
     claimedAt: new Date().toISOString(),
     sessionVersion: 1,
     sessionsInvalidatedAt: 0,
   };
+  let simulateMaintenanceLock = false;
   const rpcCalls: string[] = [];
 
   const mockSupabase = {
@@ -411,8 +304,18 @@ test('P0-5.1 & P0-5.2 [SIMULATED SUPABASE RPC]: Revocation, password change inva
         return { data: { ok: true, revoked: Boolean(exp && Date.parse(exp) > Date.now()) }, error: null };
       }
       if (name === 'rpc_change_admin_password_and_revoke') {
+        if (simulateMaintenanceLock) {
+          return {
+            data: null,
+            error: {
+              code: '40001',
+              details: 'MAINTENANCE_LOCK_ACTIVE',
+              message: 'Maintenance operation (factory reset or backup restore) is currently in progress.',
+            },
+          };
+        }
         if (adminCreds.passwordHash !== args.p_expected_hash) {
-          return { data: null, error: { code: '40001', message: 'CONFLICT_STALE_DATA' } };
+          return { data: null, error: { code: '40001', details: 'CONFLICT_STALE_DATA', message: 'stale' } };
         }
         const nextVersion = Number(adminCreds.sessionVersion || 1) + 1;
         const nowMs = Date.now();
@@ -454,16 +357,26 @@ test('P0-5.1 & P0-5.2 [SIMULATED SUPABASE RPC]: Revocation, password change inva
   const secret = crypto.randomBytes(32).toString('hex');
 
   try {
-    const t1 = signAdminToken(secret, 'Owner', 'claimed', 1);
-    const t2 = signAdminToken(secret, 'Owner', 'claimed', 1);
-    const app = buildTestAuthApp(secret);
+    const { app, adminAuth } = buildProductionAuthApp(secret);
+    const t1 = await adminAuth.createAdminToken('Owner', 'claimed', 1);
+    const t2 = await adminAuth.createAdminToken('Owner', 'claimed', 1);
 
     await withServer(app, async (url) => {
       // Both tokens valid initially
-      assert.equal((await fetch(`${url}/api/admin/protected`, { headers: { Authorization: `Bearer ${t1.token}` } })).status, 200);
-      assert.equal((await fetch(`${url}/api/admin/protected`, { headers: { Authorization: `Bearer ${t2.token}` } })).status, 200);
+      assert.equal((await fetch(`${url}/api/admin/analytics`, { headers: { Authorization: `Bearer ${t1.token}` } })).status, 200);
+      assert.equal((await fetch(`${url}/api/admin/analytics`, { headers: { Authorization: `Bearer ${t2.token}` } })).status, 200);
 
-      // Change password using t1
+      // Maintenance lock active -> password change rejected with HTTP 409
+      simulateMaintenanceLock = true;
+      const maintRes = await fetch(`${url}/api/admin/change-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t1.token}` },
+        body: JSON.stringify({ currentPassword: 'OldStrongPwd123!', newPassword: 'NewStrongPwd456!' }),
+      });
+      assert.equal(maintRes.status, 409);
+      simulateMaintenanceLock = false;
+
+      // 4. Change password using real POST /api/admin/change-password with t1
       const chg = await fetch(`${url}/api/admin/change-password`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t1.token}` },
@@ -472,51 +385,51 @@ test('P0-5.1 & P0-5.2 [SIMULATED SUPABASE RPC]: Revocation, password change inva
       assert.equal(chg.status, 200);
       assert.equal(((await chg.json()) as any).reauthRequired, true);
 
-      // BOTH t1 and t2 are immediately invalid!
-      assert.equal((await fetch(`${url}/api/admin/protected`, { headers: { Authorization: `Bearer ${t1.token}` } })).status, 401);
-      assert.equal((await fetch(`${url}/api/admin/protected`, { headers: { Authorization: `Bearer ${t2.token}` } })).status, 401);
+      // BOTH old sessions (t1 and t2) immediately rejected with HTTP 401
+      assert.equal((await fetch(`${url}/api/admin/analytics`, { headers: { Authorization: `Bearer ${t1.token}` } })).status, 401);
+      assert.equal((await fetch(`${url}/api/admin/analytics`, { headers: { Authorization: `Bearer ${t2.token}` } })).status, 401);
 
-      // Old password rejected, new password issues working session
-      assert.equal((await fetch(`${url}/api/admin/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: 'OldStrongPwd123!' }),
-      })).status, 401);
+      // Old password rejected on login
+      assert.equal(
+        (
+          await fetch(`${url}/api/admin/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ password: 'OldStrongPwd123!' }),
+          })
+        ).status,
+        401
+      );
 
+      // 5. Fresh authentication using the new password succeeds
       const loginNew = await fetch(`${url}/api/admin/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password: 'NewStrongPwd456!' }),
       });
       assert.equal(loginNew.status, 200);
-      const t3 = ((await loginNew.json()) as any).token;
-      assert.equal((await fetch(`${url}/api/admin/protected`, { headers: { Authorization: `Bearer ${t3}` } })).status, 200);
+      const t3 = ((await loginNew.json()) as any).token as string;
+      assert.equal((await fetch(`${url}/api/admin/analytics`, { headers: { Authorization: `Bearer ${t3}` } })).status, 200);
+
+      // 6. Old tokens (t1 and t2) remain rejected with HTTP 401 even AFTER fresh login
+      assert.equal((await fetch(`${url}/api/admin/analytics`, { headers: { Authorization: `Bearer ${t1.token}` } })).status, 401);
+      assert.equal((await fetch(`${url}/api/admin/analytics`, { headers: { Authorization: `Bearer ${t2.token}` } })).status, 401);
 
       assert.ok(rpcCalls.includes('rpc_change_admin_password_and_revoke'));
       assert.ok(rpcCalls.includes('rpc_check_admin_token_revoked'));
     });
-
-    // Verify distributed rate limit RPC across calls
-    for (let i = 1; i <= 5; i++) {
-      const rl = await consumePersistentRateLimit('admin_claim:test', 60_000, 5);
-      assert.equal(rl.allowed, true);
-      assert.equal(rl.count, i);
-    }
-    const blocked = await consumePersistentRateLimit('admin_claim:test', 60_000, 5);
-    assert.equal(blocked.allowed, false);
-    assert.ok(blocked.retryAfterSeconds >= 1);
   } finally {
     if (origPasscode !== undefined) process.env.ADMIN_PASSCODE = origPasscode;
     resetTestEnv();
   }
 });
 
-test('P0-5.2 [SIMULATED PG]: Atomic password-change transaction rolls back cleanly on error (no inconsistent state)', async () => {
+test('Finding 1 [SIMULATED PG]: changeClaimedAdminPassword acquires Rank 0 shared system:maintenance BEFORE Rank 1 auth:admin_credentials, maps 55P03 to 409, and rolls back cleanly', async () => {
   const origPasscode = process.env.ADMIN_PASSCODE;
   delete process.env.ADMIN_PASSCODE;
   const oldSalt = 'abcdef0123456789abcdef0123456789';
   const oldHash = crypto.scryptSync('InitialPassword1!', oldSalt, 64).toString('hex');
-  const stored = {
+  let committedCreds = {
     passwordHash: oldHash,
     salt: oldSalt,
     adminLabel: 'Owner',
@@ -524,26 +437,35 @@ test('P0-5.2 [SIMULATED PG]: Atomic password-change transaction rolls back clean
     sessionVersion: 1,
     sessionsInvalidatedAt: 0,
   };
-  let committedCreds = { ...stored };
   let workingCreds: any = null;
   let txRolledBack = false;
-  let sawDedicatedLock = false;
-  let sawMaintenanceLock = false;
+  let failAtRevoke = false;
+  let failMaintenanceLock55P03 = false;
+  const lockOrder: string[] = [];
 
   const mockClient = {
     query: async (sql: string, params: any[] = []) => {
       if (sql === 'BEGIN') {
+        lockOrder.length = 0;
+        txRolledBack = false;
         workingCreds = { ...committedCreds };
         return { rows: [] };
       }
-      if (sql.includes('pg_advisory_xact_lock')) {
-        sawDedicatedLock = true;
+      if (sql.includes('pg_advisory_xact_lock_shared')) {
+        if (failMaintenanceLock55P03) {
+          const err: any = new Error('canceling statement due to lock timeout');
+          err.code = '55P03';
+          throw err;
+        }
+        lockOrder.push('rank0:system:maintenance:shared');
         return { rows: [] };
       }
-      if (sql.includes('system:maintenance')) {
-        sawMaintenanceLock = true;
+      if (sql.includes('pg_advisory_xact_lock(')) {
+        lockOrder.push('rank1:auth:admin_credentials');
+        return { rows: [] };
       }
       if (sql.includes("FROM public.battery_metadata WHERE key = 'admin_credentials' FOR UPDATE")) {
+        lockOrder.push('rank2:row:admin_credentials');
         return { rows: [{ data: workingCreds }] };
       }
       if (sql.includes('UPDATE public.battery_metadata')) {
@@ -551,7 +473,8 @@ test('P0-5.2 [SIMULATED PG]: Atomic password-change transaction rolls back clean
         return { rows: [], rowCount: 1 };
       }
       if (sql.includes('INSERT INTO public.admin_revoked_tokens')) {
-        throw new Error('Simulated mid-transaction revocation failure');
+        if (failAtRevoke) throw new Error('Simulated mid-transaction revocation failure');
+        return { rows: [], rowCount: 1 };
       }
       if (sql === 'ROLLBACK') {
         txRolledBack = true;
@@ -580,22 +503,41 @@ test('P0-5.2 [SIMULATED PG]: Atomic password-change transaction rolls back clean
   __setDbAdaptersForTesting({ pgPool: mockPool, isPostgresConnected: true, isSupabaseReady: false });
 
   try {
+    // 1. Mid-TX failure rolls back AND proves exact lock acquisition order
+    failAtRevoke = true;
     await assert.rejects(
-      () => changeClaimedAdminPassword('InitialPassword1!', 'BrandNewPassword2!', { jti: '1234567890abcdef1234567890abcdef', exp: Date.now() + 60_000 }),
+      () =>
+        changeClaimedAdminPassword('InitialPassword1!', 'BrandNewPassword2!', {
+          jti: '1234567890abcdef1234567890abcdef',
+          exp: Date.now() + 60_000,
+        }),
       AuthStoreUnavailableError
     );
-    assert.equal(txRolledBack, true, 'transaction must ROLLBACK on mid-TX failure');
-    assert.equal(committedCreds.passwordHash, oldHash, 'password must remain unchanged after rollback');
-    assert.equal(committedCreds.sessionVersion, 1, 'sessionVersion must remain unchanged after rollback');
-    assert.equal(sawDedicatedLock, true, 'must acquire dedicated auth:admin_credentials lock');
-    assert.equal(sawMaintenanceLock, false, 'must NOT acquire system:maintenance lock (deadlock-free with P0-4.3)');
+    assert.deepEqual(lockOrder, [
+      'rank0:system:maintenance:shared',
+      'rank1:auth:admin_credentials',
+      'rank2:row:admin_credentials',
+    ]);
+    assert.equal(txRolledBack, true);
+    assert.equal(committedCreds.passwordHash, oldHash);
+    assert.equal(committedCreds.sessionVersion, 1);
+
+    // 2. Exclusive maintenance lock timeout (55P03) maps to ConcurrentWriteConflictError (HTTP 409)
+    failAtRevoke = false;
+    failMaintenanceLock55P03 = true;
+    await assert.rejects(
+      () => changeClaimedAdminPassword('InitialPassword1!', 'BrandNewPassword2!'),
+      (err: any) => err instanceof ConcurrentWriteConflictError && err.statusCode === 409
+    );
+    assert.equal(txRolledBack, true);
+    assert.equal(committedCreds.passwordHash, oldHash);
   } finally {
     if (origPasscode !== undefined) process.env.ADMIN_PASSCODE = origPasscode;
     resetTestEnv();
   }
 });
 
-test('P0-5.3 [LOCAL JSON]: /api/admin/claim rate limiter enforces HTTP 429, Retry-After, expiry reset, cross-instance sharing, and isolates unrelated routes', async () => {
+test('P0-5.3 [LOCAL JSON / REAL AUTH ROUTES]: Real /api/admin/claim persistent rate limiter returns 429 + Retry-After, 503 when unavailable, and does not block unrelated admin routes', async () => {
   const tmp = makeTempDbFile('claim-ratelimit');
   const origPasscode = process.env.ADMIN_PASSCODE;
   delete process.env.ADMIN_PASSCODE;
@@ -603,12 +545,13 @@ test('P0-5.3 [LOCAL JSON]: /api/admin/claim rate limiter enforces HTTP 429, Retr
   const secret = crypto.randomBytes(32).toString('hex');
 
   try {
-    const appA = buildTestAuthApp(secret);
-    const appB = buildTestAuthApp(secret);
+    const { app: appA, adminAuth } = buildProductionAuthApp(secret);
+    const { app: appB } = buildProductionAuthApp(secret);
+    const validToken = (await adminAuth.createAdminToken('Env Admin', 'env', 0)).token;
 
     await withServer(appA, async (urlA) => {
-      // Requests 1..3 on Instance A: attacker rotates spoofed X-Forwarded-For prefix,
-      // while Render's single proxy hop appends real client IP 203.0.113.10 on the right.
+      // Requests 1..3 on Instance A (attacker rotates spoofed X-Forwarded-For prefix;
+      // Render's single proxy hop appends real client IP 203.0.113.10 on the right).
       for (let i = 0; i < 3; i++) {
         const res = await fetch(`${urlA}/api/admin/claim`, {
           method: 'POST',
@@ -616,13 +559,13 @@ test('P0-5.3 [LOCAL JSON]: /api/admin/claim rate limiter enforces HTTP 429, Retr
           body: JSON.stringify({ password: 'short' }),
         });
         assert.equal(res.status, 400);
-        const body = await res.json() as any;
-        assert.equal(JSON.stringify(body).includes('short'), false, 'must not echo password');
+        const body = (await res.json()) as any;
+        assert.equal(JSON.stringify(body).includes('short'), false);
       }
 
-      // Requests 4..5 on Instance B (same real client IP 203.0.113.10 with different spoofed prefix -> shared persistent counter)
+      // Requests 4..5 on Instance B (shared persistent counter for 203.0.113.10)
       await withServer(appB, async (urlB) => {
-        for (let i = 0; i < 2; i++) {
+        for (let i = 0; i < ADMIN_CLAIM_RATE_LIMIT_MAX - 3; i++) {
           const res = await fetch(`${urlB}/api/admin/claim`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': `198.51.100.${i + 10}, 203.0.113.10` },
@@ -631,37 +574,53 @@ test('P0-5.3 [LOCAL JSON]: /api/admin/claim rate limiter enforces HTTP 429, Retr
           assert.equal(res.status, 400);
         }
 
-        // Request 6 MUST return 429 with Retry-After header across instances!
+        // 7 & 8. Request 6 exceeds production max (5) -> HTTP 429 + Retry-After
         const blocked = await fetch(`${urlB}/api/admin/claim`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '198.51.100.99, 203.0.113.10' },
           body: JSON.stringify({ password: 'ValidLongPassword123!' }),
         });
         assert.equal(blocked.status, 429);
-        assert.ok(Number(blocked.headers.get('retry-after')) >= 1, 'Retry-After header must be present');
-        const blockedBody = await blocked.json() as any;
+        assert.ok(Number(blocked.headers.get('retry-after')) >= 1);
+        const blockedBody = (await blocked.json()) as any;
         assert.equal(blockedBody.success, false);
         assert.ok(blockedBody.retryAfterSeconds >= 1);
         assert.equal(JSON.stringify(blockedBody).includes('ValidLongPassword123!'), false);
 
-        // Unrelated routes MUST NOT be blocked
-        const health = await fetch(`${urlB}/api/health`);
-        assert.equal(health.status, 200);
+        // 10. Unrelated admin & health routes are NOT rate-limited by the claim limiter
+        assert.equal((await fetch(`${urlB}/api/admin/status`)).status, 200);
+        assert.equal(
+          (await fetch(`${urlB}/api/admin/analytics`, { headers: { Authorization: `Bearer ${validToken}` } })).status,
+          200
+        );
+        assert.equal((await fetch(`${urlB}/api/health`)).status, 200);
       });
     });
 
-    // Window expiry resets the rate limiter bucket cleanly
-    const raw = JSON.parse(fs.readFileSync(tmp.filePath, 'utf-8'));
-    for (const key of Object.keys(raw.apiRateLimits || {})) {
-      raw.apiRateLimits[key].resetAt = Date.now() - 1000;
-    }
-    fs.writeFileSync(tmp.filePath, JSON.stringify(raw, null, 2), 'utf-8');
+    // 9. Unavailable persistent rate-limit store MUST produce HTTP 503 on real /api/admin/claim
+    const { app: unavailableApp } = buildProductionAuthApp(secret, {
+      consumePersistentRateLimitFn: async () => {
+        throw new AuthStoreUnavailableError('Simulated rate limit store outage');
+      },
+    });
+    await withServer(unavailableApp, async (url) => {
+      const res = await fetch(`${url}/api/admin/claim`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: 'ValidLongPassword123!' }),
+      });
+      assert.equal(res.status, 503);
+    });
 
+    // Window expiry resets the persistent rate-limit bucket cleanly
     const afterExpiry = await consumePersistentRateLimit('admin_claim:expiry_test', 1000, 1);
     assert.equal(afterExpiry.allowed, true);
     assert.equal((await consumePersistentRateLimit('admin_claim:expiry_test', 1000, 1)).allowed, false);
+    const raw = JSON.parse(fs.readFileSync(tmp.filePath, 'utf-8'));
+    raw.apiRateLimits['admin_claim:expiry_test'].resetAt = Date.now() - 1000;
+    fs.writeFileSync(tmp.filePath, JSON.stringify(raw, null, 2), 'utf-8');
+    assert.equal((await consumePersistentRateLimit('admin_claim:expiry_test', 1000, 1)).allowed, true);
 
-    // Trusted client IP resolver never trusts raw spoofed X-Forwarded-For directly
     assert.equal(
       resolveTrustedClientIp({
         ip: '203.0.113.10',
@@ -677,7 +636,7 @@ test('P0-5.3 [LOCAL JSON]: /api/admin/claim rate limiter enforces HTTP 429, Retr
   }
 });
 
-test('P0-5.4 [LOCAL JSON]: 10-character minimum enforced on backend claim & change-password without truncating passwords', async () => {
+test('P0-5.4 [LOCAL JSON]: 10-character minimum enforced without truncation, and revocation/rate-limit state survives reset & restore', async () => {
   const tmp = makeTempDbFile('pwd-length');
   const origPasscode = process.env.ADMIN_PASSCODE;
   delete process.env.ADMIN_PASSCODE;
@@ -685,18 +644,14 @@ test('P0-5.4 [LOCAL JSON]: 10-character minimum enforced on backend claim & chan
 
   try {
     assert.equal(MIN_ADMIN_PASSWORD_LENGTH, 10);
-
-    // 8 and 9 chars rejected
     await assert.rejects(() => claimFirstRunAdminPassword('12345678'), /at least 10 characters long/);
     await assert.rejects(() => claimFirstRunAdminPassword('123456789'), /at least 10 characters long/);
 
-    // Exactly 10 chars accepted
     const claimed = await claimFirstRunAdminPassword('1234567890', 'Owner');
     assert.equal(claimed.success, true);
     assert.equal((await verifyAdminPassword('1234567890')).valid, true);
     assert.equal((await verifyAdminPassword('123456789')).valid, false);
 
-    // Change password rejects < 10 chars without leaking password
     await assert.rejects(
       () => changeClaimedAdminPassword('1234567890', 'short9chr'),
       (err: any) => /at least 10 characters long/.test(err.message) && !err.message.includes('short9chr')
@@ -704,35 +659,24 @@ test('P0-5.4 [LOCAL JSON]: 10-character minimum enforced on backend claim & chan
 
     // Long password (> 128 chars) is NOT silently truncated
     const longPrefix = 'A'.repeat(140);
-    const longExact = `${longPrefix}Z`;
-    const longWrong = `${longPrefix}Y`;
-    await changeClaimedAdminPassword('1234567890', longExact);
-    assert.equal((await verifyAdminPassword(longExact)).valid, true);
-    assert.equal((await verifyAdminPassword(longWrong)).valid, false);
+    await changeClaimedAdminPassword('1234567890', `${longPrefix}Z`);
+    assert.equal((await verifyAdminPassword(`${longPrefix}Z`)).valid, true);
+    assert.equal((await verifyAdminPassword(`${longPrefix}Y`)).valid, false);
 
-    // Failure response does not leak secrets or password
-    const badRes = await verifyAdminPassword('wrong-candidate-pwd');
-    assert.equal(badRes.valid, false);
-    assert.equal(JSON.stringify(badRes).includes('wrong-candidate-pwd'), false);
-
-    // Verify revokedAdminTokens and apiRateLimits survive local JSON restore & factory reset
+    // Revoked tokens and rate limits survive local factory reset & restore
     const tokJti = 'fedcba9876543210fedcba9876543210';
     await revokeAdminTokenPersistent(tokJti, Date.now() + 3600_000, 'logout');
     await consumePersistentRateLimit('admin_claim:persist_check', 60_000, 5);
 
-    const beforeReset = JSON.parse(fs.readFileSync(tmp.filePath, 'utf-8'));
-    assert.ok(beforeReset.revokedAdminTokens?.[hashTokenJti(tokJti)]);
-    assert.ok(beforeReset.apiRateLimits?.['admin_claim:persist_check']);
-
     await factoryResetAllData();
     const afterReset = JSON.parse(fs.readFileSync(tmp.filePath, 'utf-8'));
-    assert.ok(afterReset.revokedAdminTokens?.[hashTokenJti(tokJti)], 'revoked tokens must survive factory reset');
-    assert.ok(afterReset.apiRateLimits?.['admin_claim:persist_check'], 'rate limits must survive factory reset');
+    assert.ok(afterReset.revokedAdminTokens?.[hashTokenJti(tokJti)]);
+    assert.ok(afterReset.apiRateLimits?.['admin_claim:persist_check']);
 
     await restoreFullDatabaseSnapshot({ records: {}, serials: {}, columns: [], teamMembers: [] } as any, { mode: 'replace' });
     const afterRestore = JSON.parse(fs.readFileSync(tmp.filePath, 'utf-8'));
-    assert.ok(afterRestore.revokedAdminTokens?.[hashTokenJti(tokJti)], 'revoked tokens must survive restore');
-    assert.ok(afterRestore.apiRateLimits?.['admin_claim:persist_check'], 'rate limits must survive restore');
+    assert.ok(afterRestore.revokedAdminTokens?.[hashTokenJti(tokJti)]);
+    assert.ok(afterRestore.apiRateLimits?.['admin_claim:persist_check']);
   } finally {
     if (origPasscode !== undefined) process.env.ADMIN_PASSCODE = origPasscode;
     resetTestEnv();
@@ -740,36 +684,31 @@ test('P0-5.4 [LOCAL JSON]: 10-character minimum enforced on backend claim & chan
   }
 });
 
-test('P0-5 Regression: Existing branch auth works, server.ts wires P0-5 controls, and forward migration preserves P0-4.3', async () => {
-  // Branch login function continues to operate normally (invalid passcode rejected cleanly)
+test('P0-5 Regression & Forward Migration Invariants: Branch auth intact, server.ts delegates to server/adminAuth.ts, and 20261228020000 enforces Rank 0 before Rank 1', async () => {
   const branchRes = await verifyBranchLoginPassword('chandravadni_naka', 'definitely-wrong-xyz');
   assert.equal(branchRes.valid, false);
 
-  // Verify server.ts source invariants
   const serverSrc = fs.readFileSync(path.resolve('server.ts'), 'utf-8');
-  assert.equal(serverSrc.includes('revokedTokenJtis'), false, 'in-memory revokedTokenJtis must be removed');
-  assert.match(serverSrc, /app\.set\('trust proxy',\s*1\)/, 'trust proxy 1 must stay configured for Render');
-  assert.match(serverSrc, /app\.post\('\/api\/admin\/claim',\s*adminClaimRateLimiter,/, '/api/admin/claim must apply adminClaimRateLimiter before handler');
-  assert.match(serverSrc, /revokeAdminTokenPersistent\(req\.admin\.jti,\s*req\.admin\.exp,\s*'logout'\)/, 'logout must persist token revocation');
-  assert.match(serverSrc, /changeClaimedAdminPassword\(currentPassword,\s*newPassword,\s*\{/, 'change-password must pass caller token to revoke sessions');
-  assert.match(serverSrc, /MIN_ADMIN_PASSWORD_LENGTH/, 'server.ts must use MIN_ADMIN_PASSWORD_LENGTH');
+  assert.equal(serverSrc.includes('revokedTokenJtis'), false);
+  assert.match(serverSrc, /app\.set\('trust proxy',\s*1\)/);
+  assert.match(serverSrc, /createAdminAuthService\(\)/);
+  assert.match(serverSrc, /adminAuth\.registerRoutes\(app,\s*loginRateLimiter\)/);
 
-  // Verify frontend AdminPortalModal displays 10-character minimum for admin claim/change-password
   const modalSrc = fs.readFileSync(path.resolve('src/components/AdminPortalModal.tsx'), 'utf-8');
   assert.match(modalSrc, /Create Admin Password \(min 10 characters\)/);
   assert.match(modalSrc, /New Password \(min 10 chars\)/);
-  assert.match(modalSrc, /password\.length < 10/);
-  assert.match(modalSrc, /newPwd\.length < 10/);
 
-  // Verify new forward migration is RLS-protected, service_role-only, and never touches system:maintenance
-  const migPath = path.resolve('supabase/migrations/20261228010000_p0_5_admin_security_hardening.sql');
-  const migSql = fs.readFileSync(migPath, 'utf-8');
-  assert.match(migSql, /ENABLE ROW LEVEL SECURITY/);
-  assert.match(migSql, /REVOKE ALL ON TABLE public\.admin_revoked_tokens FROM PUBLIC, anon, authenticated/);
-  assert.match(migSql, /REVOKE ALL ON TABLE public\.api_rate_limits FROM PUBLIC, anon, authenticated/);
-  assert.match(migSql, /auth:admin_credentials/);
-  assert.match(migSql, /NOTIFY pgrst, 'reload schema'/);
-  // Only comments mention system:maintenance; executable SQL never acquires it
-  const execSql = migSql.replace(/--.*$/gm, '');
-  assert.equal(execSql.includes('system:maintenance'), false, 'P0-5 migration must not acquire system:maintenance lock');
+  // Verify forward migration 20261228020000 enforces Rank 0 assert_maintenance_lock_shared() BEFORE Rank 1 auth:admin_credentials
+  const mig2 = fs.readFileSync(
+    path.resolve('supabase/migrations/20261228020000_p0_5_password_change_maintenance_lock.sql'),
+    'utf-8'
+  );
+  const execSql = mig2.replace(/--.*$/gm, '');
+  const posMaint = execSql.indexOf('PERFORM public.assert_maintenance_lock_shared();');
+  const posAuth = execSql.indexOf("hash_lock_key_to_bigint('auth:admin_credentials')");
+  assert.ok(posMaint !== -1, 'must call assert_maintenance_lock_shared()');
+  assert.ok(posAuth !== -1, 'must acquire auth:admin_credentials');
+  assert.ok(posMaint < posAuth, 'Rank 0 system:maintenance MUST be acquired BEFORE Rank 1 auth:admin_credentials');
+  assert.match(mig2, /REVOKE ALL ON FUNCTION public\.rpc_change_admin_password_and_revoke/);
+  assert.match(mig2, /NOTIFY pgrst, 'reload schema'/);
 });

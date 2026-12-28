@@ -16632,7 +16632,11 @@ export async function changeClaimedAdminPassword(
     try {
       await client.query('BEGIN');
       await client.query("SET LOCAL lock_timeout = '5s'");
-      // Dedicated auth lock (independent of system:maintenance to avoid deadlocks with P0-4.3)
+      // Canonical lock order (deadlock-free DAG with P0-4.3):
+      //   Rank 0: shared system:maintenance (blocks/times out during exclusive reset/restore)
+      //   Rank 1: exclusive auth:admin_credentials (serializes concurrent password changes)
+      //   Rank 2: row lock FOR UPDATE on battery_metadata WHERE key = 'admin_credentials'
+      await ensurePgSharedMaintenanceLock(client, null, 'admin_credentials');
       await client.query(
         'SELECT pg_advisory_xact_lock($1::bigint)',
         [hashLockKeyToBigInt('auth:admin_credentials')]
@@ -16697,6 +16701,7 @@ export async function changeClaimedAdminPassword(
       try {
         await client.query('ROLLBACK');
       } catch {}
+      maybeRethrowPgConflictError(err, 'admin_credentials');
       if (err?.statusCode === 409) throw err;
       throw new AuthStoreUnavailableError(
         `Failed to change admin password and invalidate sessions: ${err?.message || err}`
@@ -16715,8 +16720,19 @@ export async function changeClaimedAdminPassword(
         p_caller_expires_at: callerExpiresIso,
       });
       if (error) {
-        if (error.code === '40001') {
-          const conflict: any = new Error('Admin credentials were concurrently modified');
+        if (
+          error.code === '40001' ||
+          error.code === '55P03' ||
+          /MAINTENANCE_LOCK_ACTIVE|lock timeout/i.test(`${error.details || ''} ${error.message || ''}`)
+        ) {
+          const isMaintenance =
+            error.code === '55P03' ||
+            /MAINTENANCE_LOCK_ACTIVE|lock timeout/i.test(`${error.details || ''} ${error.message || ''}`);
+          const conflict: any = new Error(
+            isMaintenance
+              ? 'Maintenance operation is currently in progress (admin_credentials). Refresh and retry shortly.'
+              : 'Admin credentials were concurrently modified'
+          );
           conflict.statusCode = 409;
           throw conflict;
         }
