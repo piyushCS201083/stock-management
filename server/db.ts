@@ -2142,6 +2142,15 @@ export async function initDb(): Promise<{
   return initDbPromise;
 }
 
+export async function closeDbPool(): Promise<void> {
+  const pool = pgPool;
+  pgPool = null;
+  isPostgresConnected = false;
+  if (pool) {
+    await pool.end().catch(() => {});
+  }
+}
+
 export async function pingRemoteDb(force = false): Promise<ReturnType<typeof getDbStatus>> {
   const now = Date.now();
   if (!force && now - lastPingAt < 3000) {

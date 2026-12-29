@@ -24,7 +24,7 @@ import {
   Scan,
 } from 'lucide-react';
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
-import { getApiBaseUrl } from '../services/api';
+import { getApiBaseUrl, buildBranchHeaders } from '../services/api';
 import { StockCategoryId, getCategoryMeta } from '../types/stock';
 
 interface BarcodeScannerModalProps {
@@ -386,7 +386,6 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
 
         try {
           const baseUrl = getApiBaseUrl();
-          const { buildBranchHeaders } = await import('../services/api');
           const res = await fetch(`${baseUrl}/api/scan-barcode-ocr`, {
             method: 'POST',
             headers: buildBranchHeaders(true),

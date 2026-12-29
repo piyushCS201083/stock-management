@@ -137,6 +137,7 @@ import {
   createAndInwardChargerBox,
   bulkInwardChargerExcel,
   outwardChargerBox,
+  closeDbPool,
 } from './server/db.ts';
 import {
   ALL_FACTORY_CATEGORIES,
@@ -4653,7 +4654,7 @@ app.get('/api/cloud/excel/serials/export', requireAdmin, async (req, res) => {
 // Automated WhatsApp Dispatch & Audit Log
 app.post('/api/whatsapp/dispatch', requireBranchAccess, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
-    const { date, recipients, message, imageDataUrl, category } = req.body;
+    const { date, recipients, message, imageDataUrl, category } = req.body || {};
     const requestedCategory: StockCategoryId = normalizeCategoryId(category);
     if (!isCategoryAllowed(req.branchAccess, requestedCategory)) {
       return res.status(403).json({
@@ -4663,9 +4664,9 @@ app.post('/api/whatsapp/dispatch', requireBranchAccess, async (req: express.Requ
     }
 
     await logAudit('WHATSAPP_DISPATCH', {
-      date,
+      date: typeof date === 'string' ? date.slice(0, 32) : undefined,
       category: requestedCategory,
-      recipientsCount: recipients?.length || 0,
+      recipientsCount: Array.isArray(recipients) ? recipients.length : 0,
       performedBy: req.branchAccess?.loginId || 'system',
       timestamp: new Date().toISOString(),
     });
@@ -5013,9 +5014,76 @@ async function startServer() {
     }
   }
 
-  app.listen(Number(PORT), '0.0.0.0', () => {
+  // Global error handler: return clean JSON errors without leaking stack traces or DB URLs
+  app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (res.headersSent) {
+      return next(err);
+    }
+    if (err?.type === 'entity.too.large' || err?.status === 413) {
+      return res.status(413).json({
+        success: false,
+        error: 'Request payload is too large.',
+      });
+    }
+    if (err instanceof SyntaxError && (err as any)?.status === 400 && 'body' in err) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid JSON request body.',
+      });
+    }
+    const statusCode = Number(err?.statusCode || err?.status);
+    if (statusCode === 400 || statusCode === 401 || statusCode === 403 || statusCode === 404 || statusCode === 409) {
+      const safeClientMsg =
+        typeof err?.message === 'string' && err.message.trim()
+          ? err.message.replace(/postgres(?:ql)?:\/\/\S+/gi, '[db-url]').replace(/(?:\/[A-Za-z0-9._-]+){2,}/g, '[path]').slice(0, 240)
+          : 'Request could not be completed.';
+      return res.status(statusCode).json({
+        success: false,
+        error: safeClientMsg,
+      });
+    }
+    console.error('[Server] Unhandled request error:', sanitizeDbErrorMessage(err) || err?.message || 'Unknown error');
+    return res.status(500).json({
+      success: false,
+      error: 'Internal server error.',
+    });
+  });
+
+  const httpServer = app.listen(Number(PORT), '0.0.0.0', () => {
     console.log(`[Server] Battery Register Server listening on http://0.0.0.0:${PORT}`);
     console.log(`[Server] Production mode: ${isProduction}`);
+  });
+
+  let isShuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log(`[Server] Received ${signal}, shutting down gracefully...`);
+    for (const client of realtimeClients.splice(0)) {
+      try {
+        client.res.end();
+      } catch {}
+    }
+    httpServer.close(() => {
+      void closeDbPool().finally(() => {
+        process.exit(0);
+      });
+    });
+    const forceTimer = setTimeout(() => {
+      void closeDbPool().finally(() => {
+        process.exit(1);
+      });
+    }, 8000);
+    if (typeof forceTimer.unref === 'function') forceTimer.unref();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('unhandledRejection', (reason) => {
+    console.error(
+      '[Server] Unhandled promise rejection:',
+      sanitizeDbErrorMessage(reason) || (reason instanceof Error ? reason.message : String(reason))
+    );
   });
 }
 
