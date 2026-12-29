@@ -10,6 +10,7 @@ import {
 
 export function normalizeChargerSerial(raw: unknown): string {
   return String(raw ?? '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .trim()
     .toUpperCase()
     .replace(/\s+/g, '');
@@ -88,33 +89,175 @@ export function excelColIndexToLabel(colIndex: number): string {
   return label;
 }
 
+const BOX_HEADER_KEYWORD_RE =
+  /^(?:box|carton|ctn|crate|pallet|pack|lot|batch|open|loose|extra|remaining|spare|serial|charger|chargers|unit|units|s\/?n|sr\.?|sl\.?|barcode|model|no\.?|header)\b/i;
+
+function isLikelyHeaderLabel(raw: string): boolean {
+  const s = raw.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  if (!s) return false;
+  // Contains whitespace (e.g., "BOX 12", "OPEN CHARGER", "Serial No")
+  if (/\s/.test(s)) return true;
+  // Matches known box / loose / column header keywords (e.g., "BOX-ALPHA", "BOX12", "OPEN", "LOOSE", "CTN-1")
+  if (BOX_HEADER_KEYWORD_RE.test(s)) return true;
+  return false;
+}
+
+function isLikelyChargerSerialCell(raw: string): boolean {
+  const s = raw.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  if (!s || /\s/.test(s)) return false;
+  if (BOX_HEADER_KEYWORD_RE.test(s)) return false;
+  if (s.length < 6 || s.length > 80) return false;
+  if (!/^[A-Z0-9][A-Z0-9\-_/.:]+$/i.test(s)) return false;
+  const hasLetter = /[A-Z]/i.test(s);
+  const hasDigit = /\d/.test(s);
+  // Alphanumeric serial (e.g., VEPL723F26A0557, EX30-001) or long numeric barcode (8+ digits)
+  return (hasLetter && hasDigit) || (!hasLetter && hasDigit && s.length >= 8);
+}
+
+export interface DetectedChargerExcelHeader {
+  hasHeaderRow: boolean;
+  headerRowIndex: number;
+  startDataRowIndex: number;
+}
+
+/**
+ * Finds the first non-empty row (skipping optional blank rows and single-cell title banner rows)
+ * and determines whether that row contains box-name headers or starts directly with charger serials.
+ */
+export function detectChargerExcelHeaderRow(rows: unknown[][]): DetectedChargerExcelHeader {
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return { hasHeaderRow: false, headerRowIndex: -1, startDataRowIndex: 0 };
+  }
+
+  const getNonEmptyCells = (row: unknown): string[] => {
+    if (!Array.isArray(row)) return [];
+    return row
+      .map((c) => String(c ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim())
+      .filter(Boolean);
+  };
+
+  let firstIdx = -1;
+  for (let r = 0; r < rows.length; r += 1) {
+    if (getNonEmptyCells(rows[r]).length > 0) {
+      firstIdx = r;
+      break;
+    }
+  }
+  if (firstIdx === -1) {
+    return { hasHeaderRow: false, headerRowIndex: -1, startDataRowIndex: 0 };
+  }
+
+  // Handle optional single-cell title row above a multi-column header row (e.g. Row 1: "CHARGER STOCK", Row 2: "BOX 12 | OPEN CHARGER")
+  const firstCells = getNonEmptyCells(rows[firstIdx]);
+  if (firstCells.length === 1 && firstIdx + 1 < rows.length) {
+    let nextIdx = -1;
+    for (let r = firstIdx + 1; r < rows.length; r += 1) {
+      if (getNonEmptyCells(rows[r]).length > 0) {
+        nextIdx = r;
+        break;
+      }
+    }
+    if (nextIdx !== -1) {
+      const nextCells = getNonEmptyCells(rows[nextIdx]);
+      if (
+        nextCells.length >= 2 &&
+        nextCells.some(isLikelyHeaderLabel) &&
+        !isLikelyChargerSerialCell(firstCells[0])
+      ) {
+        firstIdx = nextIdx;
+      }
+    }
+  }
+
+  const candidateCells = getNonEmptyCells(rows[firstIdx]);
+  if (candidateCells.some(isLikelyHeaderLabel)) {
+    return {
+      hasHeaderRow: true,
+      headerRowIndex: firstIdx,
+      startDataRowIndex: firstIdx + 1,
+    };
+  }
+
+  // If every non-empty cell in the first row looks like a charger serial number,
+  // do NOT swallow it as a box name header (prevents dropping 1 serial per column!).
+  if (candidateCells.length > 0 && candidateCells.every(isLikelyChargerSerialCell)) {
+    return {
+      hasHeaderRow: false,
+      headerRowIndex: -1,
+      startDataRowIndex: firstIdx,
+    };
+  }
+
+  // Default for non-serial labels (e.g., "FIRST", "SECOND", "A", "B"): treat as box name header
+  return {
+    hasHeaderRow: true,
+    headerRowIndex: firstIdx,
+    startDataRowIndex: firstIdx + 1,
+  };
+}
+
 /**
  * Parses a charger inward Excel matrix column-by-column (left to right):
- * - Row 1 (index 0) of each column is treated as the box name.
- * - Rows 2+ (index 1..N) of each column are charger serial numbers.
+ * - By default (`hasHeaderRow: 'auto'`), skips leading blank rows and detects whether the first
+ *   non-empty row contains box-name headers or starts directly with charger serial numbers.
  * - Empty cells and completely empty columns (no serial rows) are skipped.
  */
-export function parseChargerExcelColumns(rows: unknown[][]): ParsedChargerExcelColumn[] {
+export function parseChargerExcelColumns(
+  rows: unknown[][],
+  options?: { hasHeaderRow?: boolean | 'auto' }
+): ParsedChargerExcelColumn[] {
   if (!Array.isArray(rows) || rows.length === 0) return [];
+
+  const mode = options?.hasHeaderRow ?? 'auto';
+  const detected = detectChargerExcelHeaderRow(rows);
+
+  let headerRowIndex = detected.headerRowIndex;
+  let startDataRowIndex = detected.startDataRowIndex;
+  if (mode === true) {
+    // Explicit override: first non-empty row (or title-skipped header row) is always treated as header
+    if (headerRowIndex === -1) {
+      const firstNonEmpty = rows.findIndex(
+        (r) => Array.isArray(r) && r.some((c) => String(c ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim() !== '')
+      );
+      headerRowIndex = firstNonEmpty >= 0 ? firstNonEmpty : 0;
+      startDataRowIndex = headerRowIndex + 1;
+    }
+  } else if (mode === false) {
+    // Explicit override: no header row; start from the first non-empty row
+    const firstNonEmpty = rows.findIndex(
+      (r) => Array.isArray(r) && r.some((c) => String(c ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim() !== '')
+    );
+    headerRowIndex = -1;
+    startDataRowIndex = firstNonEmpty >= 0 ? firstNonEmpty : 0;
+  }
+
   const maxCols = rows.reduce((m, r) => Math.max(m, Array.isArray(r) ? r.length : 0), 0);
   const columns: ParsedChargerExcelColumn[] = [];
+  const headerRow = headerRowIndex >= 0 && Array.isArray(rows[headerRowIndex]) ? rows[headerRowIndex] : [];
 
   for (let colIndex = 0; colIndex < maxCols; colIndex += 1) {
-    const firstRow = Array.isArray(rows[0]) ? rows[0] : [];
-    const boxName = String(firstRow[colIndex] ?? '').trim();
+    const boxName =
+      headerRowIndex >= 0
+        ? String(headerRow[colIndex] ?? '')
+            .replace(/[\u200B-\u200D\uFEFF]/g, '')
+            .trim()
+        : '';
     const colLabel = excelColIndexToLabel(colIndex);
     const serialRows: ParsedChargerExcelRow[] = [];
 
-    for (let r = 1; r < rows.length; r += 1) {
+    for (let r = startDataRowIndex; r < rows.length; r += 1) {
       const row = Array.isArray(rows[r]) ? rows[r] : [];
       const rawVal = row[colIndex];
-      if (String(rawVal ?? '').trim() === '') continue;
+      const cleaned = String(rawVal ?? '')
+        .replace(/[\u200B-\u200D\uFEFF]/g, '')
+        .trim();
+      if (cleaned === '') continue;
       serialRows.push({
         rowNumber: r + 1,
         colIndex,
         colLabel,
         boxName,
-        value: rawVal,
+        value: cleaned,
       });
     }
 

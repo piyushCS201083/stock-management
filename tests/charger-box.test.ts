@@ -14,6 +14,7 @@ import {
 } from '../server/db.ts';
 import { CHARGER_BOX_CAPACITY, DEFAULT_BRANCH_ID } from '../src/types/stock.ts';
 import {
+  detectChargerExcelHeaderRow,
   parseChargerExcelColumns,
   partitionColumnGroupsIntoBoxes,
 } from '../src/utils/chargerBox.ts';
@@ -823,6 +824,114 @@ test('18: Column-wise charger Excel parsing (Row 1 = box name, Row 2+ = serials,
         ),
       /Col B \(BOX-Y\).*Duplicate serial "D1-005"/i
     );
+  } finally {
+    teardown();
+  }
+});
+
+test('19: Regression — BOX 12 (30) + OPEN CHARGER (22) never loses Row 1 serials (prevents 29/50 bug)', async () => {
+  const box12 = [
+    'VEPL723F26A0557', 'VEPL723F26A0533', 'VEPL723F26A0450', 'VEPL723F26A0694', 'VEPL723F26A0451',
+    'VEPL723F26A0474', 'VEPL723F26A0530', 'VEPL723F26A0531', 'VEPL723F26A0448', 'VEPL723F26A0447',
+    'VEPL723F26A0556', 'VEPL723F26A0558', 'VEPL723F26A0671', 'VEPL723F26A0692', 'VEPL723F26A0476',
+    'VEPL723F26A0472', 'VEPL723F26A0454', 'VEPL723F26A0532', 'VEPL723F26A0478', 'VEPL723F26A0477',
+    'VEPL723F26A0559', 'VEPL723F26A0691', 'VEPL723F26A0696', 'VEPL723F26A0697', 'VEPL723F26A0895',
+    'VEPL723F26A0555', 'VEPL723F26A0693', 'VEPL723F26A0453', 'VEPL723F26A0497', 'VEPL723F26A0502',
+  ];
+  const open = [
+    'VEPL723F26A0319', 'VEPL723F26A0339', 'VEPL723F26A0053', 'VEPL723F26A0030', 'VEPL723F26A0039',
+    'VEPL723F26A0052', 'VEPL723F26A0025', 'VEPL723F26A0037', 'VEPL723F26A0026', 'VEPL723F26A0008',
+    'VEPL723F26A0036', 'VEPL723F26A0038', 'VEPL723F26A0010', 'VEPL723F26A0028', 'VEPL723F26A0020',
+    'VEPL723F26A0027', 'VEPL723F26A0019', 'VEPL723F26A0022', 'VEPL723F26A0054', 'VEPL723F26A0032',
+    'VEPL723F26A0097', 'VEPL723F26A0004',
+  ];
+
+  const makeRows = (prefix: unknown[][]) => {
+    const out = [...prefix];
+    for (let i = 0; i < box12.length; i += 1) {
+      out.push([box12[i], open[i] ?? '']);
+    }
+    return out;
+  };
+
+  // Case A: Standard header row in Row 1 (with zero-width char on a serial)
+  const withHeader = makeRows([['BOX 12', 'OPEN CHARGER']]);
+  withHeader[1][0] = `${box12[0]}\u200B`;
+  assert.equal(detectChargerExcelHeaderRow(withHeader).hasHeaderRow, true);
+  const colsA = parseChargerExcelColumns(withHeader);
+  assert.equal(colsA.length, 2);
+  assert.equal(colsA[0].boxName, 'BOX 12');
+  assert.equal(colsA[0].serialRows.length, 30);
+  assert.equal(colsA[1].boxName, 'OPEN CHARGER');
+  assert.equal(colsA[1].serialRows.length, 22);
+  const partA = partitionColumnGroupsIntoBoxes(
+    colsA.map((c) => ({ boxName: c.boxName, serialNos: c.serialRows.map((r) => String(r.value)) })),
+    true,
+    CHARGER_BOX_CAPACITY
+  );
+  assert.equal(partA.boxChunks.length, 1);
+  assert.equal(partA.boxChunks[0].boxName, 'BOX 12');
+  assert.equal(partA.boxChunks[0].serialNos.length, 30);
+  assert.equal(partA.looseSerials.length, 22);
+
+  // Case B: NO header row — serials start directly in Row 1 (previously gave 29 + 21 = 50 loose!)
+  const noHeader = makeRows([]);
+  assert.equal(detectChargerExcelHeaderRow(noHeader).hasHeaderRow, false);
+  const colsB = parseChargerExcelColumns(noHeader);
+  assert.equal(colsB.length, 2);
+  assert.equal(colsB[0].serialRows.length, 30);
+  assert.equal(colsB[0].serialRows[0].value, 'VEPL723F26A0557');
+  assert.equal(colsB[1].serialRows.length, 22);
+  assert.equal(colsB[1].serialRows[0].value, 'VEPL723F26A0319');
+  const partB = partitionColumnGroupsIntoBoxes(
+    colsB.map((c) => ({ boxName: c.boxName, serialNos: c.serialRows.map((r) => String(r.value)) })),
+    true,
+    CHARGER_BOX_CAPACITY
+  );
+  assert.equal(partB.boxChunks.length, 1);
+  assert.equal(partB.boxChunks[0].serialNos.length, 30);
+  assert.equal(partB.looseSerials.length, 22);
+
+  // Case C: Blank Row 1 followed by BOX 12 | OPEN CHARGER in Row 2
+  const leadingBlank = makeRows([['', ''], ['BOX 12', 'OPEN CHARGER']]);
+  assert.equal(detectChargerExcelHeaderRow(leadingBlank).headerRowIndex, 1);
+  const colsC = parseChargerExcelColumns(leadingBlank);
+  assert.equal(colsC[0].boxName, 'BOX 12');
+  assert.equal(colsC[0].serialRows.length, 30);
+  assert.equal(colsC[1].boxName, 'OPEN CHARGER');
+  assert.equal(colsC[1].serialRows.length, 22);
+
+  // Case D: Title banner Row 1 followed by BOX 12 | OPEN CHARGER in Row 2
+  const titleBanner = makeRows([['CHARGER INWARD SHEET', ''], ['BOX 12', 'OPEN CHARGER']]);
+  assert.equal(detectChargerExcelHeaderRow(titleBanner).headerRowIndex, 1);
+  const colsD = parseChargerExcelColumns(titleBanner);
+  assert.equal(colsD[0].boxName, 'BOX 12');
+  assert.equal(colsD[0].serialRows.length, 30);
+  assert.equal(colsD[1].boxName, 'OPEN CHARGER');
+  assert.equal(colsD[1].serialRows.length, 22);
+
+  // Case E: Explicit bulkInwardChargerExcel stores 1 full box (BOX 12, 30) + 22 loose = 52 total
+  setup();
+  try {
+    const res = await bulkInwardChargerExcel(
+      {
+        boxGroups: colsA.map((c) => ({
+          boxName: c.boxName,
+          serialNos: c.serialRows.map((r) => String(r.value)),
+        })),
+        modelId: 'chg_48v',
+        modelName: '48V Standard Charger',
+        branchId: DEFAULT_BRANCH_ID,
+        inwardDate: '29/12/2026',
+        autoCreateBoxes: true,
+      },
+      'master'
+    );
+    assert.equal(res.createdBoxes.length, 1);
+    assert.equal(res.createdBoxes[0].boxName, 'BOX 12');
+    assert.equal(res.createdBoxes[0].serialNos.length, 30);
+    assert.equal(res.looseSerials.length, 22);
+    assert.equal(res.totalInwarded, 52);
   } finally {
     teardown();
   }

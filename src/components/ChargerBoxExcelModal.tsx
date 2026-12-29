@@ -20,6 +20,7 @@ import {
 } from '../types/stock';
 import {
   ChargerBoxGroupInput,
+  detectChargerExcelHeaderRow,
   detectSerialColumnIndex,
   normalizeChargerSerial,
   parseChargerExcelColumns,
@@ -92,6 +93,7 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
   const [fileName, setFileName] = useState('');
   const [rawMatrix, setRawMatrix] = useState<unknown[][]>([]);
   const [importMode, setImportMode] = useState<ExcelImportMode>('box_columns');
+  const [boxColumnsHasHeader, setBoxColumnsHasHeader] = useState(true);
   const [hasHeaderRow, setHasHeaderRow] = useState(true);
   const [selectedColIdx, setSelectedColIdx] = useState(0);
   const [autoCreateBoxes, setAutoCreateBoxes] = useState(true);
@@ -112,6 +114,7 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
     setFileName('');
     setRawMatrix([]);
     setImportMode('box_columns');
+    setBoxColumnsHasHeader(true);
     setHasHeaderRow(true);
     setSelectedColIdx(0);
     setAutoCreateBoxes(true);
@@ -128,8 +131,8 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
 
   const parsedBoxColumns = useMemo(() => {
     if (rawMatrix.length === 0) return [];
-    return parseChargerExcelColumns(rawMatrix);
-  }, [rawMatrix]);
+    return parseChargerExcelColumns(rawMatrix, { hasHeaderRow: boxColumnsHasHeader });
+  }, [rawMatrix, boxColumnsHasHeader]);
 
   const headers = useMemo(() => {
     if (rawMatrix.length === 0) return [];
@@ -361,6 +364,8 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
       const looksLikeHeader = firstRowStrings.some((h) =>
         /serial|sn|s\/n|barcode|charger|model|sr\.?\s*no|no\.?$/i.test(h)
       );
+      const detectedBoxHeader = detectChargerExcelHeaderRow(rows);
+      setBoxColumnsHasHeader(detectedBoxHeader.hasHeaderRow);
       setHasHeaderRow(looksLikeHeader);
       setSelectedColIdx(detectSerialColumnIndex(firstRowStrings));
       setRawMatrix(rows);
@@ -526,8 +531,20 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
 
             {importMode === 'box_columns' ? (
               <div className="space-y-2">
-                <div className="text-[11px] text-slate-600">
-                  Reads <strong>Column 1</strong> first (Row 1 = Box Name, Row 2+ = Serials), then moves to <strong>Column 2</strong>, and so on. If the last column (or any column) has fewer than <strong>{CHARGER_BOX_CAPACITY}</strong> serials, those chargers are added as <strong>loose chargers</strong>.
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[11px] text-slate-600">
+                    Reads <strong>Column 1</strong> first, then <strong>Column 2</strong>, and so on. Any column with fewer than <strong>{CHARGER_BOX_CAPACITY}</strong> serials is listed as <strong>loose chargers</strong>.
+                  </div>
+                  {rawMatrix.length > 0 && (
+                    <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 cursor-pointer shrink-0">
+                      <input
+                        type="checkbox"
+                        checked={boxColumnsHasHeader}
+                        onChange={(e) => setBoxColumnsHasHeader(e.target.checked)}
+                      />
+                      <span>First row is box name header</span>
+                    </label>
+                  )}
                 </div>
                 {boxColumnPlan.columnSummaries.length > 0 && (
                   <div className="flex flex-wrap gap-2">
