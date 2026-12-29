@@ -62,6 +62,12 @@ import {
   getIndianTodayISODate,
   isAfterTodayIST,
 } from '../utils/date';
+import {
+  ChargerBoxGroupInput,
+  normalizeChargerSerial,
+  parseChargerExcelColumns,
+  partitionColumnGroupsIntoBoxes,
+} from '../utils/chargerBox';
 
 export type QuickEntryType = 'in' | 'out' | 'both' | 'repair_in' | 'repair_out' | 'service' | 'transfer';
 
@@ -463,6 +469,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   // Charger Whole-Box (30 chargers / box) inward mode
   const [chargerInwardMode, setChargerInwardMode] = useState<'single' | 'box'>('single');
   const [chargerBoxCount, setChargerBoxCount] = useState<number>(1);
+  const [chargerExcelBoxGroups, setChargerExcelBoxGroups] = useState<ChargerBoxGroupInput[] | null>(null);
 
   // Additional INWARD fields used exclusively when entryType === 'both'
   const [inColId, setInColId] = useState<string>(defaultFallbackColId);
@@ -3198,18 +3205,52 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       const workbook = XLSX.read(buffer, { type: 'array' });
 
       let extracted: string[] = [];
+      let detectedChargerGroups: ChargerBoxGroupInput[] | null = null;
       let detectedLot = '';
       for (const sheetName of workbook.SheetNames) {
         const sheet = workbook.Sheets[sheetName];
         if (!sheet) continue;
         const rows = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
-        const found = isPrimaryLeadAcidInward
-          ? extractLeadAcidSerialsFromExcelRows(rows)
-          : extractSerialsFromExcelRows(rows, category);
-        if (found.length > 0) {
-          extracted = found;
-          detectedLot = extractLotFromExcelRows(rows);
-          break;
+        if (isPrimaryLeadAcidInward) {
+          const found = extractLeadAcidSerialsFromExcelRows(rows);
+          if (found.length > 0) {
+            extracted = found;
+            detectedLot = extractLotFromExcelRows(rows);
+            break;
+          }
+        } else if (isCharger) {
+          const cols = parseChargerExcelColumns(rows);
+          if (cols.length > 0) {
+            const seen = new Set<string>();
+            const groups: ChargerBoxGroupInput[] = [];
+            const flat: string[] = [];
+            for (const col of cols) {
+              const colSerials: string[] = [];
+              for (const r of col.serialRows) {
+                const sn = normalizeChargerSerial(r.value);
+                if (!sn || seen.has(sn)) continue;
+                seen.add(sn);
+                colSerials.push(sn);
+                flat.push(sn);
+              }
+              if (colSerials.length > 0) {
+                groups.push({ boxName: col.boxName || undefined, serialNos: colSerials });
+              }
+            }
+            if (flat.length > 0) {
+              extracted = flat;
+              detectedChargerGroups = groups;
+              detectedLot = extractLotFromExcelRows(rows);
+              break;
+            }
+          }
+        } else {
+          const found = extractSerialsFromExcelRows(rows, category);
+          if (found.length > 0) {
+            extracted = found;
+            detectedLot = extractLotFromExcelRows(rows);
+            break;
+          }
         }
       }
 
@@ -3253,15 +3294,28 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
       setSerialInput(extracted.join(', '));
       setQuantity(extracted.length);
-      if (isCharger && extracted.length >= CHARGER_BOX_CAPACITY) {
-        const fullBoxes = Math.floor(extracted.length / CHARGER_BOX_CAPACITY);
-        const loose = extracted.length % CHARGER_BOX_CAPACITY;
-        setChargerInwardMode('box');
-        setChargerBoxCount(Math.max(1, fullBoxes));
+      if (isCharger && detectedChargerGroups && detectedChargerGroups.length > 0) {
+        setChargerExcelBoxGroups(detectedChargerGroups);
+        const partitioned = partitionColumnGroupsIntoBoxes(
+          detectedChargerGroups,
+          true,
+          CHARGER_BOX_CAPACITY
+        );
+        const fullBoxes = partitioned.boxChunks.length;
+        const loose = partitioned.looseSerials.length;
+        if (fullBoxes > 0) {
+          setChargerInwardMode('box');
+          setChargerBoxCount(Math.max(1, fullBoxes));
+        } else {
+          setChargerInwardMode('single');
+        }
         setValidationAttempted(false);
+        const colSummary = detectedChargerGroups
+          .map((g, idx) => `${g.boxName || `Col ${idx + 1}`}: ${g.serialNos.length}`)
+          .join(', ');
         setExcelImportStatus({
           type: 'success',
-          message: `Fetched ${extracted.length} charger serial${extracted.length === 1 ? '' : 's'} from "${file.name}" (${fullBoxes} full box${fullBoxes === 1 ? '' : 'es'}${loose > 0 ? ` + ${loose} loose` : ''}) — Quantity set to ${extracted.length}.`,
+          message: `Fetched ${extracted.length} charger serial${extracted.length === 1 ? '' : 's'} from "${file.name}" (${fullBoxes} full box${fullBoxes === 1 ? '' : 'es'}${loose > 0 ? ` + ${loose} loose` : ''}) [${colSummary}] — Quantity set to ${extracted.length}.`,
         });
         return;
       }
@@ -4375,8 +4429,26 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         onChargerBoxInwardSuccess
       ) {
         const primaryModel = resolveModel(selectedColId);
+        const submittedSerials = allSerialEntries.map((s) => s.serialNo);
+        const submittedSet = new Set(submittedSerials.map((s) => normalizeChargerSerial(s)));
+        const validBoxGroups =
+          chargerExcelBoxGroups && chargerExcelBoxGroups.length > 0
+            ? chargerExcelBoxGroups
+                .map((g) => ({
+                  boxName: g.boxName,
+                  serialNos: g.serialNos
+                    .map((s) => normalizeChargerSerial(s))
+                    .filter((s) => submittedSet.has(s)),
+                }))
+                .filter((g) => g.serialNos.length > 0)
+            : undefined;
         const boxRes = await apiExcelInwardChargerBoxes({
-          serialNos: allSerialEntries.map((s) => s.serialNo),
+          serialNos: submittedSerials,
+          boxGroups:
+            validBoxGroups &&
+            validBoxGroups.reduce((acc, g) => acc + g.serialNos.length, 0) === submittedSerials.length
+              ? validBoxGroups
+              : undefined,
           modelId: selectedColId,
           modelName: primaryModel?.name || selectedColId,
           branchId: activeBranch.id,
@@ -4409,6 +4481,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         setInSerialInput('');
         setChargerInwardMode('single');
         setChargerBoxCount(1);
+        setChargerExcelBoxGroups(null);
         setExcelImportStatus(null);
         setValidationAttempted(false);
         return;
@@ -4445,6 +4518,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       setVehicleOrLocation('');
       setSerialInput('');
       setInSerialInput('');
+      setChargerExcelBoxGroups(null);
       setVehicleUnits([{ chassisNo: '', motorNo: '', controllerNo: '' }]);
       setVehicleScanTarget(null);
       isBatchCustomRef.current = false;
@@ -8331,6 +8405,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                             cancelAiTyping(false);
                             setIsFilteringOutSearch(isPrimaryOutwardMode);
                             setSerialInput(nextVal);
+                            if (chargerExcelBoxGroups) setChargerExcelBoxGroups(null);
                             if (isVehicle && !isAnyOutwardMode) {
                               const detected = resolveLatestVehicleColourFromRaw(nextVal);
                               if (detected) {

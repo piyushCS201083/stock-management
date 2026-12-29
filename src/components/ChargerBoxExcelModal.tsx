@@ -19,7 +19,12 @@ import {
   DayRecord,
 } from '../types/stock';
 import {
+  ChargerBoxGroupInput,
   detectSerialColumnIndex,
+  normalizeChargerSerial,
+  parseChargerExcelColumns,
+  partitionColumnGroupsIntoBoxes,
+  SerialValidationIssue,
   SerialValidationResult,
   validateChargerSerialBatch,
 } from '../utils/chargerBox';
@@ -53,6 +58,16 @@ interface ChargerBoxExcelModalProps {
   }) => void;
 }
 
+type ExcelImportMode = 'box_columns' | 'single_column';
+
+interface ExtractedExcelRow {
+  rowNumber: number;
+  value: unknown;
+  colIndex?: number;
+  colLabel?: string;
+  boxName?: string;
+}
+
 export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
   isOpen,
   onClose,
@@ -76,6 +91,7 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
 
   const [fileName, setFileName] = useState('');
   const [rawMatrix, setRawMatrix] = useState<unknown[][]>([]);
+  const [importMode, setImportMode] = useState<ExcelImportMode>('box_columns');
   const [hasHeaderRow, setHasHeaderRow] = useState(true);
   const [selectedColIdx, setSelectedColIdx] = useState(0);
   const [autoCreateBoxes, setAutoCreateBoxes] = useState(true);
@@ -95,6 +111,7 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
     if (!isOpen) return;
     setFileName('');
     setRawMatrix([]);
+    setImportMode('box_columns');
     setHasHeaderRow(true);
     setSelectedColIdx(0);
     setAutoCreateBoxes(true);
@@ -109,6 +126,11 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
     setErrorMsg(null);
   }, [isOpen, activeBranchId, columns, defaultDate, todayIST]);
 
+  const parsedBoxColumns = useMemo(() => {
+    if (rawMatrix.length === 0) return [];
+    return parseChargerExcelColumns(rawMatrix);
+  }, [rawMatrix]);
+
   const headers = useMemo(() => {
     if (rawMatrix.length === 0) return [];
     const first = rawMatrix[0] || [];
@@ -119,14 +141,25 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
     });
   }, [rawMatrix, hasHeaderRow]);
 
-  const extractedRows = useMemo(() => {
+  const extractedRows: ExtractedExcelRow[] = useMemo(() => {
     if (rawMatrix.length === 0) return [];
+    if (importMode === 'box_columns') {
+      return parsedBoxColumns.flatMap((col) =>
+        col.serialRows.map((r) => ({
+          rowNumber: r.rowNumber,
+          colIndex: r.colIndex,
+          colLabel: r.colLabel,
+          boxName: r.boxName,
+          value: r.value,
+        }))
+      );
+    }
     const startIdx = hasHeaderRow ? 1 : 0;
     return rawMatrix.slice(startIdx).map((row, idx) => ({
       rowNumber: startIdx + idx + 1,
       value: (row || [])[selectedColIdx],
     }));
-  }, [rawMatrix, hasHeaderRow, selectedColIdx]);
+  }, [rawMatrix, importMode, parsedBoxColumns, hasHeaderRow, selectedColIdx]);
 
   const boxesMap = useMemo(() => {
     const map: Record<string, ChargerBox> = {};
@@ -147,9 +180,130 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
     );
   }, [extractedRows, existingSerials, boxesMap, branchId, autoCreateBoxes]);
 
-  const activeValidation = serverValidation || localValidation;
+  // Enrich server validation issues with exact Excel column / box name / row number
+  const activeValidation: SerialValidationResult | null = useMemo(() => {
+    if (!serverValidation) return localValidation;
+    if (importMode !== 'box_columns') return serverValidation;
 
-  // Trigger authoritative server validation whenever parsed column/branch/autoCreateBoxes changes
+    const remapIssue = (iss: SerialValidationIssue): SerialValidationIssue => {
+      const src = extractedRows[iss.rowNumber - 1];
+      if (!src) return iss;
+      const colPrefix = src.colLabel
+        ? `Col ${src.colLabel}${src.boxName ? ` (${src.boxName})` : ''} · Row ${src.rowNumber}`
+        : `Row ${src.rowNumber}`;
+      const rewrittenMessage = iss.message.replace(/^Row\s+\d+:/i, `${colPrefix}:`);
+      return {
+        ...iss,
+        rowNumber: src.rowNumber,
+        colIndex: src.colIndex,
+        colLabel: src.colLabel,
+        boxName: src.boxName,
+        message: rewrittenMessage,
+      };
+    };
+
+    const duplicateInFile = serverValidation.duplicateInFile.map(remapIssue);
+    const blankOrInvalid = serverValidation.blankOrInvalid.map(remapIssue);
+    const existingInDb = serverValidation.existingInDb.map(remapIssue);
+
+    return {
+      ...serverValidation,
+      duplicateInFile,
+      blankOrInvalid,
+      existingInDb,
+      allIssues: [...blankOrInvalid, ...duplicateInFile, ...existingInDb],
+    };
+  }, [serverValidation, localValidation, importMode, extractedRows]);
+
+  // Map valid serials back to their original column groups (left-to-right order)
+  const boxColumnPlan = useMemo(() => {
+    if (importMode !== 'box_columns' || !activeValidation) {
+      return {
+        groups: [] as ChargerBoxGroupInput[],
+        columnSummaries: [] as Array<{
+          colIndex: number;
+          colLabel: string;
+          boxName: string;
+          totalRows: number;
+          validCount: number;
+          boxCount: number;
+          looseCount: number;
+        }>,
+        boxChunks: [] as Array<{ boxName?: string; serialNos: string[] }>,
+        looseSerials: [] as string[],
+        serialToTag: new Map<string, { label: string; isLoose: boolean }>(),
+      };
+    }
+
+    const serialToColIdx = new Map<string, number>();
+    extractedRows.forEach((row) => {
+      const norm = normalizeChargerSerial(row.value);
+      if (norm && row.colIndex !== undefined && !serialToColIdx.has(norm)) {
+        serialToColIdx.set(norm, row.colIndex);
+      }
+    });
+
+    const groupBuckets = new Map<number, string[]>();
+    activeValidation.validSerials.forEach((sn) => {
+      const colIdx = serialToColIdx.get(sn);
+      if (colIdx === undefined) return;
+      const list = groupBuckets.get(colIdx) || [];
+      list.push(sn);
+      groupBuckets.set(colIdx, list);
+    });
+
+    const groups: ChargerBoxGroupInput[] = [];
+    const columnSummaries: Array<{
+      colIndex: number;
+      colLabel: string;
+      boxName: string;
+      totalRows: number;
+      validCount: number;
+      boxCount: number;
+      looseCount: number;
+    }> = [];
+
+    parsedBoxColumns.forEach((col) => {
+      const validForCol = groupBuckets.get(col.colIndex) || [];
+      if (validForCol.length > 0) {
+        groups.push({ boxName: col.boxName || undefined, serialNos: validForCol });
+      }
+      const colPart = partitionColumnGroupsIntoBoxes(
+        validForCol.length > 0 ? [{ boxName: col.boxName || undefined, serialNos: validForCol }] : [],
+        autoCreateBoxes,
+        CHARGER_BOX_CAPACITY
+      );
+      columnSummaries.push({
+        colIndex: col.colIndex,
+        colLabel: col.colLabel,
+        boxName: col.boxName,
+        totalRows: col.serialRows.length,
+        validCount: validForCol.length,
+        boxCount: colPart.boxChunks.length,
+        looseCount: colPart.looseSerials.length,
+      });
+    });
+
+    const partitioned = partitionColumnGroupsIntoBoxes(groups, autoCreateBoxes, CHARGER_BOX_CAPACITY);
+    const serialToTag = new Map<string, { label: string; isLoose: boolean }>();
+    partitioned.boxChunks.forEach((chunk, idx) => {
+      const label = chunk.boxName || `B${idx + 1}`;
+      chunk.serialNos.forEach((sn) => serialToTag.set(sn, { label, isLoose: false }));
+    });
+    partitioned.looseSerials.forEach((sn) => {
+      serialToTag.set(sn, { label: 'Loose', isLoose: true });
+    });
+
+    return {
+      groups,
+      columnSummaries,
+      boxChunks: partitioned.boxChunks,
+      looseSerials: partitioned.looseSerials,
+      serialToTag,
+    };
+  }, [importMode, activeValidation, extractedRows, parsedBoxColumns, autoCreateBoxes]);
+
+  // Trigger authoritative server validation whenever parsed serials/branch/autoCreateBoxes change
   useEffect(() => {
     if (!isOpen || extractedRows.length === 0) {
       setServerValidation(null);
@@ -220,6 +374,8 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
   const handleDownloadErrorReport = () => {
     if (!activeValidation || activeValidation.allIssues.length === 0) return;
     const errorRows = activeValidation.allIssues.map((iss) => ({
+      Column: iss.colLabel || '',
+      'Box Name': iss.boxName || '',
       'Excel Row': iss.rowNumber,
       'Original Value': iss.rawValue,
       'Normalized Serial': iss.normalized,
@@ -245,6 +401,7 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
     try {
       const res = await apiExcelInwardChargerBoxes({
         serialNos: activeValidation.validSerials,
+        boxGroups: importMode === 'box_columns' ? boxColumnPlan.groups : undefined,
         modelId: selectedModel.id,
         modelName: selectedModel.name,
         branchId,
@@ -276,8 +433,14 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
   const existCount = activeValidation?.existingInDb.length || 0;
   const invalidCount = activeValidation?.blankOrInvalid.length || 0;
   const totalIssues = dupCount + existCount + invalidCount;
-  const plannedBoxes = activeValidation?.plannedBoxes || 0;
-  const plannedLoose = activeValidation?.plannedLoose || 0;
+  const plannedBoxes =
+    importMode === 'box_columns'
+      ? boxColumnPlan.boxChunks.length
+      : activeValidation?.plannedBoxes || 0;
+  const plannedLoose =
+    importMode === 'box_columns'
+      ? boxColumnPlan.looseSerials.length
+      : activeValidation?.plannedLoose || 0;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-950/75 backdrop-blur-xs overflow-y-auto">
@@ -293,7 +456,7 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
             <div>
               <h2 className="text-sm sm:text-base font-bold">Excel Bulk Charger Inward &amp; Auto-Boxing</h2>
               <p className="text-[11px] text-slate-300">
-                Upload .xlsx/.xls — validates every serial, separates errors, and auto-groups into boxes of {CHARGER_BOX_CAPACITY}
+                Row 1 = Box Name, Row 2+ = Serials (Col 1 → Col 2 → …) · Column with &lt;{CHARGER_BOX_CAPACITY} serials lists as loose chargers
               </p>
             </div>
           </div>
@@ -307,59 +470,150 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
-          {/* File upload & column mapping */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
-            <div className="sm:col-span-2">
-              <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                Upload Excel File (.xlsx / .xls)
-              </label>
-              <label className="flex items-center justify-center gap-2 px-3 py-2.5 border-2 border-dashed border-emerald-300 bg-emerald-50/70 hover:bg-emerald-50 rounded-lg text-xs font-bold text-emerald-900 cursor-pointer">
-                <Upload className="w-4 h-4 text-emerald-600" />
-                <span className="truncate">{fileName || 'Choose Excel spreadsheet...'}</span>
-                <input
-                  type="file"
-                  accept=".xlsx,.xls,.csv"
-                  className="hidden"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) handleFileUpload(file);
-                    e.target.value = '';
-                  }}
-                />
-              </label>
+          {/* File upload & import mode */}
+          <div className="space-y-3 p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  Upload Excel File (.xlsx / .xls)
+                </label>
+                <label className="flex items-center justify-center gap-2 px-3 py-2.5 border-2 border-dashed border-emerald-300 bg-emerald-50/70 hover:bg-emerald-50 rounded-lg text-xs font-bold text-emerald-900 cursor-pointer">
+                  <Upload className="w-4 h-4 text-emerald-600" />
+                  <span className="truncate">{fileName || 'Choose Excel spreadsheet...'}</span>
+                  <input
+                    type="file"
+                    accept=".xlsx,.xls,.csv"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) handleFileUpload(file);
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  Excel Layout Mode
+                </label>
+                <div className="grid grid-cols-2 rounded-lg border border-slate-300 bg-white p-0.5 text-[11px] font-bold">
+                  <button
+                    type="button"
+                    onClick={() => setImportMode('box_columns')}
+                    className={`py-1.5 rounded-md cursor-pointer ${
+                      importMode === 'box_columns'
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Box Columns
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setImportMode('single_column')}
+                    className={`py-1.5 rounded-md cursor-pointer ${
+                      importMode === 'single_column'
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Single Column
+                  </button>
+                </div>
+              </div>
             </div>
 
-            <div>
-              <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                Serial Number Column
-              </label>
-              <select
-                value={selectedColIdx}
-                disabled={headers.length === 0}
-                onChange={(e) => setSelectedColIdx(Number(e.target.value))}
-                className="w-full px-3 py-2 text-xs font-semibold border border-slate-300 rounded-lg bg-white text-slate-900 disabled:opacity-50"
-              >
-                {headers.length === 0 ? (
-                  <option value={0}>Upload file first</option>
-                ) : (
-                  headers.map((h, i) => (
-                    <option key={i} value={i}>
-                      {h}
-                    </option>
-                  ))
+            {importMode === 'box_columns' ? (
+              <div className="space-y-2">
+                <div className="text-[11px] text-slate-600">
+                  Reads <strong>Column 1</strong> first (Row 1 = Box Name, Row 2+ = Serials), then moves to <strong>Column 2</strong>, and so on. If the last column (or any column) has fewer than <strong>{CHARGER_BOX_CAPACITY}</strong> serials, those chargers are added as <strong>loose chargers</strong>.
+                </div>
+                {boxColumnPlan.columnSummaries.length > 0 && (
+                  <div className="flex flex-wrap gap-2">
+                    {boxColumnPlan.columnSummaries.map((col) => {
+                      const isLooseOnly = col.validCount > 0 && col.boxCount === 0;
+                      const hasBoth = col.boxCount > 0 && col.looseCount > 0;
+                      return (
+                        <div
+                          key={col.colIndex}
+                          className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold flex items-center gap-2 ${
+                            col.validCount === 0
+                              ? 'bg-rose-50 border-rose-200 text-rose-800'
+                              : isLooseOnly
+                              ? 'bg-amber-50 border-amber-300 text-amber-950'
+                              : 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                          }`}
+                        >
+                          <span className="font-mono font-bold text-slate-600">Col {col.colLabel}</span>
+                          <span className="font-bold">
+                            {col.boxName || `Column ${col.colLabel}`}
+                          </span>
+                          <span className="text-slate-500">·</span>
+                          <span className="tabular-nums">
+                            {col.validCount} valid
+                            {col.totalRows !== col.validCount ? ` / ${col.totalRows}` : ''}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold ${
+                              col.validCount === 0
+                                ? 'bg-rose-200 text-rose-900'
+                                : isLooseOnly
+                                ? 'bg-amber-200 text-amber-950'
+                                : 'bg-emerald-200 text-emerald-950'
+                            }`}
+                          >
+                            {col.validCount === 0
+                              ? 'No valid'
+                              : !autoCreateBoxes
+                              ? 'Loose'
+                              : hasBoth
+                              ? `${col.boxCount} Box + ${col.looseCount} Loose`
+                              : col.boxCount > 0
+                              ? `${col.boxCount} Box${col.boxCount === 1 ? '' : 'es'}`
+                              : `Loose (${col.looseCount})`}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
                 )}
-              </select>
-              {rawMatrix.length > 0 && (
-                <label className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={hasHeaderRow}
-                    onChange={(e) => setHasHeaderRow(e.target.checked)}
-                  />
-                  <span>First row is header</span>
-                </label>
-              )}
-            </div>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <div className="min-w-[200px] flex-1 max-w-xs">
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    Serial Number Column
+                  </label>
+                  <select
+                    value={selectedColIdx}
+                    disabled={headers.length === 0}
+                    onChange={(e) => setSelectedColIdx(Number(e.target.value))}
+                    className="w-full px-3 py-2 text-xs font-semibold border border-slate-300 rounded-lg bg-white text-slate-900 disabled:opacity-50"
+                  >
+                    {headers.length === 0 ? (
+                      <option value={0}>Upload file first</option>
+                    ) : (
+                      headers.map((h, i) => (
+                        <option key={i} value={i}>
+                          {h}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+                {rawMatrix.length > 0 && (
+                  <label className="mt-4 inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={hasHeaderRow}
+                      onChange={(e) => setHasHeaderRow(e.target.checked)}
+                    />
+                    <span>First row is header</span>
+                  </label>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Metadata fields */}
@@ -447,10 +701,12 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
               />
               <div>
                 <div className="text-xs font-extrabold text-amber-950">
-                  Auto-group valid serials into boxes of {CHARGER_BOX_CAPACITY}
+                  Auto-create full boxes of {CHARGER_BOX_CAPACITY} chargers
                 </div>
                 <div className="text-[11px] text-amber-800">
-                  Example: 30 → 1 box · 60 → 2 boxes · 75 → 2 boxes + 15 loose chargers
+                  {importMode === 'box_columns'
+                    ? `Uses Row 1 box name per column · Any column with fewer than ${CHARGER_BOX_CAPACITY} serials lists as loose chargers`
+                    : 'Example: 30 → 1 box · 60 → 2 boxes · 75 → 2 boxes + 15 loose chargers'}
                 </div>
               </div>
             </div>
@@ -545,19 +801,22 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
                   ) : (
                     <div className="p-3 flex flex-wrap gap-1.5">
                       {activeValidation.validSerials.slice(0, 300).map((sn, i) => {
-                        const boxNo = autoCreateBoxes && i < plannedBoxes * CHARGER_BOX_CAPACITY
-                          ? `B${Math.floor(i / CHARGER_BOX_CAPACITY) + 1}`
-                          : 'Loose';
+                        const tag =
+                          importMode === 'box_columns'
+                            ? boxColumnPlan.serialToTag.get(sn) || { label: 'Loose', isLoose: true }
+                            : autoCreateBoxes && i < plannedBoxes * CHARGER_BOX_CAPACITY
+                            ? { label: `B${Math.floor(i / CHARGER_BOX_CAPACITY) + 1}`, isLoose: false }
+                            : { label: 'Loose', isLoose: true };
                         return (
                           <span
                             key={sn}
                             className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border ${
-                              boxNo === 'Loose'
+                              tag.isLoose
                                 ? 'bg-slate-100 text-slate-700 border-slate-300'
                                 : 'bg-emerald-50 text-emerald-900 border-emerald-200'
                             }`}
                           >
-                            {boxNo}: {sn}
+                            {tag.label}: {sn}
                           </span>
                         );
                       })}
@@ -630,24 +889,31 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
 };
 
 const IssueList: React.FC<{
-  items: Array<{ rowNumber: number; rawValue: string; message: string }>;
+  items: Array<{ rowNumber: number; colLabel?: string; boxName?: string; rawValue: string; message: string }>;
   emptyText: string;
 }> = ({ items, emptyText }) => {
   if (items.length === 0) {
     return <div className="p-4 text-xs text-slate-500 text-center">{emptyText}</div>;
   }
+  const hasCols = items.some((it) => Boolean(it.colLabel));
   return (
     <table className="w-full text-xs">
       <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
         <tr>
-          <th className="px-3 py-1.5 text-left font-bold w-20">Row</th>
+          {hasCols && <th className="px-3 py-1.5 text-left font-bold w-28">Column</th>}
+          <th className="px-3 py-1.5 text-left font-bold w-16">Row</th>
           <th className="px-3 py-1.5 text-left font-bold w-40">Value</th>
           <th className="px-3 py-1.5 text-left font-bold">Reason</th>
         </tr>
       </thead>
       <tbody className="divide-y divide-slate-100">
         {items.slice(0, 200).map((it, i) => (
-          <tr key={`${it.rowNumber}-${i}`}>
+          <tr key={`${it.colLabel || ''}-${it.rowNumber}-${i}`}>
+            {hasCols && (
+              <td className="px-3 py-1.5 font-mono text-slate-700">
+                {it.colLabel ? `${it.colLabel}${it.boxName ? ` (${it.boxName})` : ''}` : '—'}
+              </td>
+            )}
             <td className="px-3 py-1.5 font-mono text-slate-600">{it.rowNumber}</td>
             <td className="px-3 py-1.5 font-mono font-bold text-slate-900">{it.rawValue || '(blank)'}</td>
             <td className="px-3 py-1.5 text-rose-800">{it.message}</td>

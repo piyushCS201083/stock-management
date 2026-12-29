@@ -48,6 +48,87 @@ export interface SerialValidationIssue {
   message: string;
   existingBoxCode?: string;
   existingBranchId?: string;
+  colIndex?: number;
+  colLabel?: string;
+  boxName?: string;
+}
+
+export interface ParsedChargerExcelRow {
+  rowNumber: number;
+  colIndex: number;
+  colLabel: string;
+  boxName: string;
+  value: unknown;
+}
+
+export interface ParsedChargerExcelColumn {
+  colIndex: number;
+  colLabel: string;
+  boxName: string;
+  serialRows: ParsedChargerExcelRow[];
+}
+
+export interface ChargerBoxGroupInput {
+  boxName?: string;
+  serialNos: string[];
+}
+
+export interface PartitionedChargerBoxChunk {
+  boxName?: string;
+  serialNos: string[];
+}
+
+export function excelColIndexToLabel(colIndex: number): string {
+  let n = Math.max(0, Math.floor(colIndex));
+  let label = '';
+  do {
+    label = String.fromCharCode(65 + (n % 26)) + label;
+    n = Math.floor(n / 26) - 1;
+  } while (n >= 0);
+  return label;
+}
+
+/**
+ * Parses a charger inward Excel matrix column-by-column (left to right):
+ * - Row 1 (index 0) of each column is treated as the box name.
+ * - Rows 2+ (index 1..N) of each column are charger serial numbers.
+ * - Empty cells and completely empty columns (no serial rows) are skipped.
+ */
+export function parseChargerExcelColumns(rows: unknown[][]): ParsedChargerExcelColumn[] {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  const maxCols = rows.reduce((m, r) => Math.max(m, Array.isArray(r) ? r.length : 0), 0);
+  const columns: ParsedChargerExcelColumn[] = [];
+
+  for (let colIndex = 0; colIndex < maxCols; colIndex += 1) {
+    const firstRow = Array.isArray(rows[0]) ? rows[0] : [];
+    const boxName = String(firstRow[colIndex] ?? '').trim();
+    const colLabel = excelColIndexToLabel(colIndex);
+    const serialRows: ParsedChargerExcelRow[] = [];
+
+    for (let r = 1; r < rows.length; r += 1) {
+      const row = Array.isArray(rows[r]) ? rows[r] : [];
+      const rawVal = row[colIndex];
+      if (String(rawVal ?? '').trim() === '') continue;
+      serialRows.push({
+        rowNumber: r + 1,
+        colIndex,
+        colLabel,
+        boxName,
+        value: rawVal,
+      });
+    }
+
+    if (serialRows.length > 0) {
+      columns.push({
+        colIndex,
+        colLabel,
+        boxName,
+        serialRows,
+      });
+    }
+  }
+
+  return columns;
 }
 
 export interface SerialValidationResult {
@@ -62,7 +143,7 @@ export interface SerialValidationResult {
 }
 
 export function validateChargerSerialBatch(
-  rows: Array<{ rowNumber?: number; value: unknown }>,
+  rows: Array<{ rowNumber?: number; value: unknown; colIndex?: number; colLabel?: string; boxName?: string }>,
   existingSerials: Record<string, BatterySerialItem>,
   existingBoxes: Record<string, ChargerBox>,
   targetBranchId: string,
@@ -96,6 +177,12 @@ export function validateChargerSerialBatch(
     const rowNumber = row.rowNumber ?? idx + 1;
     const rawValue = String(row.value ?? '').trim();
     const normalized = normalizeChargerSerial(rawValue);
+    const colPrefix = row.colLabel
+      ? `Col ${row.colLabel}${row.boxName ? ` (${row.boxName})` : ''} · Row ${rowNumber}`
+      : `Row ${rowNumber}`;
+    const colMeta = row.colLabel || row.boxName || row.colIndex !== undefined
+      ? { colIndex: row.colIndex, colLabel: row.colLabel, boxName: row.boxName }
+      : {};
 
     if (!rawValue || !normalized) {
       blankOrInvalid.push({
@@ -103,7 +190,8 @@ export function validateChargerSerialBatch(
         rawValue,
         normalized: '',
         reason: 'blank',
-        message: `Row ${rowNumber}: Serial number is blank`,
+        message: `${colPrefix}: Serial number is blank`,
+        ...colMeta,
       });
       return;
     }
@@ -114,7 +202,8 @@ export function validateChargerSerialBatch(
         rawValue,
         normalized,
         reason: 'invalid',
-        message: `Row ${rowNumber}: Invalid or placeholder serial "${rawValue}"`,
+        message: `${colPrefix}: Invalid or placeholder serial "${rawValue}"`,
+        ...colMeta,
       });
       return;
     }
@@ -125,7 +214,8 @@ export function validateChargerSerialBatch(
         rawValue,
         normalized,
         reason: 'duplicate_in_file',
-        message: `Row ${rowNumber}: Duplicate serial "${normalized}" inside batch/file`,
+        message: `${colPrefix}: Duplicate serial "${normalized}" inside batch/file`,
+        ...colMeta,
       });
       return;
     }
@@ -138,9 +228,10 @@ export function validateChargerSerialBatch(
         rawValue,
         normalized,
         reason: 'exists_in_box',
-        message: `Row ${rowNumber}: Serial "${normalized}" already belongs to box ${assignedBox.boxCode}`,
+        message: `${colPrefix}: Serial "${normalized}" already belongs to box ${assignedBox.boxCode}`,
         existingBoxCode: assignedBox.boxCode,
         existingBranchId: assignedBox.branchId,
+        ...colMeta,
       });
       return;
     }
@@ -155,9 +246,10 @@ export function validateChargerSerialBatch(
         normalized,
         reason: isOtherBranch ? 'exists_in_other_branch' : 'exists_in_stock',
         message: isOtherBranch
-          ? `Row ${rowNumber}: Serial "${normalized}" is already in stock at another branch (${recBranch})`
-          : `Row ${rowNumber}: Serial "${normalized}" already exists in active charger inventory`,
+          ? `${colPrefix}: Serial "${normalized}" is already in stock at another branch (${recBranch})`
+          : `${colPrefix}: Serial "${normalized}" already exists in active charger inventory`,
         existingBranchId: recBranch,
+        ...colMeta,
       });
       return;
     }
@@ -198,6 +290,61 @@ export function partitionSerialsIntoBoxes(
     boxChunks,
     looseSerials: serials.slice(i),
   };
+}
+
+/**
+ * Partitions column-grouped charger serials into full boxes of `capacity` (preserving each
+ * column's Row 1 box name) and loose chargers. Any column with fewer than `capacity` serials
+ * (including the last column when < 30) is placed in `looseSerials`.
+ */
+export function partitionColumnGroupsIntoBoxes(
+  groups: ChargerBoxGroupInput[],
+  autoCreateBoxes: boolean,
+  capacity = CHARGER_BOX_CAPACITY
+): { boxChunks: PartitionedChargerBoxChunk[]; looseSerials: string[] } {
+  const nonEmpty = (groups || [])
+    .map((g) => ({
+      boxName: String(g?.boxName ?? '').trim() || undefined,
+      serialNos: Array.isArray(g?.serialNos) ? g.serialNos : [],
+    }))
+    .filter((g) => g.serialNos.length > 0);
+
+  if (!autoCreateBoxes) {
+    return {
+      boxChunks: [],
+      looseSerials: nonEmpty.flatMap((g) => g.serialNos),
+    };
+  }
+
+  const boxChunks: PartitionedChargerBoxChunk[] = [];
+  const looseSerials: string[] = [];
+
+  for (const group of nonEmpty) {
+    if (group.serialNos.length < capacity) {
+      looseSerials.push(...group.serialNos);
+      continue;
+    }
+
+    let offset = 0;
+    let subBoxIndex = 0;
+    while (offset + capacity <= group.serialNos.length) {
+      subBoxIndex += 1;
+      const chunkSerials = group.serialNos.slice(offset, offset + capacity);
+      const isSplitColumn = group.serialNos.length >= capacity * 2;
+      const chunkName = group.boxName
+        ? isSplitColumn
+          ? `${group.boxName} #${subBoxIndex}`
+          : group.boxName
+        : undefined;
+      boxChunks.push({ boxName: chunkName, serialNos: chunkSerials });
+      offset += capacity;
+    }
+    if (offset < group.serialNos.length) {
+      looseSerials.push(...group.serialNos.slice(offset));
+    }
+  }
+
+  return { boxChunks, looseSerials };
 }
 
 export function computeChargerBoxSummary(

@@ -13,6 +13,10 @@ import {
   validateChargerBoxSerials,
 } from '../server/db.ts';
 import { CHARGER_BOX_CAPACITY, DEFAULT_BRANCH_ID } from '../src/types/stock.ts';
+import {
+  parseChargerExcelColumns,
+  partitionColumnGroupsIntoBoxes,
+} from '../src/utils/chargerBox.ts';
 
 interface MetaRow {
   key: string;
@@ -681,6 +685,143 @@ test('15-17: Concurrent outward race returns 409, delta sync includes box state,
     assert.equal(
       afterLooseOut.looseChargerSerials.find((s) => s.serialNo === 'LOOSE-001')?.status,
       'dispatched'
+    );
+  } finally {
+    teardown();
+  }
+});
+
+test('18: Column-wise charger Excel parsing (Row 1 = box name, Row 2+ = serials, Col 1 -> Col 2 -> ..., <30 = loose)', async () => {
+  const col1Serials = makeSerials('C1-', 30);
+  const col2Serials = makeSerials('C2-', 30);
+  const col3Serials = makeSerials('C3-', 12);
+
+  // Build Excel matrix with Row 1 box names, an empty column (D), and shorter last column
+  const maxSerialRows = Math.max(col1Serials.length, col2Serials.length, col3Serials.length);
+  const matrix: unknown[][] = [['BOX-ALPHA', 'BOX-BETA', 'BOX-TAIL', '']];
+  for (let i = 0; i < maxSerialRows; i += 1) {
+    matrix.push([
+      col1Serials[i] ?? '',
+      col2Serials[i] ?? '',
+      col3Serials[i] ?? '',
+      '',
+    ]);
+  }
+  // Trailing completely empty row
+  matrix.push(['', '', '', '']);
+
+  const parsedCols = parseChargerExcelColumns(matrix);
+  assert.equal(parsedCols.length, 3);
+  assert.equal(parsedCols[0].colLabel, 'A');
+  assert.equal(parsedCols[0].boxName, 'BOX-ALPHA');
+  assert.equal(parsedCols[0].serialRows.length, 30);
+  assert.equal(parsedCols[0].serialRows[0].rowNumber, 2);
+  assert.equal(parsedCols[0].serialRows[0].value, 'C1-001');
+  assert.equal(parsedCols[0].serialRows[29].rowNumber, 31);
+  assert.equal(parsedCols[0].serialRows[29].value, 'C1-030');
+
+  assert.equal(parsedCols[1].colLabel, 'B');
+  assert.equal(parsedCols[1].boxName, 'BOX-BETA');
+  assert.equal(parsedCols[1].serialRows.length, 30);
+
+  assert.equal(parsedCols[2].colLabel, 'C');
+  assert.equal(parsedCols[2].boxName, 'BOX-TAIL');
+  assert.equal(parsedCols[2].serialRows.length, 12);
+
+  // Flattened order is strictly Column 1, then Column 2, then Column 3 (excluding Row 1 headers)
+  const flattened = parsedCols.flatMap((c) => c.serialRows.map((r) => String(r.value)));
+  assert.deepEqual(flattened, [...col1Serials, ...col2Serials, ...col3Serials]);
+  assert.equal(flattened.includes('BOX-ALPHA'), false);
+  assert.equal(flattened.includes('BOX-BETA'), false);
+  assert.equal(flattened.includes('BOX-TAIL'), false);
+
+  // Partitioning: 2 full boxes preserving names + 12 loose from last column (<30)
+  const groups = parsedCols.map((c) => ({
+    boxName: c.boxName,
+    serialNos: c.serialRows.map((r) => String(r.value)),
+  }));
+  const part = partitionColumnGroupsIntoBoxes(groups, true, CHARGER_BOX_CAPACITY);
+  assert.equal(part.boxChunks.length, 2);
+  assert.equal(part.boxChunks[0].boxName, 'BOX-ALPHA');
+  assert.equal(part.boxChunks[0].serialNos.length, 30);
+  assert.equal(part.boxChunks[1].boxName, 'BOX-BETA');
+  assert.equal(part.boxChunks[1].serialNos.length, 30);
+  assert.deepEqual(part.looseSerials, col3Serials);
+
+  // Single column with <30 serials -> 0 boxes, all loose
+  const singleShort = partitionColumnGroupsIntoBoxes(
+    [{ boxName: 'ONLY-SHORT', serialNos: makeSerials('S-', 18) }],
+    true,
+    CHARGER_BOX_CAPACITY
+  );
+  assert.equal(singleShort.boxChunks.length, 0);
+  assert.equal(singleShort.looseSerials.length, 18);
+
+  // Last column with exactly 30 serials -> becomes a full box, 0 loose
+  const lastExact30 = partitionColumnGroupsIntoBoxes(
+    [
+      { boxName: 'FIRST', serialNos: makeSerials('F-', 30) },
+      { boxName: 'LAST-FULL', serialNos: makeSerials('L-', 30) },
+    ],
+    true,
+    CHARGER_BOX_CAPACITY
+  );
+  assert.equal(lastExact30.boxChunks.length, 2);
+  assert.equal(lastExact30.boxChunks[1].boxName, 'LAST-FULL');
+  assert.equal(lastExact30.looseSerials.length, 0);
+
+  // Backend bulkInwardChargerExcel with boxGroups preserves names, unique boxCodes, and loose routing
+  setup();
+  try {
+    const res = await bulkInwardChargerExcel(
+      {
+        boxGroups: groups,
+        modelId: 'chg_48v',
+        modelName: '48V Standard Charger',
+        branchId: DEFAULT_BRANCH_ID,
+        inwardDate: '20/12/2026',
+        autoCreateBoxes: true,
+      },
+      'master'
+    );
+    assert.equal(res.totalInwarded, 72);
+    assert.equal(res.createdBoxes.length, 2);
+    assert.equal(res.createdBoxes[0].boxCode, 'VOLMO-CH-BOX-001');
+    assert.equal(res.createdBoxes[0].boxName, 'BOX-ALPHA');
+    assert.equal(res.createdBoxes[0].serialNos.length, 30);
+    assert.equal(res.createdBoxes[1].boxCode, 'VOLMO-CH-BOX-002');
+    assert.equal(res.createdBoxes[1].boxName, 'BOX-BETA');
+    assert.equal(res.createdBoxes[1].serialNos.length, 30);
+    assert.deepEqual(res.looseSerials, col3Serials);
+    assert.equal(res.updatedLedger.inStock.chg_48v, 72);
+
+    // Boxed serials carry boxId/boxCode; loose serials do not
+    assert.equal(res.serialsMap['C1-001'].boxCode, 'VOLMO-CH-BOX-001');
+    assert.equal(res.serialsMap['C2-030'].boxCode, 'VOLMO-CH-BOX-002');
+    assert.equal(res.serialsMap['C3-001'].boxId, undefined);
+    assert.equal(res.serialsMap['C3-001'].boxCode, undefined);
+    assert.equal(res.serialsMap['C3-001'].status, 'in_stock');
+
+    // Cross-column duplicate rejected atomically with column/box reference
+    const dupCol2 = makeSerials('D2-', 29);
+    dupCol2.push('D1-005');
+    await assert.rejects(
+      () =>
+        bulkInwardChargerExcel(
+          {
+            boxGroups: [
+              { boxName: 'BOX-X', serialNos: makeSerials('D1-', 30) },
+              { boxName: 'BOX-Y', serialNos: dupCol2 },
+            ],
+            modelId: 'chg_48v',
+            modelName: '48V Standard Charger',
+            branchId: DEFAULT_BRANCH_ID,
+            inwardDate: '20/12/2026',
+            autoCreateBoxes: true,
+          },
+          'master'
+        ),
+      /Col B \(BOX-Y\).*Duplicate serial "D1-005"/i
     );
   } finally {
     teardown();

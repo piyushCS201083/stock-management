@@ -2962,6 +2962,7 @@ app.post('/api/charger-boxes/excel-inward', requireBranchAccess, requireBranchCa
     const result = await bulkInwardChargerExcel(
       {
         serialNos: body.serialNos,
+        boxGroups: body.boxGroups,
         modelId: body.modelId,
         modelName: body.modelName,
         branchId: targetBranch,
@@ -2985,7 +2986,13 @@ app.post('/api/charger-boxes/excel-inward', requireBranchAccess, requireBranchCa
     invalidateCacheTags(['charger_boxes']);
     broadcastRealtime('CHARGER_BOXES_UPDATED', { createdBoxes: result.createdBoxes }, [targetBranch]);
     broadcastRealtime('CHARGER_RECORD_UPDATED', result.updatedLedger, [targetBranch]);
-    const inwardedSerialObjs = (body.serialNos || [])
+    const submittedSerialNos =
+      Array.isArray(body.serialNos) && body.serialNos.length > 0
+        ? body.serialNos
+        : Array.isArray(body.boxGroups)
+        ? body.boxGroups.flatMap((g: any) => (Array.isArray(g?.serialNos) ? g.serialNos : []))
+        : [];
+    const inwardedSerialObjs = submittedSerialNos
       .map((sn: string) => result.serialsMap[String(sn).trim().toUpperCase()])
       .filter(Boolean);
     broadcastRealtime('CHARGER_SERIALS_BULK_UPDATED', inwardedSerialObjs, [targetBranch]);

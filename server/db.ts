@@ -64,9 +64,11 @@ import {
 } from '../src/types/stock.ts';
 import {
   computeChargerBoxSummary,
+  excelColIndexToLabel,
   generateNextChargerBoxCode,
   isInvalidOrSyntheticChargerSerial,
   normalizeChargerSerial,
+  partitionColumnGroupsIntoBoxes,
   partitionSerialsIntoBoxes,
   validateChargerSerialBatch,
 } from '../src/utils/chargerBox.ts';
@@ -25282,7 +25284,8 @@ export async function createAndInwardChargerBox(
 
 export async function bulkInwardChargerExcel(
   input: {
-    serialNos: string[];
+    serialNos?: string[];
+    boxGroups?: Array<{ boxName?: string; serialNos: string[] }>;
     modelId: string;
     modelName?: string;
     branchId: string;
@@ -25317,7 +25320,28 @@ export async function bulkInwardChargerExcel(
   if (!modelId) {
     throw createSerialCapacityError('A valid charger model is required.');
   }
-  const rawSerials = Array.isArray(input.serialNos) ? input.serialNos : [];
+  const sanitizeBoxName = (raw: unknown): string | undefined => {
+    const cleaned = String(raw ?? '')
+      .replace(/[\u0000-\u001f\u007f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 120);
+    return cleaned || undefined;
+  };
+  const rawBoxGroups = Array.isArray(input.boxGroups)
+    ? input.boxGroups
+        .map((g) => ({
+          boxName: sanitizeBoxName(g?.boxName),
+          serialNos: Array.isArray(g?.serialNos) ? g.serialNos : [],
+        }))
+        .filter((g) => g.serialNos.length > 0)
+    : [];
+  const hasBoxGroups = rawBoxGroups.length > 0;
+  const rawSerials = hasBoxGroups
+    ? rawBoxGroups.flatMap((g) => g.serialNos)
+    : Array.isArray(input.serialNos)
+    ? input.serialNos
+    : [];
   if (rawSerials.length === 0) {
     throw createSerialCapacityError('At least one valid charger serial number is required.');
   }
@@ -25325,9 +25349,22 @@ export async function bulkInwardChargerExcel(
     throw createSerialCapacityError('Maximum 3,000 charger serial numbers can be imported per batch.');
   }
 
+  const validationRows = hasBoxGroups
+    ? rawBoxGroups.flatMap((g, colIndex) => {
+        const colLabel = excelColIndexToLabel(colIndex);
+        return g.serialNos.map((v, rowIdx) => ({
+          rowNumber: rowIdx + 2,
+          colIndex,
+          colLabel,
+          boxName: g.boxName,
+          value: v,
+        }));
+      })
+    : rawSerials.map((v, idx) => ({ rowNumber: idx + 1, value: v }));
+
   const out = await withAtomicChargerBoxStore('bulkInwardChargerExcel', async (store) => {
     const validation = validateChargerSerialBatch(
-      rawSerials.map((v, idx) => ({ rowNumber: idx + 1, value: v })),
+      validationRows,
       store.chargerSerials,
       store.chargerBoxes,
       branchId,
@@ -25343,11 +25380,32 @@ export async function bulkInwardChargerExcel(
       throw err;
     }
 
-    const { boxChunks, looseSerials } = partitionSerialsIntoBoxes(
-      validation.validSerials,
-      autoCreateBoxes,
-      CHARGER_BOX_CAPACITY
-    );
+    let boxChunks: Array<{ boxName?: string; serialNos: string[] }> = [];
+    let looseSerials: string[] = [];
+    if (hasBoxGroups) {
+      let cursor = 0;
+      const normalizedGroups = rawBoxGroups.map((g) => {
+        const count = g.serialNos.length;
+        const slice = validation.validSerials.slice(cursor, cursor + count);
+        cursor += count;
+        return { boxName: g.boxName, serialNos: slice };
+      });
+      const partitioned = partitionColumnGroupsIntoBoxes(
+        normalizedGroups,
+        autoCreateBoxes,
+        CHARGER_BOX_CAPACITY
+      );
+      boxChunks = partitioned.boxChunks;
+      looseSerials = partitioned.looseSerials;
+    } else {
+      const partitioned = partitionSerialsIntoBoxes(
+        validation.validSerials,
+        autoCreateBoxes,
+        CHARGER_BOX_CAPACITY
+      );
+      boxChunks = partitioned.boxChunks.map((serialNos) => ({ serialNos }));
+      looseSerials = partitioned.looseSerials;
+    }
     const colMatch = store.chargerColumns.find((c) => c.id === modelId);
     const modelName = String(input.modelName || colMatch?.name || modelId).trim();
     const branchName = BRANCHES.find((b) => b.id === branchId)?.name || branchId;
@@ -25360,17 +25418,18 @@ export async function bulkInwardChargerExcel(
 
     for (const chunk of boxChunks) {
       const boxCode = generateNextChargerBoxCode(nextBoxes);
+      const uploadedBoxName = chunk.boxName;
       const box: ChargerBox = {
         id: boxCode,
         boxCode,
-        boxName: `${boxCode} (${modelName})`,
+        boxName: uploadedBoxName || `${boxCode} (${modelName})`,
         productType: 'charger',
         modelId,
         modelName,
         capacity: CHARGER_BOX_CAPACITY,
         branchId,
         status: 'full',
-        serialNos: chunk,
+        serialNos: chunk.serialNos,
         supplier: input.supplier?.trim() || undefined,
         referenceNo: input.referenceNo?.trim() || undefined,
         inwardDate,
@@ -25383,14 +25442,14 @@ export async function bulkInwardChargerExcel(
       createdBoxes.push(box);
 
       const boxCause = [
-        `Excel Box Inward ${boxCode} (${chunk.length} ${modelName})`,
+        `Excel Box Inward ${boxCode}${uploadedBoxName ? ` [${uploadedBoxName}]` : ''} (${chunk.serialNos.length} ${modelName})`,
         input.supplier?.trim() ? `Supplier: ${input.supplier.trim()}` : '',
         input.referenceNo?.trim() ? `Ref: ${input.referenceNo.trim()}` : '',
       ]
         .filter(Boolean)
         .join(' · ');
 
-      for (const sn of chunk) {
+      for (const sn of chunk.serialNos) {
         const prev = nextSerials[sn];
         const hist: BatteryMovementEvent[] = Array.isArray(prev?.history) ? [...prev.history] : [];
         hist.push({
@@ -25402,7 +25461,9 @@ export async function bulkInwardChargerExcel(
           partner: input.supplier?.trim() || 'Excel Import',
           vehicleOrLocation: branchName,
           branchId,
-          notes: `Auto-grouped into ${boxCode}`,
+          notes: uploadedBoxName
+            ? `Auto-grouped into ${boxCode} (${uploadedBoxName})`
+            : `Auto-grouped into ${boxCode}`,
           performedBy: cleanActor,
         });
         nextSerials[sn] = {
@@ -25433,8 +25494,8 @@ export async function bulkInwardChargerExcel(
         referenceNumber: input.referenceNo?.trim() || undefined,
         partner: input.supplier?.trim() || undefined,
         remarks: boxCause,
-        serialNos: chunk,
-        quantity: chunk.length,
+        serialNos: chunk.serialNos,
+        quantity: chunk.serialNos.length,
         date: inwardDate,
         performedBy: cleanActor,
         status: 'completed',
@@ -25488,7 +25549,13 @@ export async function bulkInwardChargerExcel(
     const summaryCause = [
       `Excel Charger Inward: ${totalInwarded} ${modelName}`,
       createdBoxes.length > 0
-        ? `(${createdBoxes.length} box(es): ${createdBoxes.map((b) => b.boxCode).join(', ')}${looseSerials.length > 0 ? ` + ${looseSerials.length} loose` : ''})`
+        ? `(${createdBoxes.length} box(es): ${createdBoxes
+            .map((b) =>
+              b.boxName && b.boxName !== `${b.boxCode} (${modelName})`
+                ? `${b.boxCode} (${b.boxName})`
+                : b.boxCode
+            )
+            .join(', ')}${looseSerials.length > 0 ? ` + ${looseSerials.length} loose` : ''})`
         : '(loose chargers)',
       input.supplier?.trim() ? `Supplier: ${input.supplier.trim()}` : '',
       input.referenceNo?.trim() ? `Ref: ${input.referenceNo.trim()}` : '',

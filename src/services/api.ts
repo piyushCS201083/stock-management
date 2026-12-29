@@ -6685,6 +6685,7 @@ export async function apiCreateChargerBox(payload: {
 
 export async function apiExcelInwardChargerBoxes(payload: {
   serialNos: string[];
+  boxGroups?: Array<{ boxName?: string; serialNos: string[] }>;
   modelId: string;
   modelName: string;
   branchId: string;
