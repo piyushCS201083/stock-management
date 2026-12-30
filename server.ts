@@ -986,6 +986,15 @@ app.post('/api/admin/movements/delete', requireAdmin, async (req, res) => {
     extraDeleted.forEach((sn) => {
       broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: sn });
     });
+    if (
+      result.category === 'charger' &&
+      (result.updatedChargerBoxes || result.deletedSerial || (result.reconciledDeletedSerials?.length || 0) > 0)
+    ) {
+      broadcastRealtime('CHARGER_BOXES_UPDATED', {
+        reason: 'admin_movement_delete',
+        ...(result.updatedChargerBoxes ? { boxes: result.updatedChargerBoxes } : {}),
+      });
+    }
     if (result.item && !result.deletedSerial && !extraDeleted.has(result.item.serialNo.trim().toUpperCase())) {
       broadcastRealtime(`${prefix}SERIAL_UPDATED`, {
         ...result.item,
@@ -1045,6 +1054,12 @@ app.post('/api/admin/transactions/delete', requireAdmin, async (req, res) => {
       seenDeleted.add(normSn);
       broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: normSn });
     });
+    if (result.category === 'charger' && (result.updatedChargerBoxes || seenDeleted.size > 0)) {
+      broadcastRealtime('CHARGER_BOXES_UPDATED', {
+        reason: 'admin_tx_delete',
+        ...(result.updatedChargerBoxes ? { boxes: result.updatedChargerBoxes } : {}),
+      });
+    }
     (result.serialUpdates || []).forEach((item) => {
       const normSn = String(item?.serialNo || '').trim().toUpperCase();
       if (!normSn) return;
@@ -2841,12 +2856,20 @@ app.delete('/api/charger-serials/:serialNo', requireBranchAccess, requireBranchC
     if (delRes.success) {
       invalidateCacheTags(['charger_boxes']);
       broadcastRealtime('CHARGER_SERIAL_DELETED', { serialNo: normSerial }, existing ? [bId] : undefined);
+      if (delRes.updatedChargerBoxes) {
+        broadcastRealtime(
+          'CHARGER_BOXES_UPDATED',
+          { boxes: delRes.updatedChargerBoxes, reason: 'charger_serial_deleted', serialNo: normSerial },
+          existing ? [bId] : undefined
+        );
+      }
     }
     res.json({
       success: delRes.success,
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : delRes.persistedToRemote,
       remoteError: delRes.remoteError,
+      ...(delRes.updatedChargerBoxes ? { boxUpdated: true } : {}),
     });
   } catch (err: any) {
     res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });

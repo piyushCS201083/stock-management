@@ -4506,56 +4506,152 @@ export async function bulkSaveChargerSerials(
   return res.items;
 }
 
+function detachSerialsFromChargerBoxesMap(
+  boxesMap: Record<string, ChargerBox>,
+  serialNos: string[],
+  remainingSerialsMap: Record<string, BatterySerialItem>,
+  nowIso: string
+): {
+  changed: boolean;
+  nextBoxes: Record<string, ChargerBox>;
+  affectedBoxIds: string[];
+} {
+  const targets = new Set(
+    serialNos.map((sn) => normalizeChargerSerial(sn)).filter(Boolean)
+  );
+  if (targets.size === 0 || !boxesMap || Object.keys(boxesMap).length === 0) {
+    return { changed: false, nextBoxes: boxesMap || {}, affectedBoxIds: [] };
+  }
+
+  let changed = false;
+  const nextBoxes: Record<string, ChargerBox> = { ...boxesMap };
+  const affectedBoxIds: string[] = [];
+
+  for (const [key, box] of Object.entries(boxesMap)) {
+    if (!box || !Array.isArray(box.serialNos) || box.serialNos.length === 0) continue;
+    const filtered = box.serialNos.filter((sn) => !targets.has(normalizeChargerSerial(sn)));
+    if (filtered.length === box.serialNos.length) continue;
+
+    changed = true;
+    affectedBoxIds.push(box.id || key);
+
+    const updatedBase: ChargerBox = {
+      ...box,
+      serialNos: filtered,
+      updatedAt: nowIso,
+    };
+
+    if (filtered.length === 0) {
+      nextBoxes[key] = {
+        ...updatedBase,
+        status: 'empty',
+        activeTransferId: undefined,
+        destinationBranchId: undefined,
+      };
+    } else {
+      const summary = computeChargerBoxSummary(updatedBase, remainingSerialsMap);
+      nextBoxes[key] = {
+        ...updatedBase,
+        status: summary.status,
+      };
+    }
+  }
+
+  return { changed, nextBoxes, affectedBoxIds };
+}
+
 export async function deleteChargerSerial(serialNo: string): Promise<{
   success: boolean;
   persistedToRemote: boolean;
   remoteError?: string;
+  updatedChargerBoxes?: Record<string, ChargerBox>;
 }> {
   if (typeof serialNo !== 'string' || !serialNo.trim()) {
     return { success: false, persistedToRemote: false, remoteError: 'Valid serialNo is required' };
   }
   const cleanRaw = serialNo.trim();
   const norm = cleanRaw.toUpperCase();
+  const nowIso = new Date().toISOString();
   try {
-    return await withOrderedDbKeyLocks(['atomic:charger_box_store', 'meta:charger_serials'], async () => {
-      const existingAll = await getAllChargerSerials();
-      let existingItem: BatterySerialItem | undefined;
-      Object.keys(existingAll).forEach((k) => {
-        if (k === serialNo || k === cleanRaw || k.trim().toUpperCase() === norm) {
-          existingItem = existingItem || existingAll[k];
-          delete existingAll[k];
-        }
-      });
-      const res = await writeMetadataValue('charger_serials', existingAll, `deleteChargerSerial:${norm}`);
-      const success = isStrictRemoteRequired() ? res.persistedToRemote : true;
-      if (success && existingItem) {
-        try {
-          await recordSyncTombstone('charger_serial', norm, existingItem.branchId, 'charger');
-        } catch (err: any) {
-          if (isStrictRemoteRequired()) {
-            throw new Error(err?.message || 'Tombstone persistence failed');
-          }
-        }
-      }
-      if (!isStrictRemoteRequired() || res.persistedToRemote) {
-        mirrorToLocalFile((local) => {
-          const chSerials = local.chargerSerials;
-          if (chSerials) {
-            Object.keys(chSerials).forEach((k) => {
-              if (k === serialNo || k === cleanRaw || k.trim().toUpperCase() === norm) {
-                delete chSerials[k];
-              }
-            });
+    const out = await withAtomicChargerBoxStore(
+      `deleteChargerSerial:${norm}`,
+      async (store) => {
+        const nextSerials: Record<string, BatterySerialItem> = { ...store.chargerSerials };
+        let existingItem: BatterySerialItem | undefined;
+        Object.keys(nextSerials).forEach((k) => {
+          if (k === serialNo || k === cleanRaw || k.trim().toUpperCase() === norm) {
+            existingItem = existingItem || nextSerials[k];
+            delete nextSerials[k];
           }
         });
+
+        const detached = detachSerialsFromChargerBoxesMap(
+          store.chargerBoxes,
+          [norm],
+          nextSerials,
+          nowIso
+        );
+
+        const updates: Array<{ key: string; value: any }> = [];
+        if (existingItem || detached.changed) {
+          updates.push({ key: 'charger_serials', value: nextSerials });
+        }
+        if (detached.changed) {
+          updates.push({ key: 'charger_boxes', value: detached.nextBoxes });
+        }
+
+        return {
+          updates,
+          value: {
+            existingItem,
+            detached,
+            nextSerials,
+          },
+        };
+      },
+      {
+        afterWrites: async (val) => {
+          if (val.existingItem) {
+            try {
+              await recordSyncTombstone('charger_serial', norm, val.existingItem.branchId, 'charger');
+            } catch (err: any) {
+              if (isStrictRemoteRequired()) {
+                throw new Error(err?.message || 'Tombstone persistence failed');
+              }
+            }
+          }
+        },
       }
-      return { success, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
-    });
+    );
+
+    const success = isStrictRemoteRequired() ? out.persistedToRemote : true;
+    if (!isStrictRemoteRequired() || out.persistedToRemote) {
+      mirrorToLocalFile((local) => {
+        const chSerials = local.chargerSerials;
+        if (chSerials) {
+          Object.keys(chSerials).forEach((k) => {
+            if (k === serialNo || k === cleanRaw || k.trim().toUpperCase() === norm) {
+              delete chSerials[k];
+            }
+          });
+        }
+        if (out.value.detached.changed) {
+          local.chargerBoxes = out.value.detached.nextBoxes;
+        }
+      });
+    }
+
+    return {
+      success,
+      persistedToRemote: out.persistedToRemote,
+      remoteError: out.remoteError,
+      ...(out.value.detached.changed ? { updatedChargerBoxes: out.value.detached.nextBoxes } : {}),
+    };
   } catch (err: any) {
     return {
       success: false,
       persistedToRemote: false,
-      remoteError: err?.message || 'Tombstone persistence failed',
+      remoteError: err?.message || 'Failed to delete charger serial',
     };
   }
 }
@@ -12503,6 +12599,7 @@ async function removeSerialMovementEventForUndo(
 ): Promise<{
   deletedSerialNo?: string;
   updatedItem?: BatterySerialItem;
+  updatedChargerBoxes?: Record<string, ChargerBox>;
   persistedToRemote: boolean;
   remoteError?: string;
 }> {
@@ -12545,7 +12642,12 @@ async function removeSerialMovementEventForUndo(
 
   const nextHistory = history.filter((_, i) => i !== idx);
   if (nextHistory.length === 0) {
-    let delRes: { success: boolean; persistedToRemote: boolean; remoteError?: string };
+    let delRes: {
+      success: boolean;
+      persistedToRemote: boolean;
+      remoteError?: string;
+      updatedChargerBoxes?: Record<string, ChargerBox>;
+    };
     if (category === 'battery') delRes = await deleteSerial(existing.serialNo, existing.branchId);
     else if (category === 'charger') delRes = await deleteChargerSerial(existing.serialNo);
     else if (category === 'vehicle') delRes = await deleteVehicleSerial(existing.serialNo);
@@ -12558,6 +12660,7 @@ async function removeSerialMovementEventForUndo(
     const actuallyDeleted = delRes.success && (!isStrictRemoteRequired() || delRes.persistedToRemote);
     return {
       deletedSerialNo: actuallyDeleted ? existing.serialNo : undefined,
+      updatedChargerBoxes: delRes.updatedChargerBoxes,
       persistedToRemote: delRes.persistedToRemote,
       remoteError: delRes.remoteError,
     };
@@ -13141,16 +13244,16 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
   }> = [];
 
   for (const category of targetCategories) {
-    const lockKey =
+    const lockKeys =
       category === 'battery'
-        ? 'serials:bulk'
+        ? ['serials:bulk']
         : category === 'charger'
-        ? 'meta:charger_serials'
+        ? ['atomic:charger_box_store', 'meta:charger_serials']
         : category === 'vehicle'
-        ? 'meta:vehicle_serials'
-        : `meta:${COMPONENT_META_KEYS[category as FactoryComponentCategoryId].serialsKey}`;
+        ? ['meta:vehicle_serials']
+        : [`meta:${COMPONENT_META_KEYS[category as FactoryComponentCategoryId].serialsKey}`];
 
-    const removedForCat = await withDbKeyLock(lockKey, () =>
+    const removedForCat = await withOrderedDbKeyLocks(lockKeys, () =>
       supabaseMetaReadSnapshots.run(new Map(), async () => {
         await assertRemoteDbReadyIfConfigured();
 
@@ -13438,24 +13541,67 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
             exists: Object.keys(serialsMap || {}).length > 0,
             data: Object.keys(serialsMap || {}).length > 0 ? deepCloneJson(serialsMap) : null,
           };
-        const writeRes = await writeMetadataValue(
-          metaKey,
-          remaining,
-          `reconcileSerials:${category}:${keysToRemove.length}`,
-          {
-            strictErrors: options?.strictErrors,
-            deferBackup: Boolean(options?.deferEffects),
-            expected: metaExpected,
+        let detachedBoxes: {
+          changed: boolean;
+          nextBoxes: Record<string, ChargerBox>;
+          affectedBoxIds: string[];
+        } | null = null;
+        let writeRes: { persistedToRemote: boolean; remoteError?: string };
+        if (category === 'charger' && keysToRemove.length > 0) {
+          const existingBoxes = await getChargerBoxes();
+          const boxesExpected =
+            supabaseMetaReadSnapshots.getStore()?.get('charger_boxes') ?? {
+              exists: Object.keys(existingBoxes || {}).length > 0,
+              data: Object.keys(existingBoxes || {}).length > 0 ? deepCloneJson(existingBoxes) : null,
+            };
+          detachedBoxes = detachSerialsFromChargerBoxesMap(
+            existingBoxes,
+            removedMeta.map((r) => r.serialNo),
+            remaining,
+            new Date().toISOString()
+          );
+          if (detachedBoxes.changed) {
+            writeRes = await writeMetadataBatch(
+              [
+                { key: metaKey, value: remaining, expected: metaExpected },
+                { key: 'charger_boxes', value: detachedBoxes.nextBoxes, expected: boxesExpected },
+              ],
+              `reconcileSerials:${category}:${keysToRemove.length}`
+            );
+          } else {
+            writeRes = await writeMetadataValue(
+              metaKey,
+              remaining,
+              `reconcileSerials:${category}:${keysToRemove.length}`,
+              {
+                strictErrors: options?.strictErrors,
+                deferBackup: Boolean(options?.deferEffects),
+                expected: metaExpected,
+              }
+            );
           }
-        );
+        } else {
+          writeRes = await writeMetadataValue(
+            metaKey,
+            remaining,
+            `reconcileSerials:${category}:${keysToRemove.length}`,
+            {
+              strictErrors: options?.strictErrors,
+              deferBackup: Boolean(options?.deferEffects),
+              expected: metaExpected,
+            }
+          );
+        }
         if ((isStrictRemoteRequired() || (options?.strictErrors && isRemoteDbConfigured())) && !writeRes.persistedToRemote) {
           throw new Error(writeRes.remoteError || `Failed to persist reconciled ${category} serials`);
         }
         if (!options?.deferLocalMirror && (!isStrictRemoteRequired() || writeRes.persistedToRemote)) {
           if (options?.strictErrors && !isRemoteDbConfigured()) {
             const local = readLocalFileStrictForReconciliation();
-            if (category === 'charger') local.chargerSerials = remaining;
-            else if (category === 'vehicle') local.vehicleSerials = remaining;
+            if (category === 'charger') {
+              local.chargerSerials = remaining;
+              if (detachedBoxes?.changed) local.chargerBoxes = detachedBoxes.nextBoxes;
+            } else if (category === 'vehicle') local.vehicleSerials = remaining;
             else {
               const field =
                 COMPONENT_META_KEYS[category as FactoryComponentCategoryId].localSerialsField;
@@ -13464,8 +13610,10 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
             writeJsonFileAtomically(getActiveDataFile(), JSON.stringify(local, null, 2));
           } else {
             mirrorToLocalFile((local) => {
-              if (category === 'charger') local.chargerSerials = remaining;
-              else if (category === 'vehicle') local.vehicleSerials = remaining;
+              if (category === 'charger') {
+                local.chargerSerials = remaining;
+                if (detachedBoxes?.changed) local.chargerBoxes = detachedBoxes.nextBoxes;
+              } else if (category === 'vehicle') local.vehicleSerials = remaining;
               else {
                 const field =
                   COMPONENT_META_KEYS[category as FactoryComponentCategoryId].localSerialsField;
@@ -14619,6 +14767,7 @@ export async function adminDeleteSerialMovement(input: {
   reconciledDeletedSerials?: string[];
   item?: BatterySerialItem;
   updatedRecords: DayRecord[];
+  updatedChargerBoxes?: Record<string, ChargerBox>;
   persistedToRemote: boolean;
   remoteError?: string;
 }> {
@@ -14653,9 +14802,15 @@ export async function adminDeleteSerialMovement(input: {
   let serialRemoteError: string | undefined;
   let deletedSerial = false;
   let savedItem: BatterySerialItem | undefined;
+  let updatedChargerBoxes: Record<string, ChargerBox> | undefined;
 
   if (nextHistory.length === 0) {
-    let delRes: { success: boolean; persistedToRemote: boolean; remoteError?: string };
+    let delRes: {
+      success: boolean;
+      persistedToRemote: boolean;
+      remoteError?: string;
+      updatedChargerBoxes?: Record<string, ChargerBox>;
+    };
     if (category === 'battery') {
       delRes = await deleteSerial(existing.serialNo);
     } else if (category === 'charger') {
@@ -14671,6 +14826,7 @@ export async function adminDeleteSerialMovement(input: {
     deletedSerial = true;
     serialPersisted = delRes.persistedToRemote;
     serialRemoteError = delRes.remoteError;
+    updatedChargerBoxes = delRes.updatedChargerBoxes;
   } else {
     const recomputed = recomputeSerialFromHistory(existing, nextHistory, 'admin');
     const saveRes = await overwriteSerialExact(category, recomputed);
@@ -14730,6 +14886,7 @@ export async function adminDeleteSerialMovement(input: {
     reconciledDeletedSerials: reconciled.removed.map((r) => r.serialNo),
     ...(savedItem ? { item: savedItem } : {}),
     updatedRecords: ledgerRes.updatedRecords,
+    ...(updatedChargerBoxes ? { updatedChargerBoxes } : {}),
     persistedToRemote,
     remoteError,
   };
@@ -14748,6 +14905,7 @@ export async function adminDeleteLedgerTransaction(input: {
   updatedRecords: DayRecord[];
   serialUpdates: BatterySerialItem[];
   serialDeletions: string[];
+  updatedChargerBoxes?: Record<string, ChargerBox>;
   persistedToRemote: boolean;
   remoteError?: string;
 }> {
@@ -14791,6 +14949,7 @@ export async function adminDeleteLedgerTransaction(input: {
 
   const serialUpdates: BatterySerialItem[] = [];
   const serialDeletions: string[] = [];
+  let updatedChargerBoxes: Record<string, ChargerBox> | undefined;
   let serialPersisted = true;
   let serialError: string | undefined;
 
@@ -14815,6 +14974,9 @@ export async function adminDeleteLedgerTransaction(input: {
       if (!sRes.persistedToRemote) {
         serialPersisted = false;
         if (sRes.remoteError) serialError = sRes.remoteError;
+      }
+      if (sRes.updatedChargerBoxes) {
+        updatedChargerBoxes = sRes.updatedChargerBoxes;
       }
       if (sRes.deletedSerialNo) {
         serialDeletions.push(sRes.deletedSerialNo);
@@ -14856,6 +15018,7 @@ export async function adminDeleteLedgerTransaction(input: {
     updatedRecords: ledgerRes.updatedRecords,
     serialUpdates,
     serialDeletions,
+    ...(updatedChargerBoxes ? { updatedChargerBoxes } : {}),
     persistedToRemote,
     remoteError,
   };
@@ -24829,7 +24992,10 @@ async function withAtomicChargerBoxStore<T>(
     updates: Array<{ key: string; value: any }>;
     value: T;
   }>,
-  options?: { includeBranchTransfers?: boolean }
+  options?: {
+    includeBranchTransfers?: boolean;
+    afterWrites?: (value: T) => Promise<void>;
+  }
 ): Promise<{ value: T; persistedToRemote: boolean; remoteError?: string }> {
   const lockKeys = options?.includeBranchTransfers
     ? ['meta:branch_transfers', 'atomic:charger_box_store', 'meta:charger_ledgers', 'meta:charger_serials']
@@ -24891,6 +25057,9 @@ async function withAtomicChargerBoxStore<T>(
             [entry.key, JSON.stringify(entry.value)]
           );
         }
+        if (options?.afterWrites) {
+          await options.afterWrites(out.value);
+        }
         return out;
       };
 
@@ -24909,10 +25078,26 @@ async function withAtomicChargerBoxStore<T>(
       }
 
       const client = await pgPool.connect();
+      const txCtx: PgTxContext = {
+        client,
+        heldLocks: new Set(inProcessLockStorage.getStore() || []),
+        savepointSeq: 0,
+        aborted: false,
+        pendingTombstones: [],
+      };
       try {
         await client.query('BEGIN');
-        const out = await runWithClient(client, null);
+        const out = await pgTxStorage.run(txCtx, () => runWithClient(client, txCtx));
         await client.query('COMMIT');
+        if (txCtx.pendingTombstones.length > 0) {
+          for (const tb of txCtx.pendingTombstones) {
+            memoryTombstones.unshift(tb);
+          }
+          if (memoryTombstones.length > MAX_TOMBSTONES) {
+            memoryTombstones = memoryTombstones.slice(0, MAX_TOMBSTONES);
+          }
+          setTombstonesTracked(memoryTombstones.length);
+        }
         lastVerifiedAt = new Date().toISOString();
         supabaseLastError = '';
         scheduleCloudSpaceBackup(reason);
@@ -24946,10 +25131,16 @@ async function withAtomicChargerBoxStore<T>(
     });
 
     if (out.updates.length === 0) {
+      if (options?.afterWrites) {
+        await options.afterWrites(out.value);
+      }
       return { value: out.value, persistedToRemote: isRemoteDbConfigured() };
     }
 
     const writeRes = await writeMetadataBatch(out.updates, reason);
+    if (options?.afterWrites && (!isStrictRemoteRequired() || writeRes.persistedToRemote)) {
+      await options.afterWrites(out.value);
+    }
     return {
       value: out.value,
       persistedToRemote: writeRes.persistedToRemote,
@@ -25346,7 +25537,13 @@ export async function createAndInwardChargerBox(
     };
 
     const nextLedgers = { ...store.chargerLedgers, [ledgerKey]: updatedLedger };
-    const nextBoxes = { ...store.chargerBoxes, [box.id]: box };
+    const healedBoxes = detachSerialsFromChargerBoxesMap(
+      store.chargerBoxes,
+      cleanSerials,
+      store.chargerSerials,
+      now
+    );
+    const nextBoxes = { ...healedBoxes.nextBoxes, [box.id]: box };
     const transaction: ChargerBoxTransaction = {
       id: `btx_in_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       boxId: box.id,
@@ -25538,7 +25735,13 @@ export async function bulkInwardChargerExcel(
     const branchName = BRANCHES.find((b) => b.id === branchId)?.name || branchId;
     const now = new Date().toISOString();
 
-    const nextBoxes = { ...store.chargerBoxes };
+    const healedBoxes = detachSerialsFromChargerBoxesMap(
+      store.chargerBoxes,
+      validation.validSerials,
+      store.chargerSerials,
+      now
+    );
+    const nextBoxes = { ...healedBoxes.nextBoxes };
     const nextBoxTx = [...store.chargerBoxTransactions];
     const nextSerials = { ...store.chargerSerials };
     const createdBoxes: ChargerBox[] = [];

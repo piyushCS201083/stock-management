@@ -109,10 +109,11 @@ export const ChargerBoxPanel: React.FC<ChargerBoxPanelProps> = ({
     [availableBranches]
   );
 
-  // Map every serial to its box code (for Individual Serial View)
+  // Map every active serial to its non-empty box code (for Individual Serial View)
   const serialToBoxMap = useMemo(() => {
     const map = new Map<string, ChargerBoxSummary>();
     boxes.forEach((b) => {
+      if (b.status === 'empty') return;
       b.serialNos.forEach((sn) => {
         map.set(sn.trim().toUpperCase(), b);
       });

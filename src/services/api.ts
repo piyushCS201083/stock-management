@@ -3391,6 +3391,7 @@ export async function apiDeleteChargerSerial(serialNo: string): Promise<boolean>
       }
       removePendingChargerSerialSyncKey(clean);
       broadcastLocalRealtimeEvent('CHARGER_SERIAL_DELETED', { serialNo: clean });
+      broadcastLocalRealtimeEvent('CHARGER_BOXES_UPDATED', { reason: 'charger_serial_deleted', serialNo: clean });
       return true;
     }
   } catch (err) {

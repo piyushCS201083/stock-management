@@ -292,22 +292,25 @@ export function validateChargerSerialBatch(
   targetBranchId: string,
   autoCreateBoxes = true
 ): SerialValidationResult {
-  const serialToBox = new Map<string, ChargerBox>();
-  Object.values(existingBoxes || {}).forEach((box) => {
-    if (!box || !Array.isArray(box.serialNos)) return;
-    box.serialNos.forEach((sn) => {
-      const norm = normalizeChargerSerial(sn);
-      if (norm && !serialToBox.has(norm)) {
-        serialToBox.set(norm, box);
-      }
-    });
-  });
-
   const existingByUpper = new Map<string, BatterySerialItem>();
   Object.entries(existingSerials || {}).forEach(([k, item]) => {
     if (!item) return;
     const norm = normalizeChargerSerial(item.serialNo || k);
     if (norm) existingByUpper.set(norm, item);
+  });
+
+  const serialToBox = new Map<string, ChargerBox>();
+  Object.values(existingBoxes || {}).forEach((box) => {
+    if (!box || !Array.isArray(box.serialNos)) return;
+    if (box.status === 'empty') return;
+    box.serialNos.forEach((sn) => {
+      const norm = normalizeChargerSerial(sn);
+      if (!norm || serialToBox.has(norm)) return;
+      const activeRec = existingByUpper.get(norm);
+      // Only enforce box ownership when the serial genuinely exists as active (non-deleted, non-dispatched) stock.
+      if (!activeRec || activeRec.status === 'dispatched') return;
+      serialToBox.set(norm, box);
+    });
   });
 
   const seen = new Set<string>();

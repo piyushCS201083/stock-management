@@ -3238,6 +3238,7 @@ export default function App() {
           saveLocalChargerSerials(copy);
           return copy;
         });
+        setChargerBoxRefreshTrigger((n) => n + 1);
       },
       onChargerBoxesUpdated: () => {
         setChargerBoxRefreshTrigger((n) => n + 1);
