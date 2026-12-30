@@ -23882,8 +23882,15 @@ export async function applyReconciliationWithReport(options: {
 
       // Persist deletion tombstones strictly inside SAME PostgreSQL transaction
       // (failure rolls back ALL inventory mutations AND the audit record!)
-      if (reconciled.removed.length > 0) {
-        await recordBulkRemovedTombstones(reconciled.removed, {
+      const allRemovedForTombstones = [
+        ...reconciled.removed,
+        ...(purged?.removedSyntheticSerials || []).map((s) => ({
+          ...s,
+          modelId: '',
+        })),
+      ];
+      if (allRemovedForTombstones.length > 0) {
+        await recordBulkRemovedTombstones(allRemovedForTombstones, {
           strictErrors: true,
           deferInMemory: true,
           strictTableOnly: true,
@@ -23963,7 +23970,13 @@ export async function applyReconciliationWithReport(options: {
       }
 
       const tombstones = buildDeduplicatedTombstoneEntries(
-        plan.reconciled.removed,
+        [
+          ...plan.reconciled.removed,
+          ...(plan.purged?.removedSyntheticSerials || []).map((s) => ({
+            ...s,
+            modelId: '',
+          })),
+        ],
         auditRecord.correctedAt
       );
 
@@ -24166,7 +24179,13 @@ export async function applyReconciliationWithReport(options: {
       }
 
       const tombstoneEntries = buildDeduplicatedTombstoneEntries(
-        reconciled.removed,
+        [
+          ...reconciled.removed,
+          ...(purged?.removedSyntheticSerials || []).map((s) => ({
+            ...s,
+            modelId: '',
+          })),
+        ],
         pendingAuditRecord.correctedAt
       ).map((t, idx) => {
         const entry: SyncTombstoneEntry = {

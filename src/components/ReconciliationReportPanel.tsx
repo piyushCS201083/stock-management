@@ -10,6 +10,7 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
   XCircle,
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
@@ -145,6 +146,8 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
 
   // Bulk confirmed reconciliation action state
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [purgeConfirmOpen, setPurgeConfirmOpen] = useState(false);
+  const [purgeConfirmText, setPurgeConfirmText] = useState('');
   const [applying, setApplying] = useState(false);
   const [applyBanner, setApplyBanner] = useState<{ message: string; auditId?: string } | null>(null);
 
@@ -391,6 +394,61 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
     onDataReload();
   };
 
+  const handlePurgeSerialLessStock = async () => {
+    if (!report?.reportId || !report?.snapshotVersion) {
+      setError('A fresh reconciliation report with snapshot version is required before deleting serial-less stock.');
+      setPurgeConfirmOpen(false);
+      setPurgeConfirmText('');
+      return;
+    }
+    if (purgeConfirmText.trim().toUpperCase() !== 'DELETE') {
+      return;
+    }
+    setApplying(true);
+    setError(null);
+    setApplyBanner(null);
+    const categories = categoryFilter !== 'all' ? [categoryFilter as StockCategoryId] : undefined;
+    const res = await apiApplyReconciliation(adminToken, {
+      confirmedByAdmin: true,
+      categories,
+      branchId: branchFilter || undefined,
+      purgeSerialLess: true,
+      reportId: report.reportId,
+      expectedSnapshotVersion: report.snapshotVersion,
+      reason: 'Admin-confirmed permanent deletion of serial-less stock and synthetic serials',
+    });
+    setApplying(false);
+    setPurgeConfirmOpen(false);
+    setPurgeConfirmText('');
+    if (res.unauthorized) {
+      onUnauthorized?.();
+      return;
+    }
+    if (!res.success || !res.report) {
+      if (res.stale) {
+        setStaleReportDetected(true);
+      }
+      setError(res.error || 'Serial-less stock cleanup failed');
+      return;
+    }
+    setReport(res.report);
+    setStaleReportDetected(false);
+    const removedExcess = res.reconciled?.removedCount || 0;
+    const removedSynthetic = res.purged?.removedSyntheticSerials?.length || 0;
+    const purgedLedgers = res.purged?.purgedStockEntries?.length || 0;
+    const totalPurgedUnits = (res.purged?.purgedStockEntries || []).reduce(
+      (sum, entry) => sum + Math.max(0, Number(entry.purgedUnits || 0)),
+      0
+    );
+    const msg =
+      removedSynthetic > 0 || purgedLedgers > 0 || removedExcess > 0
+        ? `Permanently removed ${totalPurgedUnits} serial-less stock unit(s) across ${purgedLedgers} ledger slot(s), ${removedSynthetic} synthetic serial(s), and ${removedExcess} excess/zero-stock serial(s).`
+        : 'Serial-less stock check complete. No serial-less stock or synthetic serials remained.';
+    setApplyBanner({ message: msg, auditId: res.correctionAuditId });
+    onShowToast(msg);
+    onDataReload();
+  };
+
   const summary = report?.summary;
   const secondaryCounts = useMemo(() => {
     if (!summary) return [];
@@ -448,7 +506,31 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
           </button>
           <button
             type="button"
-            onClick={() => setConfirmOpen(true)}
+            onClick={() => {
+              setConfirmOpen(false);
+              setPurgeConfirmOpen(true);
+              setPurgeConfirmText('');
+            }}
+            disabled={
+              loading ||
+              applying ||
+              !report ||
+              staleReportDetected ||
+              !report.reportId ||
+              !report.snapshotVersion
+            }
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-700 text-white text-xs font-semibold hover:bg-rose-800 disabled:opacity-40 cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>Delete Serial-Less Stock</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setPurgeConfirmOpen(false);
+              setPurgeConfirmText('');
+              setConfirmOpen(true);
+            }}
             disabled={
               loading ||
               applying ||
@@ -522,6 +604,57 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
             >
               {applying ? 'Reconciling...' : 'Confirm & Apply'}
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation bar for permanent deletion of serial-less stock & synthetic serials */}
+      {purgeConfirmOpen && (
+        <div className="bg-rose-50 border border-rose-300 rounded-lg p-3.5 flex flex-col gap-3 text-xs">
+          <div className="flex items-start gap-2.5 text-rose-950">
+            <Trash2 className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-bold">Confirm Permanent Deletion of Serial-Less Stock</div>
+              <p className="text-rose-900 mt-0.5">
+                Permanently deletes unbacked aggregate stock quantities without valid active serial numbers and removes synthetic placeholder serials
+                {categoryFilter !== 'all' ? ` in ${getCategoryMeta(categoryFilter as StockCategoryId).label}` : ' across all 6 categories'}
+                {branchFilter ? ` at ${getBranchName(branchFilter)}` : ''}. Valid serials, dispatched history, charger boxes, and manufacturing logs are preserved.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <label className="flex items-center gap-2 text-rose-900 font-semibold">
+              <span>Type DELETE to confirm:</span>
+              <input
+                type="text"
+                value={purgeConfirmText}
+                onChange={(e) => setPurgeConfirmText(e.target.value)}
+                placeholder="DELETE"
+                disabled={applying}
+                className="px-2.5 py-1 rounded border border-rose-300 bg-white text-slate-900 font-mono text-xs w-28 focus:outline-none focus:ring-2 focus:ring-rose-500"
+              />
+            </label>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setPurgeConfirmOpen(false);
+                  setPurgeConfirmText('');
+                }}
+                disabled={applying}
+                className="px-3 py-1.5 rounded-lg border border-rose-300 bg-white text-rose-900 font-semibold hover:bg-rose-100 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handlePurgeSerialLessStock}
+                disabled={applying || purgeConfirmText.trim().toUpperCase() !== 'DELETE'}
+                className="px-3 py-1.5 rounded-lg bg-rose-700 text-white font-semibold hover:bg-rose-800 disabled:opacity-50 cursor-pointer"
+              >
+                {applying ? 'Deleting...' : 'Permanently Delete'}
+              </button>
+            </div>
           </div>
         </div>
       )}

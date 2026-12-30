@@ -7048,6 +7048,19 @@ export async function apiApplyReconciliation(
     removed: Array<{ category: StockCategoryId; branchId: string; serialNo: string; modelId: string }>;
     skippedReason?: string;
   };
+  purged?: {
+    removedSyntheticSerials: Array<{ category: StockCategoryId; branchId: string; serialNo: string }>;
+    purgedStockEntries: Array<{
+      category: StockCategoryId;
+      branchId: string;
+      modelId: string;
+      beforeClosing: number;
+      afterClosing: number;
+      purgedUnits: number;
+    }>;
+    cleanedTransferItems: number;
+    skippedReason?: string;
+  };
   report?: ReconciliationReport;
   error?: string;
   unauthorized?: boolean;
@@ -7077,6 +7090,7 @@ export async function apiApplyReconciliation(
       requiresAdminConfirmation: Boolean(json.requiresAdminConfirmation),
       correctionAuditId: typeof json.correctionAuditId === 'string' ? json.correctionAuditId : undefined,
       reconciled: json.reconciled,
+      purged: json.purged,
       report: json.report,
     };
   } catch (err: any) {
