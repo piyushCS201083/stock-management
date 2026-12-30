@@ -1,0 +1,529 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import type { BatterySerialItem } from '../src/types/stock.ts';
+import {
+  __setDbAdaptersForTesting,
+  assertStrictRealSerialItem,
+  bulkSaveChargerSerialsWithStatus,
+  bulkSaveComponentSerialsWithStatus,
+  bulkSaveSerialsWithStatus,
+  bulkSaveVehicleSerialsWithStatus,
+  createBranchTransfer,
+  getAllSerials,
+  getSerial,
+  reconcileZeroStockAndExcessSerialsServer,
+  restoreFullDatabaseSnapshot,
+  saveChargerSerialWithStatus,
+  saveComponentSerialWithStatus,
+  saveSerialWithStatus,
+  saveVehicleSerialWithStatus,
+} from '../server/db.ts';
+
+class StrictSerialMockPgPool {
+  stock_records = new Map<string, any>();
+  battery_serials = new Map<string, any>();
+  battery_metadata = new Map<string, any>();
+  sync_tombstones: Array<any> = [];
+  audit_logs: Array<any> = [];
+  nextTombstoneId = 1;
+
+  private canonicalJson(v: any): string {
+    if (v === null || v === undefined) return 'null';
+    const parsed = JSON.parse(JSON.stringify(v));
+    const sort = (x: any): any => {
+      if (Array.isArray(x)) return x.map(sort);
+      if (x && typeof x === 'object') {
+        const out: Record<string, any> = {};
+        for (const k of Object.keys(x).sort()) out[k] = sort(x[k]);
+        return out;
+      }
+      return x;
+    };
+    return JSON.stringify(sort(parsed));
+  }
+
+  private async executeSql(sql: string, params?: any[]) {
+    const trimmed = sql.trim().replace(/\s+/g, ' ');
+    if (/^SELECT 1$/i.test(trimmed)) return { rows: [{ '?column?': 1 }], rowCount: 1 };
+    if (/^SELECT pg_advisory_xact_lock/i.test(trimmed)) return { rows: [{}], rowCount: 1 };
+    if (/^LOCK TABLE/i.test(trimmed)) return { rows: [], rowCount: 0 };
+
+    if (/^SELECT data FROM stock_records WHERE date = \$1/i.test(trimmed)) {
+      const row = this.stock_records.get(params![0]);
+      return { rows: row ? [{ data: structuredClone(row) }] : [], rowCount: row ? 1 : 0 };
+    }
+    if (/^SELECT date, data FROM stock_records/i.test(trimmed)) {
+      const rows = Array.from(this.stock_records.entries()).map(([date, data]) => ({
+        date,
+        data: structuredClone(data),
+      }));
+      return { rows, rowCount: rows.length };
+    }
+    if (/^INSERT INTO stock_records/i.test(trimmed)) {
+      const data = typeof params![1] === 'string' ? JSON.parse(params![1]) : params![1];
+      this.stock_records.set(params![0], structuredClone(data));
+      return { rows: [{ date: params![0] }], rowCount: 1 };
+    }
+    if (/^UPDATE stock_records SET data = \$2/i.test(trimmed)) {
+      if (!this.stock_records.has(params![0])) return { rows: [], rowCount: 0 };
+      const data = typeof params![1] === 'string' ? JSON.parse(params![1]) : params![1];
+      this.stock_records.set(params![0], structuredClone(data));
+      return { rows: [{ date: params![0] }], rowCount: 1 };
+    }
+
+    if (/^SELECT data FROM battery_serials WHERE serial_no = \$1/i.test(trimmed)) {
+      const row = this.battery_serials.get(params![0]);
+      return { rows: row ? [{ data: structuredClone(row) }] : [], rowCount: row ? 1 : 0 };
+    }
+    if (/^SELECT serial_no, data FROM battery_serials/i.test(trimmed)) {
+      const rows = Array.from(this.battery_serials.entries()).map(([serial_no, data]) => ({
+        serial_no,
+        data: structuredClone(data),
+      }));
+      return { rows, rowCount: rows.length };
+    }
+    if (/^INSERT INTO battery_serials/i.test(trimmed)) {
+      const sn = params![0];
+      if (/DO NOTHING/i.test(trimmed) && this.battery_serials.has(sn)) {
+        return { rows: [], rowCount: 0 };
+      }
+      const data = typeof params![1] === 'string' ? JSON.parse(params![1]) : params![1];
+      this.battery_serials.set(sn, structuredClone(data));
+      return { rows: [{ serial_no: sn }], rowCount: 1 };
+    }
+    if (/^UPDATE battery_serials SET data = \$2/i.test(trimmed)) {
+      const sn = params![0];
+      if (!this.battery_serials.has(sn)) return { rows: [], rowCount: 0 };
+      if (/IS NOT DISTINCT FROM \$3/i.test(trimmed)) {
+        const exp = typeof params![2] === 'string' ? JSON.parse(params![2]) : params![2];
+        if (this.canonicalJson(this.battery_serials.get(sn)) !== this.canonicalJson(exp)) {
+          return { rows: [], rowCount: 0 };
+        }
+      }
+      const data = typeof params![1] === 'string' ? JSON.parse(params![1]) : params![1];
+      this.battery_serials.set(sn, structuredClone(data));
+      return { rows: [{ serial_no: sn }], rowCount: 1 };
+    }
+    if (/^DELETE FROM battery_serials WHERE serial_no = \$1/i.test(trimmed)) {
+      return { rows: [], rowCount: this.battery_serials.delete(params![0]) ? 1 : 0 };
+    }
+
+    if (/^SELECT data FROM battery_metadata WHERE key = \$1/i.test(trimmed)) {
+      const row = this.battery_metadata.get(params![0]);
+      return {
+        rows: row !== undefined ? [{ data: structuredClone(row) }] : [],
+        rowCount: row !== undefined ? 1 : 0,
+      };
+    }
+    const metaLit = trimmed.match(/^SELECT data FROM battery_metadata WHERE key = '([^']+)'/i);
+    if (metaLit) {
+      const row = this.battery_metadata.get(metaLit[1]);
+      return {
+        rows: row !== undefined ? [{ data: structuredClone(row) }] : [],
+        rowCount: row !== undefined ? 1 : 0,
+      };
+    }
+    if (/^SELECT key, data FROM battery_metadata WHERE key = ANY/i.test(trimmed)) {
+      const keys: string[] = params![0] || [];
+      const rows = keys
+        .filter((k) => this.battery_metadata.has(k))
+        .map((key) => ({ key, data: structuredClone(this.battery_metadata.get(key)) }));
+      return { rows, rowCount: rows.length };
+    }
+    if (/^UPDATE battery_metadata SET data = \$2/i.test(trimmed)) {
+      const key = params![0];
+      if (!this.battery_metadata.has(key)) return { rows: [], rowCount: 0 };
+      if (/IS NOT DISTINCT FROM \$3/i.test(trimmed)) {
+        const exp = typeof params![2] === 'string' ? JSON.parse(params![2]) : params![2];
+        if (this.canonicalJson(this.battery_metadata.get(key)) !== this.canonicalJson(exp)) {
+          return { rows: [], rowCount: 0 };
+        }
+      }
+      const data = typeof params![1] === 'string' ? JSON.parse(params![1]) : params![1];
+      this.battery_metadata.set(key, structuredClone(data));
+      return { rows: [{ key }], rowCount: 1 };
+    }
+    const metaInsertLit = trimmed.match(
+      /^INSERT INTO battery_metadata\s*\([^)]+\)\s*VALUES\s*\('([^']+)',\s*\$1/i
+    );
+    if (metaInsertLit) {
+      const key = metaInsertLit[1];
+      if (/DO NOTHING/i.test(trimmed) && this.battery_metadata.has(key)) {
+        return { rows: [], rowCount: 0 };
+      }
+      const data = typeof params![0] === 'string' ? JSON.parse(params![0]) : params![0];
+      this.battery_metadata.set(key, structuredClone(data));
+      return { rows: [{ key }], rowCount: 1 };
+    }
+    if (/^INSERT INTO battery_metadata/i.test(trimmed)) {
+      const key = params![0];
+      if (/DO NOTHING/i.test(trimmed) && this.battery_metadata.has(key)) {
+        return { rows: [], rowCount: 0 };
+      }
+      const data = typeof params![1] === 'string' ? JSON.parse(params![1]) : params![1];
+      this.battery_metadata.set(key, structuredClone(data));
+      return { rows: [{ key }], rowCount: 1 };
+    }
+    if (/^INSERT INTO audit_logs/i.test(trimmed)) {
+      this.audit_logs.push({ action: params![0], details: params![1] });
+      return { rows: [], rowCount: 1 };
+    }
+    if (/^INSERT INTO sync_tombstones/i.test(trimmed)) {
+      const row = { id: this.nextTombstoneId++, entity_key: params![1], deleted_at: params![4] };
+      this.sync_tombstones.push(row);
+      return { rows: [row], rowCount: 1 };
+    }
+    return { rows: [], rowCount: 0 };
+  }
+
+  async query(sql: string, params?: any[]) {
+    return this.executeSql(sql, params);
+  }
+  async connect() {
+    const pool = this;
+    return {
+      async query(sql: string, params?: any[]) {
+        return pool.executeSql(sql, params);
+      },
+      release() {},
+    };
+  }
+}
+
+function makeSerial(serialNo: string, overrides: Partial<BatterySerialItem> = {}): BatterySerialItem {
+  const ts = overrides.updatedAt || '2026-12-30T04:00:00.000Z';
+  return {
+    serialNo,
+    modelId: overrides.modelId || 'm-60v',
+    modelName: overrides.modelName || '60V 30Ah',
+    branchId: overrides.branchId || 'morar',
+    status: overrides.status || 'in_stock',
+    inwardDate: overrides.inwardDate || '2026-12-30',
+    inwardPartner: overrides.inwardPartner,
+    outwardPartner: overrides.outwardPartner,
+    inwardCause: overrides.inwardCause || 'Factory Inward',
+    lastModified: ts,
+    updatedAt: ts,
+    history: overrides.history || [
+      {
+        id: `evt-${serialNo}`,
+        date: overrides.inwardDate || '2026-12-30',
+        type: 'in',
+        branchId: overrides.branchId || 'morar',
+        partner: overrides.inwardPartner || '',
+        cause: overrides.inwardCause || 'Factory Inward',
+        timestamp: ts,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function setup() {
+  const pool = new StrictSerialMockPgPool();
+  __setDbAdaptersForTesting({
+    pgPool: pool as any,
+    isPostgresConnected: true,
+    isSupabaseReady: false,
+    supabaseClient: null,
+  });
+  return pool;
+}
+
+function teardown() {
+  __setDbAdaptersForTesting({
+    pgPool: null,
+    isPostgresConnected: false,
+    isSupabaseReady: false,
+    supabaseClient: null,
+  });
+}
+
+// Helper mirroring production combined search matcher (server.ts & BatchStockOverview.tsx)
+function matchesCombinedSearch(item: BatterySerialItem, rawQuery: string): boolean {
+  const q = rawQuery.trim().replace(/\s+/g, ' ').toLowerCase();
+  const tokens = q.split(' ').filter(Boolean);
+  if (tokens.length === 0) return false;
+  if (!item?.serialNo?.trim() || /-(OUT|REP|SVC|RCV)-/i.test(item.serialNo)) return false;
+  const histParts = (item.history || []).flatMap((e) => [e?.partner, e?.vehicleOrLocation, e?.cause]);
+  const haystack = [
+    item.serialNo,
+    item.modelName,
+    item.batchNo,
+    item.chassisNo,
+    item.motorNo,
+    item.controllerNo,
+    item.inwardPartner,
+    item.outwardPartner,
+    ...histParts,
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+  return haystack.includes(q) || tokens.every((t) => haystack.includes(t));
+}
+
+test('P0-6 (1,3,4,5): NULL, empty, whitespace-only, and synthetic serials rejected across all 6 categories', async () => {
+  setup();
+  try {
+    const badInputs: any[] = [
+      { ...makeSerial('OK'), serialNo: null },
+      { ...makeSerial('OK'), serialNo: undefined },
+      makeSerial(''),
+      makeSerial('    '),
+      makeSerial('BAT-OUT-001'),
+      makeSerial('BAT-RCV-999'),
+      makeSerial('BAT-REP-123'),
+      makeSerial('BAT-SVC-456'),
+      makeSerial('BAT-GRID-1', { inwardCause: 'Direct spreadsheet edit' }),
+    ];
+
+    for (const bad of badInputs) {
+      assert.throws(() => assertStrictRealSerialItem(bad, 'battery'), /Strict rule/i);
+      await assert.rejects(() => saveSerialWithStatus(bad, 'tester'), /Strict rule/i);
+      await assert.rejects(() => saveChargerSerialWithStatus(bad, 'tester'), /Strict rule/i);
+      await assert.rejects(() => saveVehicleSerialWithStatus(bad, 'tester'), /Strict rule/i);
+      await assert.rejects(() => saveComponentSerialWithStatus('chassis', bad, 'tester'), /Strict rule/i);
+    }
+
+    // Bulk save containing ONE invalid item must reject atomically without partial writes
+    const pool = setup();
+    await assert.rejects(
+      () => bulkSaveSerialsWithStatus([makeSerial('BAT-GOOD-1'), makeSerial('   ')], 'tester'),
+      /Strict rule/i
+    );
+    await assert.rejects(
+      () => bulkSaveChargerSerialsWithStatus([makeSerial('CHG-GOOD-1'), makeSerial('CHG-RCV-1')], 'tester'),
+      /Strict rule/i
+    );
+    await assert.rejects(
+      () => bulkSaveVehicleSerialsWithStatus([makeSerial('VEH-GOOD-1'), makeSerial('')], 'tester'),
+      /Strict rule/i
+    );
+    await assert.rejects(
+      () => bulkSaveComponentSerialsWithStatus('motor', [makeSerial('MTR-GOOD-1'), { ...makeSerial('X'), serialNo: null as any }], 'tester'),
+      /Strict rule/i
+    );
+    assert.equal(pool.battery_serials.size, 0, 'No partial write allowed on rejected bulk batch');
+  } finally {
+    teardown();
+  }
+});
+
+test('P0-6 (2): UI derives stock strictly from valid serials and removes Assign Serial workflow', () => {
+  const overview = fs.readFileSync('src/components/BatchStockOverview.tsx', 'utf8');
+  assert.match(overview, /const stock = inStockSerials\.length;/);
+  assert.match(overview, /missingCount: 0/);
+  assert.doesNotMatch(overview, /unit\(s\) without serial/);
+  assert.doesNotMatch(overview, /<span>Assign Serial No\.<\/span>/);
+  assert.doesNotMatch(overview, /Missing Serials \(/);
+
+  const assignModal = fs.readFileSync('src/components/AssignSerialModal.tsx', 'utf8');
+  assert.doesNotMatch(assignModal, /\+ Assign Serial Numbers/);
+  assert.match(assignModal, /setActiveTab\('manage_existing'\)/);
+
+  const quickEntry = fs.readFileSync('src/components/QuickEntryModal.tsx', 'utf8');
+  assert.doesNotMatch(quickEntry, /Person \/ Dealer \/ Driver Name:/);
+  assert.match(quickEntry, /Customer \/ Dealer Name/);
+
+  const tracker = fs.readFileSync('src/components/SerialTrackerModal.tsx', 'utf8');
+  assert.doesNotMatch(tracker, /Person \/ Dealer Name/);
+  assert.match(tracker, /Customer \/ Dealer Name/);
+});
+
+test('P0-6 (6): Duplicate serial numbers rejected (single active & within bulk batch)', async () => {
+  setup();
+  try {
+    await saveSerialWithStatus(makeSerial('BAT-UNIQ-01'), 'tester');
+    await assert.rejects(
+      () => saveSerialWithStatus(makeSerial('bat-uniq-01'), 'tester', { rejectIfCurrentlyActive: true }),
+      /already present in stock/i
+    );
+    await assert.rejects(
+      () => bulkSaveSerialsWithStatus([makeSerial('BAT-DUP-B'), makeSerial(' bat-dup-b ')], 'tester'),
+      /duplicate serial number/i
+    );
+  } finally {
+    teardown();
+  }
+});
+
+test('P0-6 (7,8,9,10,11): Valid stock, non-unique dealer names, independent & combined partial searches', async () => {
+  setup();
+  try {
+    const s1 = makeSerial('VEPL-1001', { inwardPartner: 'Aman Wadhwani' });
+    const s2 = makeSerial('VEPL-1002', { inwardPartner: 'Aman Wadhwani' });
+    const s3 = makeSerial('VEPL-2001', {
+      inwardPartner: 'Reena Enterprises',
+      history: [
+        {
+          id: 'h1',
+          date: '2026-12-20',
+          type: 'in',
+          branchId: 'morar',
+          partner: 'Legacy Dealer Pvt',
+          cause: 'Initial inward',
+          timestamp: '2026-12-20T08:00:00.000Z',
+        },
+        {
+          id: 'h2',
+          date: '2026-12-28',
+          type: 'in',
+          branchId: 'chandravadni_naka',
+          partner: 'Reena Enterprises',
+          cause: 'Transferred',
+          timestamp: '2026-12-28T08:00:00.000Z',
+        },
+      ],
+    });
+    await bulkSaveSerialsWithStatus([s1, s2, s3], 'tester');
+
+    const all = Object.values(await getAllSerials());
+    assert.equal(all.length, 3);
+
+    // Search by exact serial
+    assert.deepEqual(
+      all.filter((s) => matchesCombinedSearch(s, 'vepl-1001')).map((s) => s.serialNo),
+      ['VEPL-1001']
+    );
+    // Search by Customer / Dealer Name returns ALL matching serials (non-unique name)
+    assert.deepEqual(
+      all.filter((s) => matchesCombinedSearch(s, '  aman   wadhwani ')).map((s) => s.serialNo).sort(),
+      ['VEPL-1001', 'VEPL-1002']
+    );
+    // Partial serial + partial dealer combined search
+    assert.deepEqual(
+      all.filter((s) => matchesCombinedSearch(s, '1002 aman')).map((s) => s.serialNo),
+      ['VEPL-1002']
+    );
+    // Historical dealer preserved after branch transfer
+    assert.deepEqual(
+      all.filter((s) => matchesCombinedSearch(s, 'legacy dealer')).map((s) => s.serialNo),
+      ['VEPL-2001']
+    );
+  } finally {
+    teardown();
+  }
+});
+
+test('P0-6 (12): Branch transfers reject missing or synthetic serial numbers', async () => {
+  setup();
+  try {
+    await saveSerialWithStatus(makeSerial('BAT-TRF-01', { branchId: 'morar' }), 'tester');
+
+    await assert.rejects(
+      () =>
+        createBranchTransfer({
+          date: '2026-12-30',
+          fromBranchId: 'morar',
+          toBranchId: 'chandravadni_naka',
+          category: 'battery',
+          items: [{ modelId: 'm-60v', modelName: '60V 30Ah', quantity: 1, serialNos: [] }],
+        }),
+      /serial numbers are required/i
+    );
+
+    await assert.rejects(
+      () =>
+        createBranchTransfer({
+          date: '2026-12-30',
+          fromBranchId: 'morar',
+          toBranchId: 'chandravadni_naka',
+          category: 'battery',
+          items: [{ modelId: 'm-60v', modelName: '60V 30Ah', quantity: 1, serialNos: ['BAT-OUT-01'] }],
+        }),
+      /synthetic/i
+    );
+  } finally {
+    teardown();
+  }
+});
+
+test('P0-6 (13,16): Restore rejects invalid/synthetic serials across all categories while preserving charger boxes', async () => {
+  setup();
+  try {
+    // Invalid battery serial (missing serialNo)
+    await assert.rejects(
+      () =>
+        restoreFullDatabaseSnapshot(
+          {
+            version: 1,
+            app: 'battery-stock-register',
+            state: { records: {}, serials: { BAD1: { modelId: 'm-60v' } } },
+          },
+          { dryRun: true }
+        ),
+      /missing a valid non-empty serialNo/i
+    );
+
+    // Invalid synthetic charger serial
+    await assert.rejects(
+      () =>
+        restoreFullDatabaseSnapshot(
+          {
+            version: 1,
+            app: 'battery-stock-register',
+            state: {
+              records: {},
+              serials: {},
+              chargerSerials: { 'CHG-RCV-1': makeSerial('CHG-RCV-1') },
+            },
+          },
+          { dryRun: true }
+        ),
+      /synthetic\/placeholder/i
+    );
+
+    // Valid snapshot WITH bulk charger box succeeds dryRun
+    const okRes = await restoreFullDatabaseSnapshot(
+      {
+        version: 1,
+        app: 'battery-stock-register',
+        state: {
+          records: {},
+          serials: { 'BAT-OK-1': makeSerial('BAT-OK-1') },
+          chargerBoxes: {
+            'box-1': { id: 'box-1', boxCode: 'BOX 12', boxName: 'BOX 12', status: 'full' },
+          },
+        },
+      },
+      { dryRun: true }
+    );
+    assert.equal(okRes.success, true);
+    assert.equal(okRes.preview?.chargerBoxes, 1);
+  } finally {
+    teardown();
+  }
+});
+
+test('P0-6 (14,15): Reconciliation never recreates stock without serials and preserves valid history & SQL migration contract', async () => {
+  setup();
+  try {
+    const valid = makeSerial('BAT-KEEP-01', { inwardPartner: 'Dealer A' });
+    await saveSerialWithStatus(valid, 'tester');
+
+    const recRes = await reconcileZeroStockAndExcessSerialsServer({ confirmedByAdmin: false });
+    assert.equal(recRes.removedCount, 0);
+    assert.equal((await getSerial('BAT-KEEP-01'))?.inwardPartner, 'Dealer A');
+
+    // Verify additive, reversible migration exists and never drops tables or touches charger_boxes
+    const sql = fs.readFileSync(
+      'supabase/migrations/20261230000000_strict_serial_enforcement_and_partner_search.sql',
+      'utf8'
+    );
+    assert.match(sql, /invalid_serial_cleanup_backup/);
+    assert.match(sql, /chk_battery_serials_non_empty/);
+    assert.match(sql, /chk_battery_serials_no_synthetic_token/);
+    assert.match(sql, /idx_battery_serials_inward_partner_norm/);
+    assert.match(sql, /idx_battery_serials_outward_partner_norm/);
+    assert.match(sql, /fn_audit_invalid_serial_records/);
+    assert.match(sql, /rpc_cleanup_invalid_serials_with_backup/);
+    const sqlNoComments = sql.replace(/--.*$/gm, '');
+    assert.doesNotMatch(sqlNoComments, /DROP TABLE/i);
+    assert.doesNotMatch(sqlNoComments, /DELETE FROM public\.charger_boxes/i);
+  } finally {
+    teardown();
+  }
+});

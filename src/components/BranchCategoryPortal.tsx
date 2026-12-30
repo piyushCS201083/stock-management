@@ -1202,17 +1202,29 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
   ]);
 
   const serialSearchMatches = React.useMemo(() => {
-    const q = serialSearchQuery.trim().toLowerCase();
-    if (!q) return [];
+    const q = serialSearchQuery.trim().replace(/\s+/g, ' ').toLowerCase();
+    const qTokens = q ? q.split(' ').filter(Boolean) : [];
+    if (!q || qTokens.length === 0) return [];
     const matched = allIndexedSerials.filter(({ item }) => {
-      const candidates = [
+      if (!item?.serialNo?.trim() || /-(OUT|REP|SVC|RCV)-/i.test(item.serialNo)) return false;
+      const histPartners = Array.isArray(item.history)
+        ? item.history.flatMap((e) => [e?.partner, e?.vehicleOrLocation]).filter(Boolean)
+        : [];
+      const haystack = [
         item.serialNo,
         item.chassisNo,
         item.motorNo,
         item.controllerNo,
         item.batchNo,
-      ];
-      return candidates.some((val) => val && String(val).toLowerCase().includes(q));
+        item.inwardPartner,
+        item.outwardPartner,
+        ...histPartners,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .toLowerCase();
+      return haystack.includes(q) || qTokens.every((tok) => haystack.includes(tok));
     });
 
     matched.sort((a, b) => {
@@ -1512,19 +1524,31 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
   ]);
 
   const branchSerialMatches = React.useMemo(() => {
-    const q = branchSerialSearchQuery.trim().toLowerCase();
-    if (!q) return [];
+    const q = branchSerialSearchQuery.trim().replace(/\s+/g, ' ').toLowerCase();
+    const qTokens = q ? q.split(' ').filter(Boolean) : [];
+    if (!q || qTokens.length === 0) return [];
     const matched = allIndexedSerials.filter(({ category, item }) => {
+      if (!item?.serialNo?.trim() || /-(OUT|REP|SVC|RCV)-/i.test(item.serialNo)) return false;
       if ((item.branchId || DEFAULT_BRANCH_ID) !== selectedBranch.id) return false;
       if (!visibleCategories.includes(category)) return false;
-      const candidates = [
+      const histPartners = Array.isArray(item.history)
+        ? item.history.flatMap((e) => [e?.partner, e?.vehicleOrLocation]).filter(Boolean)
+        : [];
+      const haystack = [
         item.serialNo,
         item.chassisNo,
         item.motorNo,
         item.controllerNo,
         item.batchNo,
-      ];
-      return candidates.some((val) => val && String(val).toLowerCase().includes(q));
+        item.inwardPartner,
+        item.outwardPartner,
+        ...histPartners,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .toLowerCase();
+      return haystack.includes(q) || qTokens.every((tok) => haystack.includes(tok));
     });
     matched.sort((a, b) => {
       const aExact = a.item.serialNo.toLowerCase() === q ? 0 : 1;
@@ -1628,7 +1652,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                         type="text"
                         value={serialSearchQuery}
                         onChange={(e) => setSerialSearchQuery(e.target.value)}
-                        placeholder="Search any Serial No., Chassis, Motor, or Controller No. to find its branch..."
+                        placeholder="Search by Serial No., Chassis/Motor/Controller No., or Customer / Dealer Name..."
                         className="w-full pl-9 pr-8 py-2 text-xs font-medium text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
                       />
                       {serialSearchQuery && (
@@ -1724,6 +1748,14 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                                     {item.controllerNo && (
                                       <span className="font-mono text-[10px] text-slate-500">
                                         Controller: {item.controllerNo}
+                                      </span>
+                                    )}
+                                    {(item.outwardPartner || item.inwardPartner) && (
+                                      <span className="text-indigo-700 font-semibold">
+                                        Customer / Dealer:{' '}
+                                        {item.status === 'dispatched'
+                                          ? item.outwardPartner || item.inwardPartner
+                                          : item.inwardPartner || item.outwardPartner}
                                       </span>
                                     )}
                                     {item.status === 'dispatched' &&
@@ -2231,7 +2263,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                       type="text"
                       value={branchSerialSearchQuery}
                       onChange={(e) => setBranchSerialSearchQuery(e.target.value)}
-                      placeholder={`Search any Serial No., Chassis, Motor, or Controller No. in ${selectedBranch.shortName}...`}
+                      placeholder={`Search by Serial No. or Customer / Dealer Name in ${selectedBranch.shortName}...`}
                       className="w-full pl-9 pr-8 py-2 text-xs font-medium text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
                     />
                     {branchSerialSearchQuery && (

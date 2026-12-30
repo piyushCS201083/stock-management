@@ -3251,10 +3251,7 @@ export async function saveSerialWithStatus(
   actorLoginId?: string,
   options?: { enforceStockCapacity?: boolean; rejectIfCurrentlyActive?: boolean }
 ): Promise<{ item: BatterySerialItem; persistedToRemote: boolean; remoteError?: string }> {
-  if (!item || typeof item.serialNo !== 'string' || !item.serialNo.trim()) {
-    throw new Error('Valid serialNo is required');
-  }
-  const normalizedSerial = item.serialNo.trim().toUpperCase();
+  const normalizedSerial = assertStrictRealSerialItem(item, 'battery');
   const normalizedItem: BatterySerialItem = { ...item, serialNo: normalizedSerial };
 
   return withDbKeyLock(`serial:${normalizedSerial}`, async () => {
@@ -3383,12 +3380,23 @@ export async function bulkSaveSerialsWithStatus(
   actorLoginId?: string,
   options?: { enforceStockCapacity?: boolean; rejectIfCurrentlyActive?: boolean }
 ): Promise<{ items: BatterySerialItem[]; persistedToRemote: boolean; remoteError?: string }> {
-  const validItems = items
-    .filter((item) => item && typeof item.serialNo === 'string' && item.serialNo.trim())
-    .map((item) => ({ ...item, serialNo: item.serialNo.trim().toUpperCase() }));
-  if (validItems.length === 0) {
+  if (!Array.isArray(items)) {
+    throw createSerialCapacityError('Strict rule: serial items payload must be an array.');
+  }
+  if (items.length === 0) {
     await assertRemoteDbReadyIfConfigured();
     return { items: [], persistedToRemote: isRemoteDbConfigured() };
+  }
+  const validItems = items.map((item) => ({
+    ...item,
+    serialNo: assertStrictRealSerialItem(item, 'battery'),
+  }));
+  const seenBatch = new Set<string>();
+  for (const it of validItems) {
+    if (seenBatch.has(it.serialNo)) {
+      throw createSerialCapacityError(`Strict rule: duplicate serial number "${it.serialNo}" in batch.`);
+    }
+    seenBatch.add(it.serialNo);
   }
 
   return withDbKeyLock('serials:bulk', async () => {
@@ -4312,10 +4320,7 @@ export async function saveChargerSerialWithStatus(
   actorLoginId?: string,
   options?: { enforceStockCapacity?: boolean; rejectIfCurrentlyActive?: boolean }
 ): Promise<{ item: BatterySerialItem; persistedToRemote: boolean; remoteError?: string }> {
-  if (!item || typeof item.serialNo !== 'string' || !item.serialNo.trim()) {
-    throw new Error('Valid serialNo is required');
-  }
-  const normalizedSerial = item.serialNo.trim().toUpperCase();
+  const normalizedSerial = assertStrictRealSerialItem(item, 'charger');
   const normalizedItem: BatterySerialItem = { ...item, serialNo: normalizedSerial };
 
   return withOrderedDbKeyLocks(
@@ -4399,12 +4404,23 @@ export async function bulkSaveChargerSerialsWithStatus(
   actorLoginId?: string,
   options?: { enforceStockCapacity?: boolean; rejectIfCurrentlyActive?: boolean }
 ): Promise<{ items: BatterySerialItem[]; persistedToRemote: boolean; remoteError?: string }> {
-  const validItems = items
-    .filter((item) => item && typeof item.serialNo === 'string' && item.serialNo.trim())
-    .map((item) => ({ ...item, serialNo: item.serialNo.trim().toUpperCase() }));
-  if (validItems.length === 0) {
+  if (!Array.isArray(items)) {
+    throw createSerialCapacityError('Strict rule: charger serial items payload must be an array.');
+  }
+  if (items.length === 0) {
     await assertRemoteDbReadyIfConfigured();
     return { items: [], persistedToRemote: isRemoteDbConfigured() };
+  }
+  const validItems = items.map((item) => ({
+    ...item,
+    serialNo: assertStrictRealSerialItem(item, 'charger'),
+  }));
+  const seenBatch = new Set<string>();
+  for (const it of validItems) {
+    if (seenBatch.has(it.serialNo)) {
+      throw createSerialCapacityError(`Strict rule: duplicate charger serial number "${it.serialNo}" in batch.`);
+    }
+    seenBatch.add(it.serialNo);
   }
 
   return withOrderedDbKeyLocks(
@@ -4993,10 +5009,7 @@ export async function saveVehicleSerialWithStatus(
   actorLoginId?: string,
   options?: { enforceStockCapacity?: boolean; rejectIfCurrentlyActive?: boolean }
 ): Promise<{ item: BatterySerialItem; persistedToRemote: boolean; remoteError?: string }> {
-  if (!item || typeof item.serialNo !== 'string' || !item.serialNo.trim()) {
-    throw new Error('Valid serialNo is required');
-  }
-  const normalizedSerial = item.serialNo.trim().toUpperCase();
+  const normalizedSerial = assertStrictRealSerialItem(item, 'vehicle');
   const normalizedItem: BatterySerialItem = { ...item, serialNo: normalizedSerial };
 
   return withDbKeyLock('meta:vehicle_serials', async () => {
@@ -5045,12 +5058,23 @@ export async function bulkSaveVehicleSerialsWithStatus(
   actorLoginId?: string,
   options?: { enforceStockCapacity?: boolean; rejectIfCurrentlyActive?: boolean }
 ): Promise<{ items: BatterySerialItem[]; persistedToRemote: boolean; remoteError?: string }> {
-  const validItems = items
-    .filter((item) => item && typeof item.serialNo === 'string' && item.serialNo.trim())
-    .map((item) => ({ ...item, serialNo: item.serialNo.trim().toUpperCase() }));
-  if (validItems.length === 0) {
+  if (!Array.isArray(items)) {
+    throw createSerialCapacityError('Strict rule: vehicle serial items payload must be an array.');
+  }
+  if (items.length === 0) {
     await assertRemoteDbReadyIfConfigured();
     return { items: [], persistedToRemote: isRemoteDbConfigured() };
+  }
+  const validItems = items.map((item) => ({
+    ...item,
+    serialNo: assertStrictRealSerialItem(item, 'vehicle'),
+  }));
+  const seenBatch = new Set<string>();
+  for (const it of validItems) {
+    if (seenBatch.has(it.serialNo)) {
+      throw createSerialCapacityError(`Strict rule: duplicate vehicle serial number "${it.serialNo}" in batch.`);
+    }
+    seenBatch.add(it.serialNo);
   }
 
   return withDbKeyLock('meta:vehicle_serials', async () => {
@@ -5582,11 +5606,8 @@ export async function saveComponentSerialWithStatus(
   actorLoginId?: string,
   options?: { enforceStockCapacity?: boolean; rejectIfCurrentlyActive?: boolean }
 ): Promise<{ item: BatterySerialItem; persistedToRemote: boolean; remoteError?: string }> {
-  if (!item || typeof item.serialNo !== 'string' || !item.serialNo.trim()) {
-    throw new Error('Valid serialNo is required');
-  }
   const cfg = COMPONENT_META_KEYS[category];
-  const normalizedSerial = item.serialNo.trim().toUpperCase();
+  const normalizedSerial = assertStrictRealSerialItem(item, category);
   const normalizedItem: BatterySerialItem = {
     ...item,
     serialNo: normalizedSerial,
@@ -5630,16 +5651,24 @@ export async function bulkSaveComponentSerialsWithStatus(
   options?: { enforceStockCapacity?: boolean; rejectIfCurrentlyActive?: boolean }
 ): Promise<{ items: BatterySerialItem[]; persistedToRemote: boolean; remoteError?: string }> {
   const cfg = COMPONENT_META_KEYS[category];
-  const validItems = items
-    .filter((item) => item && typeof item.serialNo === 'string' && item.serialNo.trim())
-    .map((item) => ({
-      ...item,
-      serialNo: item.serialNo.trim().toUpperCase(),
-      branchId: FACTORY_BRANCH_ID,
-    }));
-  if (validItems.length === 0) {
+  if (!Array.isArray(items)) {
+    throw createSerialCapacityError(`Strict rule: ${category} serial items payload must be an array.`);
+  }
+  if (items.length === 0) {
     await assertRemoteDbReadyIfConfigured();
     return { items: [], persistedToRemote: isRemoteDbConfigured() };
+  }
+  const validItems = items.map((item) => ({
+    ...item,
+    serialNo: assertStrictRealSerialItem(item, category),
+    branchId: FACTORY_BRANCH_ID,
+  }));
+  const seenBatch = new Set<string>();
+  for (const it of validItems) {
+    if (seenBatch.has(it.serialNo)) {
+      throw createSerialCapacityError(`Strict rule: duplicate ${category} serial number "${it.serialNo}" in batch.`);
+    }
+    seenBatch.add(it.serialNo);
   }
 
   return withDbKeyLock(`meta:${cfg.serialsKey}`, async () => {
@@ -8231,10 +8260,27 @@ function validateMapEntries(
         throw createHttpError(`Invalid snapshot payload: ${label}[${key}] has invalid date`, 400);
       }
     }
-    if (options?.checkSerialNo && entry.serialNo !== undefined) {
+    if (options?.checkSerialNo) {
       if (typeof entry.serialNo !== 'string' || !entry.serialNo.trim()) {
-        throw createHttpError(`Invalid snapshot payload: ${label}[${key}] has invalid serialNo`, 400);
+        throw createHttpError(
+          `Invalid snapshot payload: ${label}[${key}] is missing a valid non-empty serialNo`,
+          400
+        );
       }
+      const normSn = entry.serialNo.trim().toUpperCase();
+      if (isSyntheticSerialToken(normSn) || isAutoGeneratedSerialItem(entry as BatterySerialItem)) {
+        throw createHttpError(
+          `Invalid snapshot payload: ${label}[${key}] contains forbidden synthetic/placeholder serial "${normSn}"`,
+          400
+        );
+      }
+      if (seenIds.has(normSn)) {
+        throw createHttpError(
+          `Invalid snapshot payload: duplicate serialNo "${normSn}" in ${label}`,
+          400
+        );
+      }
+      seenIds.add(normSn);
     }
     if (options?.requireIdField) {
       const idVal = entry[options.requireIdField];
@@ -8389,9 +8435,16 @@ function validateRestoreSnapshot(rawSnapshot: any): {
       presentMeta.set(spec.metaKey, { spec, value: validatedArr });
     } else {
       const requireId = spec.stateField === 'chargerBoxes' ? 'id' : undefined;
+      const isSerialMap =
+        spec.metaKey === 'charger_serials' ||
+        spec.metaKey === 'vehicle_serials' ||
+        spec.metaKey === 'chassis_serials' ||
+        spec.metaKey === 'motor_serials' ||
+        spec.metaKey === 'controller_serials';
       const validatedMap = validateMapEntries(rawVal, String(spec.stateField), {
         requireIdField: requireId,
         checkDuplicateIdField: spec.idField,
+        checkSerialNo: isSerialMap,
       });
       presentMeta.set(spec.metaKey, { spec, value: validatedMap });
     }
@@ -13007,6 +13060,30 @@ function isSyntheticSerialToken(serialNo: string): boolean {
     sn.includes('-SVC-') ||
     sn.includes('-RCV-')
   );
+}
+
+export function assertStrictRealSerialItem(
+  item: BatterySerialItem | null | undefined,
+  category?: StockCategoryId
+): string {
+  const catLabel = category ? `${category} ` : '';
+  if (!item || typeof item.serialNo !== 'string') {
+    throw createSerialCapacityError(
+      `Strict rule: a valid ${catLabel}serial number is required (NULL or missing serial numbers are not allowed).`
+    );
+  }
+  const clean = item.serialNo.trim().toUpperCase();
+  if (!clean) {
+    throw createSerialCapacityError(
+      `Strict rule: a valid ${catLabel}serial number is required (empty or whitespace-only serial numbers are not allowed).`
+    );
+  }
+  if (isSyntheticSerialToken(clean) || isAutoGeneratedSerialItem({ ...item, serialNo: clean })) {
+    throw createSerialCapacityError(
+      `Strict rule: synthetic or placeholder ${catLabel}serial "${clean}" is not allowed in stock. Enter a real serial number.`
+    );
+  }
+  return clean;
 }
 
 function isAutoGeneratedSerialItem(item: BatterySerialItem): boolean {

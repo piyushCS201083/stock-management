@@ -4872,7 +4872,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <input
                     type="text"
-                    placeholder="From Person / Dealer (e.g. Service Center / Luvkush)"
+                    placeholder="Customer / Dealer Name (e.g. Luvkush / Service Center)"
                     value={inPartner}
                     onChange={(e) => setInPartner(e.target.value)}
                     className="w-full px-2.5 py-1.5 text-xs border border-emerald-200 rounded-lg bg-white placeholder-slate-400"
@@ -6825,7 +6825,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Person / Dealer / Driver Name:
+                      Customer / Dealer Name
                     </label>
                     <input
                       type="text"

@@ -1403,7 +1403,7 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
 
               <div>
                 <label className="block font-medium text-slate-700 mb-1">
-                  Person / Dealer Name
+                  Customer / Dealer Name
                 </label>
                 <input
                   type="text"

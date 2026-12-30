@@ -274,14 +274,20 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
     return list;
   }, [columns, category]);
 
-  // Calculate batch-wise statistics (Stock count vs assigned in-stock serials)
+  // Calculate batch-wise statistics strictly from valid, existing serial-number records (NO SERIAL = NO STOCK)
+  const isValidRealSerialNo = (sn?: string | null): boolean => {
+    const clean = String(sn || '').trim().toUpperCase();
+    return Boolean(clean) && !/-(OUT|REP|SVC|RCV)-/i.test(clean);
+  };
+
   const batchStats = useMemo(() => {
     const branchSerials = serialList.filter(
-      (s) => (s.branchId || DEFAULT_BRANCH_ID).trim() === activeBranchId
+      (s) =>
+        isValidRealSerialNo(s?.serialNo) &&
+        (s.branchId || DEFAULT_BRANCH_ID).trim() === activeBranchId
     );
     return allBatches.map((batch) => {
-      const stock = Math.max(0, Number(closingStock[batch.id] || 0));
-      // Find all serials belonging strictly to this model/pool at the active branch
+      // Find all valid serials belonging strictly to this model/pool at the active branch
       const matchingSerials = branchSerials.filter((s) => {
         if (s.status === 'dispatched') {
           return (
@@ -292,20 +298,18 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
         }
         return resolveSerialColumnIdClient(s, columns, category) === batch.id;
       });
-      const rawInStockSerials = matchingSerials.filter((s) =>
+      const inStockSerials = matchingSerials.filter((s) =>
         batch.id === 'repair'
           ? s.status === 'in_repair' || s.status === 'in_stock'
           : batch.id === 'service'
           ? s.status === 'service_standby' || s.status === 'in_stock'
           : s.status === 'in_stock'
       );
-      // Serials can only be present in stock when stock quantity is present
-      const inStockSerials = stock > 0 ? rawInStockSerials.slice(0, stock) : [];
       const dispatchedSerials = matchingSerials.filter((s) => s.status === 'dispatched');
       const repairSerials = matchingSerials.filter((s) => s.status === 'in_repair');
 
-      // Unassigned = if positive stock exists but has fewer serials assigned in stock
-      const missingCount = stock > 0 ? Math.max(0, stock - inStockSerials.length) : 0;
+      // Stock quantity is derived EXCLUSIVELY from valid, existing serial records
+      const stock = inStockSerials.length;
 
       return {
         ...batch,
@@ -314,20 +318,16 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
         totalSerials: matchingSerials.length,
         inStockCount: inStockSerials.length,
         dispatchedCount: dispatchedSerials.length,
-        repairCount: stock > 0 ? repairSerials.length : 0,
-        missingCount,
-        isFullySerialized: stock > 0 ? missingCount === 0 : true,
+        repairCount: repairSerials.length,
+        missingCount: 0,
+        isFullySerialized: true,
       };
     });
-  }, [allBatches, closingStock, serialList, activeBranchId, isVehicle, columns, category]);
+  }, [allBatches, serialList, activeBranchId, isVehicle, columns, category]);
 
-  // Summary counts
+  // Summary counts (derived strictly from valid serial records)
   const totalStockSum = useMemo(() => {
-    return batchStats.reduce((sum, b) => sum + (b.stock > 0 ? b.stock : 0), 0);
-  }, [batchStats]);
-
-  const totalMissingSerials = useMemo(() => {
-    return batchStats.reduce((sum, b) => sum + b.missingCount, 0);
+    return batchStats.reduce((sum, b) => sum + b.inStockCount, 0);
   }, [batchStats]);
 
   const branchInStockCount = useMemo(() => {
@@ -480,7 +480,8 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
   }, [serialList, remoteTraceItems, searchQuery, category]);
 
   const searchResults = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = searchQuery.trim().replace(/\s+/g, ' ').toLowerCase();
+    const qTokens = q ? q.split(' ').filter(Boolean) : [];
     if (
       !q &&
       selectedQuickFilter !== 'in_stock' &&
@@ -491,57 +492,56 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
     }
 
     return combinedSearchPool.filter(({ item }) => {
+      if (!isValidRealSerialNo(item?.serialNo)) return false;
       if (selectedQuickFilter === 'in_stock' && item.status !== 'in_stock') return false;
       if (selectedQuickFilter === 'dispatched' && item.status !== 'dispatched') return false;
 
       if (!q) return true;
 
       const loc = resolveSerialPresentLocation(item);
-      const matchSerial = item.serialNo.toLowerCase().includes(q);
-      const matchModel = item.modelName.toLowerCase().includes(q);
-      const matchBatch = item.batchNo && item.batchNo.toLowerCase().includes(q);
-      const matchChassis = item.chassisNo && item.chassisNo.toLowerCase().includes(q);
-      const matchMotor = item.motorNo && item.motorNo.toLowerCase().includes(q);
-      const matchController = item.controllerNo && item.controllerNo.toLowerCase().includes(q);
-      const matchLot =
-        (item.containerLotNo && item.containerLotNo.toLowerCase().includes(q)) ||
-        (item.chassisLotNo && item.chassisLotNo.toLowerCase().includes(q)) ||
-        (item.motorLotNo && item.motorLotNo.toLowerCase().includes(q)) ||
-        (item.controllerLotNo && item.controllerLotNo.toLowerCase().includes(q));
-      const matchInPartner = item.inwardPartner && item.inwardPartner.toLowerCase().includes(q);
-      const matchOutPartner = item.outwardPartner && item.outwardPartner.toLowerCase().includes(q);
-      const matchInCause = item.inwardCause && item.inwardCause.toLowerCase().includes(q);
-      const matchOutCause = item.outwardCause && item.outwardCause.toLowerCase().includes(q);
-      const matchInDate = item.inwardDate && item.inwardDate.includes(q);
-      const matchOutDate = item.outwardDate && item.outwardDate.includes(q);
-      const matchInBy = item.inwardBy && item.inwardBy.toLowerCase().includes(q);
-      const matchOutBy = item.outwardBy && item.outwardBy.toLowerCase().includes(q);
+      const historyParts: string[] = [];
+      if (Array.isArray(item.history)) {
+        for (const evt of item.history) {
+          if (!evt) continue;
+          if (evt.partner) historyParts.push(evt.partner);
+          if (evt.vehicleOrLocation) historyParts.push(evt.vehicleOrLocation);
+          if (evt.cause) historyParts.push(evt.cause);
+          if (evt.date) historyParts.push(evt.date);
+        }
+      }
 
-      const matchBranch =
-        loc.branchId.toLowerCase().includes(q) ||
-        loc.branchName.toLowerCase().includes(q) ||
-        (loc.branchMeta?.name && loc.branchMeta.name.toLowerCase().includes(q)) ||
-        (loc.branchMeta?.code && loc.branchMeta.code.toLowerCase().includes(q)) ||
-        (loc.inTransitToName && loc.inTransitToName.toLowerCase().includes(q));
+      const haystack = [
+        item.serialNo,
+        item.modelName,
+        item.batchNo,
+        item.chassisNo,
+        item.motorNo,
+        item.controllerNo,
+        item.containerLotNo,
+        item.chassisLotNo,
+        item.motorLotNo,
+        item.controllerLotNo,
+        item.inwardPartner,
+        item.outwardPartner,
+        item.inwardCause,
+        item.outwardCause,
+        item.inwardDate,
+        item.outwardDate,
+        item.inwardBy,
+        item.outwardBy,
+        loc.branchId,
+        loc.branchName,
+        loc.branchMeta?.name,
+        loc.branchMeta?.code,
+        loc.inTransitToName,
+        ...historyParts,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .toLowerCase();
 
-      return (
-        matchSerial ||
-        matchModel ||
-        matchBatch ||
-        matchChassis ||
-        matchMotor ||
-        matchController ||
-        matchLot ||
-        matchInPartner ||
-        matchOutPartner ||
-        matchInCause ||
-        matchOutCause ||
-        matchInDate ||
-        matchOutDate ||
-        matchInBy ||
-        matchOutBy ||
-        matchBranch
-      );
+      return haystack.includes(q) || qTokens.every((tok) => haystack.includes(tok));
     });
   }, [
     combinedSearchPool,
@@ -631,12 +631,12 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
               }}
               placeholder={
                 isCharger
-                  ? 'Search Charger Serial No. (e.g. CHG-48V3AH-101), Branch (e.g. Morar Battery Factory), Customer, Dealer...'
+                  ? 'Search Serial No. or Customer / Dealer Name (e.g. CHG-48V3AH-101, Aman Wadhwani)...'
                   : isVehicle
-                  ? 'Search Vehicle / Chassis / Motor / Controller No., Lot No., Branch, Colour, Customer, Dealer...'
+                  ? 'Search Serial / Chassis / Motor / Controller No. or Customer / Dealer Name...'
                   : isFactoryOnlyCategory(category)
-                  ? `Search ${entityCap} Serial No., Container / Lot No., Linked Chassis / Motor / Controller No., Fitting Remarks...`
-                  : 'Search Battery Serial No. (e.g. BAT-6024F-101), Branch (e.g. Morar Battery Factory), Customer, Dealer...'
+                  ? `Search ${entityCap} Serial No., Lot No., or Customer / Dealer Name...`
+                  : 'Search Serial No. or Customer / Dealer Name (e.g. BAT-6024F-101, Reena Ent)...'
               }
               className="w-full pl-10 pr-9 py-2.5 text-xs sm:text-sm bg-slate-800/90 hover:bg-slate-800 focus:bg-slate-950 text-white placeholder-slate-400 border border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-400 font-mono tracking-wide"
             />
@@ -664,23 +664,14 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                 {
                   id: 'dispatched',
                   label: `Dispatched / Past Out (${
-                    serialList.filter((s) => s.status === 'dispatched').length
+                    serialList.filter((s) => isValidRealSerialNo(s?.serialNo) && s.status === 'dispatched').length
                   })`,
-                },
-                {
-                  id: 'missing',
-                  label: `Missing Serials (${totalMissingSerials})`,
-                  alert: totalMissingSerials > 0,
                 },
               ].map((pill) => (
                 <button
                   key={pill.id}
                   onClick={() => {
-                    if (pill.id === 'missing') {
-                      setIsBatchCardsExpanded(true);
-                      setDetailedViewMode('batch');
-                      setShowAllSerialsPanel(false);
-                    } else if (pill.id === 'all') {
+                    if (pill.id === 'all') {
                       setSearchQuery('');
                       setShowAllSerialsPanel((prev) =>
                         selectedQuickFilter === 'all' ? !prev : true
@@ -691,10 +682,8 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                     setSelectedQuickFilter(pill.id as any);
                   }}
                   className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer ${
-                    pill.alert
-                      ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 hover:bg-amber-500/30'
-                      : (pill.id === 'all' && showAllSerialsPanel && selectedQuickFilter === 'all') ||
-                        (pill.id !== 'all' && selectedQuickFilter === pill.id)
+                    (pill.id === 'all' && showAllSerialsPanel && selectedQuickFilter === 'all') ||
+                    (pill.id !== 'all' && selectedQuickFilter === pill.id)
                       ? 'bg-amber-400 text-slate-950 font-bold border border-amber-300'
                       : 'bg-slate-800 text-slate-300 border border-slate-700 hover:bg-slate-700'
                   }`}
@@ -1545,17 +1534,10 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 shrink-0 w-full sm:w-auto">
-            {totalMissingSerials > 0 ? (
-              <span className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 text-xs font-bold text-amber-900 bg-amber-100 border border-amber-300 rounded-lg">
-                <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                <span>{totalMissingSerials} Missing Serials</span>
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 text-xs font-bold text-emerald-800 bg-emerald-100 border border-emerald-300 rounded-lg">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                <span>All Stock Serialized</span>
-              </span>
-            )}
+            <span className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 text-xs font-bold text-emerald-800 bg-emerald-100 border border-emerald-300 rounded-lg">
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <span>Strict Serial Tracking</span>
+            </span>
 
             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold text-slate-700 bg-slate-100 border border-slate-200">
               <span>{isBatchCardsExpanded ? 'Minimise' : 'View Details'}</span>
@@ -1641,16 +1623,13 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
               /* Batch Cards Grid */
               <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-3">
                 {batchStats.map((batch) => {
-                  const hasMissing = batch.missingCount > 0;
                   const hasStock = batch.stock > 0;
 
                   return (
                     <div
                       key={batch.id}
                       className={`p-3.5 rounded-xl border transition-all flex flex-col justify-between ${
-                        hasMissing
-                          ? 'border-amber-300 bg-amber-50/40 hover:border-amber-400 shadow-2xs'
-                          : hasStock
+                        hasStock
                           ? 'border-slate-200 bg-white hover:border-blue-300 hover:shadow-2xs'
                           : 'border-slate-100 bg-slate-50/60 opacity-80'
                       }`}
@@ -1782,15 +1761,10 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                             </div>
                           )}
 
-                          {hasMissing ? (
-                            <div className="flex items-center gap-1 font-bold text-amber-700">
-                              <AlertCircle className="w-3 h-3 text-amber-600 shrink-0" />
-                              <span>{batch.missingCount} unit(s) without serial</span>
-                            </div>
-                          ) : hasStock ? (
+                          {hasStock ? (
                             <div className="flex items-center gap-1 font-semibold text-emerald-700">
                               <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
-                              <span>All serialized</span>
+                              <span>{batch.inStockCount} serialized in stock</span>
                             </div>
                           ) : (
                             <div className="text-slate-400">0 available in store</div>
@@ -1812,32 +1786,19 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
                             <span>View Serials ({batch.inStockSerials.length})</span>
                           </button>
                         )}
-                        {hasMissing ? (
+                        {batch.inStockSerials.length === 0 && (
                           <button
                             onClick={() =>
-                              onOpenAssignModal(batch.id, batch.name, batch.stock, 'assign_missing')
+                              onOpenAssignModal(batch.id, batch.name, batch.stock, 'manage_existing')
                             }
-                            className="w-full inline-flex items-center justify-center gap-1 px-2.5 py-1.5 text-xs font-bold text-slate-950 bg-amber-400 hover:bg-amber-300 rounded-lg shadow-2xs transition-colors cursor-pointer ring-1 ring-amber-400/50"
-                            title={`Assign serial numbers to stock ${entityPluralLower} without serial numbers`}
+                            className="w-full inline-flex items-center justify-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
+                            title={`View serial history for this ${entityLower} model`}
                           >
-                            <Plus className="w-3.5 h-3.5" />
-                            <span>Assign Serial No.</span>
+                            <Edit2 className="w-3 h-3 text-slate-500" />
+                            <span>
+                              {batch.totalSerials > 0 ? `History (${batch.totalSerials})` : 'View History'}
+                            </span>
                           </button>
-                        ) : (
-                          batch.inStockSerials.length === 0 && (
-                            <button
-                              onClick={() =>
-                                onOpenAssignModal(batch.id, batch.name, batch.stock, 'manage_existing')
-                              }
-                              className="w-full inline-flex items-center justify-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
-                              title={`View or update serial numbers for this ${entityLower} model`}
-                            >
-                              <Edit2 className="w-3 h-3 text-slate-500" />
-                              <span>
-                                {batch.totalSerials > 0 ? `History (${batch.totalSerials})` : 'Manage'}
-                              </span>
-                            </button>
-                          )
                         )}
                       </div>
                     </div>

@@ -2138,8 +2138,9 @@ app.get('/api/serials/trace', requireBranchAccess, async (req: express.Request &
         error: `Access denied: your account does not have permission for ${category} stock.`,
       });
     }
-    const q = String(req.query.q || '').trim().toLowerCase();
-    if (!q) {
+    const q = String(req.query.q || '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const qTokens = q ? q.split(' ').filter(Boolean) : [];
+    if (!q || qTokens.length === 0) {
       return res.json({
         success: true,
         data: [],
@@ -2215,7 +2216,9 @@ app.get('/api/serials/trace', requireBranchAccess, async (req: express.Request &
     const relevantPending: typeof pendingBySerial = {};
 
     Object.values(serialsMap || {}).forEach((item) => {
-      if (!item || !item.serialNo) return;
+      if (!item || typeof item.serialNo !== 'string' || !item.serialNo.trim()) return;
+      const cleanKey = item.serialNo.trim().toUpperCase();
+      if (/-(OUT|REP|SVC|RCV)-/i.test(cleanKey)) return;
       const hist = Array.isArray(item.history) ? [...item.history] : [];
       hist.sort((a, b) => {
         const ta = Date.parse(a?.timestamp || '') || 0;
@@ -2230,12 +2233,20 @@ app.get('/api/serials/trace', requireBranchAccess, async (req: express.Request &
         DEFAULT_BRANCH_ID;
       const branchMeta = BRANCHES.find((b) => b.id === resolvedBranchId);
 
-      const cleanKey = item.serialNo.trim().toUpperCase();
       const chsKey = item.chassisNo ? item.chassisNo.trim().toUpperCase() : '';
       const pendingInfo = pendingBySerial[cleanKey] || (chsKey ? pendingBySerial[chsKey] : undefined);
       const pendingToMeta = pendingInfo
         ? BRANCHES.find((b) => b.id === pendingInfo.toBranchId)
         : undefined;
+
+      const historyParts: string[] = [];
+      for (const evt of hist) {
+        if (!evt) continue;
+        if (evt.partner) historyParts.push(evt.partner);
+        if (evt.vehicleOrLocation) historyParts.push(evt.vehicleOrLocation);
+        if (evt.cause) historyParts.push(evt.cause);
+        if (evt.date) historyParts.push(evt.date);
+      }
 
       const haystack = [
         item.serialNo,
@@ -2262,12 +2273,14 @@ app.get('/api/serials/trace', requireBranchAccess, async (req: express.Request &
         branchMeta?.code,
         pendingInfo?.toBranchName,
         pendingToMeta?.shortName,
+        ...historyParts,
       ]
         .filter(Boolean)
         .join(' ')
+        .replace(/\s+/g, ' ')
         .toLowerCase();
 
-      if (haystack.includes(q)) {
+      if (haystack.includes(q) || qTokens.every((tok) => haystack.includes(tok))) {
         matches.push({ ...item, branchId: resolvedBranchId });
         if (pendingInfo) {
           relevantPending[cleanKey] = pendingInfo;

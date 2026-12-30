@@ -79,8 +79,8 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
     }
     return s.status === 'in_stock';
   });
-  const inStockSerials = currentStock > 0 ? rawInStockSerials.slice(0, currentStock) : [];
-  const missingCount = Math.max(0, currentStock - inStockSerials.length);
+  const inStockSerials = rawInStockSerials;
+  const missingCount = 0;
   const [formError, setFormError] = useState<string | null>(null);
   const [bulkContainerLotNo, setBulkContainerLotNo] = useState<string>('');
 
@@ -179,31 +179,16 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
     });
   };
 
-  // Initialize new serial input rows when modal opens or missingCount changes
+  // Always open in view/edit mode for existing valid serials (NO SERIAL = NO STOCK)
   useEffect(() => {
     if (isOpen) {
       setBulkContainerLotNo('');
-      if (missingCount > 0) {
-        const initialRows = Array.from({ length: Math.min(missingCount, 10) }, () => ({
-          serialNo: '',
-          batchNo: isVehicle ? defaultVehicleColour : modelName,
-          containerLotNo: '',
-          chassisNo: '',
-          motorNo: '',
-          controllerNo: '',
-          inwardPartner: '',
-          inwardCause: 'Current stock inventory baseline',
-        }));
-        setNewSerials(initialRows);
-        setActiveTab(initialTab || 'assign_missing');
-      } else {
-        setActiveTab(initialTab || 'manage_existing');
-        setNewSerials([]);
-      }
+      setNewSerials([]);
+      setActiveTab('manage_existing');
       setEditingSerial(null);
       setFormError(null);
     }
-  }, [isOpen, missingCount, modelId, modelName, initialTab, serialPrefix, isVehicle, defaultVehicleColour]);
+  }, [isOpen, modelId, modelName, initialTab, serialPrefix, isVehicle, defaultVehicleColour]);
 
   const handleAddRow = () => {
     setFormError(null);
@@ -541,23 +526,15 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
         <div className="px-6 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between flex-wrap gap-2 text-xs">
           <div className="flex items-center gap-4">
             <div>
-              <span className="text-slate-500">Total Stock in Sheet:</span>{' '}
-              <strong className="text-slate-900 font-bold text-sm tabular-nums">{currentStock}</strong>
-            </div>
-            <div>
-              <span className="text-slate-500">Assigned Serials:</span>{' '}
+              <span className="text-slate-500">Serialized Stock In Store:</span>{' '}
               <strong className="text-emerald-700 font-bold text-sm tabular-nums">
                 {inStockSerials.length}
               </strong>
             </div>
             <div>
-              <span className="text-slate-500">Unassigned Units:</span>{' '}
-              <strong
-                className={`text-sm font-bold tabular-nums ${
-                  missingCount > 0 ? 'text-amber-600' : 'text-slate-500'
-                }`}
-              >
-                {missingCount}
+              <span className="text-slate-500">Total Tracked History:</span>{' '}
+              <strong className="text-slate-900 font-bold text-sm tabular-nums">
+                {existingSerials.length}
               </strong>
             </div>
           </div>
@@ -565,27 +542,10 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
           <div className="flex items-center gap-1.5">
             <button
               onClick={() => {
-                setActiveTab('assign_missing');
-                setEditingSerial(null);
-              }}
-              className={`px-3 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
-                activeTab === 'assign_missing'
-                  ? 'bg-amber-500 text-slate-950 font-bold'
-                  : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
-              }`}
-            >
-              + Assign Serial Numbers ({missingCount})
-            </button>
-            <button
-              onClick={() => {
                 setActiveTab('manage_existing');
                 setEditingSerial(null);
               }}
-              className={`px-3 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
-                activeTab === 'manage_existing'
-                  ? 'bg-slate-900 text-white font-bold'
-                  : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
-              }`}
+              className="px-3 py-1 text-xs rounded-md transition-colors cursor-pointer bg-slate-900 text-white font-bold"
             >
               View & Edit Serials ({existingSerials.length})
             </button>
@@ -1267,7 +1227,7 @@ export const AssignSerialModal: React.FC<AssignSerialModalProps> = ({
 
                     <div>
                       <label className="text-[11px] font-semibold text-slate-600 block mb-1">
-                        Customer Vehicle / Dealer Name
+                        Customer / Dealer Name
                       </label>
                       <input
                         type="text"
