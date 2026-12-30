@@ -65,12 +65,15 @@ import {
 import {
   computeChargerBoxSummary,
   excelColIndexToLabel,
-  generateNextChargerBoxCode,
+  isChargerBoxActive,
   isInvalidOrSyntheticChargerSerial,
+  normalizeChargerBoxCode,
   normalizeChargerSerial,
   partitionColumnGroupsIntoBoxes,
   partitionSerialsIntoBoxes,
+  validateChargerBoxCodeInput,
   validateChargerSerialBatch,
+  validateUniqueChargerBoxCodes,
 } from '../src/utils/chargerBox.ts';
 import {
   uploadSnapshotToCloudSpace,
@@ -4506,6 +4509,58 @@ export async function bulkSaveChargerSerials(
   return res.items;
 }
 
+function buildBoxRemovedTransaction(
+  box: ChargerBox,
+  reason: string,
+  nowIso: string,
+  actorLoginId = 'system',
+  date?: string
+): ChargerBoxTransaction {
+  return {
+    id: `btx_rm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    boxId: box.id,
+    boxCode: box.boxCode,
+    transactionType: 'box_removed',
+    sourceBranchId: box.branchId,
+    referenceNumber: box.referenceNo,
+    partner: box.supplier,
+    remarks: reason,
+    serialNos: [],
+    quantity: 0,
+    date: date || getIndianTodayDateServer(),
+    performedBy: actorLoginId || 'system',
+    status: 'completed',
+    createdAt: nowIso,
+  };
+}
+
+function pruneInactiveLegacyChargerBoxes(
+  boxesMap: Record<string, ChargerBox>,
+  serialsMap: Record<string, BatterySerialItem>
+): { nextBoxes: Record<string, ChargerBox>; prunedBoxes: ChargerBox[]; changed: boolean } {
+  const nextBoxes: Record<string, ChargerBox> = {};
+  const prunedBoxes: ChargerBox[] = [];
+  let changed = false;
+  for (const [key, box] of Object.entries(boxesMap || {})) {
+    if (!box) {
+      changed = true;
+      continue;
+    }
+    if (box.status === 'in_transit' && Boolean(box.activeTransferId)) {
+      nextBoxes[key] = box;
+      continue;
+    }
+    const summary = computeChargerBoxSummary(box, serialsMap);
+    if (!isChargerBoxActive(summary)) {
+      prunedBoxes.push(box);
+      changed = true;
+      continue;
+    }
+    nextBoxes[key] = box;
+  }
+  return { nextBoxes, prunedBoxes, changed };
+}
+
 function detachSerialsFromChargerBoxesMap(
   boxesMap: Record<string, ChargerBox>,
   serialNos: string[],
@@ -4515,20 +4570,29 @@ function detachSerialsFromChargerBoxesMap(
   changed: boolean;
   nextBoxes: Record<string, ChargerBox>;
   affectedBoxIds: string[];
+  removedBoxes: ChargerBox[];
 } {
   const targets = new Set(
     serialNos.map((sn) => normalizeChargerSerial(sn)).filter(Boolean)
   );
   if (targets.size === 0 || !boxesMap || Object.keys(boxesMap).length === 0) {
-    return { changed: false, nextBoxes: boxesMap || {}, affectedBoxIds: [] };
+    return { changed: false, nextBoxes: boxesMap || {}, affectedBoxIds: [], removedBoxes: [] };
   }
 
   let changed = false;
   const nextBoxes: Record<string, ChargerBox> = { ...boxesMap };
   const affectedBoxIds: string[] = [];
+  const removedBoxes: ChargerBox[] = [];
 
   for (const [key, box] of Object.entries(boxesMap)) {
-    if (!box || !Array.isArray(box.serialNos) || box.serialNos.length === 0) continue;
+    if (!box || !Array.isArray(box.serialNos) || box.serialNos.length === 0) {
+      if (box && box.status !== 'in_transit') {
+        delete nextBoxes[key];
+        removedBoxes.push(box);
+        changed = true;
+      }
+      continue;
+    }
     const filtered = box.serialNos.filter((sn) => !targets.has(normalizeChargerSerial(sn)));
     if (filtered.length === box.serialNos.length) continue;
 
@@ -4542,22 +4606,33 @@ function detachSerialsFromChargerBoxesMap(
     };
 
     if (filtered.length === 0) {
-      nextBoxes[key] = {
+      delete nextBoxes[key];
+      removedBoxes.push({
         ...updatedBase,
         status: 'empty',
         activeTransferId: undefined,
         destinationBranchId: undefined,
-      };
+      });
     } else {
       const summary = computeChargerBoxSummary(updatedBase, remainingSerialsMap);
-      nextBoxes[key] = {
-        ...updatedBase,
-        status: summary.status,
-      };
+      if (!isChargerBoxActive(summary)) {
+        delete nextBoxes[key];
+        removedBoxes.push({
+          ...updatedBase,
+          status: 'empty',
+          activeTransferId: undefined,
+          destinationBranchId: undefined,
+        });
+      } else {
+        nextBoxes[key] = {
+          ...updatedBase,
+          status: summary.status,
+        };
+      }
     }
   }
 
-  return { changed, nextBoxes, affectedBoxIds };
+  return { changed, nextBoxes, affectedBoxIds, removedBoxes };
 }
 
 export async function deleteChargerSerial(serialNo: string): Promise<{
@@ -4592,12 +4667,28 @@ export async function deleteChargerSerial(serialNo: string): Promise<{
           nowIso
         );
 
+        let nextBoxTx: ChargerBoxTransaction[] | undefined;
+        if (detached.removedBoxes.length > 0) {
+          const removalTxs = detached.removedBoxes.map((b) =>
+            buildBoxRemovedTransaction(
+              b,
+              `Box ${b.boxCode} automatically removed from active inventory after final serial (${norm}) was deleted. Historical transactions preserved.`,
+              nowIso,
+              'system'
+            )
+          );
+          nextBoxTx = [...removalTxs, ...store.chargerBoxTransactions].slice(0, 1000);
+        }
+
         const updates: Array<{ key: string; value: any }> = [];
         if (existingItem || detached.changed) {
           updates.push({ key: 'charger_serials', value: nextSerials });
         }
         if (detached.changed) {
           updates.push({ key: 'charger_boxes', value: detached.nextBoxes });
+        }
+        if (nextBoxTx) {
+          updates.push({ key: 'charger_box_transactions', value: nextBoxTx });
         }
 
         return {
@@ -4606,6 +4697,7 @@ export async function deleteChargerSerial(serialNo: string): Promise<{
             existingItem,
             detached,
             nextSerials,
+            nextBoxTx,
           },
         };
       },
@@ -4614,6 +4706,15 @@ export async function deleteChargerSerial(serialNo: string): Promise<{
           if (val.existingItem) {
             try {
               await recordSyncTombstone('charger_serial', norm, val.existingItem.branchId, 'charger');
+            } catch (err: any) {
+              if (isStrictRemoteRequired()) {
+                throw new Error(err?.message || 'Tombstone persistence failed');
+              }
+            }
+          }
+          for (const removedBox of val.detached.removedBoxes) {
+            try {
+              await recordSyncTombstone('charger_box', removedBox.id, removedBox.branchId, 'charger');
             } catch (err: any) {
               if (isStrictRemoteRequired()) {
                 throw new Error(err?.message || 'Tombstone persistence failed');
@@ -4637,6 +4738,9 @@ export async function deleteChargerSerial(serialNo: string): Promise<{
         }
         if (out.value.detached.changed) {
           local.chargerBoxes = out.value.detached.nextBoxes;
+        }
+        if (out.value.nextBoxTx) {
+          local.chargerBoxTransactions = out.value.nextBoxTx;
         }
       });
     }
@@ -13377,6 +13481,13 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
         return [];
       }
 
+      let detachedBoxes: {
+        changed: boolean;
+        nextBoxes: Record<string, ChargerBox>;
+        affectedBoxIds: string[];
+        removedBoxes: ChargerBox[];
+      } | null = null;
+
       if (category === 'battery') {
         const healUpdates = healedItems.filter(({ key }) => !keysToRemove.includes(key));
         if (healUpdates.length > 0) {
@@ -13541,11 +13652,7 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
             exists: Object.keys(serialsMap || {}).length > 0,
             data: Object.keys(serialsMap || {}).length > 0 ? deepCloneJson(serialsMap) : null,
           };
-        let detachedBoxes: {
-          changed: boolean;
-          nextBoxes: Record<string, ChargerBox>;
-          affectedBoxIds: string[];
-        } | null = null;
+        let nextReconBoxTx: ChargerBoxTransaction[] | null = null;
         let writeRes: { persistedToRemote: boolean; remoteError?: string };
         if (category === 'charger' && keysToRemove.length > 0) {
           const existingBoxes = await getChargerBoxes();
@@ -13554,18 +13661,33 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
               exists: Object.keys(existingBoxes || {}).length > 0,
               data: Object.keys(existingBoxes || {}).length > 0 ? deepCloneJson(existingBoxes) : null,
             };
+          const nowIso = new Date().toISOString();
           detachedBoxes = detachSerialsFromChargerBoxesMap(
             existingBoxes,
             removedMeta.map((r) => r.serialNo),
             remaining,
-            new Date().toISOString()
+            nowIso
           );
           if (detachedBoxes.changed) {
+            const batchUpdates: Array<{ key: string; value: any; expected?: any }> = [
+              { key: metaKey, value: remaining, expected: metaExpected },
+              { key: 'charger_boxes', value: detachedBoxes.nextBoxes, expected: boxesExpected },
+            ];
+            if (detachedBoxes.removedBoxes.length > 0) {
+              const existingBoxTx = await getChargerBoxTransactions();
+              const removalTxs = detachedBoxes.removedBoxes.map((b) =>
+                buildBoxRemovedTransaction(
+                  b,
+                  `Box ${b.boxCode} automatically removed from active inventory after reconciliation detached all remaining serials. Historical transactions preserved.`,
+                  nowIso,
+                  'reconciliation'
+                )
+              );
+              nextReconBoxTx = [...removalTxs, ...existingBoxTx].slice(0, 1000);
+              batchUpdates.push({ key: 'charger_box_transactions', value: nextReconBoxTx });
+            }
             writeRes = await writeMetadataBatch(
-              [
-                { key: metaKey, value: remaining, expected: metaExpected },
-                { key: 'charger_boxes', value: detachedBoxes.nextBoxes, expected: boxesExpected },
-              ],
+              batchUpdates,
               `reconcileSerials:${category}:${keysToRemove.length}`
             );
           } else {
@@ -13601,6 +13723,7 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
             if (category === 'charger') {
               local.chargerSerials = remaining;
               if (detachedBoxes?.changed) local.chargerBoxes = detachedBoxes.nextBoxes;
+              if (nextReconBoxTx) local.chargerBoxTransactions = nextReconBoxTx;
             } else if (category === 'vehicle') local.vehicleSerials = remaining;
             else {
               const field =
@@ -13613,6 +13736,7 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
               if (category === 'charger') {
                 local.chargerSerials = remaining;
                 if (detachedBoxes?.changed) local.chargerBoxes = detachedBoxes.nextBoxes;
+                if (nextReconBoxTx) local.chargerBoxTransactions = nextReconBoxTx;
               } else if (category === 'vehicle') local.vehicleSerials = remaining;
               else {
                 const field =
@@ -13637,6 +13761,19 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
           seenKeys.add(dedupeKey);
           try {
             await recordSyncTombstone(entityType, tombstoneKey, r.branchId, category, {
+              strictErrors: options?.strictErrors,
+            });
+          } catch (err: any) {
+            if (isStrictRemoteRequired() || options?.strictErrors) {
+              throw err instanceof Error ? err : new Error(err?.message || 'Tombstone persistence failed');
+            }
+          }
+        }
+      }
+      if (category === 'charger' && !options?.deferEffects && detachedBoxes?.removedBoxes?.length) {
+        for (const removedBox of detachedBoxes.removedBoxes) {
+          try {
+            await recordSyncTombstone('charger_box', removedBox.id, removedBox.branchId, 'charger', {
               strictErrors: options?.strictErrors,
             });
           } catch (err: any) {
@@ -19262,6 +19399,7 @@ export interface SyncTombstoneEntry {
     | 'motor_serial'
     | 'controller_record'
     | 'controller_serial'
+    | 'charger_box'
     | 'transfer';
   entityKey: string;
   branchId?: string;
@@ -24386,7 +24524,7 @@ export async function getIncrementalSyncDelta(params: {
     } else if (key === 'charger_boxes' && typeof val === 'object') {
       const filteredBoxes: Record<string, ChargerBox> = {};
       Object.entries(val).forEach(([boxKey, boxVal]: [string, any]) => {
-        if (!boxVal) return;
+        if (!boxVal || !isChargerBoxActive(boxVal)) return;
         if (canBranch(boxVal.branchId) || canBranch(boxVal.destinationBranchId)) {
           filteredBoxes[boxKey] = boxVal;
         }
@@ -25191,8 +25329,9 @@ export async function getChargerBoxTransactions(): Promise<ChargerBoxTransaction
 }
 
 export async function getNextChargerBoxCode(): Promise<string> {
-  const boxes = await getChargerBoxes();
-  return generateNextChargerBoxCode(boxes);
+  // Automatic charger box number generation is permanently disabled.
+  // Users must always enter the actual physical charger box number.
+  return '';
 }
 
 export async function getChargerBoxSummaries(): Promise<{
@@ -25208,10 +25347,6 @@ export async function getChargerBoxSummaries(): Promise<{
   ]);
 
   const pendingChargerSerials = new Set<string>();
-  const boxedSerialSet = new Set<string>();
-  Object.values(boxesMap).forEach((b) => {
-    (b.serialNos || []).forEach((s) => boxedSerialSet.add(normalizeChargerSerial(s)));
-  });
 
   transfers.forEach((trf) => {
     if (!trf || trf.category !== 'charger' || trf.status === 'received') return;
@@ -25221,13 +25356,20 @@ export async function getChargerBoxSummaries(): Promise<{
     });
   });
 
+  // Never include empty / zero-active-serial boxes in active inventory, listings, search, or counts.
   const boxes = Object.values(boxesMap)
     .map((b) => computeChargerBoxSummary(b, serialsMap, pendingChargerSerials))
+    .filter((b) => isChargerBoxActive(b))
     .sort((a, b) => Date.parse(b.updatedAt || b.createdAt || '') - Date.parse(a.updatedAt || a.createdAt || ''));
+
+  const boxedSerialSet = new Set<string>();
+  boxes.forEach((b) => {
+    (b.serialNos || []).forEach((s) => boxedSerialSet.add(normalizeChargerSerial(s)));
+  });
 
   const looseChargerSerials = Object.values(serialsMap).filter((s) => {
     if (!s || !s.serialNo) return false;
-    return !boxedSerialSet.has(normalizeChargerSerial(s.serialNo)) && !s.boxId;
+    return !boxedSerialSet.has(normalizeChargerSerial(s.serialNo));
   });
 
   return { boxes, transactions, looseChargerSerials };
@@ -25295,16 +25437,11 @@ async function syncChargerBoxesForIndividualMovement(
   const now = new Date().toISOString();
   const nextBoxes = { ...boxes };
   const nextTx = [...(await getChargerBoxTransactions())];
+  const removedBoxes: ChargerBox[] = [];
 
   affected.forEach((serialList, boxId) => {
     const box = nextBoxes[boxId];
     const summary = computeChargerBoxSummary(box, latestSerialsMap);
-    const updatedBox: ChargerBox = {
-      ...box,
-      status: summary.status,
-      updatedAt: now,
-    };
-    nextBoxes[boxId] = updatedBox;
     nextTx.unshift({
       id: `btx_ind_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       boxId: box.id,
@@ -25321,6 +25458,25 @@ async function syncChargerBoxesForIndividualMovement(
       status: 'completed',
       createdAt: now,
     });
+    if (!isChargerBoxActive(summary)) {
+      delete nextBoxes[boxId];
+      removedBoxes.push(box);
+      nextTx.unshift(
+        buildBoxRemovedTransaction(
+          box,
+          `Box ${box.boxCode} automatically removed from active inventory after reaching zero active serials. Historical transactions preserved.`,
+          now,
+          actorLoginId || 'system',
+          date
+        )
+      );
+    } else {
+      nextBoxes[boxId] = {
+        ...box,
+        status: summary.status,
+        updatedAt: now,
+      };
+    }
   });
 
   const trimmedTx = nextTx.slice(0, 1000);
@@ -25339,6 +25495,15 @@ async function syncChargerBoxesForIndividualMovement(
     throw new Error(
       res.remoteError || 'Failed to synchronize charger box state after individual charger movement'
     );
+  }
+  for (const removedBox of removedBoxes) {
+    try {
+      await recordSyncTombstone('charger_box', removedBox.id, removedBox.branchId, 'charger');
+    } catch (err: any) {
+      if (isStrictRemoteRequired()) {
+        throw new Error(err?.message || 'Tombstone persistence failed');
+      }
+    }
   }
   return {
     persistedToRemote: res.persistedToRemote,
@@ -25393,6 +25558,14 @@ export async function createAndInwardChargerBox(
     );
   }
 
+  const boxCodeCheck = validateChargerBoxCodeInput(input.boxCode);
+  if (boxCodeCheck.error) {
+    const err = new Error(boxCodeCheck.error) as Error & { statusCode: number };
+    err.statusCode = 400;
+    throw err;
+  }
+  const boxCode = boxCodeCheck.normalized;
+
   const out = await withAtomicChargerBoxStore('createAndInwardChargerBox', async (store) => {
     const validation = validateChargerSerialBatch(
       rawSerials.map((v, idx) => ({ rowNumber: idx + 1, value: v })),
@@ -25412,13 +25585,14 @@ export async function createAndInwardChargerBox(
       throw err;
     }
 
-    const generatedCode = generateNextChargerBoxCode(store.chargerBoxes);
-    const boxCode = input.boxCode && input.boxCode.trim()
-      ? input.boxCode.trim().toUpperCase().replace(/\s+/g, '-')
-      : generatedCode;
-
-    if (store.chargerBoxes[boxCode] || Object.values(store.chargerBoxes).some((b) => b.boxCode.toUpperCase() === boxCode)) {
-      const conflictErr = new Error(`Charger Box ID "${boxCode}" already exists.`) as Error & { statusCode: number };
+    const prunedLegacy = pruneInactiveLegacyChargerBoxes(store.chargerBoxes, store.chargerSerials);
+    const conflict = Object.values(prunedLegacy.nextBoxes).some(
+      (b) => isChargerBoxActive(b) && normalizeChargerBoxCode(b.boxCode || b.id) === boxCode
+    );
+    if (conflict) {
+      const conflictErr = new Error(
+        `Charger box number "${boxCode}" already exists in active inventory. Enter a different physical box number.`
+      ) as Error & { statusCode: number };
       conflictErr.statusCode = 409;
       throw conflictErr;
     }
@@ -25538,7 +25712,7 @@ export async function createAndInwardChargerBox(
 
     const nextLedgers = { ...store.chargerLedgers, [ledgerKey]: updatedLedger };
     const healedBoxes = detachSerialsFromChargerBoxesMap(
-      store.chargerBoxes,
+      prunedLegacy.nextBoxes,
       cleanSerials,
       store.chargerSerials,
       now
@@ -25560,7 +25734,16 @@ export async function createAndInwardChargerBox(
       status: 'completed',
       createdAt: now,
     };
-    const nextTx = [transaction, ...store.chargerBoxTransactions].slice(0, 1000);
+    const removalTxs = healedBoxes.removedBoxes.map((b) =>
+      buildBoxRemovedTransaction(
+        b,
+        `Box ${b.boxCode} automatically removed from active inventory after its serials were reassigned. Historical transactions preserved.`,
+        now,
+        cleanActor,
+        inwardDate
+      )
+    );
+    const nextTx = [transaction, ...removalTxs, ...store.chargerBoxTransactions].slice(0, 1000);
 
     return {
       updates: [
@@ -25609,7 +25792,8 @@ export async function createAndInwardChargerBox(
 export async function bulkInwardChargerExcel(
   input: {
     serialNos?: string[];
-    boxGroups?: Array<{ boxName?: string; serialNos: string[] }>;
+    boxCodes?: string[];
+    boxGroups?: Array<{ boxCode?: string; boxCodes?: string[]; boxName?: string; serialNos: string[] }>;
     modelId: string;
     modelName?: string;
     branchId: string;
@@ -25655,6 +25839,10 @@ export async function bulkInwardChargerExcel(
   const rawBoxGroups = Array.isArray(input.boxGroups)
     ? input.boxGroups
         .map((g) => ({
+          boxCode: g?.boxCode ? normalizeChargerBoxCode(g.boxCode) : undefined,
+          boxCodes: Array.isArray(g?.boxCodes)
+            ? g.boxCodes.map((c) => normalizeChargerBoxCode(c))
+            : undefined,
           boxName: sanitizeBoxName(g?.boxName),
           serialNos: Array.isArray(g?.serialNos) ? g.serialNos : [],
         }))
@@ -25704,7 +25892,7 @@ export async function bulkInwardChargerExcel(
       throw err;
     }
 
-    let boxChunks: Array<{ boxName?: string; serialNos: string[] }> = [];
+    let boxChunks: Array<{ boxCode?: string; boxName?: string; serialNos: string[] }> = [];
     let looseSerials: string[] = [];
     if (hasBoxGroups) {
       let cursor = 0;
@@ -25712,7 +25900,7 @@ export async function bulkInwardChargerExcel(
         const count = g.serialNos.length;
         const slice = validation.validSerials.slice(cursor, cursor + count);
         cursor += count;
-        return { boxName: g.boxName, serialNos: slice };
+        return { boxCode: g.boxCode, boxCodes: g.boxCodes, boxName: g.boxName, serialNos: slice };
       });
       const partitioned = partitionColumnGroupsIntoBoxes(
         normalizedGroups,
@@ -25730,24 +25918,59 @@ export async function bulkInwardChargerExcel(
       boxChunks = partitioned.boxChunks.map((serialNos) => ({ serialNos }));
       looseSerials = partitioned.looseSerials;
     }
+
+    const prunedLegacy = pruneInactiveLegacyChargerBoxes(store.chargerBoxes, store.chargerSerials);
+    const requestedBoxCodes = boxChunks.map((chunk, idx) =>
+      input.boxCodes && input.boxCodes[idx] !== undefined
+        ? input.boxCodes[idx]
+        : chunk.boxCode ?? ''
+    );
+    let validatedBoxCodes: string[] = [];
+    if (boxChunks.length > 0) {
+      const codeValidation = validateUniqueChargerBoxCodes(
+        requestedBoxCodes,
+        prunedLegacy.nextBoxes
+      );
+      if (codeValidation.errors.length > 0) {
+        const hasConflict = codeValidation.errors.some((e) => e.reason === 'already_exists');
+        const err = new Error(
+          `Excel inward rejected: ${codeValidation.errors[0].message}`
+        ) as Error & { statusCode: number; boxCodeErrors?: any[] };
+        err.statusCode = hasConflict ? 409 : 400;
+        err.boxCodeErrors = codeValidation.errors;
+        throw err;
+      }
+      validatedBoxCodes = codeValidation.normalizedCodes;
+    }
+
     const colMatch = store.chargerColumns.find((c) => c.id === modelId);
     const modelName = String(input.modelName || colMatch?.name || modelId).trim();
     const branchName = BRANCHES.find((b) => b.id === branchId)?.name || branchId;
     const now = new Date().toISOString();
 
     const healedBoxes = detachSerialsFromChargerBoxesMap(
-      store.chargerBoxes,
+      prunedLegacy.nextBoxes,
       validation.validSerials,
       store.chargerSerials,
       now
     );
     const nextBoxes = { ...healedBoxes.nextBoxes };
-    const nextBoxTx = [...store.chargerBoxTransactions];
+    const removalTxs = healedBoxes.removedBoxes.map((b) =>
+      buildBoxRemovedTransaction(
+        b,
+        `Box ${b.boxCode} automatically removed from active inventory after its serials were reassigned during Excel inward. Historical transactions preserved.`,
+        now,
+        cleanActor,
+        inwardDate
+      )
+    );
+    const nextBoxTx = [...removalTxs, ...store.chargerBoxTransactions];
     const nextSerials = { ...store.chargerSerials };
     const createdBoxes: ChargerBox[] = [];
 
-    for (const chunk of boxChunks) {
-      const boxCode = generateNextChargerBoxCode(nextBoxes);
+    for (let chunkIdx = 0; chunkIdx < boxChunks.length; chunkIdx += 1) {
+      const chunk = boxChunks[chunkIdx];
+      const boxCode = validatedBoxCodes[chunkIdx];
       const uploadedBoxName = chunk.boxName;
       const box: ChargerBox = {
         id: boxCode,
@@ -26214,7 +26437,13 @@ export async function outwardChargerBox(
       lastTransferDate: date,
       updatedAt: now,
     };
-    const nextBoxes = { ...store.chargerBoxes, [box.id]: updatedBox };
+    const nextBoxes = { ...store.chargerBoxes };
+    if (mode === 'transfer') {
+      nextBoxes[box.id] = updatedBox;
+    } else {
+      // Full dispatch empties the box — remove it from active inventory immediately while keeping history.
+      delete nextBoxes[box.id];
+    }
 
     const transaction: ChargerBoxTransaction = {
       id: `btx_out_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -26234,7 +26463,19 @@ export async function outwardChargerBox(
       status: mode === 'transfer' ? 'pending' : 'completed',
       createdAt: now,
     };
-    const nextTx = [transaction, ...store.chargerBoxTransactions].slice(0, 1000);
+    const extraRemovalTx =
+      mode === 'dispatch'
+        ? [
+            buildBoxRemovedTransaction(
+              box,
+              `Box ${box.boxCode} automatically removed from active inventory after full dispatch (${serialNos.length} chargers). Historical transactions preserved.`,
+              now,
+              cleanActor,
+              date
+            ),
+          ]
+        : [];
+    const nextTx = [...extraRemovalTx, transaction, ...store.chargerBoxTransactions].slice(0, 1000);
 
     const updates: Array<{ key: string; value: any }> = [
       { key: 'charger_boxes', value: nextBoxes },
@@ -26259,9 +26500,23 @@ export async function outwardChargerBox(
         transfers: nextTransfers,
         ledgers: nextLedgers,
         serialsMap: nextSerials,
+        removedFromActive: mode === 'dispatch',
       },
     };
-  }, { includeBranchTransfers: true });
+  }, {
+    includeBranchTransfers: true,
+    afterWrites: async (val) => {
+      if (val.removedFromActive) {
+        try {
+          await recordSyncTombstone('charger_box', val.box.id, sourceBranchId, 'charger');
+        } catch (err: any) {
+          if (isStrictRemoteRequired()) {
+            throw new Error(err?.message || 'Tombstone persistence failed');
+          }
+        }
+      }
+    },
+  });
 
   if (!isStrictRemoteRequired() || out.persistedToRemote) {
     mirrorToLocalFile((local) => {

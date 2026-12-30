@@ -26,19 +26,157 @@ export function isInvalidOrSyntheticChargerSerial(serialNo: string): boolean {
   return false;
 }
 
-export function generateNextChargerBoxCode(existingBoxes: Record<string, ChargerBox> | ChargerBox[]): string {
-  const list = Array.isArray(existingBoxes) ? existingBoxes : Object.values(existingBoxes || {});
-  let maxNum = 0;
-  for (const box of list) {
-    const code = String(box?.boxCode || box?.id || '').toUpperCase();
-    const m = code.match(/VOLMO-CH-BOX-(\d+)/) || code.match(/BOX-(\d+)/);
-    if (m) {
-      const n = parseInt(m[1], 10);
-      if (Number.isFinite(n) && n > maxNum) maxNum = n;
-    }
+export function normalizeChargerBoxCode(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '-');
+}
+
+export interface ChargerBoxCodeValidationIssue {
+  index: number;
+  boxCode: string;
+  reason: 'blank' | 'invalid' | 'duplicate_in_batch' | 'already_exists';
+  message: string;
+}
+
+export function validateChargerBoxCodeInput(raw: unknown): {
+  normalized: string;
+  error?: string;
+  reason?: 'blank' | 'invalid';
+} {
+  const rawStr = String(raw ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '');
+  if (/[\r\n\t\x00-\x1F\x7F]/.test(rawStr.trim())) {
+    return {
+      normalized: '',
+      reason: 'invalid',
+      error: 'Box number must be a single-line value without line breaks or control characters.',
+    };
   }
-  const nextNum = maxNum + 1;
-  return `VOLMO-CH-BOX-${String(nextNum).padStart(3, '0')}`;
+  const normalized = normalizeChargerBoxCode(rawStr);
+  if (!normalized) {
+    return {
+      normalized: '',
+      reason: 'blank',
+      error: 'Physical charger box number is required. Please enter the actual box number.',
+    };
+  }
+  if (normalized.length > 64) {
+    return {
+      normalized,
+      reason: 'invalid',
+      error: `Box number "${normalized}" is too long (maximum 64 characters).`,
+    };
+  }
+  if (!/^[A-Z0-9][A-Z0-9\-_/.#:]*$/i.test(normalized)) {
+    return {
+      normalized,
+      reason: 'invalid',
+      error: `Box number "${normalized}" contains invalid characters. Use letters, numbers, and - _ / . # : only.`,
+    };
+  }
+  if (/^(?:AUTO|PLACEHOLDER|DUMMY|NA|N\/A|NONE|NULL|UNDEFINED|-+)$/i.test(normalized)) {
+    return {
+      normalized,
+      reason: 'invalid',
+      error: `Box number "${normalized}" is a placeholder. Please enter the actual physical box number.`,
+    };
+  }
+  return { normalized };
+}
+
+/**
+ * Returns true if a charger box should appear in active inventory, box counts,
+ * listings, search results, dropdowns, and uniqueness checks.
+ * Empty / zero-serial boxes are never considered active.
+ */
+export function isChargerBoxActive(
+  box: (ChargerBox | ChargerBoxSummary) | null | undefined
+): boolean {
+  if (!box) return false;
+  if (box.status === 'empty') return false;
+  const serialCount = Array.isArray(box.serialNos) ? box.serialNos.length : 0;
+  if (serialCount === 0) return false;
+  if ('availableCount' in box) {
+    return (
+      box.availableCount > 0 ||
+      box.inTransitCount > 0 ||
+      box.otherBranchCount > 0
+    );
+  }
+  return true;
+}
+
+export function validateUniqueChargerBoxCodes(
+  rawCodes: unknown[],
+  existingBoxes: Record<string, ChargerBox | ChargerBoxSummary> | Array<ChargerBox | ChargerBoxSummary>
+): {
+  normalizedCodes: string[];
+  errors: ChargerBoxCodeValidationIssue[];
+} {
+  const existingList = Array.isArray(existingBoxes)
+    ? existingBoxes
+    : Object.values(existingBoxes || {});
+  const activeExistingCodes = new Set<string>();
+  for (const box of existingList) {
+    if (!isChargerBoxActive(box)) continue;
+    const norm = normalizeChargerBoxCode(box.boxCode || box.id);
+    if (norm) activeExistingCodes.add(norm);
+  }
+
+  const normalizedCodes: string[] = [];
+  const errors: ChargerBoxCodeValidationIssue[] = [];
+  const seenInBatch = new Map<string, number>();
+
+  rawCodes.forEach((raw, index) => {
+    const check = validateChargerBoxCodeInput(raw);
+    normalizedCodes.push(check.normalized);
+    if (check.error) {
+      errors.push({
+        index,
+        boxCode: check.normalized,
+        reason: check.reason || 'invalid',
+        message: `Box #${index + 1}: ${check.error}`,
+      });
+      return;
+    }
+
+    const prevIdx = seenInBatch.get(check.normalized);
+    if (prevIdx !== undefined) {
+      errors.push({
+        index,
+        boxCode: check.normalized,
+        reason: 'duplicate_in_batch',
+        message: `Duplicate box number "${check.normalized}" (used for both Box #${prevIdx + 1} and Box #${index + 1}). Each box must have a unique physical box number.`,
+      });
+      return;
+    }
+    seenInBatch.set(check.normalized, index);
+
+    if (activeExistingCodes.has(check.normalized)) {
+      errors.push({
+        index,
+        boxCode: check.normalized,
+        reason: 'already_exists',
+        message: `Charger box number "${check.normalized}" already exists in active inventory. Enter a different physical box number.`,
+      });
+    }
+  });
+
+  return { normalizedCodes, errors };
+}
+
+/**
+ * @deprecated Automatic charger box numbering has been permanently disabled.
+ * Users must always provide the actual physical charger box number.
+ */
+export function generateNextChargerBoxCode(
+  _existingBoxes: Record<string, ChargerBox> | ChargerBox[]
+): string {
+  throw new Error(
+    'Automatic charger box number generation is disabled. Enter the actual physical box number.'
+  );
 }
 
 export interface SerialValidationIssue {
@@ -70,11 +208,14 @@ export interface ParsedChargerExcelColumn {
 }
 
 export interface ChargerBoxGroupInput {
+  boxCode?: string;
+  boxCodes?: string[];
   boxName?: string;
   serialNos: string[];
 }
 
 export interface PartitionedChargerBoxChunk {
+  boxCode?: string;
   boxName?: string;
   serialNos: string[];
 }
@@ -301,8 +442,7 @@ export function validateChargerSerialBatch(
 
   const serialToBox = new Map<string, ChargerBox>();
   Object.values(existingBoxes || {}).forEach((box) => {
-    if (!box || !Array.isArray(box.serialNos)) return;
-    if (box.status === 'empty') return;
+    if (!isChargerBoxActive(box)) return;
     box.serialNos.forEach((sn) => {
       const norm = normalizeChargerSerial(sn);
       if (!norm || serialToBox.has(norm)) return;
@@ -450,6 +590,10 @@ export function partitionColumnGroupsIntoBoxes(
 ): { boxChunks: PartitionedChargerBoxChunk[]; looseSerials: string[] } {
   const nonEmpty = (groups || [])
     .map((g) => ({
+      boxCode: g?.boxCode ? normalizeChargerBoxCode(g.boxCode) : undefined,
+      boxCodes: Array.isArray(g?.boxCodes)
+        ? g.boxCodes.map((c) => normalizeChargerBoxCode(c))
+        : undefined,
       boxName: String(g?.boxName ?? '').trim() || undefined,
       serialNos: Array.isArray(g?.serialNos) ? g.serialNos : [],
     }))
@@ -474,15 +618,23 @@ export function partitionColumnGroupsIntoBoxes(
     let offset = 0;
     let subBoxIndex = 0;
     while (offset + capacity <= group.serialNos.length) {
-      subBoxIndex += 1;
       const chunkSerials = group.serialNos.slice(offset, offset + capacity);
       const isSplitColumn = group.serialNos.length >= capacity * 2;
+      const chunkBoxCode =
+        group.boxCodes && group.boxCodes[subBoxIndex]
+          ? group.boxCodes[subBoxIndex]
+          : !isSplitColumn
+          ? group.boxCode
+          : subBoxIndex === 0
+          ? group.boxCode
+          : undefined;
+      subBoxIndex += 1;
       const chunkName = group.boxName
         ? isSplitColumn
           ? `${group.boxName} #${subBoxIndex}`
           : group.boxName
         : undefined;
-      boxChunks.push({ boxName: chunkName, serialNos: chunkSerials });
+      boxChunks.push({ boxCode: chunkBoxCode, boxName: chunkName, serialNos: chunkSerials });
       offset += capacity;
     }
     if (offset < group.serialNos.length) {
@@ -588,12 +740,14 @@ export function computeChargerBoxSummary(
   let status: ChargerBoxStatus = box.status;
   if (isBoxInTransit) {
     status = 'in_transit';
+  } else if (totalCount === 0) {
+    status = 'empty';
   } else if (totalCount === capacity && availableCount === capacity) {
     status = 'full';
   } else if (availableCount > 0 && availableCount < capacity) {
     status = 'partial';
   } else if (availableCount === 0) {
-    if (otherBranchCount > 0 || box.status === 'transferred') {
+    if (otherBranchCount > 0) {
       status = 'transferred';
     } else {
       status = 'empty';

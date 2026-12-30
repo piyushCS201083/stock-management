@@ -22,6 +22,7 @@ import {
   DayRecord,
 } from '../types/stock';
 import { apiFetchChargerBoxes } from '../services/api';
+import { isChargerBoxActive } from '../utils/chargerBox';
 import { ChargerBoxCreateModal } from './ChargerBoxCreateModal';
 import { ChargerBoxExcelModal } from './ChargerBoxExcelModal';
 import { ChargerBoxOutwardModal } from './ChargerBoxOutwardModal';
@@ -59,10 +60,9 @@ export const ChargerBoxPanel: React.FC<ChargerBoxPanelProps> = ({
   onDataChanged,
   onSelectSerialHistory,
 }) => {
-  const [viewMode, setViewMode] = useState<'box' | 'serial'>('box');
+  const [viewMode, setViewMode] = useState<'box' | 'serial' | 'history'>('box');
   const [boxes, setBoxes] = useState<ChargerBoxSummary[]>([]);
   const [transactions, setTransactions] = useState<ChargerBoxTransaction[]>([]);
-  const [nextBoxCode, setNextBoxCode] = useState('VOLMO-CH-BOX-001');
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -89,9 +89,10 @@ export const ChargerBoxPanel: React.FC<ChargerBoxPanelProps> = ({
         setErrorMsg(res.error || 'Could not load charger boxes.');
         return;
       }
-      setBoxes(res.data);
-      setTransactions(res.transactions);
-      setNextBoxCode(res.nextBoxCode || 'VOLMO-CH-BOX-001');
+      // Defense-in-depth: never hold empty/zero-active-serial boxes in active state
+      const activeOnly = (res.data || []).filter((b) => isChargerBoxActive(b));
+      setBoxes(activeOnly);
+      setTransactions(res.transactions || []);
     } finally {
       setIsLoading(false);
     }
@@ -109,21 +110,25 @@ export const ChargerBoxPanel: React.FC<ChargerBoxPanelProps> = ({
     [availableBranches]
   );
 
+  const activeBoxes = useMemo(
+    () => boxes.filter((b) => isChargerBoxActive(b)),
+    [boxes]
+  );
+
   // Map every active serial to its non-empty box code (for Individual Serial View)
   const serialToBoxMap = useMemo(() => {
     const map = new Map<string, ChargerBoxSummary>();
-    boxes.forEach((b) => {
-      if (b.status === 'empty') return;
+    activeBoxes.forEach((b) => {
       b.serialNos.forEach((sn) => {
         map.set(sn.trim().toUpperCase(), b);
       });
     });
     return map;
-  }, [boxes]);
+  }, [activeBoxes]);
 
   const filteredBoxes = useMemo(() => {
     const q = searchQuery.trim().toUpperCase();
-    return boxes.filter((b) => {
+    return activeBoxes.filter((b) => {
       if (branchFilter !== 'all' && b.branchId !== branchFilter) return false;
       if (statusFilter !== 'all' && b.status !== statusFilter) return false;
       if (inwardDateFilter && b.inwardDate !== inwardDateFilter) return false;
@@ -139,7 +144,30 @@ export const ChargerBoxPanel: React.FC<ChargerBoxPanelProps> = ({
       }
       return true;
     });
-  }, [boxes, branchFilter, statusFilter, inwardDateFilter, transferDateFilter, searchQuery]);
+  }, [activeBoxes, branchFilter, statusFilter, inwardDateFilter, transferDateFilter, searchQuery]);
+
+  const filteredTransactions = useMemo(() => {
+    const q = searchQuery.trim().toUpperCase();
+    return (transactions || [])
+      .filter((tx) => {
+        if (branchFilter !== 'all') {
+          if (tx.sourceBranchId !== branchFilter && tx.destinationBranchId !== branchFilter) {
+            return false;
+          }
+        }
+        if (q) {
+          const hit =
+            (tx.boxCode || '').toUpperCase().includes(q) ||
+            (tx.remarks || '').toUpperCase().includes(q) ||
+            (tx.partner || '').toUpperCase().includes(q) ||
+            (tx.referenceNumber || '').toUpperCase().includes(q) ||
+            (tx.serialNos || []).some((sn) => sn.toUpperCase().includes(q));
+          if (!hit) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+  }, [transactions, branchFilter, searchQuery]);
 
   const individualSerialRows = useMemo(() => {
     const q = searchQuery.trim().toUpperCase();
@@ -154,7 +182,7 @@ export const ChargerBoxPanel: React.FC<ChargerBoxPanelProps> = ({
         const itemBranch = item.branchId || 'main';
         if (branchFilter !== 'all' && itemBranch !== branchFilter) return false;
         if (statusFilter !== 'all') {
-          if (statusFilter === 'full' || statusFilter === 'partial' || statusFilter === 'empty') {
+          if (statusFilter === 'full' || statusFilter === 'partial') {
             if (!box || box.status !== statusFilter) return false;
           } else if (statusFilter === 'in_transit') {
             if (box?.status !== 'in_transit') return false;
@@ -179,7 +207,7 @@ export const ChargerBoxPanel: React.FC<ChargerBoxPanelProps> = ({
 
   const kpis = useMemo(() => {
     const scopedBoxes =
-      branchFilter === 'all' ? boxes : boxes.filter((b) => b.branchId === branchFilter);
+      branchFilter === 'all' ? activeBoxes : activeBoxes.filter((b) => b.branchId === branchFilter);
     const totalBoxes = scopedBoxes.length;
     const fullReady = scopedBoxes.filter((b) => b.status === 'full').length;
     const partial = scopedBoxes.filter((b) => b.status === 'partial').length;
@@ -192,7 +220,7 @@ export const ChargerBoxPanel: React.FC<ChargerBoxPanelProps> = ({
       return !serialToBoxMap.has(s.serialNo.trim().toUpperCase());
     }).length;
     return { totalBoxes, fullReady, partial, inTransit, boxedAvailable, looseAvailable };
-  }, [boxes, branchFilter, chargerSerials, serialToBoxMap]);
+  }, [activeBoxes, branchFilter, chargerSerials, serialToBoxMap]);
 
   const detailBox = useMemo(
     () => (detailBoxId ? boxes.find((b) => b.id === detailBoxId) || null : null),
@@ -224,7 +252,7 @@ export const ChargerBoxPanel: React.FC<ChargerBoxPanelProps> = ({
                   viewMode === 'box' ? 'bg-slate-900 text-amber-300 shadow-xs' : 'text-slate-600'
                 }`}
               >
-                Box View ({boxes.length})
+                Box View ({activeBoxes.length})
               </button>
               <button
                 type="button"
@@ -234,6 +262,15 @@ export const ChargerBoxPanel: React.FC<ChargerBoxPanelProps> = ({
                 }`}
               >
                 Individual Serial View
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('history')}
+                className={`px-2.5 py-1 text-[11px] font-bold rounded-md cursor-pointer ${
+                  viewMode === 'history' ? 'bg-slate-900 text-amber-300 shadow-xs' : 'text-slate-600'
+                }`}
+              >
+                History ({transactions.length})
               </button>
             </div>
           </div>
@@ -341,7 +378,6 @@ export const ChargerBoxPanel: React.FC<ChargerBoxPanelProps> = ({
           <option value="full">Full (30/30)</option>
           <option value="partial">Partial</option>
           <option value="in_transit">In Transit</option>
-          <option value="empty">Empty</option>
           <option value="transferred">Transferred</option>
           {viewMode === 'serial' && (
             <>
@@ -518,6 +554,69 @@ export const ChargerBoxPanel: React.FC<ChargerBoxPanelProps> = ({
             </div>
           </>
         )
+      ) : viewMode === 'history' ? (
+        <div className="border border-slate-200 rounded-xl overflow-x-auto max-h-96 overflow-y-auto">
+          <table className="w-full text-xs">
+            <thead className="bg-slate-900 text-white sticky top-0">
+              <tr>
+                <th className="px-3 py-2 text-left font-bold">Date</th>
+                <th className="px-3 py-2 text-left font-bold">Box Number</th>
+                <th className="px-3 py-2 text-left font-bold">Event</th>
+                <th className="px-3 py-2 text-left font-bold">Branch / Route</th>
+                <th className="px-3 py-2 text-center font-bold">Qty</th>
+                <th className="px-3 py-2 text-left font-bold">Details</th>
+                <th className="px-3 py-2 text-left font-bold">By</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 bg-white">
+              {filteredTransactions.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
+                    No historical box transactions match the current filters.
+                  </td>
+                </tr>
+              ) : (
+                filteredTransactions.slice(0, 250).map((tx) => (
+                  <tr key={tx.id} className="hover:bg-slate-50">
+                    <td className="px-3 py-1.5 font-mono text-[11px] text-slate-600 whitespace-nowrap">
+                      {tx.date || '—'}
+                    </td>
+                    <td className="px-3 py-1.5 font-mono font-bold text-slate-900 whitespace-nowrap">
+                      {tx.boxCode}
+                    </td>
+                    <td className="px-3 py-1.5 whitespace-nowrap">
+                      <span
+                        className={`px-2 py-0.5 text-[10px] font-extrabold uppercase rounded border ${
+                          tx.transactionType === 'box_removed'
+                            ? 'bg-slate-100 text-slate-700 border-slate-300'
+                            : tx.transactionType === 'box_inward' || tx.transactionType === 'box_transfer_receive'
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            : 'bg-blue-50 text-blue-800 border-blue-200'
+                        }`}
+                      >
+                        {tx.transactionType.replace(/_/g, ' ')}
+                      </span>
+                    </td>
+                    <td className="px-3 py-1.5 text-slate-700 whitespace-nowrap">
+                      {tx.sourceBranchId ? getBranchShort(tx.sourceBranchId) : ''}
+                      {tx.sourceBranchId && tx.destinationBranchId ? ' → ' : ''}
+                      {tx.destinationBranchId ? getBranchShort(tx.destinationBranchId) : ''}
+                    </td>
+                    <td className="px-3 py-1.5 text-center font-mono font-bold text-slate-700 tabular-nums">
+                      {tx.quantity}
+                    </td>
+                    <td className="px-3 py-1.5 text-slate-600 max-w-[320px] truncate" title={tx.remarks || ''}>
+                      {tx.remarks || tx.partner || '—'}
+                    </td>
+                    <td className="px-3 py-1.5 font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                      {tx.performedBy || '—'}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
       ) : (
         <div className="border border-slate-200 rounded-xl overflow-x-auto max-h-96 overflow-y-auto">
           <table className="w-full text-xs">
@@ -613,7 +712,7 @@ export const ChargerBoxPanel: React.FC<ChargerBoxPanelProps> = ({
         availableBranches={branchOptions}
         columns={columns}
         defaultDate={defaultDate}
-        nextBoxCodeHint={nextBoxCode}
+        existingBoxes={activeBoxes}
         onCreated={(res) => {
           loadBoxes();
           onDataChanged({
@@ -631,7 +730,7 @@ export const ChargerBoxPanel: React.FC<ChargerBoxPanelProps> = ({
         availableBranches={branchOptions}
         columns={columns}
         existingSerials={chargerSerials}
-        existingBoxes={boxes}
+        existingBoxes={activeBoxes}
         defaultDate={defaultDate}
         onCompleted={(res) => {
           loadBoxes();
@@ -647,7 +746,7 @@ export const ChargerBoxPanel: React.FC<ChargerBoxPanelProps> = ({
         isOpen={isOutwardOpen}
         onClose={() => setIsOutwardOpen(false)}
         activeBranchId={activeBranchId}
-        availableBoxes={boxes}
+        availableBoxes={activeBoxes}
         initialBoxId={outwardBoxId}
         defaultDate={defaultDate}
         onOutwarded={(res) => {

@@ -6746,7 +6746,7 @@ export async function apiFetchChargerBoxes(filters?: {
         data: [],
         transactions: [],
         looseChargerSerials: [],
-        nextBoxCode: 'VOLMO-CH-BOX-001',
+        nextBoxCode: '',
         error: json?.error || `HTTP ${res.status}`,
       };
     }
@@ -6755,7 +6755,7 @@ export async function apiFetchChargerBoxes(filters?: {
       data: Array.isArray(json.data) ? json.data : [],
       transactions: Array.isArray(json.transactions) ? json.transactions : [],
       looseChargerSerials: Array.isArray(json.looseChargerSerials) ? json.looseChargerSerials : [],
-      nextBoxCode: json.nextBoxCode || 'VOLMO-CH-BOX-001',
+      nextBoxCode: '',
       storage: json.storage,
       connectionState: json.connectionState,
     };
@@ -6765,29 +6765,15 @@ export async function apiFetchChargerBoxes(filters?: {
       data: [],
       transactions: [],
       looseChargerSerials: [],
-      nextBoxCode: 'VOLMO-CH-BOX-001',
+      nextBoxCode: '',
       error: err?.message || 'Network error',
     };
   }
 }
 
 export async function apiGetNextChargerBoxCode(): Promise<string> {
-  const base = getApiBaseUrl();
-  try {
-    const res = await fetch(`${base}/api/charger-boxes/next-code`, {
-      method: 'GET',
-      cache: 'no-store',
-      headers: buildBranchHeaders(),
-    });
-    handleMaybeUnauthorized(res);
-    const json = await safeParseJsonResponse(res);
-    if (res.ok && json?.success && typeof json.nextBoxCode === 'string') {
-      return json.nextBoxCode;
-    }
-  } catch {
-    // Fallback below
-  }
-  return 'VOLMO-CH-BOX-001';
+  // Automatic box number generation is permanently disabled.
+  return '';
 }
 
 export async function apiValidateChargerBoxSerials(payload: {
@@ -6814,7 +6800,7 @@ export async function apiValidateChargerBoxSerials(payload: {
 }
 
 export async function apiCreateChargerBox(payload: {
-  boxCode?: string;
+  boxCode: string;
   boxName?: string;
   modelId: string;
   modelName: string;
@@ -6868,7 +6854,8 @@ export async function apiCreateChargerBox(payload: {
 
 export async function apiExcelInwardChargerBoxes(payload: {
   serialNos: string[];
-  boxGroups?: Array<{ boxName?: string; serialNos: string[] }>;
+  boxCodes?: string[];
+  boxGroups?: Array<{ boxCode?: string; boxCodes?: string[]; boxName?: string; serialNos: string[] }>;
   modelId: string;
   modelName: string;
   branchId: string;
@@ -6886,6 +6873,7 @@ export async function apiExcelInwardChargerBoxes(payload: {
   updatedLedger?: DayRecord;
   serials?: BatterySerialItem[];
   issues?: any[];
+  boxCodeErrors?: Array<{ index: number; boxCode: string; reason: string; message: string }>;
   error?: string;
 }> {
   const base = getApiBaseUrl();
@@ -6902,6 +6890,7 @@ export async function apiExcelInwardChargerBoxes(payload: {
         success: false,
         statusCode: res.status,
         issues: json?.issues,
+        boxCodeErrors: json?.boxCodeErrors,
         error: json?.error || `HTTP ${res.status}`,
       };
     }

@@ -2822,6 +2822,9 @@ export default function App() {
           saveLocalChargerSerials,
           removePendingChargerSerialSyncKey
         );
+        if (delta.tombstones.some((t) => t.entityType === 'charger_box' || t.entityType === 'charger_serial')) {
+          setChargerBoxRefreshTrigger((n) => n + 1);
+        }
         const deletedVehicleRecords = delta.tombstones
           .filter((t) => t.entityType === 'vehicle_record')
           .map((t) => t.entityKey);

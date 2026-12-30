@@ -67,6 +67,7 @@ import {
   normalizeChargerSerial,
   parseChargerExcelColumns,
   partitionColumnGroupsIntoBoxes,
+  validateUniqueChargerBoxCodes,
 } from '../utils/chargerBox';
 
 export type QuickEntryType = 'in' | 'out' | 'both' | 'repair_in' | 'repair_out' | 'service' | 'transfer';
@@ -470,6 +471,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   const [chargerInwardMode, setChargerInwardMode] = useState<'single' | 'box'>('single');
   const [chargerBoxCount, setChargerBoxCount] = useState<number>(1);
   const [chargerExcelBoxGroups, setChargerExcelBoxGroups] = useState<ChargerBoxGroupInput[] | null>(null);
+  const [chargerBoxCodeInputs, setChargerBoxCodeInputs] = useState<string[]>([]);
 
   // Additional INWARD fields used exclusively when entryType === 'both'
   const [inColId, setInColId] = useState<string>(defaultFallbackColId);
@@ -4442,13 +4444,31 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                 }))
                 .filter((g) => g.serialNos.length > 0)
             : undefined;
+        const resolvedBoxGroups =
+          validBoxGroups &&
+          validBoxGroups.reduce((acc, g) => acc + g.serialNos.length, 0) === submittedSerials.length
+            ? validBoxGroups
+            : undefined;
+        const expectedBoxChunks = resolvedBoxGroups
+          ? partitionColumnGroupsIntoBoxes(resolvedBoxGroups, true, CHARGER_BOX_CAPACITY).boxChunks.length
+          : Math.floor(submittedSerials.length / CHARGER_BOX_CAPACITY);
+        let validatedBoxCodes: string[] | undefined;
+        if (expectedBoxChunks > 0) {
+          const rawCodes = Array.from(
+            { length: expectedBoxChunks },
+            (_, idx) => chargerBoxCodeInputs[idx] ?? ''
+          );
+          const codeCheck = validateUniqueChargerBoxCodes(rawCodes, []);
+          if (codeCheck.errors.length > 0) {
+            setSaveError(codeCheck.errors[0].message);
+            return;
+          }
+          validatedBoxCodes = codeCheck.normalizedCodes;
+        }
         const boxRes = await apiExcelInwardChargerBoxes({
           serialNos: submittedSerials,
-          boxGroups:
-            validBoxGroups &&
-            validBoxGroups.reduce((acc, g) => acc + g.serialNos.length, 0) === submittedSerials.length
-              ? validBoxGroups
-              : undefined,
+          boxCodes: validatedBoxCodes,
+          boxGroups: resolvedBoxGroups,
           modelId: selectedColId,
           modelName: primaryModel?.name || selectedColId,
           branchId: activeBranch.id,
@@ -4482,6 +4502,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         setChargerInwardMode('single');
         setChargerBoxCount(1);
         setChargerExcelBoxGroups(null);
+        setChargerBoxCodeInputs([]);
         setExcelImportStatus(null);
         setValidationAttempted(false);
         return;
@@ -4519,6 +4540,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       setSerialInput('');
       setInSerialInput('');
       setChargerExcelBoxGroups(null);
+      setChargerBoxCodeInputs([]);
       setVehicleUnits([{ chassisNo: '', motorNo: '', controllerNo: '' }]);
       setVehicleScanTarget(null);
       isBatchCustomRef.current = false;
@@ -6985,6 +7007,63 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                         </span>
                       </div>
                     )}
+                    {(() => {
+                      const plannedCount =
+                        chargerExcelBoxGroups && chargerExcelBoxGroups.length > 0
+                          ? partitionColumnGroupsIntoBoxes(
+                              chargerExcelBoxGroups,
+                              true,
+                              CHARGER_BOX_CAPACITY
+                            ).boxChunks.length
+                          : chargerInwardMode === 'box'
+                          ? Math.max(1, chargerBoxCount)
+                          : Math.floor(buildSerialList(serialInput).length / CHARGER_BOX_CAPACITY);
+                      if (plannedCount <= 0) return null;
+                      const groupChunks =
+                        chargerExcelBoxGroups && chargerExcelBoxGroups.length > 0
+                          ? partitionColumnGroupsIntoBoxes(
+                              chargerExcelBoxGroups,
+                              true,
+                              CHARGER_BOX_CAPACITY
+                            ).boxChunks
+                          : [];
+                      return (
+                        <div className="pt-2 border-t border-amber-200/80 space-y-1.5">
+                          <div className="text-[11px] font-extrabold text-amber-950">
+                            Physical Box Number{plannedCount > 1 ? 's' : ''} Required *
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            {Array.from({ length: plannedCount }, (_, idx) => {
+                              const hint = groupChunks[idx]?.boxName;
+                              return (
+                                <div key={idx} className="space-y-0.5">
+                                  <label className="block text-[10px] font-bold text-amber-900">
+                                    Box {idx + 1}
+                                    {hint ? ` (Excel: ${hint})` : ''} *
+                                  </label>
+                                  <input
+                                    type="text"
+                                    required
+                                    value={chargerBoxCodeInputs[idx] ?? ''}
+                                    onChange={(e) => {
+                                      const nextVal = e.target.value.toUpperCase();
+                                      setChargerBoxCodeInputs((prev) => {
+                                        const copy = [...prev];
+                                        copy[idx] = nextVal;
+                                        return copy;
+                                      });
+                                      setSaveError(null);
+                                    }}
+                                    placeholder="e.g. VOLMO-CH-BOX-001"
+                                    className="w-full px-2.5 py-1.5 text-xs font-mono font-bold border border-amber-300 rounded-md bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-400"
+                                  />
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
 

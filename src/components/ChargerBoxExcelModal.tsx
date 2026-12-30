@@ -28,6 +28,7 @@ import {
   SerialValidationIssue,
   SerialValidationResult,
   validateChargerSerialBatch,
+  validateUniqueChargerBoxCodes,
 } from '../utils/chargerBox';
 import {
   fromISODateString,
@@ -108,6 +109,7 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
   const [isValidating, setIsValidating] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [boxCodeInputs, setBoxCodeInputs] = useState<string[]>([]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -127,6 +129,7 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
     setPreviewTab('valid');
     setServerValidation(null);
     setErrorMsg(null);
+    setBoxCodeInputs([]);
   }, [isOpen, activeBranchId, columns, defaultDate, todayIST]);
 
   const parsedBoxColumns = useMemo(() => {
@@ -337,6 +340,70 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
     };
   }, [isOpen, extractedRows, branchId, autoCreateBoxes]);
 
+  const plannedBoxDescriptors = useMemo(() => {
+    if (!activeValidation || !autoCreateBoxes) return [] as Array<{
+      index: number;
+      label: string;
+      hint: string;
+      serialCount: number;
+      sampleSerial: string;
+    }>;
+    if (importMode === 'box_columns') {
+      return boxColumnPlan.boxChunks.map((chunk, index) => ({
+        index,
+        label: `BOX ${index + 1}`,
+        hint: chunk.boxName ? `Excel Header: ${chunk.boxName}` : `Column Group #${index + 1}`,
+        serialCount: chunk.serialNos.length,
+        sampleSerial: chunk.serialNos[0] || '',
+      }));
+    }
+    const count = activeValidation.plannedBoxes || 0;
+    return Array.from({ length: count }, (_, index) => {
+      const start = index * CHARGER_BOX_CAPACITY;
+      const end = start + CHARGER_BOX_CAPACITY;
+      return {
+        index,
+        label: `BOX ${index + 1}`,
+        hint: `Serials ${start + 1}–${end}`,
+        serialCount: CHARGER_BOX_CAPACITY,
+        sampleSerial: activeValidation.validSerials[start] || '',
+      };
+    });
+  }, [activeValidation, autoCreateBoxes, importMode, boxColumnPlan.boxChunks]);
+
+  useEffect(() => {
+    setBoxCodeInputs((prev) => {
+      if (prev.length === plannedBoxDescriptors.length) return prev;
+      return plannedBoxDescriptors.map((_, idx) => prev[idx] ?? '');
+    });
+  }, [plannedBoxDescriptors.length]);
+
+  const boxCodeValidation = useMemo(() => {
+    if (plannedBoxDescriptors.length === 0) {
+      return {
+        normalizedCodes: [] as string[],
+        errors: [] as Array<{ index: number; boxCode: string; reason: string; message: string }>,
+        errorByIndex: new Map<number, string>(),
+        allEntered: true,
+        isValid: true,
+      };
+    }
+    const rawList = plannedBoxDescriptors.map((_, idx) => boxCodeInputs[idx] ?? '');
+    const res = validateUniqueChargerBoxCodes(rawList, existingBoxes);
+    const errorByIndex = new Map<number, string>();
+    res.errors.forEach((e) => {
+      if (!errorByIndex.has(e.index)) errorByIndex.set(e.index, e.message);
+    });
+    const allEntered = rawList.every((v) => v.trim().length > 0);
+    return {
+      normalizedCodes: res.normalizedCodes,
+      errors: res.errors,
+      errorByIndex,
+      allEntered,
+      isValid: res.errors.length === 0 && allEntered,
+    };
+  }, [plannedBoxDescriptors, boxCodeInputs, existingBoxes]);
+
   if (!isOpen) return null;
 
   const selectedModel = columns.find((c) => c.id === modelId) || columns[0];
@@ -401,11 +468,19 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
       setErrorMsg('There are no valid serial numbers to inward.');
       return;
     }
+    if (plannedBoxDescriptors.length > 0 && !boxCodeValidation.isValid) {
+      const firstErr =
+        boxCodeValidation.errors[0]?.message ||
+        'Please enter a unique physical box number for every new box before confirming.';
+      setErrorMsg(firstErr);
+      return;
+    }
     setErrorMsg(null);
     setIsSubmitting(true);
     try {
       const res = await apiExcelInwardChargerBoxes({
         serialNos: activeValidation.validSerials,
+        boxCodes: plannedBoxDescriptors.length > 0 ? boxCodeValidation.normalizedCodes : undefined,
         boxGroups: importMode === 'box_columns' ? boxColumnPlan.groups : undefined,
         modelId: selectedModel.id,
         modelName: selectedModel.name,
@@ -459,9 +534,9 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
               <FileSpreadsheet className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="text-sm sm:text-base font-bold">Excel Bulk Charger Inward &amp; Auto-Boxing</h2>
+              <h2 className="text-sm sm:text-base font-bold">Excel Bulk Charger Inward</h2>
               <p className="text-[11px] text-slate-300">
-                Row 1 = Box Name, Row 2+ = Serials (Col 1 → Col 2 → …) · Column with &lt;{CHARGER_BOX_CAPACITY} serials lists as loose chargers
+                Row 1 = Label, Row 2+ = Serials · Enter the actual physical Box Number for every new box of {CHARGER_BOX_CAPACITY}
               </p>
             </div>
           </div>
@@ -740,6 +815,84 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
             )}
           </label>
 
+          {/* Mandatory user-entered physical box numbers for every new box */}
+          {plannedBoxDescriptors.length > 0 && (
+            <div className="p-3.5 bg-white border-2 border-amber-300 rounded-xl space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-extrabold text-slate-900">
+                    Enter Actual Physical Box Number for Each New Box *
+                  </h3>
+                  <p className="text-[11px] text-slate-600">
+                    Box numbers are never generated automatically. Enter the exact number printed on each physical box (case-insensitive uniqueness enforced).
+                  </p>
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded text-[10px] font-extrabold border ${
+                    boxCodeValidation.isValid
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                      : 'bg-rose-50 text-rose-800 border-rose-300'
+                  }`}
+                >
+                  {boxCodeValidation.isValid
+                    ? `All ${plannedBoxDescriptors.length} Box Numbers Valid`
+                    : `${plannedBoxDescriptors.filter((_, i) => (boxCodeInputs[i] || '').trim()).length}/${plannedBoxDescriptors.length} Entered`}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {plannedBoxDescriptors.map((desc) => {
+                  const val = boxCodeInputs[desc.index] ?? '';
+                  const err = val.trim() ? boxCodeValidation.errorByIndex.get(desc.index) : undefined;
+                  return (
+                    <div
+                      key={desc.index}
+                      className={`p-2.5 rounded-lg border space-y-1 ${
+                        err
+                          ? 'bg-rose-50 border-rose-300'
+                          : val.trim()
+                          ? 'bg-emerald-50/40 border-emerald-300'
+                          : 'bg-slate-50 border-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="font-extrabold text-slate-900">
+                          {desc.label} <span className="font-normal text-slate-500">({desc.serialCount} serials)</span>
+                        </span>
+                        <span className="text-[10px] font-mono text-slate-500 truncate max-w-[160px]">
+                          {desc.hint}
+                        </span>
+                      </div>
+                      <input
+                        type="text"
+                        required
+                        value={val}
+                        onChange={(e) => {
+                          const nextVal = e.target.value.toUpperCase();
+                          setBoxCodeInputs((prev) => {
+                            const copy = [...prev];
+                            copy[desc.index] = nextVal;
+                            return copy;
+                          });
+                          setErrorMsg(null);
+                        }}
+                        placeholder="e.g. VOLMO-CH-BOX-001"
+                        className="w-full px-2.5 py-1.5 text-xs font-mono font-bold border border-slate-300 rounded bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-300"
+                      />
+                      {err ? (
+                        <div className="text-[10px] font-semibold text-rose-700">{err}</div>
+                      ) : desc.sampleSerial ? (
+                        <div className="text-[10px] font-mono text-slate-500">
+                          Starts with: {desc.sampleSerial}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Validation Summary */}
           {activeValidation && (
             <div className="space-y-3">
@@ -889,7 +1042,12 @@ export const ChargerBoxExcelModal: React.FC<ChargerBoxExcelModalProps> = ({
           <button
             type="button"
             onClick={handleConfirmInward}
-            disabled={isSubmitting || isValidating || validCount === 0}
+            disabled={
+              isSubmitting ||
+              isValidating ||
+              validCount === 0 ||
+              (plannedBoxDescriptors.length > 0 && !boxCodeValidation.isValid)
+            }
             className="inline-flex items-center gap-2 px-5 py-2 text-xs font-extrabold text-white bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 disabled:text-slate-500 rounded-lg shadow-sm cursor-pointer"
           >
             {isSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}

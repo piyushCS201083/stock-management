@@ -797,6 +797,7 @@ test('P0-2 (9): Full charger box transfer deletion preserves box, serial, transa
   try {
     const box = await createAndInwardChargerBox(
       {
+        boxCode: 'P02-FBX-BOX-1',
         modelId: 'chg_48v',
         modelName: '48V Standard Charger',
         branchId: DEFAULT_BRANCH_ID,
@@ -988,6 +989,7 @@ test('P0-2 (14): Failure during deletion or pending full-box undo rolls back ALL
     pool.failOnSql = undefined;
     const box = await createAndInwardChargerBox(
       {
+        boxCode: 'P02-RBF-BOX-1',
         modelId: 'chg_48v',
         modelName: '48V Standard Charger',
         branchId: DEFAULT_BRANCH_ID,

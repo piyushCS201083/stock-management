@@ -531,6 +531,7 @@ test('Test 4: 60-serial Excel inward accepts previously deleted serials AND self
           { boxName: 'BOX 1', serialNos: colA },
           { boxName: 'BOX 2', serialNos: colB },
         ],
+        boxCodes: ['VOLMO-CH-BOX-60A', 'VOLMO-CH-BOX-60B'],
         modelId: 'chg_48v',
         modelName: '48V Standard Charger',
         branchId: DEFAULT_BRANCH_ID,
@@ -745,9 +746,16 @@ test('Test 8: Empty-box transition, admin movement/tx deletion, and reconciliati
       eventId: 'evt_last_1',
     });
     assert.equal(movDel.deletedSerial, true);
-    assert.ok(movDel.updatedChargerBoxes?.[singleBox.id]);
-    assert.equal(movDel.updatedChargerBoxes![singleBox.id].serialNos.length, 0);
-    assert.equal(movDel.updatedChargerBoxes![singleBox.id].status, 'empty');
+    assert.equal(
+      movDel.updatedChargerBoxes?.[singleBox.id],
+      undefined,
+      'Emptied box must be removed from active charger_boxes after deleting final serial'
+    );
+    const txsAfterMovDel = await getChargerBoxTransactions();
+    assert.ok(
+      txsAfterMovDel.some((t) => t.boxId === singleBox.id && t.transactionType === 'box_removed'),
+      'box_removed audit transaction must be recorded when movement deletion empties a box'
+    );
 
     // Re-create a 30-serial box and delete the whole inward tx via adminDeleteLedgerTransaction
     const box2 = await createAndInwardChargerBox(
@@ -772,9 +780,20 @@ test('Test 8: Empty-box transition, admin movement/tx deletion, and reconciliati
       txId: tx.id,
     });
     assert.equal(txDel.serialDeletions.length, 30);
-    assert.ok(txDel.updatedChargerBoxes?.[box2.box.id]);
-    assert.equal(txDel.updatedChargerBoxes![box2.box.id].serialNos.length, 0);
-    assert.equal(txDel.updatedChargerBoxes![box2.box.id].status, 'empty');
+    assert.equal(
+      txDel.updatedChargerBoxes?.[box2.box.id],
+      undefined,
+      'Emptied box must be removed from active charger_boxes after deleting whole inward tx'
+    );
+    const txsAfterTxDel = await getChargerBoxTransactions();
+    assert.ok(
+      txsAfterTxDel.some((t) => t.boxId === box2.box.id && t.transactionType === 'box_removed'),
+      'box_removed audit transaction must be recorded when ledger tx deletion empties a box'
+    );
+    assert.ok(
+      txsAfterTxDel.some((t) => t.boxId === box2.box.id && t.transactionType === 'box_inward'),
+      'Original box_inward historical transaction must remain preserved'
+    );
 
     // Reconciliation removing excess charger serials must also detach them from boxes
     const box3 = await createAndInwardChargerBox(

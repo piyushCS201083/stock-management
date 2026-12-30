@@ -511,6 +511,7 @@ test('P0-1 Test A: Concurrent box inward preserves all 60 serials, both boxes, a
 
     const p1 = createAndInwardChargerBox(
       {
+        boxCode: 'CONC-BOX-A',
         modelId: 'chg_48v',
         modelName: '48V Standard Charger',
         branchId: DEFAULT_BRANCH_ID,
@@ -524,6 +525,7 @@ test('P0-1 Test A: Concurrent box inward preserves all 60 serials, both boxes, a
 
     const p2 = createAndInwardChargerBox(
       {
+        boxCode: 'CONC-BOX-B',
         modelId: 'chg_48v',
         modelName: '48V Standard Charger',
         branchId: DEFAULT_BRANCH_ID,
@@ -567,6 +569,7 @@ test('P0-1 Test B: Concurrent box outward and individual serial update serialize
   try {
     const boxA = await createAndInwardChargerBox(
       {
+        boxCode: 'CONC-OUT-A',
         modelId: 'chg_48v',
         modelName: '48V Standard Charger',
         branchId: DEFAULT_BRANCH_ID,
@@ -577,6 +580,7 @@ test('P0-1 Test B: Concurrent box outward and individual serial update serialize
     );
     const boxB = await createAndInwardChargerBox(
       {
+        boxCode: 'CONC-OUT-B',
         modelId: 'chg_48v',
         modelName: '48V Standard Charger',
         branchId: DEFAULT_BRANCH_ID,
@@ -634,7 +638,7 @@ test('P0-1 Test B: Concurrent box outward and individual serial update serialize
       getChargerBoxTransactions(),
     ]);
 
-    assert.equal(boxes[boxA.box.id].status, 'empty');
+    assert.equal(boxes[boxA.box.id], undefined, 'Fully dispatched empty box must be removed from active boxes');
     assert.equal(boxes[boxB.box.id].status, 'partial');
     assert.equal(serials['BB-001'].status, 'dispatched');
     assert.equal(serials['BA-001'].status, 'dispatched');
@@ -645,6 +649,10 @@ test('P0-1 Test B: Concurrent box outward and individual serial update serialize
     assert.ok(
       boxTxs.some((t) => t.boxId === boxA.box.id && t.transactionType === 'box_outward'),
       'Full box outward transaction must not be lost'
+    );
+    assert.ok(
+      boxTxs.some((t) => t.boxId === boxA.box.id && t.transactionType === 'box_removed'),
+      'box_removed audit transaction must be recorded when empty box is removed'
     );
     assert.equal(pool.getActiveLockCount(), 0);
     pool.assertAllClientsFollowCanonicalOrder();
@@ -659,6 +667,7 @@ test('P0-1 Test C: Concurrent full-box transfer and normal charger transfer rece
     // Seed a box to transfer and a separate loose charger serial for a normal branch transfer
     const box = await createAndInwardChargerBox(
       {
+        boxCode: 'CONC-TRF-BOX',
         modelId: 'chg_48v',
         modelName: '48V Standard Charger',
         branchId: DEFAULT_BRANCH_ID,
@@ -757,6 +766,7 @@ test('P0-1 Test D: Concurrent Excel bulk inward and normal box inward preserve a
       bulkInwardChargerExcel(
         {
           serialNos: makeSerials('EX-', 35),
+          boxCodes: ['CONC-EX-BOX-1'],
           modelId: 'chg_48v',
           modelName: '48V Standard Charger',
           branchId: DEFAULT_BRANCH_ID,
@@ -766,6 +776,7 @@ test('P0-1 Test D: Concurrent Excel bulk inward and normal box inward preserve a
       ),
       createAndInwardChargerBox(
         {
+          boxCode: 'CONC-NB-BOX-1',
           modelId: 'chg_48v',
           modelName: '48V Standard Charger',
           branchId: DEFAULT_BRANCH_ID,
@@ -843,6 +854,7 @@ test('P0-1 Test E: Concurrent same-ledger updates serialize and preserve both co
       saveChargerLedgerWithStatus(manualUpdate, 'manual_user'),
       createAndInwardChargerBox(
         {
+          boxCode: 'CONC-LG-BOX-1',
           modelId: 'chg_48v',
           modelName: '48V Standard Charger',
           branchId: DEFAULT_BRANCH_ID,
@@ -877,6 +889,7 @@ test('P0-1 Test F: Duplicate serial race allows exactly one box inward to commit
     const settled = await Promise.allSettled([
       createAndInwardChargerBox(
         {
+          boxCode: 'CONC-DUP-A',
           modelId: 'chg_48v',
           modelName: '48V Standard Charger',
           branchId: DEFAULT_BRANCH_ID,
@@ -887,6 +900,7 @@ test('P0-1 Test F: Duplicate serial race allows exactly one box inward to commit
       ),
       createAndInwardChargerBox(
         {
+          boxCode: 'CONC-DUP-B',
           modelId: 'chg_48v',
           modelName: '48V Standard Charger',
           branchId: DEFAULT_BRANCH_ID,
@@ -925,6 +939,7 @@ test('P0-1 Test G: Failures during box sync or box transfer roll back ALL writes
   try {
     const box = await createAndInwardChargerBox(
       {
+        boxCode: 'CONC-RB-BOX-1',
         modelId: 'chg_48v',
         modelName: '48V Standard Charger',
         branchId: DEFAULT_BRANCH_ID,

@@ -2923,13 +2923,13 @@ app.get('/api/charger-boxes', requireBranchAccess, requireBranchCategory('charge
       isBranchAllowed(access, s.branchId || DEFAULT_BRANCH_ID)
     );
 
-    const nextBoxCode = await getNextChargerBoxCode();
     res.json({
       success: true,
       data: scopedBoxes,
       transactions: scopedTransactions.slice(0, 300),
       looseChargerSerials: scopedLoose,
-      nextBoxCode,
+      nextBoxCode: '',
+      autoGenerationDisabled: true,
       ...getDbResponseMeta(),
     });
   } catch (err: any) {
@@ -2938,12 +2938,12 @@ app.get('/api/charger-boxes', requireBranchAccess, requireBranchCategory('charge
 });
 
 app.get('/api/charger-boxes/next-code', requireBranchAccess, requireBranchCategory('charger'), async (_req, res) => {
-  try {
-    const nextBoxCode = await getNextChargerBoxCode();
-    res.json({ success: true, nextBoxCode });
-  } catch (err: any) {
-    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
-  }
+  res.status(410).json({
+    success: false,
+    autoGenerationDisabled: true,
+    nextBoxCode: '',
+    error: 'Automatic charger box number generation is disabled. Enter the actual physical box number.',
+  });
 });
 
 app.post('/api/charger-boxes/validate-serials', requireBranchAccess, requireBranchCategory('charger'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
@@ -3030,6 +3030,7 @@ app.post('/api/charger-boxes/excel-inward', requireBranchAccess, requireBranchCa
     const result = await bulkInwardChargerExcel(
       {
         serialNos: body.serialNos,
+        boxCodes: Array.isArray(body.boxCodes) ? body.boxCodes : undefined,
         boxGroups: body.boxGroups,
         modelId: body.modelId,
         modelName: body.modelName,
@@ -3079,6 +3080,7 @@ app.post('/api/charger-boxes/excel-inward', requireBranchAccess, requireBranchCa
     res.status(code).json({
       success: false,
       issues: err?.issues,
+      boxCodeErrors: err?.boxCodeErrors,
       ...getDbResponseMeta(),
       error: err.message,
     });

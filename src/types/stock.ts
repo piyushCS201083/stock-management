@@ -600,6 +600,7 @@ export type ChargerBoxTransactionType =
   | 'box_transfer_out'
   | 'box_transfer_receive'
   | 'box_transfer_reject'
+  | 'box_removed'
   | 'individual_outward'
   | 'individual_inward';
 

@@ -271,6 +271,7 @@ test('1-3: Create box of 30, reject <30, reject duplicates', async () => {
       () =>
         createAndInwardChargerBox(
           {
+            boxCode: 'VOLMO-CH-BOX-SHORT',
             modelId: 'chg_48v',
             modelName: '48V Standard Charger',
             branchId: DEFAULT_BRANCH_ID,
@@ -289,6 +290,7 @@ test('1-3: Create box of 30, reject <30, reject duplicates', async () => {
       () =>
         createAndInwardChargerBox(
           {
+            boxCode: 'VOLMO-CH-BOX-DUP',
             modelId: 'chg_48v',
             modelName: '48V Standard Charger',
             branchId: DEFAULT_BRANCH_ID,
@@ -300,9 +302,10 @@ test('1-3: Create box of 30, reject <30, reject duplicates', async () => {
       /duplicate|issue|valid/i
     );
 
-    // 1. Create valid box of 30
+    // 1. Create valid box of 30 with explicit user-entered boxCode
     const created = await createAndInwardChargerBox(
       {
+        boxCode: 'VOLMO-CH-BOX-001',
         modelId: 'chg_48v',
         modelName: '48V Standard Charger',
         branchId: DEFAULT_BRANCH_ID,
@@ -318,7 +321,7 @@ test('1-3: Create box of 30, reject <30, reject duplicates', async () => {
     assert.equal(created.summary.status, 'full');
     assert.equal(created.summary.availableCount, 30);
     assert.equal(created.updatedLedger.inStock.chg_48v, 30);
-    assert.match(created.box.boxCode, /^VOLMO-CH-BOX-001$/);
+    assert.equal(created.box.boxCode, 'VOLMO-CH-BOX-001');
   } finally {
     teardown();
   }
@@ -331,6 +334,7 @@ test('4-8: Excel inward 30 (1 box), 60 (2 boxes), 75 (2 boxes + 15 loose), dupli
     const r30 = await bulkInwardChargerExcel(
       {
         serialNos: makeSerials('EX30-', 30),
+        boxCodes: ['EX-BOX-30'],
         modelId: 'chg_48v',
         modelName: '48V Standard Charger',
         branchId: DEFAULT_BRANCH_ID,
@@ -340,6 +344,7 @@ test('4-8: Excel inward 30 (1 box), 60 (2 boxes), 75 (2 boxes + 15 loose), dupli
       'master'
     );
     assert.equal(r30.createdBoxes.length, 1);
+    assert.equal(r30.createdBoxes[0].boxCode, 'EX-BOX-30');
     assert.equal(r30.looseSerials.length, 0);
     assert.equal(r30.totalInwarded, 30);
 
@@ -347,6 +352,7 @@ test('4-8: Excel inward 30 (1 box), 60 (2 boxes), 75 (2 boxes + 15 loose), dupli
     const r60 = await bulkInwardChargerExcel(
       {
         serialNos: makeSerials('EX60-', 60),
+        boxCodes: ['EX-BOX-60A', 'EX-BOX-60B'],
         modelId: 'chg_48v',
         modelName: '48V Standard Charger',
         branchId: DEFAULT_BRANCH_ID,
@@ -356,6 +362,8 @@ test('4-8: Excel inward 30 (1 box), 60 (2 boxes), 75 (2 boxes + 15 loose), dupli
       'master'
     );
     assert.equal(r60.createdBoxes.length, 2);
+    assert.equal(r60.createdBoxes[0].boxCode, 'EX-BOX-60A');
+    assert.equal(r60.createdBoxes[1].boxCode, 'EX-BOX-60B');
     assert.equal(r60.looseSerials.length, 0);
     assert.equal(r60.totalInwarded, 60);
 
@@ -363,6 +371,7 @@ test('4-8: Excel inward 30 (1 box), 60 (2 boxes), 75 (2 boxes + 15 loose), dupli
     const r75 = await bulkInwardChargerExcel(
       {
         serialNos: makeSerials('EX75-', 75),
+        boxCodes: ['EX-BOX-75A', 'EX-BOX-75B'],
         modelId: 'chg_48v',
         modelName: '48V Standard Charger',
         branchId: DEFAULT_BRANCH_ID,
@@ -372,6 +381,8 @@ test('4-8: Excel inward 30 (1 box), 60 (2 boxes), 75 (2 boxes + 15 loose), dupli
       'master'
     );
     assert.equal(r75.createdBoxes.length, 2);
+    assert.equal(r75.createdBoxes[0].boxCode, 'EX-BOX-75A');
+    assert.equal(r75.createdBoxes[1].boxCode, 'EX-BOX-75B');
     assert.equal(r75.looseSerials.length, 15);
     assert.equal(r75.totalInwarded, 75);
 
@@ -421,6 +432,7 @@ test('9-11: Complete box outward, individual charger outward from box, partial b
   try {
     const box1 = await createAndInwardChargerBox(
       {
+        boxCode: 'VOLMO-OUT-001',
         modelId: 'chg_48v',
         modelName: '48V Standard Charger',
         branchId: DEFAULT_BRANCH_ID,
@@ -430,7 +442,7 @@ test('9-11: Complete box outward, individual charger outward from box, partial b
       'master'
     );
 
-    // 9. Complete box outward (dispatch)
+    // 9. Complete box outward (dispatch) removes emptied box from active inventory
     const dispatched = await outwardChargerBox(
       {
         boxId: box1.box.id,
@@ -445,10 +457,16 @@ test('9-11: Complete box outward, individual charger outward from box, partial b
     assert.equal(dispatched.summary.status, 'empty');
     assert.equal(dispatched.summary.availableCount, 0);
     assert.equal(dispatched.summary.dispatchedCount, 30);
+    assert.equal(dispatched.boxes[box1.box.id], undefined);
+    assert.equal(
+      (await getChargerBoxSummaries()).boxes.some((b) => b.id === box1.box.id),
+      false
+    );
 
     // 10 & 11. Individual outward from a full box turns it PARTIAL (29/30) and blocks full-box outward
     const box2 = await createAndInwardChargerBox(
       {
+        boxCode: 'VOLMO-PART-002',
         modelId: 'chg_48v',
         modelName: '48V Standard Charger',
         branchId: DEFAULT_BRANCH_ID,
@@ -504,6 +522,7 @@ test('12-14: Full box branch transfer, destination acceptance (blocks partial), 
     // Box A: transfer & ACCEPT
     const boxA = await createAndInwardChargerBox(
       {
+        boxCode: 'VOLMO-TRF-A',
         modelId: 'chg_48v',
         modelName: '48V Standard Charger',
         branchId: DEFAULT_BRANCH_ID,
@@ -563,6 +582,7 @@ test('12-14: Full box branch transfer, destination acceptance (blocks partial), 
     // Box B: transfer & REJECT -> atomic rollback to source branch
     const boxB = await createAndInwardChargerBox(
       {
+        boxCode: 'VOLMO-TRF-B',
         modelId: 'chg_48v',
         modelName: '48V Standard Charger',
         branchId: DEFAULT_BRANCH_ID,
@@ -604,6 +624,7 @@ test('15-17: Concurrent outward race returns 409, delta sync includes box state,
   try {
     const box = await createAndInwardChargerBox(
       {
+        boxCode: 'VOLMO-RACE-001',
         modelId: 'chg_48v',
         modelName: '48V Standard Charger',
         branchId: DEFAULT_BRANCH_ID,
@@ -777,6 +798,7 @@ test('18: Column-wise charger Excel parsing (Row 1 = box name, Row 2+ = serials,
     const res = await bulkInwardChargerExcel(
       {
         boxGroups: groups,
+        boxCodes: ['VOLMO-CH-BOX-001', 'VOLMO-CH-BOX-002'],
         modelId: 'chg_48v',
         modelName: '48V Standard Charger',
         branchId: DEFAULT_BRANCH_ID,
@@ -814,6 +836,7 @@ test('18: Column-wise charger Excel parsing (Row 1 = box name, Row 2+ = serials,
               { boxName: 'BOX-X', serialNos: makeSerials('D1-', 30) },
               { boxName: 'BOX-Y', serialNos: dupCol2 },
             ],
+            boxCodes: ['VOLMO-CH-BOX-DUP-X', 'VOLMO-CH-BOX-DUP-Y'],
             modelId: 'chg_48v',
             modelName: '48V Standard Charger',
             branchId: DEFAULT_BRANCH_ID,
@@ -919,6 +942,7 @@ test('19: Regression — BOX 12 (30) + OPEN CHARGER (22) never loses Row 1 seria
           boxName: c.boxName,
           serialNos: c.serialRows.map((r) => String(r.value)),
         })),
+        boxCodes: ['VOLMO-CH-BOX-012'],
         modelId: 'chg_48v',
         modelName: '48V Standard Charger',
         branchId: DEFAULT_BRANCH_ID,
@@ -928,6 +952,7 @@ test('19: Regression — BOX 12 (30) + OPEN CHARGER (22) never loses Row 1 seria
       'master'
     );
     assert.equal(res.createdBoxes.length, 1);
+    assert.equal(res.createdBoxes[0].boxCode, 'VOLMO-CH-BOX-012');
     assert.equal(res.createdBoxes[0].boxName, 'BOX 12');
     assert.equal(res.createdBoxes[0].serialNos.length, 30);
     assert.equal(res.looseSerials.length, 22);

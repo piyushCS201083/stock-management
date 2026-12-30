@@ -21,8 +21,11 @@ import {
 } from '../types/stock';
 import {
   detectSerialColumnIndex,
+  normalizeChargerBoxCode,
   normalizeChargerSerial,
   SerialValidationIssue,
+  validateChargerBoxCodeInput,
+  validateUniqueChargerBoxCodes,
 } from '../utils/chargerBox';
 import {
   fromISODateString,
@@ -33,7 +36,6 @@ import {
 } from '../utils/date';
 import {
   apiCreateChargerBox,
-  apiGetNextChargerBoxCode,
   apiValidateChargerBoxSerials,
 } from '../services/api';
 
@@ -44,7 +46,7 @@ interface ChargerBoxCreateModalProps {
   availableBranches?: Array<{ id: string; name: string; shortName: string }>;
   columns: BatteryColumn[];
   defaultDate?: string;
-  nextBoxCodeHint?: string;
+  existingBoxes?: Array<ChargerBox | ChargerBoxSummary>;
   onCreated: (result: {
     box: ChargerBox;
     summary?: ChargerBoxSummary;
@@ -60,7 +62,7 @@ export const ChargerBoxCreateModal: React.FC<ChargerBoxCreateModalProps> = ({
   availableBranches,
   columns,
   defaultDate,
-  nextBoxCodeHint,
+  existingBoxes = [],
   onCreated,
 }) => {
   const todayIST = getIndianTodayDate();
@@ -73,7 +75,7 @@ export const ChargerBoxCreateModal: React.FC<ChargerBoxCreateModalProps> = ({
     [availableBranches]
   );
 
-  const [boxCode, setBoxCode] = useState(nextBoxCodeHint || 'VOLMO-CH-BOX-001');
+  const [boxCode, setBoxCode] = useState('');
   const [boxName, setBoxName] = useState('');
   const [modelId, setModelId] = useState(columns[0]?.id || '');
   const [branchId, setBranchId] = useState(activeBranchId);
@@ -100,22 +102,14 @@ export const ChargerBoxCreateModal: React.FC<ChargerBoxCreateModalProps> = ({
     setBranchId(activeBranchId);
     setModelId((prev) => (prev && columns.some((c) => c.id === prev) ? prev : columns[0]?.id || ''));
     setInwardDate(defaultDate && !isAfterTodayIST(defaultDate) ? defaultDate : todayIST);
-    setBoxCode(nextBoxCodeHint || 'VOLMO-CH-BOX-001');
+    setBoxCode('');
     setBoxName('');
     setSupplier('');
     setReferenceNo('');
     setRemarks('');
     setPasteText('');
     setRowValues(Array.from({ length: CHARGER_BOX_CAPACITY }, () => ''));
-
-    let cancelled = false;
-    apiGetNextChargerBoxCode().then((code) => {
-      if (!cancelled && code) setBoxCode(code);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [isOpen, activeBranchId, columns, defaultDate, nextBoxCodeHint, todayIST]);
+  }, [isOpen, activeBranchId, columns, defaultDate, todayIST]);
 
   const rawSerialTokens = useMemo(() => {
     if (entryMode === 'paste') {
@@ -145,6 +139,42 @@ export const ChargerBoxCreateModal: React.FC<ChargerBoxCreateModalProps> = ({
       normalized,
     };
   }, [rawSerialTokens]);
+
+  const boxCodeValidation = useMemo(() => {
+    const trimmed = boxCode.trim();
+    if (!trimmed) {
+      return {
+        normalized: '',
+        error: null as string | null,
+        isEmpty: true,
+        isValid: false,
+      };
+    }
+    const formatCheck = validateChargerBoxCodeInput(trimmed);
+    if (formatCheck.error) {
+      return {
+        normalized: formatCheck.normalized,
+        error: formatCheck.error,
+        isEmpty: false,
+        isValid: false,
+      };
+    }
+    const uniqueCheck = validateUniqueChargerBoxCodes([trimmed], existingBoxes);
+    if (uniqueCheck.errors.length > 0) {
+      return {
+        normalized: formatCheck.normalized,
+        error: uniqueCheck.errors[0].message.replace(/^Box #1:\s*/i, ''),
+        isEmpty: false,
+        isValid: false,
+      };
+    }
+    return {
+      normalized: formatCheck.normalized,
+      error: null as string | null,
+      isEmpty: false,
+      isValid: true,
+    };
+  }, [boxCode, existingBoxes]);
 
   if (!isOpen) return null;
 
@@ -237,6 +267,18 @@ export const ChargerBoxCreateModal: React.FC<ChargerBoxCreateModalProps> = ({
     setErrorMsg(null);
     setServerIssues([]);
 
+    const normalizedBoxCode = normalizeChargerBoxCode(boxCode);
+    const codeCheck = validateChargerBoxCodeInput(boxCode);
+    if (codeCheck.error) {
+      setErrorMsg(codeCheck.error);
+      return;
+    }
+    const uniqueCheck = validateUniqueChargerBoxCodes([boxCode], existingBoxes);
+    if (uniqueCheck.errors.length > 0) {
+      setErrorMsg(uniqueCheck.errors[0].message.replace(/^Box #1:\s*/i, ''));
+      return;
+    }
+
     if (!selectedModel) {
       setErrorMsg('Please select a charger model.');
       return;
@@ -255,8 +297,8 @@ export const ChargerBoxCreateModal: React.FC<ChargerBoxCreateModalProps> = ({
     setIsSubmitting(true);
     try {
       const res = await apiCreateChargerBox({
-        boxCode: boxCode.trim() || undefined,
-        boxName: boxName.trim() || boxCode.trim() || undefined,
+        boxCode: normalizedBoxCode,
+        boxName: boxName.trim() || normalizedBoxCode,
         modelId: selectedModel.id,
         modelName: selectedModel.name,
         branchId,
@@ -332,14 +374,35 @@ export const ChargerBoxCreateModal: React.FC<ChargerBoxCreateModalProps> = ({
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
-              <label className="block text-[11px] font-bold text-slate-700 mb-1">Box ID (Auto)</label>
+              <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                Physical Box Number *
+              </label>
               <input
                 type="text"
+                required
                 value={boxCode}
-                onChange={(e) => setBoxCode(e.target.value.toUpperCase())}
-                placeholder="VOLMO-CH-BOX-001"
-                className="w-full px-3 py-2 text-xs font-mono font-bold border border-slate-300 rounded-lg bg-slate-50 text-slate-900 focus:bg-white"
+                onChange={(e) => {
+                  setBoxCode(e.target.value.toUpperCase());
+                  setErrorMsg(null);
+                }}
+                placeholder="e.g. VOLMO-CH-BOX-001"
+                className={`w-full px-3 py-2 text-xs font-mono font-bold border rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 ${
+                  boxCodeValidation.error
+                    ? 'border-rose-400 focus:ring-rose-300'
+                    : boxCodeValidation.isValid
+                    ? 'border-emerald-400 focus:ring-emerald-200'
+                    : 'border-slate-300 focus:ring-amber-200'
+                }`}
               />
+              {boxCodeValidation.error ? (
+                <p className="text-[10px] font-semibold text-rose-700 mt-1">
+                  {boxCodeValidation.error}
+                </p>
+              ) : (
+                <p className="text-[10px] text-slate-500 mt-1">
+                  Enter the actual number printed on the physical box.
+                </p>
+              )}
             </div>
             <div>
               <label className="block text-[11px] font-bold text-slate-700 mb-1">Box Name / Label</label>
@@ -603,7 +666,7 @@ export const ChargerBoxCreateModal: React.FC<ChargerBoxCreateModalProps> = ({
           </button>
           <button
             type="submit"
-            disabled={isSubmitting || !isExact30}
+            disabled={isSubmitting || !isExact30 || !boxCodeValidation.isValid}
             className="inline-flex items-center gap-2 px-5 py-2 text-xs font-extrabold text-white bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 disabled:text-slate-500 rounded-lg shadow-sm cursor-pointer"
           >
             {isSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Box className="w-4 h-4" />}
