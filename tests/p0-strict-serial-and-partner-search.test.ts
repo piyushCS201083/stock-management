@@ -527,3 +527,63 @@ test('P0-6 (14,15): Reconciliation never recreates stock without serials and pre
     teardown();
   }
 });
+
+test('P0-6 Follow-up: Complete forward migration 20261230010000 covers all stock sources, canonical lock, rollback, and safety', () => {
+  const sql = fs.readFileSync(
+    'supabase/migrations/20261230010000_complete_serial_less_stock_cleanup.sql',
+    'utf8'
+  );
+  const noComments = sql.replace(/--.*$/gm, '');
+
+  // Canonical Rank 0 lock hash matching P0-4.3 / P0-5 (NOT hashtextextended)
+  assert.match(noComments, /public\.hash_lock_key_to_bigint\('system:maintenance'\)/);
+  assert.doesNotMatch(noComments, /hashtextextended/i);
+
+  // Valid PostgreSQL locking syntax (no FOR UPDATE on CTE alias)
+  assert.doesNotMatch(noComments, /FOR UPDATE OF r/i);
+  assert.match(noComments, /PERFORM 1 FROM public\.stock_records FOR UPDATE;/);
+
+  // Never destructive at migration time, never drops tables or deletes legitimate charger boxes
+  assert.doesNotMatch(noComments, /DROP TABLE/i);
+  assert.doesNotMatch(noComments, /TRUNCATE/i);
+  assert.doesNotMatch(noComments, /DELETE FROM public\.charger_boxes/i);
+  assert.doesNotMatch(noComments, /DELETE FROM public\.charger_box_transactions/i);
+  assert.doesNotMatch(noComments, /DELETE FROM public\.stock_records/i);
+  assert.doesNotMatch(noComments, /DELETE FROM public\.audit_logs/i);
+
+  // Covers every stock-contributing table & metadata key
+  for (const requiredToken of [
+    'battery_serials',
+    'stock_records',
+    'charger_serials',
+    'vehicle_serials',
+    'chassis_serials',
+    'motor_serials',
+    'controller_serials',
+    'charger_ledgers',
+    'vehicle_ledgers',
+    'chassis_ledgers',
+    'motor_ledgers',
+    'controller_ledgers',
+    'charger_records',
+    'vehicle_records',
+    'colourLedger',
+    'branch_transfers',
+    'charger_boxes',
+    'charger_box_items',
+    'manufacturing_logs',
+    'sync_tombstones',
+    'invalid_serial_cleanup_backup',
+    'fn_audit_stock_dependencies',
+    'fn_audit_invalid_serial_records',
+    'fn_audit_unbacked_aggregate_stock',
+    'fn_audit_complete_strict_serial_state',
+    'rpc_cleanup_invalid_serials_with_backup',
+    'rpc_rollback_strict_serial_cleanup',
+    'p_confirm',
+    'service_role',
+  ]) {
+    assert.ok(noComments.includes(requiredToken), `Missing required token: ${requiredToken}`);
+  }
+});
+
