@@ -862,6 +862,7 @@ DECLARE
   v_reconciled_legacy_records INT := 0;
   v_cleaned_transfer_items INT := 0;
   v_tombstones_inserted INT := 0;
+  v_tombstone_step INT := 0;
   v_cat TEXT;
   v_serial_key TEXT;
   v_ledger_key TEXT;
@@ -992,6 +993,8 @@ BEGIN
         FROM jsonb_each(v_cur_map) AS kv(key, value)
         WHERE kv.key = ANY(v_removed_keys)
           AND btrim(kv.key) <> '';
+        GET DIAGNOSTICS v_tombstone_step = ROW_COUNT;
+        v_tombstones_inserted := v_tombstones_inserted + v_tombstone_step;
       END IF;
 
       SELECT COALESCE(jsonb_object_agg(kv.key, kv.value), '{}'::jsonb)
@@ -1088,7 +1091,7 @@ BEGIN
           ARRAY[v_box_id],
           v_box_val || jsonb_build_object(
             'serialNos', v_next_box_serials,
-            'status', CASE WHEN v_new_len = 0 THEN 'empty' ELSE 'partial' END,
+            'status', CASE WHEN v_new_len = 0 THEN 'empty' WHEN v_new_len >= 30 THEN 'full' ELSE 'partial' END,
             'updatedAt', NOW()
           )
         );
