@@ -1,46 +1,70 @@
 -- =============================================================================
--- P0-CRITICAL FORWARD MIGRATION: Complete Production Serial-Less Stock Audit,
--- Reversible Backup, Transactional Cleanup, Rollback & Compliance Verification
+-- P0-CRITICAL FORWARD MIGRATION (REVIEWED & HARDENED):
+-- Complete Production Serial-Less Stock Audit, Reversible Backup,
+-- Transactional Cleanup, Full Rollback & Compliance Verification
 -- Migration: 20261230010000_complete_serial_less_stock_cleanup.sql
+--
+-- TARGET: Existing Supabase PostgreSQL database used by Volmo Stock Management.
+--         (Zero auto-deletion on migration apply; requires explicit p_confirm = true.)
 --
 -- PREREQUISITES:
 --   All prior migrations through:
 --   20261230000000_strict_serial_enforcement_and_partner_search.sql
 --   (including public.hash_lock_key_to_bigint(TEXT) from 20261227010000).
 --
--- WHAT THIS MIGRATION SUPERSEDES:
---   Replaces 20261230000000's serial-only audit/cleanup functions with full
---   cross-table coverage across EVERY stock-contributing source:
+-- WHAT THIS MIGRATION COVERS:
 --     1. public.battery_serials (active battery serial rows)
 --     2. public.stock_records (battery daily/branch aggregate ledgers)
 --     3. battery_metadata serial maps:
 --          charger_serials, vehicle_serials, chassis_serials,
 --          motor_serials, controller_serials
 --     4. battery_metadata aggregate ledger maps:
---          charger_ledgers, vehicle_ledgers (incl. colourLedger),
+--          charger_ledgers, vehicle_ledgers (model + colourLedger),
 --          chassis_ledgers, motor_ledgers, controller_ledgers
 --     5. battery_metadata legacy secondary stock maps:
 --          charger_records, vehicle_records
---     6. battery_metadata['branch_transfers'] (unreceived transfer items)
---     7. battery_metadata['charger_boxes'] (ONLY stale/invalid serial refs;
---          ALL legitimate 30-charger boxes & charger_box_transactions preserved!)
---     8. public.charger_box_items (ONLY invalid/synthetic serial rows;
+--     6. battery_metadata['branch_transfers'] (unreceived transfer items only)
+--     7. battery_metadata['charger_boxes'] (preserves ALL valid 30-charger boxes
+--          and preserves 'in_transit' / 'transferred' box statuses & history!)
+--     8. public.charger_box_items (ONLY blank/whitespace/synthetic serial rows;
 --          ALL legitimate public.charger_boxes & charger_box_transactions preserved!)
 --     9. battery_metadata['manufacturing_logs'] (read-only audit reference check)
---    10. public.sync_tombstones (emits tombstones for deleted invalid serials so
---          connected clients cannot resurrect them from local cache)
+--    10. public.sync_tombstones (tracks cleanupBatchId metadata + backs up
+--          inserted tombstone IDs so rollback reverses BOTH DB records & sync state)
 --
--- ALSO FIXES:
---   - Uses canonical Rank 0 exclusive lock:
---       public.hash_lock_key_to_bigint('system:maintenance')
---     matching P0-4.3 / P0-5 (replaces hashtextextended in 20261230000000).
---   - Does NOT auto-delete anything when the migration is applied.
---   - Cleanup requires explicit p_confirm = true and backs up EVERY affected
---     row / metadata key snapshot to public.invalid_serial_cleanup_backup first.
---   - Provides public.rpc_rollback_strict_serial_cleanup(UUID) for full reversal.
---   - Preserves ALL valid serials, legitimate charger boxes (incl. 30-charger
---     boxes), historical transactions, audit logs, and protected auth/config keys.
---   - Customer / Dealer Name remains a NON-UNIQUE secondary search key.
+-- DEFECTS FIXED IN THIS HARDENED REVISION:
+--   1. Valid serial-number primary keys are NEVER flagged/deleted just because
+--      redundant JSON payload field data->>'serialNo' is missing or empty.
+--      Payload serialNo is only rejected if non-empty AND synthetic or mismatched.
+--   2. Legacy charger_records / vehicle_records closing calculation now respects
+--      explicit 0 ("closing": 0) instead of NULLIF(..., 0), and computes
+--      opening + inward - abs(outward) so negative outward values (app convention,
+--      e.g. -2) are subtracted instead of added! Same safe abs(out) formula is
+--      applied to ledger & colourLedger closing calculations.
+--   3. Duplicate latest-date handling is now 100% consistent between read-only
+--      audit and transactional cleanup: fn_parse_stock_date_iso returns NULL for
+--      unparseable/invalid dates (sorted NULLS LAST), both audit and cleanup
+--      inspect ALL rows sharing the branch's latest valid date, and audit flags
+--      is_canonical_latest for each row.
+--   4. Vehicle stock is audited AND reconciled at BOTH model level AND colour
+--      level (colourLedger), even when model-level total matches active serials!
+--      Matches colour keys case-insensitively (batchNo -> colour -> modelId),
+--      consolidates duplicate case-variant keys cleanly, and zeroes unbacked
+--      colour buckets without silently discarding key history.
+--   5. Valid charger boxes (especially complete 30-charger boxes) are protected,
+--      and 'in_transit' / 'transferred' statuses are NEVER overwritten. For
+--      'in_transit' / 'transferred' boxes, non-synthetic missing serial refs are
+--      flagged for read-only review instead of being detached mid-transit.
+--   6. Sync-tombstone rollback now tags tombstones with metadata.cleanupBatchId,
+--      normalizes serial tombstone keys (upper(btrim(...))), backs up every
+--      inserted tombstone ID into invalid_serial_cleanup_backup, and deletes
+--      those exact tombstones during rpc_rollback_strict_serial_cleanup(UUID)
+--      while bumping updated_at = NOW() on restored rows.
+--   7. Supabase role grants & RLS policies are safely guarded by pg_roles
+--      existence checks; PUBLIC, anon, and authenticated remain strictly revoked,
+--      and service_role / postgres receive least-privilege compatible access.
+--   8. Uses safe boolean parsing for JSON flags (isAutoGenerated, received) and
+--      canonical Rank 0 lock: public.hash_lock_key_to_bigint('system:maintenance').
 -- =============================================================================
 
 -- Ensure backup table and index exist even if run standalone after 20261228020000
@@ -60,14 +84,14 @@ CREATE INDEX IF NOT EXISTS idx_invalid_serial_backup_batch
 
 ALTER TABLE public.invalid_serial_cleanup_backup ENABLE ROW LEVEL SECURITY;
 
-DROP POLICY IF EXISTS "service_role_all_invalid_serial_cleanup_backup"
-  ON public.invalid_serial_cleanup_backup;
-CREATE POLICY "service_role_all_invalid_serial_cleanup_backup"
-  ON public.invalid_serial_cleanup_backup
-  FOR ALL
-  TO service_role
-  USING (true)
-  WITH CHECK (true);
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    EXECUTE 'DROP POLICY IF EXISTS "service_role_all_invalid_serial_cleanup_backup" ON public.invalid_serial_cleanup_backup';
+    EXECUTE 'CREATE POLICY "service_role_all_invalid_serial_cleanup_backup" ON public.invalid_serial_cleanup_backup FOR ALL TO service_role USING (true) WITH CHECK (true)';
+  END IF;
+END
+$$;
 
 -- =============================================================================
 -- SECTION 1: Pure helper functions (READ-ONLY / IMMUTABLE)
@@ -90,6 +114,83 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.fn_is_numeric_json(p_val JSONB)
+RETURNS BOOLEAN
+LANGUAGE sql
+IMMUTABLE
+SET search_path = public
+AS $$
+  SELECT p_val IS NOT NULL
+     AND jsonb_typeof(p_val) IN ('number', 'string')
+     AND btrim(p_val #>> '{}') ~ '^-?\d+(\.\d+)?$';
+$$;
+
+CREATE OR REPLACE FUNCTION public.fn_safe_boolean(p_raw TEXT)
+RETURNS BOOLEAN
+LANGUAGE sql
+IMMUTABLE
+SET search_path = public
+AS $$
+  SELECT lower(btrim(COALESCE(p_raw, ''))) IN ('true', 't', '1', 'yes');
+$$;
+
+-- Safe closing formula consistent with server/db.ts (outward stored negative in UI,
+-- e.g. -2; abs(out) also correctly subtracts positive legacy outward values).
+CREATE OR REPLACE FUNCTION public.fn_compute_ledger_closing(
+  p_open NUMERIC,
+  p_in NUMERIC,
+  p_out NUMERIC
+)
+RETURNS NUMERIC
+LANGUAGE sql
+IMMUTABLE
+SET search_path = public
+AS $$
+  SELECT COALESCE(p_open, 0) + COALESCE(p_in, 0) - abs(COALESCE(p_out, 0));
+$$;
+
+-- Legacy charger_records / vehicle_records item closing calculation:
+--   1. Respects explicit "closing": 0 (NEVER drops 0 with NULLIF!).
+--   2. Falls back to opening + COALESCE(inward, in) - abs(COALESCE(outward, out)).
+CREATE OR REPLACE FUNCTION public.fn_compute_legacy_item_closing(p_item JSONB)
+RETURNS NUMERIC
+LANGUAGE plpgsql
+IMMUTABLE
+SET search_path = public
+AS $$
+DECLARE
+  v_in_raw TEXT;
+  v_out_raw TEXT;
+BEGIN
+  IF p_item IS NULL OR jsonb_typeof(p_item) <> 'object' THEN
+    RETURN 0;
+  END IF;
+
+  IF p_item ? 'closing' AND public.fn_is_numeric_json(p_item->'closing') THEN
+    RETURN btrim(p_item->>'closing')::NUMERIC;
+  END IF;
+
+  v_in_raw := CASE
+    WHEN p_item ? 'inward' AND public.fn_is_numeric_json(p_item->'inward') THEN p_item->>'inward'
+    ELSE p_item->>'in'
+  END;
+
+  v_out_raw := CASE
+    WHEN p_item ? 'outward' AND public.fn_is_numeric_json(p_item->'outward') THEN p_item->>'outward'
+    ELSE p_item->>'out'
+  END;
+
+  RETURN public.fn_compute_ledger_closing(
+    public.fn_safe_numeric(p_item->>'opening'),
+    public.fn_safe_numeric(v_in_raw),
+    public.fn_safe_numeric(v_out_raw)
+  );
+END;
+$$;
+
+-- Parses YYYY-MM-DD or DD-MM-YYYY / DD/MM/YYYY into canonical YYYY-MM-DD.
+-- Returns NULL for unparseable or out-of-range dates so ORDER BY rec_iso DESC NULLS LAST
+-- NEVER allows malformed text (e.g. 'bad-date') to outrank real dates!
 CREATE OR REPLACE FUNCTION public.fn_parse_stock_date_iso(p_raw TEXT)
 RETURNS TEXT
 LANGUAGE plpgsql
@@ -99,18 +200,46 @@ AS $$
 DECLARE
   v TEXT := btrim(COALESCE(p_raw, ''));
   v_parts TEXT[];
+  v_y INT;
+  v_m INT;
+  v_d INT;
 BEGIN
   IF v ~ '^\d{4}-\d{2}-\d{2}' THEN
-    RETURN left(v, 10);
+    v_y := substring(v FROM 1 FOR 4)::INT;
+    v_m := substring(v FROM 6 FOR 2)::INT;
+    v_d := substring(v FROM 9 FOR 2)::INT;
+    IF v_y BETWEEN 1900 AND 2200 THEN
+      BEGIN
+        RETURN to_char(make_date(v_y, v_m, v_d), 'YYYY-MM-DD');
+      EXCEPTION WHEN others THEN
+        RETURN NULL;
+      END;
+    END IF;
+    RETURN NULL;
   END IF;
+
   IF v ~ '^\d{1,2}[/-]\d{1,2}[/-]\d{4}$' THEN
     v_parts := regexp_split_to_array(v, '[/-]');
-    RETURN lpad(v_parts[3], 4, '0') || '-' || lpad(v_parts[2], 2, '0') || '-' || lpad(v_parts[1], 2, '0');
+    v_d := v_parts[1]::INT;
+    v_m := v_parts[2]::INT;
+    v_y := v_parts[3]::INT;
+    IF v_y BETWEEN 1900 AND 2200 THEN
+      BEGIN
+        RETURN to_char(make_date(v_y, v_m, v_d), 'YYYY-MM-DD');
+      EXCEPTION WHEN others THEN
+        RETURN NULL;
+      END;
+    END IF;
+    RETURN NULL;
   END IF;
-  RETURN v;
+
+  RETURN NULL;
 END;
 $$;
 
+-- Strict invalid-serial classifier that NEVER deletes a valid serial-number
+-- primary key just because the redundant JSON payload field data->>'serialNo'
+-- is missing or empty.
 CREATE OR REPLACE FUNCTION public.fn_is_invalid_serial_entry(
   p_serial_key TEXT,
   p_item JSONB
@@ -121,8 +250,8 @@ IMMUTABLE
 SET search_path = public
 AS $$
 DECLARE
-  v_payload_sn TEXT := p_item->>'serialNo';
-  v_cause TEXT := lower(COALESCE(p_item->>'inwardCause', ''));
+  v_payload_sn TEXT;
+  v_cause TEXT;
 BEGIN
   IF p_serial_key IS NULL OR btrim(p_serial_key) = '' THEN
     RETURN 'empty_or_null_serial';
@@ -133,15 +262,27 @@ BEGIN
   IF upper(p_serial_key) ~ '-(OUT|REP|SVC|RCV)-' THEN
     RETURN 'synthetic_placeholder_token';
   END IF;
+  IF p_item IS NULL OR jsonb_typeof(p_item) <> 'object' THEN
+    RETURN 'invalid_payload_not_object';
+  END IF;
+
+  v_cause := lower(COALESCE(p_item->>'inwardCause', ''));
   IF v_cause LIKE 'direct spreadsheet%' OR v_cause LIKE 'direct grid%' THEN
     RETURN 'auto_generated_grid_serial';
   END IF;
-  IF p_item IS NULL OR v_payload_sn IS NULL OR btrim(v_payload_sn) = '' THEN
-    RETURN 'missing_payload_serialNo';
+
+  -- Only validate redundant payload serialNo when it is actually populated.
+  -- Valid PKs that omit redundant data->>'serialNo' MUST NOT be deleted.
+  v_payload_sn := NULLIF(btrim(COALESCE(p_item->>'serialNo', '')), '');
+  IF v_payload_sn IS NOT NULL THEN
+    IF upper(v_payload_sn) ~ '-(OUT|REP|SVC|RCV)-' THEN
+      RETURN 'synthetic_payload_serialNo';
+    END IF;
+    IF upper(v_payload_sn) <> upper(btrim(p_serial_key)) THEN
+      RETURN 'mismatched_payload_serialNo';
+    END IF;
   END IF;
-  IF upper(btrim(v_payload_sn)) ~ '-(OUT|REP|SVC|RCV)-' THEN
-    RETURN 'synthetic_payload_serialNo';
-  END IF;
+
   RETURN NULL;
 END;
 $$;
@@ -204,6 +345,78 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.fn_normalize_vehicle_colour(p_raw TEXT)
+RETURNS TEXT
+LANGUAGE sql
+IMMUTABLE
+SET search_path = public
+AS $$
+  SELECT lower(regexp_replace(btrim(COALESCE(p_raw, '')), '\s+', ' ', 'g'));
+$$;
+
+-- Resolves raw vehicle serial colour label (preferring batchNo, then colour, then modelId).
+CREATE OR REPLACE FUNCTION public.fn_resolve_vehicle_serial_colour_raw(
+  p_item JSONB,
+  p_model_id TEXT
+)
+RETURNS TEXT
+LANGUAGE sql
+IMMUTABLE
+SET search_path = public
+AS $$
+  SELECT COALESCE(
+    NULLIF(btrim(p_item->>'batchNo'), ''),
+    NULLIF(btrim(p_item->>'colour'), ''),
+    NULLIF(btrim(p_model_id), ''),
+    'unspecified'
+  );
+$$;
+
+-- Matches a raw colour against existing colourLedger keys case-insensitively so
+-- existing UI casing (e.g. 'Black', 'MAGNUS') is preserved instead of duplicated.
+CREATE OR REPLACE FUNCTION public.fn_resolve_vehicle_colour_key(
+  p_raw_colour TEXT,
+  p_existing_colour_map JSONB
+)
+RETURNS TEXT
+LANGUAGE plpgsql
+IMMUTABLE
+SET search_path = public
+AS $$
+DECLARE
+  v_norm TEXT := public.fn_normalize_vehicle_colour(p_raw_colour);
+  v_match TEXT;
+BEGIN
+  IF p_existing_colour_map IS NOT NULL AND jsonb_typeof(p_existing_colour_map) = 'object' THEN
+    SELECT k INTO v_match
+    FROM jsonb_object_keys(p_existing_colour_map) AS k
+    WHERE public.fn_normalize_vehicle_colour(k) = v_norm
+    ORDER BY k ASC
+    LIMIT 1;
+    IF v_match IS NOT NULL THEN
+      RETURN v_match;
+    END IF;
+  END IF;
+  RETURN COALESCE(NULLIF(btrim(p_raw_colour), ''), 'unspecified');
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.fn_has_sync_tombstones_metadata_col()
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY INVOKER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'sync_tombstones'
+      AND column_name = 'metadata'
+  );
+$$;
+
 -- =============================================================================
 -- SECTION 2: Read-only audit functions (SAFE — zero writes)
 -- =============================================================================
@@ -257,8 +470,9 @@ AS $$
   ORDER BY tc.table_name, tc.constraint_type, tc.constraint_name;
 $$;
 
--- 2b. Upgraded invalid serial audit (battery_serials, all 5 metadata serial maps,
---     charger_box_items relational table if present)
+-- 2b. Invalid serial audit (battery_serials, all 5 metadata serial maps,
+--     charger_box_items relational table if present).
+--     Never flags valid PKs solely for missing redundant JSON data->>'serialNo'.
 CREATE OR REPLACE FUNCTION public.fn_audit_invalid_serial_records()
 RETURNS TABLE (
   source_table TEXT,
@@ -356,9 +570,11 @@ BEGIN
 END;
 $$;
 
--- 2c. Full aggregate stock audit: compares LATEST closing stock per (category, branch, model)
---     across stock_records, *_ledgers, and legacy charger_records / vehicle_records
---     against exact valid ACTIVE (non-dispatched, non-synthetic) serial counts.
+-- 2c. Full aggregate stock audit: inspects ALL rows sharing each branch's latest
+--     valid date (matching cleanup 1:1!) and marks is_canonical_latest for clarity.
+--     Drop previous signature safely in case an earlier revision was already installed.
+DROP FUNCTION IF EXISTS public.fn_audit_unbacked_aggregate_stock();
+
 CREATE OR REPLACE FUNCTION public.fn_audit_unbacked_aggregate_stock()
 RETURNS TABLE (
   source_store TEXT,
@@ -367,6 +583,7 @@ RETURNS TABLE (
   model_id TEXT,
   record_key TEXT,
   record_date TEXT,
+  is_canonical_latest BOOLEAN,
   recorded_closing NUMERIC,
   valid_active_serial_count BIGINT,
   unbacked_excess_units NUMERIC
@@ -407,27 +624,40 @@ BEGIN
         COALESCE(NULLIF(btrim(sr.data->>'date'), ''),
           CASE WHEN position('::' IN sr.date) > 0 THEN split_part(sr.date, '::', 2) ELSE sr.date END)
       ) AS rec_iso,
-      COALESCE((sr.data->>'isAutoGenerated')::BOOLEAN, false) AS is_auto,
+      public.fn_safe_boolean(sr.data->>'isAutoGenerated') AS is_auto,
       COALESCE(sr.data->>'lastModified', '') AS last_mod,
       sr.data AS rec_data
     FROM public.stock_records sr
     WHERE jsonb_typeof(sr.data) = 'object'
   ),
-  latest_branch AS (
-    SELECT DISTINCT ON (b_id) *
+  max_iso AS (
+    SELECT b_id, max(rec_iso) AS max_d
     FROM ranked_records
-    ORDER BY b_id, rec_iso DESC, is_auto ASC, last_mod DESC, rec_key DESC
+    GROUP BY b_id
+  ),
+  latest_branch_rows AS (
+    SELECT
+      r.*,
+      (row_number() OVER (
+        PARTITION BY r.b_id
+        ORDER BY r.rec_iso DESC NULLS LAST, r.is_auto ASC, r.last_mod DESC, r.rec_key DESC
+      ) = 1) AS is_canon
+    FROM ranked_records r
+    JOIN max_iso m ON m.b_id = r.b_id AND r.rec_iso IS NOT DISTINCT FROM m.max_d
   ),
   models_per_branch AS (
     SELECT
       lb.rec_key,
       lb.b_id,
       lb.rec_date,
+      lb.is_canon,
       m.model_id AS m_id,
-      public.fn_safe_numeric(lb.rec_data->'stock'->>m.model_id)
-        + public.fn_safe_numeric(lb.rec_data->'inStock'->>m.model_id)
-        + public.fn_safe_numeric(lb.rec_data->'outStock'->>m.model_id) AS closing_qty
-    FROM latest_branch lb
+      public.fn_compute_ledger_closing(
+        public.fn_safe_numeric(lb.rec_data->'stock'->>m.model_id),
+        public.fn_safe_numeric(lb.rec_data->'inStock'->>m.model_id),
+        public.fn_safe_numeric(lb.rec_data->'outStock'->>m.model_id)
+      ) AS closing_qty
+    FROM latest_branch_rows lb
     CROSS JOIN LATERAL (
       SELECT DISTINCT k AS model_id
       FROM (
@@ -446,6 +676,7 @@ BEGIN
     mpb.m_id,
     mpb.rec_key,
     mpb.rec_date,
+    mpb.is_canon,
     mpb.closing_qty,
     COALESCE(ac.cnt, 0)::BIGINT,
     mpb.closing_qty - COALESCE(ac.cnt, 0)
@@ -493,7 +724,7 @@ BEGIN
           COALESCE(NULLIF(btrim(kv.value->>'date'), ''),
             CASE WHEN position('::' IN kv.key) > 0 THEN split_part(kv.key, '::', 2) ELSE kv.key END)
         ) AS rec_iso,
-        COALESCE((kv.value->>'isAutoGenerated')::BOOLEAN, false) AS is_auto,
+        public.fn_safe_boolean(kv.value->>'isAutoGenerated') AS is_auto,
         COALESCE(kv.value->>'lastModified', '') AS last_mod,
         kv.value AS rec_data
       FROM public.battery_metadata bm
@@ -503,21 +734,34 @@ BEGIN
       WHERE bm.key = v_ledger_key
         AND jsonb_typeof(kv.value) = 'object'
     ),
-    latest_branch AS (
-      SELECT DISTINCT ON (b_id) *
+    max_iso AS (
+      SELECT b_id, max(rec_iso) AS max_d
       FROM ranked_records
-      ORDER BY b_id, rec_iso DESC, is_auto ASC, last_mod DESC, rec_key DESC
+      GROUP BY b_id
+    ),
+    latest_branch_rows AS (
+      SELECT
+        r.*,
+        (row_number() OVER (
+          PARTITION BY r.b_id
+          ORDER BY r.rec_iso DESC NULLS LAST, r.is_auto ASC, r.last_mod DESC, r.rec_key DESC
+        ) = 1) AS is_canon
+      FROM ranked_records r
+      JOIN max_iso m ON m.b_id = r.b_id AND r.rec_iso IS NOT DISTINCT FROM m.max_d
     ),
     models_per_branch AS (
       SELECT
         lb.rec_key,
         lb.b_id,
         lb.rec_date,
+        lb.is_canon,
         m.model_id AS m_id,
-        public.fn_safe_numeric(lb.rec_data->'stock'->>m.model_id)
-          + public.fn_safe_numeric(lb.rec_data->'inStock'->>m.model_id)
-          + public.fn_safe_numeric(lb.rec_data->'outStock'->>m.model_id) AS closing_qty
-      FROM latest_branch lb
+        public.fn_compute_ledger_closing(
+          public.fn_safe_numeric(lb.rec_data->'stock'->>m.model_id),
+          public.fn_safe_numeric(lb.rec_data->'inStock'->>m.model_id),
+          public.fn_safe_numeric(lb.rec_data->'outStock'->>m.model_id)
+        ) AS closing_qty
+      FROM latest_branch_rows lb
       CROSS JOIN LATERAL (
         SELECT DISTINCT k AS model_id
         FROM (
@@ -536,6 +780,7 @@ BEGIN
       mpb.m_id,
       mpb.rec_key,
       mpb.rec_date,
+      mpb.is_canon,
       mpb.closing_qty,
       COALESCE(ac.cnt, 0)::BIGINT,
       mpb.closing_qty - COALESCE(ac.cnt, 0)
@@ -546,6 +791,7 @@ BEGIN
   END LOOP;
 
   -- 3. Legacy secondary stock maps: charger_records, vehicle_records
+  --    (uses fn_compute_legacy_item_closing to preserve explicit 0 and handle negative outward!)
   FOR v_cat, v_legacy_key, v_serial_key IN
     SELECT * FROM (VALUES
       ('charger', 'charger_records', 'charger_serials'),
@@ -586,24 +832,30 @@ BEGIN
         AND jsonb_typeof(kv.value) = 'object'
         AND jsonb_typeof(kv.value->'items') = 'object'
     ),
-    latest_legacy AS (
-      SELECT DISTINCT ON (b_id) *
+    max_iso AS (
+      SELECT b_id, max(rec_iso) AS max_d
       FROM ranked_legacy
-      ORDER BY b_id, rec_iso DESC, updated_at DESC, rec_key DESC
+      GROUP BY b_id
+    ),
+    latest_legacy_rows AS (
+      SELECT
+        r.*,
+        (row_number() OVER (
+          PARTITION BY r.b_id
+          ORDER BY r.rec_iso DESC NULLS LAST, r.updated_at DESC, r.rec_key DESC
+        ) = 1) AS is_canon
+      FROM ranked_legacy r
+      JOIN max_iso m ON m.b_id = r.b_id AND r.rec_iso IS NOT DISTINCT FROM m.max_d
     ),
     legacy_models AS (
       SELECT
         ll.rec_key,
         ll.b_id,
         ll.rec_date,
+        ll.is_canon,
         it.key AS m_id,
-        COALESCE(
-          NULLIF(public.fn_safe_numeric(it.value->>'closing'), 0),
-          public.fn_safe_numeric(it.value->>'opening')
-            + public.fn_safe_numeric(COALESCE(it.value->>'inward', it.value->>'in'))
-            - public.fn_safe_numeric(COALESCE(it.value->>'outward', it.value->>'out'))
-        ) AS closing_qty
-      FROM latest_legacy ll
+        public.fn_compute_legacy_item_closing(it.value) AS closing_qty
+      FROM latest_legacy_rows ll
       CROSS JOIN LATERAL jsonb_each(ll.items_obj) AS it(key, value)
       WHERE jsonb_typeof(it.value) = 'object'
     )
@@ -614,6 +866,7 @@ BEGIN
       lm.m_id,
       lm.rec_key,
       lm.rec_date,
+      lm.is_canon,
       lm.closing_qty,
       COALESCE(ac.cnt, 0)::BIGINT,
       lm.closing_qty - COALESCE(ac.cnt, 0)
@@ -625,7 +878,131 @@ BEGIN
 END;
 $$;
 
--- 2d. Complete read-only audit snapshot across ALL stock tables, boxes, transfers, and manufacturing logs
+-- 2d. Dedicated read-only vehicle colourLedger audit (model + normalized colour level)
+CREATE OR REPLACE FUNCTION public.fn_audit_unbacked_vehicle_colours()
+RETURNS TABLE (
+  branch_id TEXT,
+  model_id TEXT,
+  normalized_colour TEXT,
+  colour_keys TEXT[],
+  record_key TEXT,
+  record_date TEXT,
+  is_canonical_latest BOOLEAN,
+  recorded_colour_closing NUMERIC,
+  valid_active_serial_count BIGINT,
+  unbacked_excess_units NUMERIC
+)
+LANGUAGE sql
+STABLE
+SECURITY INVOKER
+SET search_path = public
+AS $$
+  WITH active_colour_counts AS (
+    SELECT
+      public.fn_resolve_serial_branch('vehicle', kv.value) AS b_id,
+      public.fn_resolve_serial_model_col('vehicle', kv.value) AS m_id,
+      public.fn_normalize_vehicle_colour(
+        public.fn_resolve_vehicle_serial_colour_raw(
+          kv.value,
+          public.fn_resolve_serial_model_col('vehicle', kv.value)
+        )
+      ) AS norm_clr,
+      count(*)::BIGINT AS cnt
+    FROM public.battery_metadata bm
+    CROSS JOIN LATERAL jsonb_each(
+      CASE WHEN jsonb_typeof(bm.data) = 'object' THEN bm.data ELSE '{}'::jsonb END
+    ) AS kv(key, value)
+    WHERE bm.key = 'vehicle_serials'
+      AND jsonb_typeof(kv.value) = 'object'
+      AND public.fn_is_invalid_serial_entry(kv.key, kv.value) IS NULL
+      AND lower(COALESCE(kv.value->>'status', '')) <> 'dispatched'
+    GROUP BY 1, 2, 3
+  ),
+  ranked_records AS (
+    SELECT
+      kv.key AS rec_key,
+      COALESCE(NULLIF(btrim(kv.value->>'branchId'), ''),
+        CASE WHEN position('::' IN kv.key) > 0 THEN split_part(kv.key, '::', 1) ELSE 'chandravadni_naka' END
+      ) AS b_id,
+      COALESCE(NULLIF(btrim(kv.value->>'date'), ''),
+        CASE WHEN position('::' IN kv.key) > 0 THEN split_part(kv.key, '::', 2) ELSE kv.key END
+      ) AS rec_date,
+      public.fn_parse_stock_date_iso(
+        COALESCE(NULLIF(btrim(kv.value->>'date'), ''),
+          CASE WHEN position('::' IN kv.key) > 0 THEN split_part(kv.key, '::', 2) ELSE kv.key END)
+      ) AS rec_iso,
+      public.fn_safe_boolean(kv.value->>'isAutoGenerated') AS is_auto,
+      COALESCE(kv.value->>'lastModified', '') AS last_mod,
+      kv.value->'colourLedger' AS colour_ledger
+    FROM public.battery_metadata bm
+    CROSS JOIN LATERAL jsonb_each(
+      CASE WHEN jsonb_typeof(bm.data) = 'object' THEN bm.data ELSE '{}'::jsonb END
+    ) AS kv(key, value)
+    WHERE bm.key = 'vehicle_ledgers'
+      AND jsonb_typeof(kv.value) = 'object'
+      AND jsonb_typeof(kv.value->'colourLedger') = 'object'
+  ),
+  max_iso AS (
+    SELECT b_id, max(rec_iso) AS max_d
+    FROM ranked_records
+    GROUP BY b_id
+  ),
+  latest_rows AS (
+    SELECT
+      r.*,
+      (row_number() OVER (
+        PARTITION BY r.b_id
+        ORDER BY r.rec_iso DESC NULLS LAST, r.is_auto ASC, r.last_mod DESC, r.rec_key DESC
+      ) = 1) AS is_canon
+    FROM ranked_records r
+    JOIN max_iso m ON m.b_id = r.b_id AND r.rec_iso IS NOT DISTINCT FROM m.max_d
+  ),
+  colour_groups AS (
+    SELECT
+      lr.rec_key,
+      lr.b_id,
+      lr.rec_date,
+      lr.is_canon,
+      mdl.key AS m_id,
+      public.fn_normalize_vehicle_colour(clr.key) AS norm_clr,
+      array_agg(clr.key ORDER BY clr.key ASC) AS c_keys,
+      sum(
+        public.fn_compute_ledger_closing(
+          public.fn_safe_numeric(clr.value->>'opening'),
+          public.fn_safe_numeric(clr.value->>'in'),
+          public.fn_safe_numeric(clr.value->>'out')
+        )
+      ) AS total_clr_closing
+    FROM latest_rows lr
+    CROSS JOIN LATERAL jsonb_each(lr.colour_ledger) AS mdl(key, val)
+    CROSS JOIN LATERAL jsonb_each(
+      CASE WHEN jsonb_typeof(mdl.val) = 'object' THEN mdl.val ELSE '{}'::jsonb END
+    ) AS clr(key, value)
+    WHERE jsonb_typeof(mdl.val) = 'object'
+      AND jsonb_typeof(clr.value) = 'object'
+    GROUP BY lr.rec_key, lr.b_id, lr.rec_date, lr.is_canon, mdl.key, public.fn_normalize_vehicle_colour(clr.key)
+  )
+  SELECT
+    cg.b_id,
+    cg.m_id,
+    cg.norm_clr,
+    cg.c_keys,
+    cg.rec_key,
+    cg.rec_date,
+    cg.is_canon,
+    cg.total_clr_closing,
+    COALESCE(acc.cnt, 0)::BIGINT,
+    cg.total_clr_closing - COALESCE(acc.cnt, 0)
+  FROM colour_groups cg
+  LEFT JOIN active_colour_counts acc
+    ON acc.b_id = cg.b_id
+   AND acc.m_id = cg.m_id
+   AND acc.norm_clr = cg.norm_clr
+  WHERE cg.total_clr_closing > COALESCE(acc.cnt, 0);
+$$;
+
+-- 2e. Complete read-only audit snapshot across ALL stock tables, vehicle colours,
+--     charger boxes (with status preservation stats), transfers, and manufacturing logs
 CREATE OR REPLACE FUNCTION public.fn_audit_complete_strict_serial_state()
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -639,12 +1016,16 @@ DECLARE
   v_unbacked_agg_rows INT := 0;
   v_unbacked_agg_units NUMERIC := 0;
   v_unbacked_by_source JSONB := '{}'::jsonb;
+  v_unbacked_colour_rows INT := 0;
+  v_unbacked_colour_units NUMERIC := 0;
   v_pending_transfer_bad INT := 0;
   v_stale_box_refs INT := 0;
+  v_in_transit_review_refs INT := 0;
   v_mfg_bad_refs INT := 0;
   v_valid_counts JSONB := '{}'::jsonb;
   v_box_total INT := 0;
   v_box_full_30 INT := 0;
+  v_box_status_counts JSONB := '{}'::jsonb;
   v_partner_indexes_non_unique BOOLEAN := true;
   v_hist_battery_rows INT := 0;
 BEGIN
@@ -673,6 +1054,12 @@ BEGIN
     GROUP BY source_store
   ) s;
 
+  SELECT
+    count(*)::INT,
+    COALESCE(sum(unbacked_excess_units), 0)
+  INTO v_unbacked_colour_rows, v_unbacked_colour_units
+  FROM public.fn_audit_unbacked_vehicle_colours();
+
   -- Pending unreceived transfer items with blank or synthetic serials
   SELECT count(*)::INT INTO v_pending_transfer_bad
   FROM public.battery_metadata bm
@@ -686,11 +1073,13 @@ BEGIN
     CASE WHEN jsonb_typeof(it.val->'serialNos') = 'array' THEN it.val->'serialNos' ELSE '[]'::jsonb END
   ) AS sn(val)
   WHERE bm.key = 'branch_transfers'
-    AND COALESCE((it.val->>'received')::BOOLEAN, false) = false
-    AND (btrim(sn.val) = '' OR upper(sn.val) ~ '-(OUT|REP|SVC|RCV)-');
+    AND public.fn_safe_boolean(it.val->>'received') = false
+    AND (btrim(sn.val) = '' OR sn.val <> btrim(sn.val) OR upper(sn.val) ~ '-(OUT|REP|SVC|RCV)-');
 
-  -- Stale or synthetic serial references inside battery_metadata['charger_boxes']
-  WITH active_chargers AS (
+  -- Stale/synthetic serial references inside battery_metadata['charger_boxes'].
+  -- For 'in_transit' and 'transferred' boxes, non-synthetic missing serial refs are
+  -- tracked separately as read-only review items instead of being auto-detached.
+  WITH valid_chargers AS (
     SELECT upper(btrim(kv.key)) AS sn
     FROM public.battery_metadata bm
     CROSS JOIN LATERAL jsonb_each(
@@ -700,7 +1089,24 @@ BEGIN
       AND jsonb_typeof(kv.value) = 'object'
       AND public.fn_is_invalid_serial_entry(kv.key, kv.value) IS NULL
   )
-  SELECT count(*)::INT INTO v_stale_box_refs
+  SELECT
+    count(*) FILTER (
+      WHERE btrim(sn.val) = ''
+         OR sn.val <> btrim(sn.val)
+         OR upper(sn.val) ~ '-(OUT|REP|SVC|RCV)-'
+         OR (
+           lower(COALESCE(bx.val->>'status', '')) NOT IN ('in_transit', 'transferred')
+           AND vc.sn IS NULL
+         )
+    )::INT,
+    count(*) FILTER (
+      WHERE lower(COALESCE(bx.val->>'status', '')) IN ('in_transit', 'transferred')
+        AND btrim(sn.val) <> ''
+        AND sn.val = btrim(sn.val)
+        AND upper(sn.val) !~ '-(OUT|REP|SVC|RCV)-'
+        AND vc.sn IS NULL
+    )::INT
+  INTO v_stale_box_refs, v_in_transit_review_refs
   FROM public.battery_metadata bm
   CROSS JOIN LATERAL jsonb_each(
     CASE WHEN jsonb_typeof(bm.data) = 'object' THEN bm.data ELSE '{}'::jsonb END
@@ -708,16 +1114,11 @@ BEGIN
   CROSS JOIN LATERAL jsonb_array_elements_text(
     CASE WHEN jsonb_typeof(bx.val->'serialNos') = 'array' THEN bx.val->'serialNos' ELSE '[]'::jsonb END
   ) AS sn(val)
-  LEFT JOIN active_chargers ac ON ac.sn = upper(btrim(sn.val))
+  LEFT JOIN valid_chargers vc ON vc.sn = upper(btrim(sn.val))
   WHERE bm.key = 'charger_boxes'
-    AND jsonb_typeof(bx.val) = 'object'
-    AND (
-      btrim(sn.val) = ''
-      OR upper(sn.val) ~ '-(OUT|REP|SVC|RCV)-'
-      OR ac.sn IS NULL
-    );
+    AND jsonb_typeof(bx.val) = 'object';
 
-  -- Preserved charger box counts
+  -- Preserved charger box counts & status breakdown
   SELECT
     count(*)::INT,
     count(*) FILTER (
@@ -731,6 +1132,19 @@ BEGIN
   ) AS bx(box_id, val)
   WHERE bm.key = 'charger_boxes'
     AND jsonb_typeof(bx.val) = 'object';
+
+  SELECT COALESCE(jsonb_object_agg(st, cnt), '{}'::jsonb)
+  INTO v_box_status_counts
+  FROM (
+    SELECT COALESCE(NULLIF(lower(btrim(bx.val->>'status')), ''), 'unknown') AS st, count(*)::INT AS cnt
+    FROM public.battery_metadata bm
+    CROSS JOIN LATERAL jsonb_each(
+      CASE WHEN jsonb_typeof(bm.data) = 'object' THEN bm.data ELSE '{}'::jsonb END
+    ) AS bx(box_id, val)
+    WHERE bm.key = 'charger_boxes'
+      AND jsonb_typeof(bx.val) = 'object'
+    GROUP BY 1
+  ) s;
 
   -- Read-only audit of manufacturing_logs references to synthetic/blank serials
   SELECT count(*)::INT INTO v_mfg_bad_refs
@@ -815,17 +1229,22 @@ BEGIN
     'unbackedAggregateRows', v_unbacked_agg_rows,
     'unbackedAggregateExcessUnits', v_unbacked_agg_units,
     'unbackedAggregateBySource', v_unbacked_by_source,
+    'unbackedVehicleColourRows', v_unbacked_colour_rows,
+    'unbackedVehicleColourExcessUnits', v_unbacked_colour_units,
     'pendingTransferInvalidSerialRefs', v_pending_transfer_bad,
     'staleChargerBoxSerialRefs', v_stale_box_refs,
+    'inTransitMissingSerialRefsReadOnly', v_in_transit_review_refs,
     'manufacturingLogSyntheticRefsReadOnly', v_mfg_bad_refs,
     'validActiveSerialCounts', v_valid_counts,
     'chargerBoxesTotal', v_box_total,
     'chargerBoxesFull30', v_box_full_30,
+    'chargerBoxStatusCounts', v_box_status_counts,
     'batteryStockRecordRowsTotal', v_hist_battery_rows,
     'customerDealerIndexesNonUnique', v_partner_indexes_non_unique,
     'allChecksPassed', (
       v_invalid_serials_total = 0
       AND v_unbacked_agg_rows = 0
+      AND v_unbacked_colour_rows = 0
       AND v_pending_transfer_bad = 0
       AND v_stale_box_refs = 0
       AND v_partner_indexes_non_unique
@@ -851,6 +1270,7 @@ SET search_path = public
 AS $$
 DECLARE
   v_batch_id UUID := gen_random_uuid();
+  v_has_tombstone_meta BOOLEAN := false;
   v_before_audit JSONB;
   v_after_audit JSONB;
   v_deleted_battery INT := 0;
@@ -859,6 +1279,7 @@ DECLARE
   v_cleaned_box_refs INT := 0;
   v_reconciled_stock_records INT := 0;
   v_reconciled_meta_ledgers INT := 0;
+  v_reconciled_vehicle_colours INT := 0;
   v_reconciled_legacy_records INT := 0;
   v_cleaned_transfer_items INT := 0;
   v_tombstones_inserted INT := 0;
@@ -883,6 +1304,7 @@ DECLARE
   v_changed_any BOOLEAN;
   v_box_id TEXT;
   v_box_val JSONB;
+  v_box_status TEXT;
   v_next_boxes JSONB;
   v_next_box_serials JSONB;
   v_orig_len INT;
@@ -895,6 +1317,7 @@ DECLARE
   v_real_trf_details JSONB;
   v_orig_trf_s_len INT;
   v_orig_trf_d_len INT;
+  v_ts_meta JSONB;
 BEGIN
   IF COALESCE(p_confirm, false) IS NOT TRUE THEN
     RAISE EXCEPTION 'Cleanup aborted: explicit p_confirm = true is required'
@@ -905,11 +1328,17 @@ BEGIN
   SET LOCAL lock_timeout = '10s';
   PERFORM pg_advisory_xact_lock(public.hash_lock_key_to_bigint('system:maintenance'));
 
-  -- Capture complete BEFORE audit
+  v_has_tombstone_meta := public.fn_has_sync_tombstones_metadata_col();
+  v_ts_meta := jsonb_build_object(
+    'cleanupBatchId', v_batch_id::TEXT,
+    'source', 'strict_serial_cleanup'
+  );
+
+  -- Capture complete BEFORE audit inside the locked transaction
   v_before_audit := public.fn_audit_complete_strict_serial_state();
 
   -- ---------------------------------------------------------------------------
-  -- 1. Backup & DELETE invalid public.battery_serials (+ sync_tombstones)
+  -- 1. Backup & DELETE invalid public.battery_serials (+ tracked sync_tombstones)
   -- ---------------------------------------------------------------------------
   INSERT INTO public.invalid_serial_cleanup_backup (
     cleanup_batch_id, source_table, category, entity_key, reason, row_data
@@ -921,18 +1350,66 @@ BEGIN
   WHERE public.fn_is_invalid_serial_entry(bs.serial_no::TEXT, bs.data) IS NOT NULL;
 
   IF to_regclass('public.sync_tombstones') IS NOT NULL THEN
-    INSERT INTO public.sync_tombstones (entity_type, entity_key, branch_id, category, deleted_at)
-    SELECT
-      'serial',
-      bs.serial_no::TEXT,
-      public.fn_resolve_serial_branch('battery', bs.data),
-      'battery',
-      NOW()
-    FROM public.battery_serials bs
-    WHERE public.fn_is_invalid_serial_entry(bs.serial_no::TEXT, bs.data) IS NOT NULL
-      AND bs.serial_no IS NOT NULL
-      AND btrim(bs.serial_no) <> '';
-    GET DIAGNOSTICS v_tombstones_inserted = ROW_COUNT;
+    IF v_has_tombstone_meta THEN
+      WITH ins_ts AS (
+        INSERT INTO public.sync_tombstones (entity_type, entity_key, branch_id, category, deleted_at, metadata)
+        SELECT
+          'serial',
+          upper(btrim(bs.serial_no::TEXT)),
+          public.fn_resolve_serial_branch('battery', bs.data),
+          'battery',
+          NOW(),
+          v_ts_meta
+        FROM public.battery_serials bs
+        WHERE public.fn_is_invalid_serial_entry(bs.serial_no::TEXT, bs.data) IS NOT NULL
+          AND bs.serial_no IS NOT NULL
+          AND btrim(bs.serial_no) <> ''
+        RETURNING id, entity_type, entity_key, branch_id, category, deleted_at, metadata
+      ),
+      bk_ts AS (
+        INSERT INTO public.invalid_serial_cleanup_backup (
+          cleanup_batch_id, source_table, category, entity_key, reason, row_data
+        )
+        SELECT
+          v_batch_id,
+          'sync_tombstones',
+          COALESCE(category, 'battery'),
+          id::TEXT,
+          'cleanup_sync_tombstone',
+          to_jsonb(ins_ts)
+        FROM ins_ts
+      )
+      SELECT count(*)::INT INTO v_tombstones_inserted FROM ins_ts;
+    ELSE
+      WITH ins_ts AS (
+        INSERT INTO public.sync_tombstones (entity_type, entity_key, branch_id, category, deleted_at)
+        SELECT
+          'serial',
+          upper(btrim(bs.serial_no::TEXT)),
+          public.fn_resolve_serial_branch('battery', bs.data),
+          'battery',
+          NOW()
+        FROM public.battery_serials bs
+        WHERE public.fn_is_invalid_serial_entry(bs.serial_no::TEXT, bs.data) IS NOT NULL
+          AND bs.serial_no IS NOT NULL
+          AND btrim(bs.serial_no) <> ''
+        RETURNING id, entity_type, entity_key, branch_id, category, deleted_at
+      ),
+      bk_ts AS (
+        INSERT INTO public.invalid_serial_cleanup_backup (
+          cleanup_batch_id, source_table, category, entity_key, reason, row_data
+        )
+        SELECT
+          v_batch_id,
+          'sync_tombstones',
+          COALESCE(category, 'battery'),
+          id::TEXT,
+          'cleanup_sync_tombstone',
+          to_jsonb(ins_ts)
+        FROM ins_ts
+      )
+      SELECT count(*)::INT INTO v_tombstones_inserted FROM ins_ts;
+    END IF;
   END IF;
 
   WITH del_bat AS (
@@ -944,7 +1421,7 @@ BEGIN
 
   -- ---------------------------------------------------------------------------
   -- 2. Backup & DELETE invalid entries from all 5 metadata serial maps
-  --    (+ sync_tombstones)
+  --    (+ tracked sync_tombstones)
   -- ---------------------------------------------------------------------------
   FOR v_cat, v_serial_key IN
     SELECT * FROM (VALUES
@@ -980,20 +1457,70 @@ BEGIN
       );
 
       IF to_regclass('public.sync_tombstones') IS NOT NULL THEN
-        INSERT INTO public.sync_tombstones (entity_type, entity_key, branch_id, category, deleted_at)
-        SELECT
-          v_cat || '_serial',
-          upper(btrim(kv.key)),
-          public.fn_resolve_serial_branch(
-            v_cat,
-            CASE WHEN jsonb_typeof(kv.value) = 'object' THEN kv.value ELSE '{}'::jsonb END
+        IF v_has_tombstone_meta THEN
+          WITH ins_ts AS (
+            INSERT INTO public.sync_tombstones (entity_type, entity_key, branch_id, category, deleted_at, metadata)
+            SELECT
+              v_cat || '_serial',
+              upper(btrim(kv.key)),
+              public.fn_resolve_serial_branch(
+                v_cat,
+                CASE WHEN jsonb_typeof(kv.value) = 'object' THEN kv.value ELSE '{}'::jsonb END
+              ),
+              v_cat,
+              NOW(),
+              v_ts_meta
+            FROM jsonb_each(v_cur_map) AS kv(key, value)
+            WHERE kv.key = ANY(v_removed_keys)
+              AND btrim(kv.key) <> ''
+            RETURNING id, entity_type, entity_key, branch_id, category, deleted_at, metadata
           ),
-          v_cat,
-          NOW()
-        FROM jsonb_each(v_cur_map) AS kv(key, value)
-        WHERE kv.key = ANY(v_removed_keys)
-          AND btrim(kv.key) <> '';
-        GET DIAGNOSTICS v_tombstone_step = ROW_COUNT;
+          bk_ts AS (
+            INSERT INTO public.invalid_serial_cleanup_backup (
+              cleanup_batch_id, source_table, category, entity_key, reason, row_data
+            )
+            SELECT
+              v_batch_id,
+              'sync_tombstones',
+              COALESCE(category, v_cat),
+              id::TEXT,
+              'cleanup_sync_tombstone',
+              to_jsonb(ins_ts)
+            FROM ins_ts
+          )
+          SELECT count(*)::INT INTO v_tombstone_step FROM ins_ts;
+        ELSE
+          WITH ins_ts AS (
+            INSERT INTO public.sync_tombstones (entity_type, entity_key, branch_id, category, deleted_at)
+            SELECT
+              v_cat || '_serial',
+              upper(btrim(kv.key)),
+              public.fn_resolve_serial_branch(
+                v_cat,
+                CASE WHEN jsonb_typeof(kv.value) = 'object' THEN kv.value ELSE '{}'::jsonb END
+              ),
+              v_cat,
+              NOW()
+            FROM jsonb_each(v_cur_map) AS kv(key, value)
+            WHERE kv.key = ANY(v_removed_keys)
+              AND btrim(kv.key) <> ''
+            RETURNING id, entity_type, entity_key, branch_id, category, deleted_at
+          ),
+          bk_ts AS (
+            INSERT INTO public.invalid_serial_cleanup_backup (
+              cleanup_batch_id, source_table, category, entity_key, reason, row_data
+            )
+            SELECT
+              v_batch_id,
+              'sync_tombstones',
+              COALESCE(category, v_cat),
+              id::TEXT,
+              'cleanup_sync_tombstone',
+              to_jsonb(ins_ts)
+            FROM ins_ts
+          )
+          SELECT count(*)::INT INTO v_tombstone_step FROM ins_ts;
+        END IF;
         v_tombstones_inserted := v_tombstones_inserted + v_tombstone_step;
       END IF;
 
@@ -1011,7 +1538,7 @@ BEGIN
   END LOOP;
 
   -- ---------------------------------------------------------------------------
-  -- 3. Backup & clean ONLY invalid/synthetic rows in public.charger_box_items
+  -- 3. Backup & clean ONLY blank/whitespace/synthetic rows in public.charger_box_items
   --    (NEVER deletes legitimate public.charger_boxes or charger_box_transactions)
   -- ---------------------------------------------------------------------------
   IF to_regclass('public.charger_box_items') IS NOT NULL THEN
@@ -1049,7 +1576,11 @@ BEGIN
 
   -- ---------------------------------------------------------------------------
   -- 4. Backup & detach stale/invalid/synthetic serial refs inside
-  --    battery_metadata['charger_boxes'] (PRESERVES all valid 30-charger boxes!)
+  --    battery_metadata['charger_boxes']
+  --      - PRESERVES all valid 30-charger boxes (status = 'full').
+  --      - PRESERVES 'in_transit' and 'transferred' box statuses unchanged!
+  --      - For 'in_transit' / 'transferred' boxes, ONLY strips blank/whitespace/
+  --        synthetic tokens; non-synthetic refs remain for manual review.
   -- ---------------------------------------------------------------------------
   SELECT data INTO v_cur_map
   FROM public.battery_metadata
@@ -1066,21 +1597,35 @@ BEGIN
         CONTINUE;
       END IF;
       v_orig_len := jsonb_array_length(v_box_val->'serialNos');
+      v_box_status := lower(btrim(COALESCE(v_box_val->>'status', '')));
 
-      SELECT COALESCE(jsonb_agg(sn.val), '[]'::jsonb)
-      INTO v_next_box_serials
-      FROM jsonb_array_elements_text(v_box_val->'serialNos') AS sn(val)
-      WHERE btrim(sn.val) <> ''
-        AND upper(sn.val) !~ '-(OUT|REP|SVC|RCV)-'
-        AND EXISTS (
-          SELECT 1
-          FROM public.battery_metadata bm
-          CROSS JOIN LATERAL jsonb_each(CASE WHEN jsonb_typeof(bm.data) = 'object' THEN bm.data ELSE '{}'::jsonb END) kv(k, v)
-          WHERE bm.key = 'charger_serials'
-            AND upper(btrim(kv.k)) = upper(btrim(sn.val))
-            AND jsonb_typeof(kv.v) = 'object'
-            AND public.fn_is_invalid_serial_entry(kv.k, kv.v) IS NULL
-        );
+      IF v_box_status IN ('in_transit', 'transferred') THEN
+        -- Preserve transit/transferred manifests & statuses: strip only blank/padded/synthetic tokens
+        SELECT COALESCE(jsonb_agg(sn.val), '[]'::jsonb)
+        INTO v_next_box_serials
+        FROM jsonb_array_elements_text(v_box_val->'serialNos') AS sn(val)
+        WHERE btrim(sn.val) <> ''
+          AND sn.val = btrim(sn.val)
+          AND upper(sn.val) !~ '-(OUT|REP|SVC|RCV)-';
+      ELSE
+        -- Active box: keep every valid real charger serial (regardless of dispatched/branch status
+        -- and NEVER stripping valid PKs that omit redundant data->>'serialNo')
+        SELECT COALESCE(jsonb_agg(sn.val), '[]'::jsonb)
+        INTO v_next_box_serials
+        FROM jsonb_array_elements_text(v_box_val->'serialNos') AS sn(val)
+        WHERE btrim(sn.val) <> ''
+          AND sn.val = btrim(sn.val)
+          AND upper(sn.val) !~ '-(OUT|REP|SVC|RCV)-'
+          AND EXISTS (
+            SELECT 1
+            FROM public.battery_metadata bm
+            CROSS JOIN LATERAL jsonb_each(CASE WHEN jsonb_typeof(bm.data) = 'object' THEN bm.data ELSE '{}'::jsonb END) kv(k, v)
+            WHERE bm.key = 'charger_serials'
+              AND upper(btrim(kv.k)) = upper(btrim(sn.val))
+              AND jsonb_typeof(kv.v) = 'object'
+              AND public.fn_is_invalid_serial_entry(kv.k, kv.v) IS NULL
+          );
+      END IF;
 
       v_new_len := jsonb_array_length(v_next_box_serials);
       IF v_new_len < v_orig_len THEN
@@ -1091,7 +1636,12 @@ BEGIN
           ARRAY[v_box_id],
           v_box_val || jsonb_build_object(
             'serialNos', v_next_box_serials,
-            'status', CASE WHEN v_new_len = 0 THEN 'empty' WHEN v_new_len >= 30 THEN 'full' ELSE 'partial' END,
+            'status', CASE
+              WHEN v_box_status IN ('in_transit', 'transferred') THEN v_box_val->>'status'
+              WHEN v_new_len = 0 THEN 'empty'
+              WHEN v_new_len >= 30 THEN 'full'
+              ELSE 'partial'
+            END,
             'updatedAt', NOW()
           )
         );
@@ -1113,11 +1663,9 @@ BEGIN
 
   -- ---------------------------------------------------------------------------
   -- 5. Backup & reconcile public.stock_records (battery aggregate ledgers)
-  --    Matches latest active date per branch (plus same-date duplicates) so
-  --    closing stock strictly equals valid active battery_serials count.
+  --    Matches ALL rows sharing the branch's latest valid date (exact 1:1 with audit).
   --    Preserves historical transactions, inCause, outCause for audit!
   -- ---------------------------------------------------------------------------
-  -- Lock stock_records rows before computing & reconciling latest branch closings
   PERFORM 1 FROM public.stock_records FOR UPDATE;
 
   FOR v_row IN
@@ -1140,7 +1688,7 @@ BEGIN
     )
     SELECT r.rec_key, r.b_id, r.rec_data
     FROM ranked r
-    JOIN max_iso m ON m.b_id = r.b_id AND m.max_d = r.rec_iso
+    JOIN max_iso m ON m.b_id = r.b_id AND r.rec_iso IS NOT DISTINCT FROM m.max_d
   LOOP
     v_new_stock := CASE WHEN jsonb_typeof(v_row.rec_data->'stock') = 'object' THEN v_row.rec_data->'stock' ELSE '{}'::jsonb END;
     v_new_in := CASE WHEN jsonb_typeof(v_row.rec_data->'inStock') = 'object' THEN v_row.rec_data->'inStock' ELSE '{}'::jsonb END;
@@ -1155,10 +1703,11 @@ BEGIN
         UNION SELECT jsonb_object_keys(v_new_out) AS k
       ) ks
     LOOP
-      v_closing :=
-        public.fn_safe_numeric(v_new_stock->>v_model_rec.model_id)
-        + public.fn_safe_numeric(v_new_in->>v_model_rec.model_id)
-        + public.fn_safe_numeric(v_new_out->>v_model_rec.model_id);
+      v_closing := public.fn_compute_ledger_closing(
+        public.fn_safe_numeric(v_new_stock->>v_model_rec.model_id),
+        public.fn_safe_numeric(v_new_in->>v_model_rec.model_id),
+        public.fn_safe_numeric(v_new_out->>v_model_rec.model_id)
+      );
 
       SELECT count(*)::BIGINT INTO v_active_cnt
       FROM public.battery_serials bs
@@ -1199,7 +1748,7 @@ BEGIN
 
   -- ---------------------------------------------------------------------------
   -- 6. Backup & reconcile metadata aggregate ledgers:
-  --    charger_ledgers, vehicle_ledgers (incl. colourLedger),
+  --    charger_ledgers, vehicle_ledgers (model AND colourLedger independently!),
   --    chassis_ledgers, motor_ledgers, controller_ledgers
   -- ---------------------------------------------------------------------------
   FOR v_cat, v_ledger_key, v_serial_key IN
@@ -1243,7 +1792,7 @@ BEGIN
       )
       SELECT r.rec_key, r.b_id, r.rec_data
       FROM ranked r
-      JOIN max_iso m ON m.b_id = r.b_id AND m.max_d = r.rec_iso
+      JOIN max_iso m ON m.b_id = r.b_id AND r.rec_iso IS NOT DISTINCT FROM m.max_d
     LOOP
       v_new_stock := CASE WHEN jsonb_typeof(v_row.rec_data->'stock') = 'object' THEN v_row.rec_data->'stock' ELSE '{}'::jsonb END;
       v_new_in := CASE WHEN jsonb_typeof(v_row.rec_data->'inStock') = 'object' THEN v_row.rec_data->'inStock' ELSE '{}'::jsonb END;
@@ -1252,7 +1801,11 @@ BEGIN
 
       DECLARE
         v_rec_changed BOOLEAN := false;
-        v_clr_map JSONB;
+        v_clr_obj JSONB;
+        v_clr_grp RECORD;
+        v_clr_active_cnt BIGINT;
+        v_clr_key TEXT;
+        v_clr_idx INT;
       BEGIN
         FOR v_model_rec IN
           SELECT DISTINCT k AS model_id
@@ -1260,12 +1813,17 @@ BEGIN
             SELECT jsonb_object_keys(v_new_stock) AS k
             UNION SELECT jsonb_object_keys(v_new_in) AS k
             UNION SELECT jsonb_object_keys(v_new_out) AS k
+            UNION SELECT jsonb_object_keys(
+              CASE WHEN v_cat = 'vehicle' AND v_new_colour_ledger IS NOT NULL THEN v_new_colour_ledger ELSE '{}'::jsonb END
+            ) AS k
           ) ks
         LOOP
-          v_closing :=
-            public.fn_safe_numeric(v_new_stock->>v_model_rec.model_id)
-            + public.fn_safe_numeric(v_new_in->>v_model_rec.model_id)
-            + public.fn_safe_numeric(v_new_out->>v_model_rec.model_id);
+          -- 6a. Model-level reconciliation
+          v_closing := public.fn_compute_ledger_closing(
+            public.fn_safe_numeric(v_new_stock->>v_model_rec.model_id),
+            public.fn_safe_numeric(v_new_in->>v_model_rec.model_id),
+            public.fn_safe_numeric(v_new_out->>v_model_rec.model_id)
+          );
 
           SELECT count(*)::BIGINT INTO v_active_cnt
           FROM public.battery_metadata bm
@@ -1284,36 +1842,71 @@ BEGIN
             v_new_stock := jsonb_set(v_new_stock, ARRAY[v_model_rec.model_id], to_jsonb(v_active_cnt));
             v_new_in := jsonb_set(v_new_in, ARRAY[v_model_rec.model_id], '0'::jsonb);
             v_new_out := jsonb_set(v_new_out, ARRAY[v_model_rec.model_id], '0'::jsonb);
+          END IF;
 
-            IF v_cat = 'vehicle' AND v_new_colour_ledger IS NOT NULL THEN
-              SELECT COALESCE(jsonb_object_agg(
-                clr_label,
-                jsonb_build_object('opening', clr_cnt, 'in', 0, 'out', 0)
-              ), '{}'::jsonb)
-              INTO v_clr_map
-              FROM (
-                SELECT
-                  COALESCE(NULLIF(btrim(kv.v->>'batchNo'), ''), v_model_rec.model_id) AS clr_label,
-                  count(*)::INT AS clr_cnt
-                FROM public.battery_metadata bm
-                CROSS JOIN LATERAL jsonb_each(
-                  CASE WHEN jsonb_typeof(bm.data) = 'object' THEN bm.data ELSE '{}'::jsonb END
-                ) kv(k, v)
-                WHERE bm.key = 'vehicle_serials'
-                  AND jsonb_typeof(kv.v) = 'object'
-                  AND public.fn_is_invalid_serial_entry(kv.k, kv.v) IS NULL
-                  AND lower(COALESCE(kv.v->>'status', '')) <> 'dispatched'
-                  AND public.fn_resolve_serial_branch('vehicle', kv.v) = v_row.b_id
-                  AND public.fn_resolve_serial_model_col('vehicle', kv.v) = v_model_rec.model_id
-                GROUP BY 1
-              ) cc;
+          -- 6b. Independent vehicle colourLedger reconciliation (runs EVEN when
+          --     model-level total already matches active vehicle serial count!)
+          IF v_cat = 'vehicle'
+             AND v_new_colour_ledger IS NOT NULL
+             AND v_new_colour_ledger ? v_model_rec.model_id
+             AND jsonb_typeof(v_new_colour_ledger->v_model_rec.model_id) = 'object' THEN
+            v_clr_obj := v_new_colour_ledger->v_model_rec.model_id;
 
-              v_new_colour_ledger := jsonb_set(
-                v_new_colour_ledger,
-                ARRAY[v_model_rec.model_id],
-                v_clr_map
-              );
-            END IF;
+            FOR v_clr_grp IN
+              SELECT
+                public.fn_normalize_vehicle_colour(ck.key) AS norm_clr,
+                array_agg(ck.key ORDER BY ck.key ASC) AS c_keys,
+                sum(
+                  public.fn_compute_ledger_closing(
+                    public.fn_safe_numeric(ck.value->>'opening'),
+                    public.fn_safe_numeric(ck.value->>'in'),
+                    public.fn_safe_numeric(ck.value->>'out')
+                  )
+                ) AS grp_closing
+              FROM jsonb_each(v_clr_obj) AS ck(key, value)
+              WHERE jsonb_typeof(ck.value) = 'object'
+              GROUP BY 1
+            LOOP
+              SELECT count(*)::BIGINT INTO v_clr_active_cnt
+              FROM public.battery_metadata bm
+              CROSS JOIN LATERAL jsonb_each(
+                CASE WHEN jsonb_typeof(bm.data) = 'object' THEN bm.data ELSE '{}'::jsonb END
+              ) kv(k, v)
+              WHERE bm.key = 'vehicle_serials'
+                AND jsonb_typeof(kv.v) = 'object'
+                AND public.fn_is_invalid_serial_entry(kv.k, kv.v) IS NULL
+                AND lower(COALESCE(kv.v->>'status', '')) <> 'dispatched'
+                AND public.fn_resolve_serial_branch('vehicle', kv.v) = v_row.b_id
+                AND public.fn_resolve_serial_model_col('vehicle', kv.v) = v_model_rec.model_id
+                AND public.fn_normalize_vehicle_colour(
+                  public.fn_resolve_vehicle_serial_colour_raw(kv.v, v_model_rec.model_id)
+                ) = v_clr_grp.norm_clr;
+
+              IF v_clr_grp.grp_closing > v_clr_active_cnt THEN
+                v_rec_changed := true;
+                v_reconciled_vehicle_colours := v_reconciled_vehicle_colours + 1;
+                v_clr_idx := 0;
+                FOREACH v_clr_key IN ARRAY v_clr_grp.c_keys
+                LOOP
+                  v_clr_idx := v_clr_idx + 1;
+                  v_clr_obj := jsonb_set(
+                    v_clr_obj,
+                    ARRAY[v_clr_key],
+                    jsonb_build_object(
+                      'opening', CASE WHEN v_clr_idx = 1 THEN v_clr_active_cnt ELSE 0 END,
+                      'in', 0,
+                      'out', 0
+                    )
+                  );
+                END LOOP;
+              END IF;
+            END LOOP;
+
+            v_new_colour_ledger := jsonb_set(
+              v_new_colour_ledger,
+              ARRAY[v_model_rec.model_id],
+              v_clr_obj
+            );
           END IF;
         END LOOP;
 
@@ -1350,6 +1943,7 @@ BEGIN
   -- ---------------------------------------------------------------------------
   -- 7. Backup & reconcile legacy secondary stock maps:
   --    charger_records, vehicle_records
+  --    (uses fn_compute_legacy_item_closing: respects explicit 0 & negative outward!)
   -- ---------------------------------------------------------------------------
   FOR v_cat, v_legacy_key, v_serial_key IN
     SELECT * FROM (VALUES
@@ -1387,7 +1981,7 @@ BEGIN
       )
       SELECT r.rec_key, r.b_id, r.rec_data
       FROM ranked r
-      JOIN max_iso m ON m.b_id = r.b_id AND m.max_d = r.rec_iso
+      JOIN max_iso m ON m.b_id = r.b_id AND r.rec_iso IS NOT DISTINCT FROM m.max_d
     LOOP
       v_new_items := v_row.rec_data->'items';
 
@@ -1401,12 +1995,8 @@ BEGIN
           IF jsonb_typeof(v_it_val) <> 'object' THEN
             CONTINUE;
           END IF;
-          v_closing := COALESCE(
-            NULLIF(public.fn_safe_numeric(v_it_val->>'closing'), 0),
-            public.fn_safe_numeric(v_it_val->>'opening')
-              + public.fn_safe_numeric(COALESCE(v_it_val->>'inward', v_it_val->>'in'))
-              - public.fn_safe_numeric(COALESCE(v_it_val->>'outward', v_it_val->>'out'))
-          );
+
+          v_closing := public.fn_compute_legacy_item_closing(v_it_val);
 
           SELECT count(*)::BIGINT INTO v_active_cnt
           FROM public.battery_metadata bm
@@ -1484,7 +2074,7 @@ BEGIN
       v_next_trf_items := '[]'::jsonb;
       FOR v_trf_item IN SELECT elem FROM jsonb_array_elements(v_trf->'items') AS elem
       LOOP
-        IF COALESCE((v_trf_item->>'received')::BOOLEAN, false) THEN
+        IF public.fn_safe_boolean(v_trf_item->>'received') THEN
           v_next_trf_items := v_next_trf_items || jsonb_build_array(v_trf_item);
           CONTINUE;
         END IF;
@@ -1496,13 +2086,16 @@ BEGIN
         FROM jsonb_array_elements_text(
           CASE WHEN jsonb_typeof(v_trf_item->'serialNos') = 'array' THEN v_trf_item->'serialNos' ELSE '[]'::jsonb END
         ) AS s(val)
-        WHERE btrim(s.val) <> '' AND upper(s.val) !~ '-(OUT|REP|SVC|RCV)-';
+        WHERE btrim(s.val) <> ''
+          AND s.val = btrim(s.val)
+          AND upper(s.val) !~ '-(OUT|REP|SVC|RCV)-';
 
         SELECT COALESCE(jsonb_agg(d.val), '[]'::jsonb) INTO v_real_trf_details
         FROM jsonb_array_elements(
           CASE WHEN jsonb_typeof(v_trf_item->'serialDetails') = 'array' THEN v_trf_item->'serialDetails' ELSE '[]'::jsonb END
         ) AS d(val)
         WHERE COALESCE(btrim(d.val->>'serialNo'), '') <> ''
+          AND d.val->>'serialNo' = btrim(d.val->>'serialNo')
           AND upper(COALESCE(d.val->>'serialNo', '')) !~ '-(OUT|REP|SVC|RCV)-';
 
         IF jsonb_array_length(v_real_trf_serials) <> v_orig_trf_s_len
@@ -1538,7 +2131,7 @@ BEGIN
     END IF;
   END IF;
 
-  -- Capture complete AFTER audit inside the same transaction
+  -- Capture complete AFTER audit inside the same locked transaction
   v_after_audit := public.fn_audit_complete_strict_serial_state();
 
   INSERT INTO public.audit_logs (action, details)
@@ -1552,6 +2145,7 @@ BEGIN
       'cleanedStaleChargerBoxRefs', v_cleaned_box_refs,
       'reconciledStockRecords', v_reconciled_stock_records,
       'reconciledMetadataLedgers', v_reconciled_meta_ledgers,
+      'reconciledVehicleColours', v_reconciled_vehicle_colours,
       'reconciledLegacyRecords', v_reconciled_legacy_records,
       'cleanedPendingTransferItems', v_cleaned_transfer_items,
       'tombstonesInserted', v_tombstones_inserted,
@@ -1569,6 +2163,7 @@ BEGIN
     'cleanedStaleChargerBoxRefs', v_cleaned_box_refs,
     'reconciledStockRecords', v_reconciled_stock_records,
     'reconciledMetadataLedgers', v_reconciled_meta_ledgers,
+    'reconciledVehicleColours', v_reconciled_vehicle_colours,
     'reconciledLegacyRecords', v_reconciled_legacy_records,
     'cleanedPendingTransferItems', v_cleaned_transfer_items,
     'tombstonesInserted', v_tombstones_inserted,
@@ -1579,7 +2174,7 @@ END;
 $$;
 
 -- =============================================================================
--- SECTION 4: Reversible Rollback RPC (restores exact pre-cleanup backup state)
+-- SECTION 4: Reversible Rollback RPC (restores BOTH DB records AND sync state)
 -- =============================================================================
 
 CREATE OR REPLACE FUNCTION public.rpc_rollback_strict_serial_cleanup(
@@ -1596,6 +2191,8 @@ DECLARE
   v_restored_stock INT := 0;
   v_restored_meta INT := 0;
   v_restored_box_items INT := 0;
+  v_tombstones_removed INT := 0;
+  v_tombstones_removed_meta INT := 0;
 BEGIN
   IF p_batch_id IS NULL THEN
     RAISE EXCEPTION 'Rollback aborted: valid cleanup_batch_id UUID is required'
@@ -1644,10 +2241,30 @@ BEGIN
         v_rec.row_data->>'charger_serial_no',
         COALESCE((v_rec.row_data->>'created_at')::TIMESTAMPTZ, NOW())
       )
-      ON CONFLICT (id) DO NOTHING;
+      ON CONFLICT DO NOTHING;
       v_restored_box_items := v_restored_box_items + 1;
+    ELSIF v_rec.source_table = 'sync_tombstones' AND to_regclass('public.sync_tombstones') IS NOT NULL THEN
+      IF btrim(COALESCE(v_rec.entity_key, '')) ~ '^\d+$' THEN
+        DELETE FROM public.sync_tombstones
+        WHERE id = v_rec.entity_key::BIGINT;
+        IF FOUND THEN
+          v_tombstones_removed := v_tombstones_removed + 1;
+        END IF;
+      END IF;
     END IF;
   END LOOP;
+
+  -- Safety net: also remove any sync_tombstones tagged with metadata.cleanupBatchId
+  IF to_regclass('public.sync_tombstones') IS NOT NULL
+     AND public.fn_has_sync_tombstones_metadata_col() THEN
+    WITH del_meta_ts AS (
+      DELETE FROM public.sync_tombstones
+      WHERE metadata->>'cleanupBatchId' = p_batch_id::TEXT
+      RETURNING id
+    )
+    SELECT count(*)::INT INTO v_tombstones_removed_meta FROM del_meta_ts;
+    v_tombstones_removed := v_tombstones_removed + v_tombstones_removed_meta;
+  END IF;
 
   INSERT INTO public.audit_logs (action, details)
   VALUES (
@@ -1657,7 +2274,9 @@ BEGIN
       'restoredBatterySerials', v_restored_battery,
       'restoredStockRecords', v_restored_stock,
       'restoredMetadataSnapshots', v_restored_meta,
-      'restoredChargerBoxItems', v_restored_box_items
+      'restoredChargerBoxItems', v_restored_box_items,
+      'tombstonesRemoved', v_tombstones_removed,
+      'syncStateRestored', true
     )
   );
 
@@ -1667,47 +2286,100 @@ BEGIN
     'restoredBatterySerials', v_restored_battery,
     'restoredStockRecords', v_restored_stock,
     'restoredMetadataSnapshots', v_restored_meta,
-    'restoredChargerBoxItems', v_restored_box_items
+    'restoredChargerBoxItems', v_restored_box_items,
+    'tombstonesRemoved', v_tombstones_removed,
+    'syncStateRestored', true
   );
 END;
 $$;
 
 -- =============================================================================
--- SECTION 5: Strict least-privilege permissions (service_role only)
+-- SECTION 5: Supabase-compatible strict least-privilege permissions
+--            Always revokes PUBLIC; revokes anon/authenticated when present;
+--            grants strictly to service_role and postgres when present.
 -- =============================================================================
 
-REVOKE ALL ON TABLE public.invalid_serial_cleanup_backup FROM PUBLIC, anon, authenticated;
-GRANT ALL ON TABLE public.invalid_serial_cleanup_backup TO service_role;
+REVOKE ALL ON TABLE public.invalid_serial_cleanup_backup FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_safe_numeric(TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_is_numeric_json(JSONB) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_safe_boolean(TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_compute_ledger_closing(NUMERIC, NUMERIC, NUMERIC) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_compute_legacy_item_closing(JSONB) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_parse_stock_date_iso(TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_is_invalid_serial_entry(TEXT, JSONB) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_resolve_serial_branch(TEXT, JSONB) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_resolve_serial_model_col(TEXT, JSONB) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_normalize_vehicle_colour(TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_resolve_vehicle_serial_colour_raw(JSONB, TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_resolve_vehicle_colour_key(TEXT, JSONB) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_has_sync_tombstones_metadata_col() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_audit_stock_dependencies() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_audit_invalid_serial_records() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_audit_unbacked_aggregate_stock() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_audit_unbacked_vehicle_colours() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fn_audit_complete_strict_serial_state() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.rpc_cleanup_invalid_serials_with_backup(BOOLEAN) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.rpc_rollback_strict_serial_cleanup(UUID) FROM PUBLIC;
 
-REVOKE ALL ON FUNCTION public.fn_safe_numeric(TEXT) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.fn_safe_numeric(TEXT) TO service_role;
+DO $$
+DECLARE
+  v_role TEXT;
+BEGIN
+  FOREACH v_role IN ARRAY ARRAY['anon', 'authenticated']
+  LOOP
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
+      EXECUTE format('REVOKE ALL ON TABLE public.invalid_serial_cleanup_backup FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON FUNCTION public.fn_safe_numeric(TEXT) FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON FUNCTION public.fn_is_numeric_json(JSONB) FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON FUNCTION public.fn_safe_boolean(TEXT) FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON FUNCTION public.fn_compute_ledger_closing(NUMERIC, NUMERIC, NUMERIC) FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON FUNCTION public.fn_compute_legacy_item_closing(JSONB) FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON FUNCTION public.fn_parse_stock_date_iso(TEXT) FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON FUNCTION public.fn_is_invalid_serial_entry(TEXT, JSONB) FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON FUNCTION public.fn_resolve_serial_branch(TEXT, JSONB) FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON FUNCTION public.fn_resolve_serial_model_col(TEXT, JSONB) FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON FUNCTION public.fn_normalize_vehicle_colour(TEXT) FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON FUNCTION public.fn_resolve_vehicle_serial_colour_raw(JSONB, TEXT) FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON FUNCTION public.fn_resolve_vehicle_colour_key(TEXT, JSONB) FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON FUNCTION public.fn_has_sync_tombstones_metadata_col() FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON FUNCTION public.fn_audit_stock_dependencies() FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON FUNCTION public.fn_audit_invalid_serial_records() FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON FUNCTION public.fn_audit_unbacked_aggregate_stock() FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON FUNCTION public.fn_audit_unbacked_vehicle_colours() FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON FUNCTION public.fn_audit_complete_strict_serial_state() FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON FUNCTION public.rpc_cleanup_invalid_serials_with_backup(BOOLEAN) FROM %I', v_role);
+      EXECUTE format('REVOKE ALL ON FUNCTION public.rpc_rollback_strict_serial_cleanup(UUID) FROM %I', v_role);
+    END IF;
+  END LOOP;
 
-REVOKE ALL ON FUNCTION public.fn_parse_stock_date_iso(TEXT) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.fn_parse_stock_date_iso(TEXT) TO service_role;
-
-REVOKE ALL ON FUNCTION public.fn_is_invalid_serial_entry(TEXT, JSONB) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.fn_is_invalid_serial_entry(TEXT, JSONB) TO service_role;
-
-REVOKE ALL ON FUNCTION public.fn_resolve_serial_branch(TEXT, JSONB) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.fn_resolve_serial_branch(TEXT, JSONB) TO service_role;
-
-REVOKE ALL ON FUNCTION public.fn_resolve_serial_model_col(TEXT, JSONB) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.fn_resolve_serial_model_col(TEXT, JSONB) TO service_role;
-
-REVOKE ALL ON FUNCTION public.fn_audit_stock_dependencies() FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.fn_audit_stock_dependencies() TO service_role;
-
-REVOKE ALL ON FUNCTION public.fn_audit_invalid_serial_records() FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.fn_audit_invalid_serial_records() TO service_role;
-
-REVOKE ALL ON FUNCTION public.fn_audit_unbacked_aggregate_stock() FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.fn_audit_unbacked_aggregate_stock() TO service_role;
-
-REVOKE ALL ON FUNCTION public.fn_audit_complete_strict_serial_state() FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.fn_audit_complete_strict_serial_state() TO service_role;
-
-REVOKE ALL ON FUNCTION public.rpc_cleanup_invalid_serials_with_backup(BOOLEAN) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.rpc_cleanup_invalid_serials_with_backup(BOOLEAN) TO service_role;
-
-REVOKE ALL ON FUNCTION public.rpc_rollback_strict_serial_cleanup(UUID) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.rpc_rollback_strict_serial_cleanup(UUID) TO service_role;
+  FOREACH v_role IN ARRAY ARRAY['service_role', 'postgres']
+  LOOP
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
+      EXECUTE format('GRANT ALL ON TABLE public.invalid_serial_cleanup_backup TO %I', v_role);
+      IF to_regclass('public.invalid_serial_cleanup_backup_id_seq') IS NOT NULL THEN
+        EXECUTE format('GRANT USAGE, SELECT ON SEQUENCE public.invalid_serial_cleanup_backup_id_seq TO %I', v_role);
+      END IF;
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_safe_numeric(TEXT) TO %I', v_role);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_is_numeric_json(JSONB) TO %I', v_role);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_safe_boolean(TEXT) TO %I', v_role);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_compute_ledger_closing(NUMERIC, NUMERIC, NUMERIC) TO %I', v_role);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_compute_legacy_item_closing(JSONB) TO %I', v_role);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_parse_stock_date_iso(TEXT) TO %I', v_role);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_is_invalid_serial_entry(TEXT, JSONB) TO %I', v_role);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_resolve_serial_branch(TEXT, JSONB) TO %I', v_role);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_resolve_serial_model_col(TEXT, JSONB) TO %I', v_role);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_normalize_vehicle_colour(TEXT) TO %I', v_role);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_resolve_vehicle_serial_colour_raw(JSONB, TEXT) TO %I', v_role);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_resolve_vehicle_colour_key(TEXT, JSONB) TO %I', v_role);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_has_sync_tombstones_metadata_col() TO %I', v_role);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_audit_stock_dependencies() TO %I', v_role);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_audit_invalid_serial_records() TO %I', v_role);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_audit_unbacked_aggregate_stock() TO %I', v_role);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_audit_unbacked_vehicle_colours() TO %I', v_role);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.fn_audit_complete_strict_serial_state() TO %I', v_role);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.rpc_cleanup_invalid_serials_with_backup(BOOLEAN) TO %I', v_role);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION public.rpc_rollback_strict_serial_cleanup(UUID) TO %I', v_role);
+    END IF;
+  END LOOP;
+END
+$$;

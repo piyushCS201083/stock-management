@@ -582,8 +582,32 @@ test('P0-6 Follow-up: Complete forward migration 20261230010000 covers all stock
     'rpc_rollback_strict_serial_cleanup',
     'p_confirm',
     'service_role',
+    'fn_compute_ledger_closing',
+    'fn_compute_legacy_item_closing',
+    'fn_audit_unbacked_vehicle_colours',
+    'fn_normalize_vehicle_colour',
+    'fn_has_sync_tombstones_metadata_col',
+    'is_canonical_latest',
+    'cleanupBatchId',
+    'tombstonesRemoved',
+    'in_transit',
+    'transferred',
+    'pg_roles',
+    'postgres',
+    'make_date',
   ]) {
     assert.ok(noComments.includes(requiredToken), `Missing required token: ${requiredToken}`);
   }
-});
 
+  // Must NEVER regress to deleting valid PKs solely for missing redundant payload serialNo
+  assert.doesNotMatch(noComments, /missing_payload_serialNo/i);
+
+  // Must NEVER regress to NULLIF(..., 0) dropping explicit zero closing values
+  assert.doesNotMatch(noComments, /NULLIF\s*\(\s*public\.fn_safe_numeric\([^)]*'closing'/i);
+
+  // Must NEVER use unguarded bare role grants that fail if a role is absent
+  assert.doesNotMatch(noComments, /^GRANT\s+ALL\s+ON\s+TABLE\s+public\.invalid_serial_cleanup_backup\s+TO\s+service_role;/im);
+
+  // Must NEVER reference Neon
+  assert.doesNotMatch(sql, /\bneon\b/i);
+});
