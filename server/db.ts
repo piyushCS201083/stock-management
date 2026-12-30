@@ -3109,10 +3109,18 @@ export async function getAllSerials(): Promise<Record<string, BatterySerialItem>
 
 export async function getSerial(serialNo: string): Promise<BatterySerialItem | null> {
   if (typeof serialNo !== 'string' || !serialNo.trim()) return null;
+  const clean = serialNo.trim();
+  const norm = clean.toUpperCase();
   await assertRemoteDbReadyIfConfigured();
 
   if (isPostgresConnected && pgPool) {
-    const res = await pgQueryWithRetry('SELECT data FROM battery_serials WHERE serial_no = $1', [serialNo]);
+    const res =
+      norm !== clean
+        ? await pgQueryWithRetry(
+            'SELECT data FROM battery_serials WHERE serial_no = $1 OR serial_no = $2 ORDER BY (serial_no = $1) DESC LIMIT 1',
+            [norm, clean]
+          )
+        : await pgQueryWithRetry('SELECT data FROM battery_serials WHERE serial_no = $1', [norm]);
     if (res.rows.length > 0) {
       return typeof res.rows[0].data === 'string' ? JSON.parse(res.rows[0].data) : res.rows[0].data;
     }
@@ -3120,11 +3128,20 @@ export async function getSerial(serialNo: string): Promise<BatterySerialItem | n
   }
 
   if (isSupabaseReady && supabaseClient) {
-    const { data, error } = await supabaseClient
+    let { data, error } = await supabaseClient
       .from('battery_serials')
       .select('data')
-      .eq('serial_no', serialNo)
+      .eq('serial_no', norm)
       .maybeSingle();
+    if (!error && !data && norm !== clean) {
+      const fallback = await supabaseClient
+        .from('battery_serials')
+        .select('data')
+        .eq('serial_no', clean)
+        .maybeSingle();
+      data = fallback.data;
+      error = fallback.error;
+    }
     if (error) {
       console.error('[DBMS] Supabase getSerial error:', error.message);
       throw new Error(error.message || 'Supabase getSerial failed');
@@ -3134,7 +3151,7 @@ export async function getSerial(serialNo: string): Promise<BatterySerialItem | n
   }
 
   const local = readLocalFile();
-  return local.serials?.[serialNo] || null;
+  return local.serials?.[norm] || local.serials?.[clean] || local.serials?.[serialNo] || null;
 }
 
 function applySerialActorAttribution(
@@ -3223,6 +3240,8 @@ function applySerialActorAttribution(
       ? cleanActor || item.outwardBy || prevItem?.outwardBy
       : item.outwardBy || prevItem?.outwardBy,
     lastUpdatedBy: cleanActor || item.lastUpdatedBy || prevItem?.lastUpdatedBy,
+    lastModified: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
     history: mergedHistory,
   };
 }
@@ -3507,24 +3526,37 @@ export async function deleteSerial(
   if (typeof serialNo !== 'string' || !serialNo.trim()) {
     return { success: false, persistedToRemote: false, remoteError: 'Valid serialNo is required' };
   }
+  const cleanRaw = serialNo.trim();
+  const normKey = cleanRaw.toUpperCase();
 
   try {
-    return await withDbKeyLock(`serial:${serialNo.trim()}`, async () => {
+    return await withDbKeyLock(`serial:${normKey}`, async () => {
       await assertRemoteDbReadyIfConfigured();
 
-      const existingSerial = await getSerial(serialNo);
+      const existingSerial = await getSerial(normKey);
+      const targetKey = existingSerial?.serialNo || normKey;
       let resolvedBranch = branchIdHint || existingSerial?.branchId || undefined;
 
       let tombstoneErrorThrown = false;
       const persistTombstoneInsideTx = async () => {
         try {
-          await recordSyncTombstone('serial', serialNo, resolvedBranch, 'battery');
+          await recordSyncTombstone('serial', normKey, resolvedBranch, 'battery');
         } catch (err: any) {
           if (isStrictRemoteRequired()) {
             tombstoneErrorThrown = true;
             throw new Error(err?.message || 'Tombstone persistence failed');
           }
         }
+      };
+
+      const cleanLocalMirror = () => {
+        mirrorToLocalFile((local) => {
+          if (local.serials) {
+            delete local.serials[normKey];
+            delete local.serials[cleanRaw];
+            delete local.serials[targetKey];
+          }
+        });
       };
 
       if (isPostgresConnected && pgPool) {
@@ -3534,22 +3566,23 @@ export async function deleteSerial(
               `DELETE FROM battery_serials
                WHERE serial_no = $1 AND data IS NOT DISTINCT FROM $2::jsonb
                RETURNING serial_no`,
-              [serialNo, JSON.stringify(existingSerial)]
+              [targetKey, JSON.stringify(existingSerial)]
             );
             if ((delRes.rowCount ?? 0) !== 1) {
               throw new ConcurrentWriteConflictError(
-                `battery_serials:${serialNo}`,
-                `Battery serial "${serialNo}" was concurrently modified or deleted before delete. Refresh and retry.`
+                `battery_serials:${normKey}`,
+                `Battery serial "${normKey}" was concurrently modified or deleted before delete. Refresh and retry.`
               );
             }
             await persistTombstoneInsideTx();
           }
+          cleanLocalMirror();
           lastVerifiedAt = new Date().toISOString();
           supabaseLastError = '';
-          scheduleCloudSpaceBackup(`deleteSerial:${serialNo}`);
+          scheduleCloudSpaceBackup(`deleteSerial:${normKey}`);
           return { success: true, persistedToRemote: true };
         } catch (err: any) {
-          maybeRethrowPgConflictError(err, `battery_serials:${serialNo}`);
+          maybeRethrowPgConflictError(err, `battery_serials:${normKey}`);
           if (isStrictRemoteRequired() && (tombstoneErrorThrown || /tombstone/i.test(String(err?.message || '')))) {
             throw err;
           }
@@ -3568,23 +3601,24 @@ export async function deleteSerial(
             if (process.env.NODE_ENV !== 'production' && reconciliationTestAdapters.beforeRestWrite) {
               await reconciliationTestAdapters.beforeRestWrite({
                 table: 'battery_serials',
-                key: serialNo,
+                key: targetKey,
                 expectedExists: true,
               });
             }
             await callSupabaseConditionalWriteRpc(
               'rpc_conditional_delete_battery_serial',
               {
-                p_serial_no: serialNo,
+                p_serial_no: targetKey,
                 p_expected_data: deepCloneJson(existingSerial),
               },
-              `battery_serials:${serialNo}`
+              `battery_serials:${normKey}`
             );
           }
           await persistTombstoneInsideTx();
+          cleanLocalMirror();
           lastVerifiedAt = new Date().toISOString();
           supabaseLastError = '';
-          scheduleCloudSpaceBackup(`deleteSerial:${serialNo}`);
+          scheduleCloudSpaceBackup(`deleteSerial:${normKey}`);
           return { success: true, persistedToRemote: true };
         } catch (err: any) {
           if (err instanceof ConcurrentWriteConflictError) {
@@ -3607,13 +3641,9 @@ export async function deleteSerial(
         };
       }
 
-      mirrorToLocalFile((local) => {
-        if (local.serials && local.serials[serialNo]) {
-          delete local.serials[serialNo];
-        }
-      });
+      cleanLocalMirror();
       await persistTombstoneInsideTx();
-      scheduleCloudSpaceBackup(`deleteSerial:${serialNo}`);
+      scheduleCloudSpaceBackup(`deleteSerial:${normKey}`);
       return { success: true, persistedToRemote: false };
     });
   } catch (err: any) {
@@ -4272,8 +4302,9 @@ export async function getAllChargerSerials(): Promise<Record<string, BatterySeri
 
 export async function getChargerSerial(serialNo: string): Promise<BatterySerialItem | null> {
   if (typeof serialNo !== 'string' || !serialNo.trim()) return null;
+  const norm = serialNo.trim().toUpperCase();
   const all = await getAllChargerSerials();
-  return all[serialNo] || null;
+  return all[norm] || all[serialNo.trim()] || all[serialNo] || null;
 }
 
 export async function saveChargerSerialWithStatus(
@@ -4467,18 +4498,23 @@ export async function deleteChargerSerial(serialNo: string): Promise<{
   if (typeof serialNo !== 'string' || !serialNo.trim()) {
     return { success: false, persistedToRemote: false, remoteError: 'Valid serialNo is required' };
   }
+  const cleanRaw = serialNo.trim();
+  const norm = cleanRaw.toUpperCase();
   try {
     return await withOrderedDbKeyLocks(['atomic:charger_box_store', 'meta:charger_serials'], async () => {
       const existingAll = await getAllChargerSerials();
-      const existingItem = existingAll[serialNo];
-      if (existingItem) {
-        delete existingAll[serialNo];
-      }
-      const res = await writeMetadataValue('charger_serials', existingAll, `deleteChargerSerial:${serialNo}`);
+      let existingItem: BatterySerialItem | undefined;
+      Object.keys(existingAll).forEach((k) => {
+        if (k === serialNo || k === cleanRaw || k.trim().toUpperCase() === norm) {
+          existingItem = existingItem || existingAll[k];
+          delete existingAll[k];
+        }
+      });
+      const res = await writeMetadataValue('charger_serials', existingAll, `deleteChargerSerial:${norm}`);
       const success = isStrictRemoteRequired() ? res.persistedToRemote : true;
       if (success && existingItem) {
         try {
-          await recordSyncTombstone('charger_serial', serialNo, existingItem.branchId, 'charger');
+          await recordSyncTombstone('charger_serial', norm, existingItem.branchId, 'charger');
         } catch (err: any) {
           if (isStrictRemoteRequired()) {
             throw new Error(err?.message || 'Tombstone persistence failed');
@@ -4487,8 +4523,13 @@ export async function deleteChargerSerial(serialNo: string): Promise<{
       }
       if (!isStrictRemoteRequired() || res.persistedToRemote) {
         mirrorToLocalFile((local) => {
-          if (local.chargerSerials && local.chargerSerials[serialNo]) {
-            delete local.chargerSerials[serialNo];
+          const chSerials = local.chargerSerials;
+          if (chSerials) {
+            Object.keys(chSerials).forEach((k) => {
+              if (k === serialNo || k === cleanRaw || k.trim().toUpperCase() === norm) {
+                delete chSerials[k];
+              }
+            });
           }
         });
       }
@@ -5646,9 +5687,13 @@ export async function deleteComponentSerial(
     return await withDbKeyLock(`meta:${cfg.serialsKey}`, async () => {
       const existingAll = await getAllComponentSerials(category);
       const norm = serialNo.trim().toUpperCase();
-      const deletedItem = existingAll[norm] || existingAll[serialNo];
-      if (existingAll[norm]) delete existingAll[norm];
-      if (existingAll[serialNo]) delete existingAll[serialNo];
+      let deletedItem: BatterySerialItem | undefined;
+      Object.keys(existingAll).forEach((k) => {
+        if (k === serialNo || k.trim().toUpperCase() === norm) {
+          deletedItem = deletedItem || existingAll[k];
+          delete existingAll[k];
+        }
+      });
 
       const res = await writeMetadataValue(
         cfg.serialsKey,
@@ -5674,8 +5719,11 @@ export async function deleteComponentSerial(
         mirrorToLocalFile((local) => {
           const map = local[cfg.localSerialsField];
           if (map) {
-            delete map[norm];
-            delete map[serialNo];
+            Object.keys(map).forEach((k) => {
+              if (k === serialNo || k.trim().toUpperCase() === norm) {
+                delete map[k];
+              }
+            });
           }
         });
       }
@@ -11225,6 +11273,8 @@ function recomputeSerialFromHistory(
         : undefined,
     outwardBy: status !== 'in_stock' ? lastOut?.performedBy || item.outwardBy : undefined,
     lastUpdatedBy: cleanActor || latest?.performedBy || item.lastUpdatedBy,
+    lastModified: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
     history: sorted,
   };
 }

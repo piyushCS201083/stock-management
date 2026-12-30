@@ -19,10 +19,11 @@ import {
   requiresContainerLot,
 } from '../types/stock';
 import { VehicleColourClosingTable, getColourClosingForRecord } from './VehicleColourClosingTable';
-import { resolveSerialColumnIdClient } from '../utils/storage';
+import { resolveSerialColumnIdClient, getSerialLatestTimestampMs } from '../utils/storage';
 import { toISODateString } from '../utils/date';
 import {
   apiTraceSerialsAcrossBranches,
+  getLocalSerialTombstones,
   type PendingTransferLocationInfo,
 } from '../services/api';
 import {
@@ -357,7 +358,7 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [searchQuery, category]);
+  }, [searchQuery, category, serialList]);
 
   const localPendingBySerial = useMemo(() => {
     const map: Record<string, PendingTransferLocationInfo> = {};
@@ -462,16 +463,21 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
       bySerial.set(item.serialNo.trim().toUpperCase(), { item, isRemoteOnly: false });
     });
     if (searchQuery.trim().length >= 2) {
+      const localTombstones = getLocalSerialTombstones(category);
       remoteTraceItems.forEach((item) => {
         if (!item?.serialNo) return;
         const key = item.serialNo.trim().toUpperCase();
-        if (!bySerial.has(key)) {
-          bySerial.set(key, { item, isRemoteOnly: true });
+        if (bySerial.has(key)) return;
+        const tombMs = localTombstones[key];
+        if (typeof tombMs === 'number' && tombMs > 0) {
+          const itemTs = getSerialLatestTimestampMs(item);
+          if (itemTs <= tombMs) return;
         }
+        bySerial.set(key, { item, isRemoteOnly: true });
       });
     }
     return Array.from(bySerial.values());
-  }, [serialList, remoteTraceItems, searchQuery]);
+  }, [serialList, remoteTraceItems, searchQuery, category]);
 
   const searchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();

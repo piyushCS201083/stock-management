@@ -561,6 +561,8 @@ export interface BatterySerialItem {
   groupNo?: string; // Group No. for lead acid battery set of 5
   boxId?: string; // Charger box ID when charger belongs to a box
   boxCode?: string; // Human-readable charger box code (e.g. VOLMO-CH-BOX-001)
+  lastModified?: string; // ISO timestamp of latest edit/recreation for delta sync & tombstone ordering
+  updatedAt?: string; // ISO timestamp alias synchronized with backend storage
   history: BatteryMovementEvent[];
 }
 

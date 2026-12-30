@@ -74,6 +74,7 @@ import {
   apiTriggerCloudinaryBackup,
   apiUpdateBranchPassword,
   apiUpdateBranchUserPermissions,
+  broadcastLocalRealtimeEvent,
   retestBackendConnection,
 } from '../services/api';
 import {
@@ -1367,6 +1368,26 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
       return;
     }
     if (res.success) {
+      const cat: StockCategoryId = editingMovement.category || 'battery';
+      const prefix = cat === 'battery' ? '' : `${cat.toUpperCase()}_`;
+      const normSerial = cleanSerial.trim().toUpperCase();
+      const deletedSet = new Set(
+        (res.reconciledDeletedSerials || []).map((sn) => String(sn || '').trim().toUpperCase()).filter(Boolean)
+      );
+      if (res.renamedFromSerialNo) {
+        broadcastLocalRealtimeEvent(`${prefix}SERIAL_DELETED`, {
+          serialNo: res.renamedFromSerialNo.trim().toUpperCase(),
+        });
+      }
+      deletedSet.forEach((sn) => {
+        broadcastLocalRealtimeEvent(`${prefix}SERIAL_DELETED`, { serialNo: sn });
+      });
+      if (res.data && !deletedSet.has(normSerial)) {
+        broadcastLocalRealtimeEvent(`${prefix}SERIAL_UPDATED`, { ...res.data, serialNo: normSerial });
+      }
+      if (cat === 'charger') {
+        broadcastLocalRealtimeEvent('CHARGER_BOXES_UPDATED', { reason: 'admin_movement_update' });
+      }
       const displaySerial = cleanSerial;
       const colourPart = movementDraft.batchNo.trim()
         ? ` • ${movementDraft.batchNo.trim()}`
@@ -1416,6 +1437,28 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
       return;
     }
     if (res.success) {
+      const cat: StockCategoryId = m.category || 'battery';
+      const prefix = cat === 'battery' ? '' : `${cat.toUpperCase()}_`;
+      const normSerial = m.serialNo.trim().toUpperCase();
+      const extraDeleted = new Set(
+        (res.reconciledDeletedSerials || []).map((sn) => String(sn || '').trim().toUpperCase()).filter(Boolean)
+      );
+      if (res.deletedSerial) {
+        broadcastLocalRealtimeEvent(`${prefix}SERIAL_DELETED`, { serialNo: normSerial });
+        extraDeleted.delete(normSerial);
+      }
+      extraDeleted.forEach((sn) => {
+        broadcastLocalRealtimeEvent(`${prefix}SERIAL_DELETED`, { serialNo: sn });
+      });
+      if (res.data && !res.deletedSerial && !extraDeleted.has(res.data.serialNo.trim().toUpperCase())) {
+        broadcastLocalRealtimeEvent(`${prefix}SERIAL_UPDATED`, {
+          ...res.data,
+          serialNo: res.data.serialNo.trim().toUpperCase(),
+        });
+      }
+      if (cat === 'charger') {
+        broadcastLocalRealtimeEvent('CHARGER_BOXES_UPDATED', { reason: 'admin_movement_delete' });
+      }
       setActionMessage({
         type: 'ok',
         text: res.deletedSerial
@@ -1453,6 +1496,10 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
       return;
     }
     if (res.success) {
+      const cat: StockCategoryId = tx.category || 'battery';
+      if (cat === 'charger') {
+        broadcastLocalRealtimeEvent('CHARGER_BOXES_UPDATED', { reason: 'admin_tx_delete' });
+      }
       const signQty = tx.quantity > 0 ? `+${tx.quantity}` : `${tx.quantity}`;
       setActionMessage({
         type: 'ok',

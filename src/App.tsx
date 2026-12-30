@@ -73,6 +73,7 @@ import {
   createEmptyDayRecord,
   mergeRecordsByTimestamp,
   mergeSerialsByHistory,
+  getSerialLatestTimestampMs,
   cascadeBranchOpeningStock,
   syncTodayOpeningFromLastEntry,
   getLocalResetEpoch,
@@ -104,6 +105,7 @@ import {
   apiDeleteSerial,
   flushPendingSerialsToServer,
   getPendingSerialSyncKeys,
+  removePendingSerialSyncKey,
   loadLocalSerials,
   saveLocalSerials,
   apiFetchChargers,
@@ -119,6 +121,7 @@ import {
   apiDeleteChargerSerial,
   flushPendingChargerSerialsToServer,
   getPendingChargerSerialSyncKeys,
+  removePendingChargerSerialSyncKey,
   loadLocalChargerSerials,
   saveLocalChargerSerials,
   apiFetchVehicleLedgersWithMeta,
@@ -133,6 +136,7 @@ import {
   apiDeleteVehicleSerial,
   flushPendingVehicleSerialsToServer,
   getPendingVehicleSerialSyncKeys,
+  removePendingVehicleSerialSyncKey,
   loadLocalVehicleSerials,
   saveLocalVehicleSerials,
   apiFetchVehicles,
@@ -153,6 +157,10 @@ import {
   apiDeleteComponentSerial,
   flushPendingComponentSerialsToServer,
   getPendingComponentSerialSyncKeys,
+  removePendingComponentSerialSyncKey,
+  recordLocalSerialTombstone,
+  clearLocalSerialTombstone,
+  getLocalSerialTombstones,
   loadLocalComponentSerials,
   saveLocalComponentSerials,
   loadLocalManufacturingLogs,
@@ -1484,7 +1492,12 @@ export default function App() {
           setLocalResetEpoch(health.resetEpoch);
           if (health.resetDateIST) setLocalResetDateIST(health.resetDateIST);
         }
-        if (!isInitialUnsynced && health.online && healthState === 'supabase_connected') {
+        if (
+          !isInitialUnsynced &&
+          !authoritativeServerReload &&
+          health.online &&
+          healthState === 'supabase_connected'
+        ) {
           const epochRef = health.resetEpoch || initialEpochBeforeSync;
           const dateRef = health.resetDateIST || getLocalResetDateIST();
           if (getPendingSyncKeys().length > 0) {
@@ -1549,7 +1562,8 @@ export default function App() {
         }
       }
 
-      const skipLocalProtection = isActualFactoryReset || isInitialUnsynced;
+      const skipLocalProtection =
+        isActualFactoryReset || isInitialUnsynced || authoritativeServerReload;
 
       const protectedKeys = skipLocalProtection
         ? new Set<string>()
@@ -2091,7 +2105,7 @@ export default function App() {
         saveTeamMembers(remoteTeam);
       }
       if (canBattery && (health.online || Object.keys(remoteSerials || {}).length > 0 || Object.keys(serialsRef.current).length > 0)) {
-        const latestProtectedSerials = isInitialUnsynced
+        const latestProtectedSerials = skipLocalProtection
           ? new Set<string>()
           : new Set<string>([
               ...getPendingSerialSyncKeys(),
@@ -2109,6 +2123,8 @@ export default function App() {
               authoritativeServerReload ||
               healthState === 'supabase_connected' ||
               recordsMeta.fromRemote,
+            deletedTombstones: getLocalSerialTombstones('battery'),
+            preferServerOnConflict: authoritativeServerReload,
           }
         );
         const { reconciledSerials: recBatterySerials } = reconcileBranchCategorySerials({
@@ -2120,7 +2136,13 @@ export default function App() {
         saveLocalSerials(recBatterySerials);
         serialsRef.current = recBatterySerials;
         setSerials(recBatterySerials);
-        if (localNewerSerials.length > 0 && health.online && healthState === 'supabase_connected') {
+        if (authoritativeServerReload) {
+          getPendingSerialSyncKeys().forEach((k) => {
+            if (!inFlightSerialKeysRef.current.has(k.trim().toUpperCase())) {
+              removePendingSerialSyncKey(k);
+            }
+          });
+        } else if (localNewerSerials.length > 0 && health.online && healthState === 'supabase_connected') {
           const validFlushKeys = localNewerSerials
             .map((s) => s.serialNo)
             .filter((sn) => Boolean(recBatterySerials[sn] || recBatterySerials[sn.trim().toUpperCase()]));
@@ -2130,7 +2152,7 @@ export default function App() {
         }
       }
       if (canCharger && (health.online || Object.keys(remoteChargerSerials || {}).length > 0 || Object.keys(chargerSerialsRef.current).length > 0)) {
-        const latestProtectedChargerSerials = isInitialUnsynced
+        const latestProtectedChargerSerials = skipLocalProtection
           ? new Set<string>()
           : new Set<string>([
               ...getPendingChargerSerialSyncKeys(),
@@ -2149,6 +2171,8 @@ export default function App() {
                 authoritativeServerReload ||
                 healthState === 'supabase_connected' ||
                 chargerLedgersMeta.fromRemote,
+              deletedTombstones: getLocalSerialTombstones('charger'),
+              preferServerOnConflict: authoritativeServerReload,
             }
           );
         const { reconciledSerials: recChargerSerials } = reconcileBranchCategorySerials({
@@ -2160,7 +2184,13 @@ export default function App() {
         saveLocalChargerSerials(recChargerSerials);
         chargerSerialsRef.current = recChargerSerials;
         setChargerSerials(recChargerSerials);
-        if (localNewerChargerSerials.length > 0 && health.online && healthState === 'supabase_connected') {
+        if (authoritativeServerReload) {
+          getPendingChargerSerialSyncKeys().forEach((k) => {
+            if (!inFlightChargerSerialKeysRef.current.has(k.trim().toUpperCase())) {
+              removePendingChargerSerialSyncKey(k);
+            }
+          });
+        } else if (localNewerChargerSerials.length > 0 && health.online && healthState === 'supabase_connected') {
           const validFlushKeys = localNewerChargerSerials
             .map((s) => s.serialNo)
             .filter((sn) => Boolean(recChargerSerials[sn] || recChargerSerials[sn.trim().toUpperCase()]));
@@ -2175,7 +2205,7 @@ export default function App() {
           Object.keys(remoteVehicleSerials || {}).length > 0 ||
           Object.keys(vehicleSerialsRef.current).length > 0)
       ) {
-        const latestProtectedVehicleSerials = isInitialUnsynced
+        const latestProtectedVehicleSerials = skipLocalProtection
           ? new Set<string>()
           : new Set<string>([
               ...getPendingVehicleSerialSyncKeys(),
@@ -2194,6 +2224,8 @@ export default function App() {
                 authoritativeServerReload ||
                 healthState === 'supabase_connected' ||
                 vehicleLedgersMeta.fromRemote,
+              deletedTombstones: getLocalSerialTombstones('vehicle'),
+              preferServerOnConflict: authoritativeServerReload,
             }
           );
         const { reconciledSerials: recVehicleSerials } = reconcileBranchCategorySerials({
@@ -2205,7 +2237,13 @@ export default function App() {
         saveLocalVehicleSerials(recVehicleSerials);
         vehicleSerialsRef.current = recVehicleSerials;
         setVehicleSerials(recVehicleSerials);
-        if (localNewerVehicleSerials.length > 0 && health.online && healthState === 'supabase_connected') {
+        if (authoritativeServerReload) {
+          getPendingVehicleSerialSyncKeys().forEach((k) => {
+            if (!inFlightVehicleSerialKeysRef.current.has(k.trim().toUpperCase())) {
+              removePendingVehicleSerialSyncKey(k);
+            }
+          });
+        } else if (localNewerVehicleSerials.length > 0 && health.online && healthState === 'supabase_connected') {
           const validFlushKeys = localNewerVehicleSerials
             .map((s) => s.serialNo)
             .filter((sn) => Boolean(recVehicleSerials[sn] || recVehicleSerials[sn.trim().toUpperCase()]));
@@ -2322,7 +2360,7 @@ export default function App() {
           Object.keys(remoteSers || {}).length > 0 ||
           Object.keys(hooks.serialsRef.current).length > 0
         ) {
-          const latestProtectedCompSer = isInitialUnsynced
+          const latestProtectedCompSer = skipLocalProtection
             ? new Set<string>()
             : new Set<string>([
                 ...getPendingComponentSerialSyncKeys(cat),
@@ -2340,6 +2378,8 @@ export default function App() {
                 authoritativeServerReload ||
                 healthState === 'supabase_connected' ||
                 meta.fromRemote,
+              deletedTombstones: getLocalSerialTombstones(cat),
+              preferServerOnConflict: authoritativeServerReload,
             }
           );
           const { reconciledSerials: recCompSer } = reconcileBranchCategorySerials({
@@ -2351,7 +2391,13 @@ export default function App() {
           saveLocalComponentSerials(cat, recCompSer);
           hooks.serialsRef.current = recCompSer;
           hooks.setSerials(recCompSer);
-          if (localNewerCompSer.length > 0 && health.online && healthState === 'supabase_connected') {
+          if (authoritativeServerReload) {
+            getPendingComponentSerialSyncKeys(cat).forEach((k) => {
+              if (!inFlightComponentSerialKeysRef.current[cat].has(k.trim().toUpperCase())) {
+                removePendingComponentSerialSyncKey(cat, k);
+              }
+            });
+          } else if (localNewerCompSer.length > 0 && health.online && healthState === 'supabase_connected') {
             const validFlushKeys = localNewerCompSer
               .map((s) => s.serialNo)
               .filter((sn) => Boolean(recCompSer[sn] || recCompSer[sn.trim().toUpperCase()]));
@@ -2491,18 +2537,16 @@ export default function App() {
         });
       }
 
-      // Merge changed battery serials safely
+      // Merge changed battery serials safely (authoritative server updates clear stale tombstones/pending keys)
       if (delta.serials && Object.keys(delta.serials).length > 0) {
-        const protectedSet = new Set([
-          ...getPendingSerialSyncKeys(),
-          ...Array.from(inFlightSerialKeysRef.current),
-        ]);
         setSerials((prev) => {
           const next = { ...prev };
           let changed = false;
           Object.entries(delta.serials!).forEach(([key, item]) => {
             const clean = String(key).trim().toUpperCase();
-            if (!item || protectedSet.has(clean)) return;
+            if (!item || inFlightSerialKeysRef.current.has(clean)) return;
+            clearLocalSerialTombstone('battery', clean);
+            removePendingSerialSyncKey(clean);
             next[clean] = { ...item, serialNo: clean };
             changed = true;
           });
@@ -2545,16 +2589,18 @@ export default function App() {
         });
       }
       if (delta.chargerSerials && Object.keys(delta.chargerSerials).length > 0) {
-        const protectedSet = new Set([
-          ...getPendingChargerSerialSyncKeys(),
-          ...Array.from(inFlightChargerSerialKeysRef.current),
-        ]);
         setChargerSerials((prev) => {
           const next = { ...prev };
+          let changed = false;
           Object.entries(delta.chargerSerials!).forEach(([k, v]) => {
             const clean = String(k).trim().toUpperCase();
-            if (!protectedSet.has(clean)) next[clean] = { ...v, serialNo: clean };
+            if (!v || inFlightChargerSerialKeysRef.current.has(clean)) return;
+            clearLocalSerialTombstone('charger', clean);
+            removePendingChargerSerialSyncKey(clean);
+            next[clean] = { ...v, serialNo: clean };
+            changed = true;
           });
+          if (!changed) return prev;
           chargerSerialsRef.current = next;
           saveLocalChargerSerials(next);
           return next;
@@ -2582,16 +2628,18 @@ export default function App() {
         });
       }
       if (delta.vehicleSerials && Object.keys(delta.vehicleSerials).length > 0) {
-        const protectedSet = new Set([
-          ...getPendingVehicleSerialSyncKeys(),
-          ...Array.from(inFlightVehicleSerialKeysRef.current),
-        ]);
         setVehicleSerials((prev) => {
           const next = { ...prev };
+          let changed = false;
           Object.entries(delta.vehicleSerials!).forEach(([k, v]) => {
             const clean = String(k).trim().toUpperCase();
-            if (!protectedSet.has(clean)) next[clean] = { ...v, serialNo: clean };
+            if (!v || inFlightVehicleSerialKeysRef.current.has(clean)) return;
+            clearLocalSerialTombstone('vehicle', clean);
+            removePendingVehicleSerialSyncKey(clean);
+            next[clean] = { ...v, serialNo: clean };
+            changed = true;
           });
+          if (!changed) return prev;
           vehicleSerialsRef.current = next;
           saveLocalVehicleSerials(next);
           return next;
@@ -2635,13 +2683,14 @@ export default function App() {
         }
         const serialDelta = (delta as any)[`${compCat}Serials`] as Record<string, BatterySerialItem> | undefined;
         if (serialDelta && Object.keys(serialDelta).length > 0) {
-          const protectedSet = new Set(getPendingComponentSerialSyncKeys(compCat));
           hooks.setSerials((prev) => {
             const next = { ...prev };
             let changed = false;
             Object.entries(serialDelta).forEach(([k, v]) => {
               const clean = String(k).trim().toUpperCase();
-              if (!v || protectedSet.has(clean)) return;
+              if (!v || inFlightComponentSerialKeysRef.current[compCat].has(clean)) return;
+              clearLocalSerialTombstone(compCat, clean);
+              removePendingComponentSerialSyncKey(compCat, clean);
               next[clean] = { ...v, serialNo: clean };
               changed = true;
             });
@@ -2653,14 +2702,60 @@ export default function App() {
         }
       });
 
-      // Apply server deletion tombstones so removed records never remain stale
+      // Apply server deletion tombstones with timestamp ordering so old tombstones never wipe out newly recreated serials
       if (Array.isArray(delta.tombstones) && delta.tombstones.length > 0) {
         const deletedRecords = delta.tombstones
           .filter((t) => t.entityType === 'record')
           .map((t) => t.entityKey);
-        const deletedSerials = delta.tombstones
-          .filter((t) => t.entityType === 'serial')
-          .map((t) => String(t.entityKey).trim().toUpperCase());
+        const buildTombstoneMap = (entityType: string) => {
+          const map = new Map<string, number>();
+          delta.tombstones!.forEach((t) => {
+            if (t.entityType !== entityType) return;
+            const sn = String(t.entityKey || '').trim().toUpperCase();
+            if (!sn) return;
+            const ms = Date.parse(t.deletedAt || '');
+            const safeMs = Number.isFinite(ms) ? ms : 0;
+            map.set(sn, Math.max(map.get(sn) || 0, safeMs));
+          });
+          return map;
+        };
+        const applySerialTombstones = (
+          category: StockCategoryId,
+          tombMap: Map<string, number>,
+          inFlightSet: Set<string>,
+          setState: React.Dispatch<React.SetStateAction<Record<string, BatterySerialItem>>>,
+          ref: React.MutableRefObject<Record<string, BatterySerialItem>>,
+          saveLocal: (data: Record<string, BatterySerialItem>) => void,
+          removePending: (sn: string) => void
+        ) => {
+          if (tombMap.size === 0) return;
+          setState((prev) => {
+            const next = { ...prev };
+            let changed = false;
+            tombMap.forEach((tombMs, sn) => {
+              if (inFlightSet.has(sn)) return;
+              const existing = next[sn];
+              if (existing && tombMs > 0) {
+                const itemTs = getSerialLatestTimestampMs(existing);
+                // Preserve genuinely recreated serials whose timestamp is strictly newer than the old tombstone
+                if (itemTs > tombMs) {
+                  return;
+                }
+              }
+              recordLocalSerialTombstone(category, sn, tombMs > 0 ? tombMs : undefined);
+              removePending(sn);
+              if (sn in next) {
+                delete next[sn];
+                changed = true;
+              }
+            });
+            if (!changed) return prev;
+            ref.current = next;
+            saveLocal(next);
+            return next;
+          });
+        };
+
         const deletedTransfers = delta.tombstones
           .filter((t) => t.entityType === 'transfer')
           .map((t) => t.entityKey);
@@ -2681,22 +2776,15 @@ export default function App() {
             return next;
           });
         }
-        if (deletedSerials.length > 0) {
-          setSerials((prev) => {
-            const next = { ...prev };
-            let changed = false;
-            deletedSerials.forEach((sn) => {
-              if (sn in next && !inFlightSerialKeysRef.current.has(sn)) {
-                delete next[sn];
-                changed = true;
-              }
-            });
-            if (!changed) return prev;
-            serialsRef.current = next;
-            saveLocalSerials(next);
-            return next;
-          });
-        }
+        applySerialTombstones(
+          'battery',
+          buildTombstoneMap('serial'),
+          inFlightSerialKeysRef.current,
+          setSerials,
+          serialsRef,
+          saveLocalSerials,
+          removePendingSerialSyncKey
+        );
         if (deletedTransfers.length > 0) {
           const delSet = new Set(deletedTransfers);
           setTransfers((prev) => {
@@ -2725,25 +2813,15 @@ export default function App() {
             return next;
           });
         }
-        const deletedChargerSerials = delta.tombstones
-          .filter((t) => t.entityType === 'charger_serial')
-          .map((t) => String(t.entityKey).trim().toUpperCase());
-        if (deletedChargerSerials.length > 0) {
-          setChargerSerials((prev) => {
-            const next = { ...prev };
-            let changed = false;
-            deletedChargerSerials.forEach((sn) => {
-              if (sn in next && !inFlightChargerSerialKeysRef.current.has(sn)) {
-                delete next[sn];
-                changed = true;
-              }
-            });
-            if (!changed) return prev;
-            chargerSerialsRef.current = next;
-            saveLocalChargerSerials(next);
-            return next;
-          });
-        }
+        applySerialTombstones(
+          'charger',
+          buildTombstoneMap('charger_serial'),
+          inFlightChargerSerialKeysRef.current,
+          setChargerSerials,
+          chargerSerialsRef,
+          saveLocalChargerSerials,
+          removePendingChargerSerialSyncKey
+        );
         const deletedVehicleRecords = delta.tombstones
           .filter((t) => t.entityType === 'vehicle_record')
           .map((t) => t.entityKey);
@@ -2763,25 +2841,15 @@ export default function App() {
             return next;
           });
         }
-        const deletedVehicleSerials = delta.tombstones
-          .filter((t) => t.entityType === 'vehicle_serial')
-          .map((t) => String(t.entityKey).trim().toUpperCase());
-        if (deletedVehicleSerials.length > 0) {
-          setVehicleSerials((prev) => {
-            const next = { ...prev };
-            let changed = false;
-            deletedVehicleSerials.forEach((sn) => {
-              if (sn in next && !inFlightVehicleSerialKeysRef.current.has(sn)) {
-                delete next[sn];
-                changed = true;
-              }
-            });
-            if (!changed) return prev;
-            vehicleSerialsRef.current = next;
-            saveLocalVehicleSerials(next);
-            return next;
-          });
-        }
+        applySerialTombstones(
+          'vehicle',
+          buildTombstoneMap('vehicle_serial'),
+          inFlightVehicleSerialKeysRef.current,
+          setVehicleSerials,
+          vehicleSerialsRef,
+          saveLocalVehicleSerials,
+          removePendingVehicleSerialSyncKey
+        );
         // Handle factory component deletion tombstones (chassis, motor, controller)
         (['chassis', 'motor', 'controller'] as const).forEach((compCat) => {
           const hooks = getComponentHooks(compCat);
@@ -2793,7 +2861,7 @@ export default function App() {
               const next = { ...prev };
               let changed = false;
               delRecs.forEach((k) => {
-                if (k in next) {
+                if (k in next && !inFlightComponentRecordKeysRef.current[compCat].has(k)) {
                   delete next[k];
                   changed = true;
                 }
@@ -2804,25 +2872,15 @@ export default function App() {
               return next;
             });
           }
-          const delSers = delta.tombstones!
-            .filter((t) => t.entityType === `${compCat}_serial`)
-            .map((t) => String(t.entityKey).trim().toUpperCase());
-          if (delSers.length > 0) {
-            hooks.setSerials((prev) => {
-              const next = { ...prev };
-              let changed = false;
-              delSers.forEach((sn) => {
-                if (sn in next) {
-                  delete next[sn];
-                  changed = true;
-                }
-              });
-              if (!changed) return prev;
-              hooks.serialsRef.current = next;
-              saveLocalComponentSerials(compCat, next);
-              return next;
-            });
-          }
+          applySerialTombstones(
+            compCat,
+            buildTombstoneMap(`${compCat}_serial`),
+            inFlightComponentSerialKeysRef.current[compCat],
+            hooks.setSerials,
+            hooks.serialsRef,
+            (data) => saveLocalComponentSerials(compCat, data),
+            (sn) => removePendingComponentSerialSyncKey(compCat, sn)
+          );
         });
       }
 
@@ -2962,11 +3020,23 @@ export default function App() {
       },
       onSerialUpdated: (updatedSerial) => {
         const cleanKey = updatedSerial.serialNo.trim().toUpperCase();
-        if (inFlightSerialKeysRef.current.has(cleanKey) || getPendingSerialSyncKeys().includes(cleanKey)) {
-          return;
-        }
+        const session = branchSessionRef.current;
+        const isOutOfScopeBranch =
+          session &&
+          session.role !== 'master' &&
+          Array.isArray(session.allowedBranchIds) &&
+          session.allowedBranchIds.length > 0 &&
+          updatedSerial.branchId &&
+          !session.allowedBranchIds.includes(updatedSerial.branchId);
         setSerials((prev) => {
-          const merged = { ...prev, [cleanKey]: { ...updatedSerial, serialNo: cleanKey } };
+          const merged = { ...prev };
+          if (isOutOfScopeBranch) {
+            delete merged[cleanKey];
+            serialsRef.current = merged;
+            saveLocalSerials(merged);
+            return merged;
+          }
+          merged[cleanKey] = { ...updatedSerial, serialNo: cleanKey };
           const { reconciledSerials } = reconcileBranchCategorySerials({
             category: 'battery',
             recordsMap: recordsRef.current,
@@ -2977,18 +3047,26 @@ export default function App() {
           saveLocalSerials(reconciledSerials);
           return reconciledSerials;
         });
-        showToast(`⚡ Live DB Sync: Updated serial ${updatedSerial.serialNo}`);
+        if (!isOutOfScopeBranch) {
+          showToast(`⚡ Live DB Sync: Updated serial ${updatedSerial.serialNo}`);
+        }
       },
       onSerialsBulkUpdated: (updatedList) => {
-        const protectedSet = new Set([
-          ...getPendingSerialSyncKeys(),
-          ...Array.from(inFlightSerialKeysRef.current),
-        ]);
+        const session = branchSessionRef.current;
         setSerials((prev) => {
           const merged = { ...prev };
           updatedList.forEach((s) => {
             const cleanKey = s.serialNo.trim().toUpperCase();
-            if (!protectedSet.has(cleanKey)) {
+            const isOutOfScope =
+              session &&
+              session.role !== 'master' &&
+              Array.isArray(session.allowedBranchIds) &&
+              session.allowedBranchIds.length > 0 &&
+              s.branchId &&
+              !session.allowedBranchIds.includes(s.branchId);
+            if (isOutOfScope) {
+              delete merged[cleanKey];
+            } else {
               merged[cleanKey] = { ...s, serialNo: cleanKey };
             }
           });
@@ -3006,13 +3084,12 @@ export default function App() {
       },
       onSerialDeleted: (deletedSerialNo) => {
         const cleanKey = deletedSerialNo.trim().toUpperCase();
-        if (inFlightSerialKeysRef.current.has(cleanKey) || getPendingSerialSyncKeys().includes(cleanKey)) {
-          return;
-        }
+        removePendingSerialSyncKey(cleanKey);
         setSerials((prev) => {
           const copy = { ...prev };
           delete copy[deletedSerialNo];
           delete copy[cleanKey];
+          serialsRef.current = copy;
           saveLocalSerials(copy);
           return copy;
         });
@@ -3088,14 +3165,23 @@ export default function App() {
       },
       onChargerSerialUpdated: (updatedSerial) => {
         const cleanKey = updatedSerial.serialNo.trim().toUpperCase();
-        if (
-          inFlightChargerSerialKeysRef.current.has(cleanKey) ||
-          getPendingChargerSerialSyncKeys().includes(cleanKey)
-        ) {
-          return;
-        }
+        const session = branchSessionRef.current;
+        const isOutOfScopeBranch =
+          session &&
+          session.role !== 'master' &&
+          Array.isArray(session.allowedBranchIds) &&
+          session.allowedBranchIds.length > 0 &&
+          updatedSerial.branchId &&
+          !session.allowedBranchIds.includes(updatedSerial.branchId);
         setChargerSerials((prev) => {
-          const merged = { ...prev, [cleanKey]: { ...updatedSerial, serialNo: cleanKey } };
+          const merged = { ...prev };
+          if (isOutOfScopeBranch) {
+            delete merged[cleanKey];
+            chargerSerialsRef.current = merged;
+            saveLocalChargerSerials(merged);
+            return merged;
+          }
+          merged[cleanKey] = { ...updatedSerial, serialNo: cleanKey };
           const { reconciledSerials } = reconcileBranchCategorySerials({
             category: 'charger',
             recordsMap: chargerLedgersRef.current,
@@ -3106,18 +3192,26 @@ export default function App() {
           saveLocalChargerSerials(reconciledSerials);
           return reconciledSerials;
         });
-        showToast(`⚡ Live DB Sync: Updated charger serial ${updatedSerial.serialNo}`);
+        if (!isOutOfScopeBranch) {
+          showToast(`⚡ Live DB Sync: Updated charger serial ${updatedSerial.serialNo}`);
+        }
       },
       onChargerSerialsBulkUpdated: (updatedList) => {
-        const protectedSet = new Set([
-          ...getPendingChargerSerialSyncKeys(),
-          ...Array.from(inFlightChargerSerialKeysRef.current),
-        ]);
+        const session = branchSessionRef.current;
         setChargerSerials((prev) => {
           const merged = { ...prev };
           updatedList.forEach((s) => {
             const cleanKey = s.serialNo.trim().toUpperCase();
-            if (!protectedSet.has(cleanKey)) {
+            const isOutOfScope =
+              session &&
+              session.role !== 'master' &&
+              Array.isArray(session.allowedBranchIds) &&
+              session.allowedBranchIds.length > 0 &&
+              s.branchId &&
+              !session.allowedBranchIds.includes(s.branchId);
+            if (isOutOfScope) {
+              delete merged[cleanKey];
+            } else {
               merged[cleanKey] = { ...s, serialNo: cleanKey };
             }
           });
@@ -3135,16 +3229,12 @@ export default function App() {
       },
       onChargerSerialDeleted: (deletedSerialNo) => {
         const cleanKey = deletedSerialNo.trim().toUpperCase();
-        if (
-          inFlightChargerSerialKeysRef.current.has(cleanKey) ||
-          getPendingChargerSerialSyncKeys().includes(cleanKey)
-        ) {
-          return;
-        }
+        removePendingChargerSerialSyncKey(cleanKey);
         setChargerSerials((prev) => {
           const copy = { ...prev };
           delete copy[deletedSerialNo];
           delete copy[cleanKey];
+          chargerSerialsRef.current = copy;
           saveLocalChargerSerials(copy);
           return copy;
         });
@@ -3220,14 +3310,23 @@ export default function App() {
       },
       onVehicleSerialUpdated: (updatedSerial) => {
         const cleanKey = updatedSerial.serialNo.trim().toUpperCase();
-        if (
-          inFlightVehicleSerialKeysRef.current.has(cleanKey) ||
-          getPendingVehicleSerialSyncKeys().includes(cleanKey)
-        ) {
-          return;
-        }
+        const session = branchSessionRef.current;
+        const isOutOfScopeBranch =
+          session &&
+          session.role !== 'master' &&
+          Array.isArray(session.allowedBranchIds) &&
+          session.allowedBranchIds.length > 0 &&
+          updatedSerial.branchId &&
+          !session.allowedBranchIds.includes(updatedSerial.branchId);
         setVehicleSerials((prev) => {
-          const merged = { ...prev, [cleanKey]: { ...updatedSerial, serialNo: cleanKey } };
+          const merged = { ...prev };
+          if (isOutOfScopeBranch) {
+            delete merged[cleanKey];
+            vehicleSerialsRef.current = merged;
+            saveLocalVehicleSerials(merged);
+            return merged;
+          }
+          merged[cleanKey] = { ...updatedSerial, serialNo: cleanKey };
           const { reconciledSerials } = reconcileBranchCategorySerials({
             category: 'vehicle',
             recordsMap: vehicleLedgersRef.current,
@@ -3238,18 +3337,26 @@ export default function App() {
           saveLocalVehicleSerials(reconciledSerials);
           return reconciledSerials;
         });
-        showToast(`⚡ Live DB Sync: Updated vehicle serial ${updatedSerial.serialNo}`);
+        if (!isOutOfScopeBranch) {
+          showToast(`⚡ Live DB Sync: Updated vehicle serial ${updatedSerial.serialNo}`);
+        }
       },
       onVehicleSerialsBulkUpdated: (updatedList) => {
-        const protectedSet = new Set([
-          ...getPendingVehicleSerialSyncKeys(),
-          ...Array.from(inFlightVehicleSerialKeysRef.current),
-        ]);
+        const session = branchSessionRef.current;
         setVehicleSerials((prev) => {
           const merged = { ...prev };
           updatedList.forEach((s) => {
             const cleanKey = s.serialNo.trim().toUpperCase();
-            if (!protectedSet.has(cleanKey)) {
+            const isOutOfScope =
+              session &&
+              session.role !== 'master' &&
+              Array.isArray(session.allowedBranchIds) &&
+              session.allowedBranchIds.length > 0 &&
+              s.branchId &&
+              !session.allowedBranchIds.includes(s.branchId);
+            if (isOutOfScope) {
+              delete merged[cleanKey];
+            } else {
               merged[cleanKey] = { ...s, serialNo: cleanKey };
             }
           });
@@ -3267,16 +3374,12 @@ export default function App() {
       },
       onVehicleSerialDeleted: (deletedSerialNo) => {
         const cleanKey = deletedSerialNo.trim().toUpperCase();
-        if (
-          inFlightVehicleSerialKeysRef.current.has(cleanKey) ||
-          getPendingVehicleSerialSyncKeys().includes(cleanKey)
-        ) {
-          return;
-        }
+        removePendingVehicleSerialSyncKey(cleanKey);
         setVehicleSerials((prev) => {
           const copy = { ...prev };
           delete copy[deletedSerialNo];
           delete copy[cleanKey];
+          vehicleSerialsRef.current = copy;
           saveLocalVehicleSerials(copy);
           return copy;
         });
@@ -3353,12 +3456,6 @@ export default function App() {
       },
       onComponentSerialUpdated: (compCat, updatedSerial) => {
         const cleanKey = updatedSerial.serialNo.trim().toUpperCase();
-        if (
-          inFlightComponentSerialKeysRef.current[compCat].has(cleanKey) ||
-          getPendingComponentSerialSyncKeys(compCat).includes(cleanKey)
-        ) {
-          return;
-        }
         const hooks = getComponentHooks(compCat);
         hooks.setSerials((prev) => {
           const merged = { ...prev, [cleanKey]: { ...updatedSerial, serialNo: cleanKey } };
@@ -3378,18 +3475,12 @@ export default function App() {
         );
       },
       onComponentSerialsBulkUpdated: (compCat, updatedList) => {
-        const protectedSet = new Set([
-          ...getPendingComponentSerialSyncKeys(compCat),
-          ...Array.from(inFlightComponentSerialKeysRef.current[compCat]),
-        ]);
         const hooks = getComponentHooks(compCat);
         hooks.setSerials((prev) => {
           const merged = { ...prev };
           updatedList.forEach((s) => {
             const cleanKey = s.serialNo.trim().toUpperCase();
-            if (!protectedSet.has(cleanKey)) {
-              merged[cleanKey] = { ...s, serialNo: cleanKey };
-            }
+            merged[cleanKey] = { ...s, serialNo: cleanKey };
           });
           const { reconciledSerials } = reconcileBranchCategorySerials({
             category: compCat,
@@ -3405,17 +3496,13 @@ export default function App() {
       },
       onComponentSerialDeleted: (compCat, deletedSerialNo) => {
         const cleanKey = deletedSerialNo.trim().toUpperCase();
-        if (
-          inFlightComponentSerialKeysRef.current[compCat].has(cleanKey) ||
-          getPendingComponentSerialSyncKeys(compCat).includes(cleanKey)
-        ) {
-          return;
-        }
+        removePendingComponentSerialSyncKey(compCat, cleanKey);
         const hooks = getComponentHooks(compCat);
         hooks.setSerials((prev) => {
           const copy = { ...prev };
           delete copy[deletedSerialNo];
           delete copy[cleanKey];
+          hooks.serialsRef.current = copy;
           saveLocalComponentSerials(compCat, copy);
           return copy;
         });
@@ -4044,7 +4131,14 @@ export default function App() {
       }
     }
 
+    const cleanPrevSerialNo =
+      previousSerialNo && previousSerialNo.trim().toUpperCase() !== stamped.serialNo
+        ? previousSerialNo.trim().toUpperCase()
+        : '';
     bundle.inFlightSerSet.add(stamped.serialNo);
+    if (cleanPrevSerialNo) {
+      bundle.inFlightSerSet.add(cleanPrevSerialNo);
+    }
     bundle.serialsRef.current = updated;
     bundle.setSerialsState(updated);
     bundle.saveSerialsLocal(updated);
@@ -4052,12 +4146,15 @@ export default function App() {
     let deleteOk = true;
     let saveRes: Awaited<ReturnType<typeof bundle.apiSaveSerial>> | null = null;
     try {
-      if (previousSerialNo && previousSerialNo.trim().toUpperCase() !== stamped.serialNo) {
-        deleteOk = await bundle.apiDeleteSerial(previousSerialNo);
+      if (cleanPrevSerialNo) {
+        deleteOk = await bundle.apiDeleteSerial(cleanPrevSerialNo);
       }
       saveRes = await bundle.apiSaveSerial(stamped);
     } finally {
       bundle.inFlightSerSet.delete(stamped.serialNo);
+      if (cleanPrevSerialNo) {
+        bundle.inFlightSerSet.delete(cleanPrevSerialNo);
+      }
     }
     const remaining = countAllPendingSyncKeys();
     setPendingSyncCount(remaining);
@@ -4069,9 +4166,14 @@ export default function App() {
         ? 'Failed to remove previous serial number from Supabase'
         : saveRes?.error || 'Supabase database unavailable';
       if (saveRes?.rejected4xx) {
-        bundle.serialsRef.current = prevSerialsSnapshot;
-        bundle.setSerialsState(prevSerialsSnapshot);
-        bundle.saveSerialsLocal(prevSerialsSnapshot);
+        if (cleanPrevSerialNo && deleteOk) {
+          // Old serial was already deleted on server while new serial failed validation — reload authoritative state
+          syncWithCloudBackend(true, true).catch(() => {});
+        } else {
+          bundle.serialsRef.current = prevSerialsSnapshot;
+          bundle.setSerialsState(prevSerialsSnapshot);
+          bundle.saveSerialsLocal(prevSerialsSnapshot);
+        }
         setDbSyncError(null);
         setSaveState(remaining > 0 ? 'pending' : 'saved');
         showToast(`❌ ${errMsg}`);

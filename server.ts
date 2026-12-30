@@ -423,7 +423,8 @@ function getEventCategory(event: string): StockCategoryId | null {
     event === 'CHARGER_COLUMNS_UPDATED' ||
     event === 'CHARGER_SERIAL_UPDATED' ||
     event === 'CHARGER_SERIALS_BULK_UPDATED' ||
-    event === 'CHARGER_SERIAL_DELETED'
+    event === 'CHARGER_SERIAL_DELETED' ||
+    event === 'CHARGER_BOXES_UPDATED'
   ) {
     return 'charger';
   }
@@ -904,20 +905,30 @@ app.post('/api/admin/movements/update', requireAdmin, async (req, res) => {
       });
     }
     const prefix = getSerialEventPrefix(result.category);
-    const deletedSet = new Set(result.reconciledDeletedSerials || []);
-    if (result.renamedFromSerialNo) {
-      broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: result.renamedFromSerialNo });
+    if (result.category === 'charger') {
+      invalidateCacheTags(['charger_boxes']);
+    }
+    const deletedSet = new Set(
+      (result.reconciledDeletedSerials || []).map((sn) => String(sn || '').trim().toUpperCase()).filter(Boolean)
+    );
+    const normRenamedFrom = result.renamedFromSerialNo
+      ? result.renamedFromSerialNo.trim().toUpperCase()
+      : '';
+    if (normRenamedFrom) {
+      broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: normRenamedFrom });
     }
     deletedSet.forEach((sn) => {
-      if (sn !== result.renamedFromSerialNo) {
+      if (sn !== normRenamedFrom) {
         broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: sn });
       }
     });
-    if (!deletedSet.has(result.item.serialNo)) {
-      broadcastRealtime(`${prefix}SERIAL_UPDATED`, result.item);
+    const normItemSerial = result.item.serialNo.trim().toUpperCase();
+    if (!deletedSet.has(normItemSerial)) {
+      broadcastRealtime(`${prefix}SERIAL_UPDATED`, { ...result.item, serialNo: normItemSerial });
     }
     (result.updatedRecords || []).forEach((rec) => {
-      broadcastRealtime(`${prefix}RECORD_UPDATED`, rec);
+      if (!rec?.date) return;
+      broadcastRealtime(`${prefix}RECORD_UPDATED`, rec, [rec.branchId || DEFAULT_BRANCH_ID]);
     });
     res.json({
       success: true,
@@ -961,16 +972,25 @@ app.post('/api/admin/movements/delete', requireAdmin, async (req, res) => {
       });
     }
     const prefix = getSerialEventPrefix(result.category);
-    const extraDeleted = new Set(result.reconciledDeletedSerials || []);
+    if (result.category === 'charger') {
+      invalidateCacheTags(['charger_boxes']);
+    }
+    const normSerial = result.serialNo.trim().toUpperCase();
+    const extraDeleted = new Set(
+      (result.reconciledDeletedSerials || []).map((sn) => String(sn || '').trim().toUpperCase()).filter(Boolean)
+    );
     if (result.deletedSerial) {
-      broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: result.serialNo });
-      extraDeleted.delete(result.serialNo);
+      broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: normSerial });
+      extraDeleted.delete(normSerial);
     }
     extraDeleted.forEach((sn) => {
       broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: sn });
     });
-    if (result.item && !result.deletedSerial && !(result.reconciledDeletedSerials || []).includes(result.item.serialNo)) {
-      broadcastRealtime(`${prefix}SERIAL_UPDATED`, result.item);
+    if (result.item && !result.deletedSerial && !extraDeleted.has(result.item.serialNo.trim().toUpperCase())) {
+      broadcastRealtime(`${prefix}SERIAL_UPDATED`, {
+        ...result.item,
+        serialNo: result.item.serialNo.trim().toUpperCase(),
+      });
     }
     if (Array.isArray(result.updatedRecords)) {
       result.updatedRecords.forEach((rec) => {
@@ -1015,11 +1035,20 @@ app.post('/api/admin/transactions/delete', requireAdmin, async (req, res) => {
       });
     }
     const prefix = getSerialEventPrefix(result.category);
+    if (result.category === 'charger') {
+      invalidateCacheTags(['charger_boxes']);
+    }
+    const seenDeleted = new Set<string>();
     (result.serialDeletions || []).forEach((sn) => {
-      broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: sn });
+      const normSn = String(sn || '').trim().toUpperCase();
+      if (!normSn || seenDeleted.has(normSn)) return;
+      seenDeleted.add(normSn);
+      broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: normSn });
     });
     (result.serialUpdates || []).forEach((item) => {
-      broadcastRealtime(`${prefix}SERIAL_UPDATED`, item);
+      const normSn = String(item?.serialNo || '').trim().toUpperCase();
+      if (!normSn) return;
+      broadcastRealtime(`${prefix}SERIAL_UPDATED`, { ...item, serialNo: normSn });
     });
     (result.updatedRecords || []).forEach((rec) => {
       if (!rec?.date) return;
@@ -1102,7 +1131,7 @@ app.delete('/api/admin/transfers/:id', requireAdmin, async (req: express.Request
       const normSn = typeof sn === 'string' ? sn.trim().toUpperCase() : '';
       if (!normSn || seenDeletedSerials.has(normSn)) continue;
       seenDeletedSerials.add(normSn);
-      broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: sn });
+      broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: normSn });
     }
     (delRes.serialUpdates || []).forEach((item) => {
       broadcastRealtime(`${prefix}SERIAL_UPDATED`, item);
@@ -2445,12 +2474,13 @@ app.post('/api/serials/bulk', requireBranchAccess, requireBranchCategory('batter
 
 app.delete('/api/serials/:serialNo', requireBranchAccess, requireBranchCategory('battery'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
-    const existing = await getSerial(req.params.serialNo);
+    const normSerial = String(req.params.serialNo || '').trim().toUpperCase();
+    const existing = await getSerial(normSerial);
     const bId = existing?.branchId || DEFAULT_BRANCH_ID;
     if (existing && !isBranchAllowed(req.branchAccess, bId)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch serial' });
     }
-    const delRes = await deleteSerial(req.params.serialNo, bId);
+    const delRes = await deleteSerial(normSerial, bId);
     const dbMeta = getDbResponseMeta();
     if (isStrictRemoteRequired() && (!delRes.success || !delRes.persistedToRemote)) {
       return res.status(503).json({
@@ -2461,7 +2491,7 @@ app.delete('/api/serials/:serialNo', requireBranchAccess, requireBranchCategory(
       });
     }
     if (delRes.success) {
-      broadcastRealtime('SERIAL_DELETED', { serialNo: req.params.serialNo }, [bId]);
+      broadcastRealtime('SERIAL_DELETED', { serialNo: normSerial }, existing ? [bId] : undefined);
     }
     res.json({
       success: delRes.success,
@@ -2779,12 +2809,13 @@ app.post('/api/charger-serials/bulk', requireBranchAccess, requireBranchCategory
 
 app.delete('/api/charger-serials/:serialNo', requireBranchAccess, requireBranchCategory('charger'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
-    const existing = await getChargerSerial(req.params.serialNo);
+    const normSerial = String(req.params.serialNo || '').trim().toUpperCase();
+    const existing = await getChargerSerial(normSerial);
     const bId = existing?.branchId || DEFAULT_BRANCH_ID;
     if (existing && !isBranchAllowed(req.branchAccess, bId)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch serial' });
     }
-    const delRes = await deleteChargerSerial(req.params.serialNo);
+    const delRes = await deleteChargerSerial(normSerial);
     const dbMeta = getDbResponseMeta();
     if (isStrictRemoteRequired() && (!delRes.success || !delRes.persistedToRemote)) {
       return res.status(503).json({
@@ -2795,7 +2826,8 @@ app.delete('/api/charger-serials/:serialNo', requireBranchAccess, requireBranchC
       });
     }
     if (delRes.success) {
-      broadcastRealtime('CHARGER_SERIAL_DELETED', { serialNo: req.params.serialNo }, [bId]);
+      invalidateCacheTags(['charger_boxes']);
+      broadcastRealtime('CHARGER_SERIAL_DELETED', { serialNo: normSerial }, existing ? [bId] : undefined);
     }
     res.json({
       success: delRes.success,
@@ -3390,12 +3422,13 @@ app.post('/api/vehicle-serials/bulk', requireBranchAccess, requireBranchCategory
 
 app.delete('/api/vehicle-serials/:serialNo', requireBranchAccess, requireBranchCategory('vehicle'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
-    const existing = await getVehicleSerial(req.params.serialNo);
+    const normSerial = String(req.params.serialNo || '').trim().toUpperCase();
+    const existing = await getVehicleSerial(normSerial);
     const bId = existing?.branchId || DEFAULT_BRANCH_ID;
     if (existing && !isBranchAllowed(req.branchAccess, bId)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch serial' });
     }
-    const delRes = await deleteVehicleSerial(req.params.serialNo);
+    const delRes = await deleteVehicleSerial(normSerial);
     const dbMeta = getDbResponseMeta();
     if (isStrictRemoteRequired() && (!delRes.success || !delRes.persistedToRemote)) {
       return res.status(503).json({
@@ -3406,7 +3439,7 @@ app.delete('/api/vehicle-serials/:serialNo', requireBranchAccess, requireBranchC
       });
     }
     if (delRes.success) {
-      broadcastRealtime('VEHICLE_SERIAL_DELETED', { serialNo: req.params.serialNo }, [bId]);
+      broadcastRealtime('VEHICLE_SERIAL_DELETED', { serialNo: normSerial }, existing ? [bId] : undefined);
     }
     res.json({
       success: delRes.success,
@@ -3874,7 +3907,8 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
         if (!isBranchAllowed(req.branchAccess, FACTORY_BRANCH_ID)) {
           return res.status(403).json({ success: false, error: 'Access denied' });
         }
-        const delRes = await deleteComponentSerial(componentCategory, req.params.serialNo);
+        const normSerial = String(req.params.serialNo || '').trim().toUpperCase();
+        const delRes = await deleteComponentSerial(componentCategory, normSerial);
         const dbMeta = getDbResponseMeta();
         if (isStrictRemoteRequired() && (!delRes.success || !delRes.persistedToRemote)) {
           return res.status(503).json({
@@ -3887,7 +3921,7 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
         if (delRes.success) {
           broadcastRealtime(
             `${upperPrefix}_SERIAL_DELETED`,
-            { serialNo: req.params.serialNo },
+            { serialNo: normSerial },
             [FACTORY_BRANCH_ID]
           );
         }

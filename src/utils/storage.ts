@@ -213,6 +213,7 @@ export function clearAllLocalStockStorage(
     localStorage.removeItem('controller_pending_sync_keys_v1');
     localStorage.removeItem('controller_pending_serial_sync_keys_v1');
     localStorage.removeItem('battery_pending_meta_sync_v1');
+    localStorage.removeItem('stock_serial_tombstones_v1');
 
     // Also sweep any legacy or older version cache keys from previous deployments
     const keysToRemove: string[] = [];
@@ -1093,14 +1094,40 @@ export function cascadeBranchOpeningStock(
   return { updatedRecordsMap: nextMap, changedRecords };
 }
 
-function getSerialLatestTimestampMs(item?: BatterySerialItem): number {
-  if (!item || !Array.isArray(item.history) || item.history.length === 0) return 0;
-  let maxTs = 0;
-  for (const evt of item.history) {
-    const ms = parseTimestampMs(evt?.timestamp);
-    if (ms > maxTs) maxTs = ms;
+export function getSerialLatestTimestampMs(item?: BatterySerialItem): number {
+  if (!item) return 0;
+  let maxTs = Math.max(
+    parseTimestampMs(item.updatedAt),
+    parseTimestampMs(item.lastModified)
+  );
+  if (Array.isArray(item.history)) {
+    for (const evt of item.history) {
+      const ms = parseTimestampMs(evt?.timestamp);
+      if (ms > maxTs) maxTs = ms;
+    }
   }
   return maxTs;
+}
+
+function getTombstoneDeletedAtMs(
+  tombstones: Record<string, string | number> | Map<string, number | string> | Set<string> | undefined,
+  key: string
+): number | null {
+  if (!tombstones) return null;
+  const clean = key.trim().toUpperCase();
+  if (tombstones instanceof Set) {
+    return tombstones.has(clean) || tombstones.has(key) ? Number.MAX_SAFE_INTEGER : null;
+  }
+  if (tombstones instanceof Map) {
+    const raw = tombstones.get(clean) ?? tombstones.get(key);
+    if (raw === undefined) return null;
+    const ms = typeof raw === 'number' ? raw : parseTimestampMs(raw);
+    return ms > 0 ? ms : Number.MAX_SAFE_INTEGER;
+  }
+  const raw = tombstones[clean] ?? tombstones[key];
+  if (raw === undefined) return null;
+  const ms = typeof raw === 'number' ? raw : parseTimestampMs(raw);
+  return ms > 0 ? ms : Number.MAX_SAFE_INTEGER;
 }
 
 function mergeUniqueSerialHistory(
@@ -1127,38 +1154,59 @@ function mergeUniqueSerialHistory(
 
 /**
  * Merge local & remote battery serial maps without ever overwriting
- * pending/in-flight serial saves or losing movement history events.
+ * genuinely newer pending/in-flight serial saves OR resurrecting
+ * authoritatively deleted (tombstoned) server records.
  */
 export function mergeSerialsByHistory(
   localSerials: Record<string, BatterySerialItem>,
   remoteSerials: Record<string, BatterySerialItem>,
   protectedSerialNos: Set<string> = new Set(),
-  options?: { authoritativeRemote?: boolean }
+  options?: {
+    authoritativeRemote?: boolean;
+    deletedTombstones?: Record<string, string | number> | Map<string, number | string> | Set<string>;
+    preferServerOnConflict?: boolean;
+  }
 ): { merged: Record<string, BatterySerialItem>; localNewerSerials: BatterySerialItem[] } {
   const merged: Record<string, BatterySerialItem> = {};
   const localNewerSerials: BatterySerialItem[] = [];
   const authoritativeRemote = Boolean(options?.authoritativeRemote);
+  const preferServerOnConflict = Boolean(options?.preferServerOnConflict);
+  const deletedTombstones = options?.deletedTombstones;
+  const protectedUpper = new Set<string>();
+  protectedSerialNos.forEach((k) => {
+    if (typeof k === 'string' && k.trim()) {
+      protectedUpper.add(k.trim().toUpperCase());
+    }
+  });
   const allKeys = new Set([
     ...Object.keys(remoteSerials || {}),
     ...Object.keys(localSerials || {}),
   ]);
 
   allKeys.forEach((key) => {
+    const normKey = key.trim().toUpperCase();
     const localItem = localSerials?.[key];
     const remoteItem = remoteSerials?.[key];
-    const isProtected = protectedSerialNos.has(key);
-
-    if (isProtected) {
-      if (localItem) {
-        merged[key] = localItem;
-        localNewerSerials.push(localItem);
-      } else if (remoteItem) {
-        merged[key] = remoteItem;
-      }
-      return;
-    }
+    const isProtected = protectedSerialNos.has(key) || protectedUpper.has(normKey);
+    const tombDeletedMs = getTombstoneDeletedAtMs(deletedTombstones, normKey);
 
     if (localItem && !remoteItem) {
+      const localTs = getSerialLatestTimestampMs(localItem);
+      // Authoritative deletion tombstone ALWAYS prevents resurrection of older/same-age local copies,
+      // even if the serial key remained stuck in a local pending-sync queue.
+      if (tombDeletedMs !== null && localTs <= tombDeletedMs) {
+        return;
+      }
+      // On explicit authoritative reload (e.g. after Admin deletion/edit), trust the server map
+      // over stale local entries missing from the backend.
+      if (preferServerOnConflict) {
+        return;
+      }
+      if (isProtected) {
+        merged[key] = localItem;
+        localNewerSerials.push(localItem);
+        return;
+      }
       if (!authoritativeRemote) {
         merged[key] = localItem;
         localNewerSerials.push(localItem);
@@ -1167,7 +1215,27 @@ export function mergeSerialsByHistory(
     }
 
     if (remoteItem && !localItem) {
+      const remoteTs = getSerialLatestTimestampMs(remoteItem);
+      if (tombDeletedMs !== null && remoteTs > 0 && remoteTs <= tombDeletedMs && !authoritativeRemote) {
+        return;
+      }
       merged[key] = remoteItem;
+      return;
+    }
+
+    if (isProtected && localItem && remoteItem) {
+      if (preferServerOnConflict) {
+        merged[key] = remoteItem;
+        return;
+      }
+      const localTs = getSerialLatestTimestampMs(localItem);
+      const remoteTs = getSerialLatestTimestampMs(remoteItem);
+      if (remoteTs > localTs && authoritativeRemote) {
+        merged[key] = remoteItem;
+      } else {
+        merged[key] = localItem;
+        localNewerSerials.push(localItem);
+      }
       return;
     }
 
