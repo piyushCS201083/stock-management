@@ -1760,3 +1760,119 @@ test('P0-6b: Manual missing_serial resolution removes orphaned manufacturing log
     ctx.cleanup();
   }
 });
+
+test('P0-6c: Manual missing_serial resolution handles branch_transfer discrepancies (register_serial and remove_reference)', async () => {
+  const ctx = setupIsolatedLocalDb({
+    branchTransfers: [
+      {
+        id: 'xfr-1797503874851-8olkl7',
+        category: 'battery',
+        date: '30-12-2026',
+        fromBranchId: 'ghaziabad',
+        toBranchId: 'lucknow',
+        status: 'received',
+        createdBy: 'Admin',
+        createdAt: 1797503874851,
+        updatedAt: 1797503900000,
+        items: [
+          {
+            modelId: '60x36_flat',
+            modelName: '60×36 FLAT',
+            qty: 1,
+            received: true,
+            serialNos: ['BAT-XFR-STALE-1'],
+            serialDetails: [{ serialNo: 'BAT-XFR-STALE-1' }],
+          },
+        ],
+      },
+      {
+        id: 'xfr-restore-physical-2',
+        category: 'battery',
+        date: '30-12-2026',
+        fromBranchId: 'ghaziabad',
+        toBranchId: 'noida',
+        status: 'received',
+        createdBy: 'Admin',
+        createdAt: 1797503900001,
+        updatedAt: 1797503905000,
+        items: [
+          {
+            modelId: '60x36_flat',
+            modelName: '60×36 FLAT',
+            qty: 1,
+            received: true,
+            serialNos: ['BAT-XFR-TYPO-2'],
+            serialDetails: [{ serialNo: 'BAT-XFR-TYPO-2' }],
+          },
+        ],
+      },
+    ],
+  });
+
+  try {
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    const staleTransfer = report.discrepancies.find(
+      (d) =>
+        d.discrepancyType === 'missing_serial' &&
+        d.missingSerialDetails?.sourceType === 'branch_transfer' &&
+        d.missingSerialDetails?.refId === 'xfr-1797503874851-8olkl7'
+    );
+    const restoreTransfer = report.discrepancies.find(
+      (d) =>
+        d.discrepancyType === 'missing_serial' &&
+        d.missingSerialDetails?.sourceType === 'branch_transfer' &&
+        d.missingSerialDetails?.refId === 'xfr-restore-physical-2'
+    );
+    assert.ok(staleTransfer?.missingSerialDetails);
+    assert.ok(restoreTransfer?.missingSerialDetails);
+
+    // 1. Remove stale missing serial reference from xfr-1797503874851-8olkl7
+    const rRemove = await resolveMissingSerialDiscrepancy({
+      reportId: report.reportId!,
+      discrepancyId: staleTransfer.id,
+      expectedSnapshotVersion: report.snapshotVersion,
+      resolutionMode: 'remove_reference',
+      confirmedByAdmin: true,
+      adminUserId: 'admin_1',
+      reason: 'Removed deleted test serial reference from transfer record',
+    });
+    assert.equal(rRemove.resolutionMode, 'remove_reference');
+    assert.equal(rRemove.correctionAudit.action, 'remove_missing_serial_reference');
+
+    // 2. Register missing physical serial (with typo correction) for xfr-restore-physical-2
+    const rReg = await resolveMissingSerialDiscrepancy({
+      reportId: report.reportId!,
+      discrepancyId: restoreTransfer.id,
+      expectedSnapshotVersion: report.snapshotVersion,
+      resolutionMode: 'register_serial',
+      manualSerialNo: 'BAT-XFR-PHYS-2',
+      confirmedByAdmin: true,
+      adminUserId: 'admin_1',
+      reason: 'Entered actual physical serial from dispatch challan',
+    });
+    assert.equal(rReg.resolutionMode, 'register_serial');
+    assert.equal(rReg.serialNo, 'BAT-XFR-PHYS-2');
+    assert.equal(rReg.correctionAudit.action, 'register_missing_serial_master');
+
+    const localAfter = ctx.readDb();
+    const xfr1 = localAfter.branchTransfers.find((t: any) => t.id === 'xfr-1797503874851-8olkl7');
+    const xfr2 = localAfter.branchTransfers.find((t: any) => t.id === 'xfr-restore-physical-2');
+    assert.deepEqual(xfr1.items[0].serialNos, []);
+    assert.deepEqual(xfr2.items[0].serialNos, ['BAT-XFR-PHYS-2']);
+    assert.equal(localAfter.serials['BAT-XFR-PHYS-2'].branchId, 'noida');
+    assert.equal(localAfter.serials['BAT-XFR-PHYS-2'].status, 'in_stock');
+
+    // 3. Re-scan must now report zero branch_transfer missing_serial discrepancies
+    const afterReport = await generateReconciliationReport({ categories: ['battery'] });
+    assert.equal(
+      afterReport.discrepancies.filter(
+        (d) =>
+          d.discrepancyType === 'missing_serial' &&
+          d.missingSerialDetails?.sourceType === 'branch_transfer'
+      ).length,
+      0
+    );
+  } finally {
+    ctx.cleanup();
+  }
+});

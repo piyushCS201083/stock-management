@@ -1138,6 +1138,11 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
                     const stateMeta = CORRECTION_STATE_META[state];
                     const isExpanded = expandedId === item.id;
                     const isCorrectable = item.actionability === 'correctable' && Boolean(item.proposedCorrection);
+                    const hasManualFix =
+                      (item.discrepancyType === 'duplicate_movement' &&
+                        (item.duplicateMovementDetails?.candidates.length || 0) >= 2) ||
+                      (item.discrepancyType === 'missing_serial' &&
+                        Boolean(item.missingSerialDetails));
                     const isBusy = Boolean(submittingIds[item.id]);
                     const itemErr = itemErrors[item.id];
                     const itemAuditId = itemAuditIds[item.id];
@@ -1149,9 +1154,15 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
                           <td className="px-3 py-2 text-slate-700 whitespace-nowrap">{getCategoryMeta(item.category).label}</td>
                           <td className="px-3 py-2 font-mono text-[11px] text-slate-800 whitespace-nowrap">{item.serialNo || '—'}</td>
                           <td className="px-3 py-2 whitespace-nowrap">
-                            <span className={`inline-block px-2 py-0.5 border rounded text-[11px] font-semibold ${stateMeta.className}`}>
-                              {stateMeta.label}
-                            </span>
+                            {hasManualFix && state === 'investigation_required' ? (
+                              <span className="inline-block px-2 py-0.5 border rounded text-[11px] font-semibold bg-sky-50 text-sky-800 border-sky-200">
+                                Manual Fix Ready
+                              </span>
+                            ) : (
+                              <span className={`inline-block px-2 py-0.5 border rounded text-[11px] font-semibold ${stateMeta.className}`}>
+                                {stateMeta.label}
+                              </span>
+                            )}
                           </td>
                           <td className="px-3 py-2 whitespace-nowrap">
                             <span className={`inline-block px-2 py-0.5 border rounded text-[11px] font-semibold ${getSeverityStyle(item.severity)}`}>
@@ -1174,10 +1185,7 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
                               <span>
                                 {isCorrectable
                                   ? 'Review'
-                                  : (item.discrepancyType === 'duplicate_movement' &&
-                                        (item.duplicateMovementDetails?.candidates.length || 0) >= 2) ||
-                                      (item.discrepancyType === 'missing_serial' &&
-                                        Boolean(item.missingSerialDetails))
+                                  : hasManualFix
                                     ? 'Review / Fix'
                                     : 'Details'}
                               </span>
@@ -1254,15 +1262,22 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
                                 </div>
                               ) : (
                                 <div className="space-y-3">
-                                  <div className="bg-purple-50 border border-purple-200 rounded-lg p-3 text-purple-950 space-y-1">
-                                    <div className="font-bold text-[11px] uppercase tracking-wide">
-                                      Investigation Required — Automatic Correction Unavailable
+                                  {!(
+                                    (item.discrepancyType === 'duplicate_movement' &&
+                                      (item.duplicateMovementDetails?.candidates.length || 0) >= 2) ||
+                                    (item.discrepancyType === 'missing_serial' &&
+                                      Boolean(item.missingSerialDetails))
+                                  ) && (
+                                    <div className="bg-purple-50 border border-purple-200 rounded-lg p-3 text-purple-950 space-y-1">
+                                      <div className="font-bold text-[11px] uppercase tracking-wide">
+                                        Investigation Required — Automatic Correction Unavailable
+                                      </div>
+                                      <p className="text-xs text-purple-900">
+                                        {item.investigationReason ||
+                                          'This discrepancy involves ambiguous ownership, historical movement state, or conflicting records and must be investigated manually.'}
+                                      </p>
                                     </div>
-                                    <p className="text-xs text-purple-900">
-                                      {item.investigationReason ||
-                                        'This discrepancy involves ambiguous ownership, historical movement state, or conflicting records and must be investigated manually.'}
-                                    </p>
-                                  </div>
+                                  )}
 
                                   {item.discrepancyType === 'duplicate_movement' &&
                                     item.duplicateMovementDetails &&
