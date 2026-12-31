@@ -23,9 +23,12 @@ import {
 } from '../types/stock';
 import { calculateRecordTotals } from '../utils/storage';
 import {
+  LeadAcidLotMatch,
+  applyLotSelectionToSerialRaw,
   extractActiveOutSearchToken,
   filterAndSortOutSerialMatches,
   resolveActiveOutSearchQuery,
+  resolveMatchedLeadAcidLots,
 } from '../utils/serialSearch';
 import {
   PlusCircle,
@@ -1981,6 +1984,22 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     return matchedSearchSerialItems;
   }, [inStockSerialsForOutModel, activeOutSearchQuery, outSearchShowAll, matchedSearchSerialItems]);
 
+  const primaryMatchedLeadAcidLots = useMemo(() => {
+    if (!isLeadAcidBatteryColumn(effectiveOutSerialModelId)) return [] as LeadAcidLotMatch[];
+    return resolveMatchedLeadAcidLots(
+      inStockSerialsForOutModel,
+      buildSerialList(serialInput),
+      matchedSearchSerialItems,
+      activeOutSearchQuery
+    );
+  }, [
+    effectiveOutSerialModelId,
+    inStockSerialsForOutModel,
+    serialInput,
+    matchedSearchSerialItems,
+    activeOutSearchQuery,
+  ]);
+
   const [currentMatchIndex, setCurrentMatchIndex] = useState<number>(0);
 
   const safePrimaryMatchIndex =
@@ -2355,6 +2374,138 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           serialInput: value,
         };
       })
+    );
+  };
+
+  const applyPrimaryLeadAcidLot = (lot: LeadAcidLotMatch, mode: 'select_all' | 'deselect_all') => {
+    const lotSerialNos = lot.items.map((it) => it.serialNo);
+    const nextList = applyLotSelectionToSerialRaw(serialInput, lotSerialNos, mode, (token) =>
+      Boolean(resolveInStockItemForToken(token, inStockSerialsForOutModel))
+    );
+    setSerialInput(nextList.join(', '));
+    setIsFilteringOutSearch(false);
+    setOutSearchShowAll(false);
+    setCurrentMatchIndex(0);
+    if (mode === 'select_all' && nextList.length > quantity) {
+      setQuantity(nextList.length);
+    }
+  };
+
+  const applyExtraLeadAcidLot = (
+    idx: number,
+    lot: LeadAcidLotMatch,
+    mode: 'select_all' | 'deselect_all'
+  ) => {
+    const lotSerialNos = lot.items.map((it) => it.serialNo);
+    setFilteringExtraOutIdx((prev) => (prev === idx ? null : prev));
+    setExtraOutShowAll((prev) => ({ ...prev, [idx]: false }));
+    setExtraOutMatchIndex((prev) => ({ ...prev, [idx]: 0 }));
+    setExtraOutItems((prev) =>
+      prev.map((item, i) => {
+        if (i !== idx) return item;
+        const rowInStock = getInStockSerialsForModel(
+          item.modelId,
+          isVehicle ? item.batchNo : undefined
+        );
+        const nextList = applyLotSelectionToSerialRaw(
+          item.serialInput || '',
+          lotSerialNos,
+          mode,
+          (token) => Boolean(resolveInStockItemForToken(token, rowInStock))
+        );
+        return {
+          ...item,
+          serialInput: nextList.join(', '),
+          quantity: mode === 'select_all' ? Math.max(item.quantity, nextList.length) : item.quantity,
+        };
+      })
+    );
+  };
+
+  const renderLeadAcidLotQuickSelect = (
+    lots: LeadAcidLotMatch[],
+    pickedSet: Set<string>,
+    onSelectLot: (lot: LeadAcidLotMatch) => void,
+    onDeselectLot: (lot: LeadAcidLotMatch) => void,
+    onToggleSingle: (serialNo: string) => void
+  ): React.ReactNode => {
+    if (!lots || lots.length === 0) return null;
+    return (
+      <div className="p-2 rounded-lg bg-amber-50/90 border border-amber-300 space-y-2">
+        {lots.map((lot) => (
+          <div
+            key={lot.normGroupNo}
+            className="p-2 rounded-md bg-white border border-amber-200 space-y-1.5"
+          >
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <div className="flex items-center flex-wrap gap-1.5 text-[11px]">
+                <Layers className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                <span className="font-bold text-slate-900">
+                  Lot <span className="font-mono text-amber-900">{lot.groupNo}</span>
+                </span>
+                <span className="text-slate-600 font-semibold">
+                  ({lot.items.length} {lot.items.length === 1 ? 'battery' : 'batteries'} in stock ·{' '}
+                  {lot.pickedCount}/{lot.items.length} selected)
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {!lot.allPicked ? (
+                  <button
+                    type="button"
+                    onClick={() => onSelectLot(lot)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-700 active:bg-amber-800 text-white text-[11px] font-bold shadow-2xs transition-colors cursor-pointer"
+                  >
+                    <Check className="w-3 h-3 shrink-0" />
+                    <span>
+                      Select Whole Lot ({lot.items.length})
+                    </span>
+                  </button>
+                ) : (
+                  <div className="inline-flex items-center gap-2">
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-bold">
+                      <CheckCircle2 className="w-3 h-3" />
+                      <span>Whole Lot Selected</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onDeselectLot(lot)}
+                      className="text-[10px] font-bold text-rose-700 hover:text-rose-900 underline cursor-pointer"
+                    >
+                      Remove Lot
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {lot.items.map((item) => {
+                const upper = item.serialNo.trim().toUpperCase();
+                const isItemPicked = pickedSet.has(upper);
+                const isTrigger = lot.triggerSerials.some(
+                  (t) => t.trim().toUpperCase() === upper
+                );
+                return (
+                  <button
+                    key={item.serialNo}
+                    type="button"
+                    onClick={() => onToggleSingle(item.serialNo)}
+                    className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-bold border cursor-pointer transition-colors ${
+                      isItemPicked
+                        ? 'bg-emerald-600 text-white border-emerald-700'
+                        : isTrigger
+                        ? 'bg-yellow-200 text-slate-950 border-amber-500 ring-1 ring-amber-400'
+                        : 'bg-amber-50 text-amber-950 border-amber-300 hover:bg-amber-100'
+                    }`}
+                  >
+                    {isItemPicked ? '✓ ' : ''}
+                    {item.serialNo}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+      </div>
     );
   };
 
@@ -5797,6 +5948,19 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                 })}
                               </div>
                             )}
+                            {isLeadAcidBatteryColumn(extra.modelId) &&
+                              renderLeadAcidLotQuickSelect(
+                                resolveMatchedLeadAcidLots(
+                                  extraInStockSerials,
+                                  extraTokens,
+                                  extraMatchedSerials,
+                                  extraSearchQuery
+                                ),
+                                extraPickedSet,
+                                (lot) => applyExtraLeadAcidLot(idx, lot, 'select_all'),
+                                (lot) => applyExtraLeadAcidLot(idx, lot, 'deselect_all'),
+                                (sn) => toggleExtraOutSerialChip(idx, sn)
+                              )}
                           </div>
 
                           <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 min-w-0">
@@ -6086,6 +6250,13 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                         );
                       })}
                     </div>
+                  )}
+                  {renderLeadAcidLotQuickSelect(
+                    primaryMatchedLeadAcidLots,
+                    new Set(buildSerialList(serialInput)),
+                    (lot) => applyPrimaryLeadAcidLot(lot, 'select_all'),
+                    (lot) => applyPrimaryLeadAcidLot(lot, 'deselect_all'),
+                    toggleOutSerialChip
                   )}
                 </div>
 
@@ -7726,6 +7897,13 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                         })}
                       </div>
                     )}
+                    {renderLeadAcidLotQuickSelect(
+                      primaryMatchedLeadAcidLots,
+                      new Set(buildSerialList(serialInput)),
+                      (lot) => applyPrimaryLeadAcidLot(lot, 'select_all'),
+                      (lot) => applyPrimaryLeadAcidLot(lot, 'deselect_all'),
+                      toggleOutSerialChip
+                    )}
                   </div>
                 )}
 
@@ -9333,6 +9511,19 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                 })}
                               </div>
                             )}
+                            {isLeadAcidBatteryColumn(extra.modelId) &&
+                              renderLeadAcidLotQuickSelect(
+                                resolveMatchedLeadAcidLots(
+                                  extraInStockSerials,
+                                  extraTokens,
+                                  extraMatchedSerials,
+                                  extraSearchQuery
+                                ),
+                                extraPickedSet,
+                                (lot) => applyExtraLeadAcidLot(idx, lot, 'select_all'),
+                                (lot) => applyExtraLeadAcidLot(idx, lot, 'deselect_all'),
+                                (sn) => toggleExtraOutSerialChip(idx, sn)
+                              )}
                           </div>
 
                           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 min-w-0">

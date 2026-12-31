@@ -20,10 +20,12 @@ import {
   saveVehicleSerialWithStatus,
 } from '../server/db.ts';
 import {
+  applyLotSelectionToSerialRaw,
   extractActiveOutSearchToken,
   filterAndSortOutSerialMatches,
   matchesSerialSearchQuery,
   resolveActiveOutSearchQuery,
+  resolveMatchedLeadAcidLots,
 } from '../src/utils/serialSearch.ts';
 
 class StrictSerialMockPgPool {
@@ -655,4 +657,58 @@ test('Outward serial search matches last 3 digits, ranks suffix matches first, a
   // Compact digit match ignoring hyphens also works
   assert.equal(matchesSerialSearchQuery(leadAcidSerials[1], '600105'), true);
 });
+
+test('Lead Acid lot resolver surfaces all 5 batteries in the lot from any searched or selected serial and toggles whole lot cleanly', () => {
+  const lot1 = ['LAB-101', 'LAB-102', 'LAB-103', 'LAB-104', 'LAB-105'].map((sn) =>
+    makeSerial(sn, { modelId: 'lead_acid', modelName: 'Lead Acid Battery', groupNo: 'GRP-LEAD-01' })
+  );
+  const lot2 = ['LAB-201', 'LAB-202', 'LAB-203', 'LAB-204', 'LAB-205'].map((sn) =>
+    makeSerial(sn, { modelId: 'lead_acid', modelName: 'Lead Acid Battery', groupNo: 'GRP-LEAD-02' })
+  );
+  const allInStock = [...lot1, ...lot2];
+  const exactSet = new Set(allInStock.map((s) => s.serialNo.toUpperCase()));
+  const isExact = (t: string) => exactSet.has(t.trim().toUpperCase());
+
+  // 1) Searching last 3 digits "103" resolves GRP-LEAD-01 (all 5 serials)
+  const searchMatches = filterAndSortOutSerialMatches(allInStock, '103');
+  const lotsFromSearch = resolveMatchedLeadAcidLots(allInStock, [], searchMatches, '103');
+  assert.equal(lotsFromSearch.length, 1);
+  assert.equal(lotsFromSearch[0].groupNo, 'GRP-LEAD-01');
+  assert.deepEqual(
+    lotsFromSearch[0].items.map((i) => i.serialNo),
+    ['LAB-101', 'LAB-102', 'LAB-103', 'LAB-104', 'LAB-105']
+  );
+  assert.equal(lotsFromSearch[0].allPicked, false);
+
+  // 2) Selecting the matched serial "LAB-103" keeps GRP-LEAD-01 visible with 1/5 picked
+  const lotsAfterClick = resolveMatchedLeadAcidLots(allInStock, ['LAB-103'], [], '');
+  assert.equal(lotsAfterClick.length, 1);
+  assert.equal(lotsAfterClick[0].pickedCount, 1);
+  assert.equal(lotsAfterClick[0].allPicked, false);
+
+  // 3) Clicking "Select Whole Lot (5)" while partial "103" or picked "LAB-201, 103" is in input selects all 5 without losing prior lot selections
+  const selectedAll = applyLotSelectionToSerialRaw(
+    'LAB-201, 103',
+    lotsFromSearch[0].items.map((i) => i.serialNo),
+    'select_all',
+    isExact
+  );
+  assert.deepEqual(selectedAll, ['LAB-201', 'LAB-101', 'LAB-102', 'LAB-103', 'LAB-104', 'LAB-105']);
+
+  const lotsAllPicked = resolveMatchedLeadAcidLots(allInStock, selectedAll, [], '');
+  const grp1 = lotsAllPicked.find((l) => l.groupNo === 'GRP-LEAD-01');
+  assert.ok(grp1);
+  assert.equal(grp1.pickedCount, 5);
+  assert.equal(grp1.allPicked, true);
+
+  // 4) Removing lot deselects only GRP-LEAD-01 while preserving LAB-201
+  const afterRemove = applyLotSelectionToSerialRaw(
+    selectedAll.join(', '),
+    grp1.items.map((i) => i.serialNo),
+    'deselect_all',
+    isExact
+  );
+  assert.deepEqual(afterRemove, ['LAB-201']);
+});
+
 
