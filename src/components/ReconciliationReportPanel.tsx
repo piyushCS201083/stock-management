@@ -35,6 +35,7 @@ import {
   apiFetchReconciliationReport,
   apiResolveAllDiscrepancies,
   apiResolveDuplicateMovement,
+  apiResolveLocationMismatch,
   apiResolveMissingSerial,
 } from '../services/api';
 
@@ -154,6 +155,10 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
     id: string;
     mode: 'remove_reference' | 'register_serial';
   } | null>(null);
+  const [locConfirmAction, setLocConfirmAction] = useState<{
+    id: string;
+    mode: 'move_serial_to_expected' | 'remove_transfer_reference';
+  } | null>(null);
 
   // Bulk confirmed reconciliation action state
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -218,6 +223,7 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
     setDupConfirmOpenId(null);
     setMissingSerialInputs({});
     setMissingConfirmAction(null);
+    setLocConfirmAction(null);
     setResolveAllOpen(false);
     setResolveAllPreview(null);
     setResolveAllConfirmText('');
@@ -535,6 +541,79 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
       resolutionMode === 'remove_reference'
         ? `Removed stale reference ${details.refId} (${details.missingSerialNo}) (Audit: ${auditId}). Refreshing report...`
         : `Registered missing serial ${res.serialNo || typedSerial} (Audit: ${auditId}). Refreshing report...`;
+    setApplyBanner({ message: msg, auditId });
+    onShowToast(msg);
+    onDataReload();
+    await loadReport();
+    if (viewMode === 'audits') {
+      await loadAudits();
+    }
+  };
+
+  const handleResolveLocationMismatch = async (
+    item: ReconciliationReportItem,
+    resolutionMode: 'move_serial_to_expected' | 'remove_transfer_reference'
+  ) => {
+    const details = item.locationMismatchDetails;
+    if (!report?.reportId || !details) {
+      setItemErrors((prev) => ({
+        ...prev,
+        [item.id]: 'Missing location mismatch details. Refresh the report first.',
+      }));
+      return;
+    }
+    if (submittingIds[item.id] || staleReportDetected) return;
+
+    setSubmittingIds((prev) => ({ ...prev, [item.id]: true }));
+    setItemErrors((prev) => {
+      const next = { ...prev };
+      delete next[item.id];
+      return next;
+    });
+
+    const res = await apiResolveLocationMismatch(adminToken, {
+      reportId: report.reportId,
+      discrepancyId: item.id,
+      expectedSnapshotVersion: report.snapshotVersion,
+      resolutionMode,
+      confirmedByAdmin: true,
+      reason:
+        itemReasons[item.id]?.trim() ||
+        (resolutionMode === 'move_serial_to_expected'
+          ? `Moved serial ${details.serialNo} from ${getBranchName(details.currentBranchId)} to ${getBranchName(details.expectedBranchId)} (${details.refLabel})`
+          : `Kept serial ${details.serialNo} at ${getBranchName(details.currentBranchId)} and removed conflicting reference from ${details.refLabel}`),
+    });
+
+    setSubmittingIds((prev) => ({ ...prev, [item.id]: false }));
+    setLocConfirmAction(null);
+
+    if (res.unauthorized) {
+      onUnauthorized?.();
+      return;
+    }
+
+    if (!res.success || !res.correctionAudit) {
+      const nextState: ReconciliationCorrectionState = res.stale
+        ? 'stale_report'
+        : 'correction_failed';
+      setItemStates((prev) => ({ ...prev, [item.id]: nextState }));
+      setItemErrors((prev) => ({
+        ...prev,
+        [item.id]: res.error || 'Failed to resolve location mismatch discrepancy',
+      }));
+      if (res.stale) {
+        setStaleReportDetected(true);
+      }
+      return;
+    }
+
+    const auditId = res.correctionAudit.correctionId;
+    setItemStates((prev) => ({ ...prev, [item.id]: 'successfully_corrected' }));
+    setItemAuditIds((prev) => ({ ...prev, [item.id]: auditId }));
+    const msg =
+      resolutionMode === 'move_serial_to_expected'
+        ? `Moved serial ${details.serialNo} to ${getBranchName(details.expectedBranchId)} (Audit: ${auditId}). Refreshing report...`
+        : `Removed conflicting reference ${details.refId} for ${details.serialNo} (Audit: ${auditId}). Refreshing report...`;
     setApplyBanner({ message: msg, auditId });
     onShowToast(msg);
     onDataReload();
@@ -1429,7 +1508,9 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
                       (item.discrepancyType === 'duplicate_movement' &&
                         (item.duplicateMovementDetails?.candidates.length || 0) >= 2) ||
                       (item.discrepancyType === 'missing_serial' &&
-                        Boolean(item.missingSerialDetails));
+                        Boolean(item.missingSerialDetails)) ||
+                      (item.discrepancyType === 'location_mismatch' &&
+                        Boolean(item.locationMismatchDetails));
                     const isBusy = Boolean(submittingIds[item.id]);
                     const itemErr = itemErrors[item.id];
                     const itemAuditId = itemAuditIds[item.id];
@@ -1553,7 +1634,9 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
                                     (item.discrepancyType === 'duplicate_movement' &&
                                       (item.duplicateMovementDetails?.candidates.length || 0) >= 2) ||
                                     (item.discrepancyType === 'missing_serial' &&
-                                      Boolean(item.missingSerialDetails))
+                                      Boolean(item.missingSerialDetails)) ||
+                                    (item.discrepancyType === 'location_mismatch' &&
+                                      Boolean(item.locationMismatchDetails))
                                   ) && (
                                     <div className="bg-purple-50 border border-purple-200 rounded-lg p-3 text-purple-950 space-y-1">
                                       <div className="font-bold text-[11px] uppercase tracking-wide">
@@ -1931,6 +2014,172 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
                                         Slot closing stock is higher than active serial count. Either inward/assign the missing physical serial number(s) for this model, or click <strong>Delete Serial-Less Stock</strong> in the toolbar above to align ledger stock with active serials.
                                       </div>
                                     )}
+
+                                  {item.discrepancyType === 'location_mismatch' &&
+                                    item.locationMismatchDetails && (() => {
+                                      const ld = item.locationMismatchDetails;
+                                      const curName = getBranchName(ld.currentBranchId);
+                                      const expName = getBranchName(ld.expectedBranchId);
+                                      const confirmAction =
+                                        locConfirmAction?.id === item.id ? locConfirmAction.mode : null;
+
+                                      return (
+                                        <div className="bg-white border border-slate-200 rounded-lg p-3 space-y-3">
+                                          <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <div className="text-[11px] font-bold text-slate-800 uppercase tracking-wide">
+                                              Manual Location Mismatch Resolution ({ld.refLabel})
+                                            </div>
+                                            <span className="text-[11px] text-slate-500">
+                                              Confirm physical location to align master &amp; transfer records
+                                            </span>
+                                          </div>
+
+                                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-[11px] bg-slate-50 border border-slate-200 rounded-lg p-2.5">
+                                            <div className="space-y-1">
+                                              <div>
+                                                <span className="text-slate-500">Serial No:</span>{' '}
+                                                <span className="font-mono font-semibold text-slate-900">{ld.serialNo}</span>
+                                              </div>
+                                              <div>
+                                                <span className="text-slate-500">Current Master Branch:</span>{' '}
+                                                <span className="font-semibold text-rose-700">{curName}</span>
+                                              </div>
+                                              <div>
+                                                <span className="text-slate-500">Expected Branch:</span>{' '}
+                                                <span className="font-semibold text-emerald-700">{expName}</span>
+                                              </div>
+                                            </div>
+                                            <div className="space-y-1">
+                                              <div>
+                                                <span className="text-slate-500">Reference:</span>{' '}
+                                                <span className="font-semibold text-slate-800">{ld.refLabel}</span>
+                                                {ld.eventDate ? ` · Date: ${ld.eventDate}` : ''}
+                                              </div>
+                                              {ld.sourceType === 'branch_transfer' && (
+                                                <div className="text-slate-600">
+                                                  Transfer: {getBranchName(ld.fromBranchId)} → {getBranchName(ld.toBranchId)} ({ld.transferReceived ? 'Received' : 'Pending'})
+                                                </div>
+                                              )}
+                                            </div>
+                                          </div>
+
+                                          <div>
+                                            <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                                              Optional Admin Note / Reason
+                                            </label>
+                                            <input
+                                              type="text"
+                                              value={itemReasons[item.id] || ''}
+                                              onChange={(e) =>
+                                                setItemReasons((prev) => ({
+                                                  ...prev,
+                                                  [item.id]: e.target.value,
+                                                }))
+                                              }
+                                              placeholder="e.g., Physical unit verified at destination branch / stale transfer..."
+                                              disabled={isBusy || state === 'successfully_corrected'}
+                                              className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-slate-500"
+                                            />
+                                          </div>
+
+                                          <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5">
+                                            <strong>Option 1 (Move Serial):</strong> Updates serial <span className="font-mono">{ld.serialNo}</span> location to <strong>{expName}</strong>.
+                                            {ld.sourceType === 'branch_transfer' && (
+                                              <>
+                                                {' '}
+                                                <strong>Option 2 (Keep &amp; Remove Ref):</strong> Keeps serial at <strong>{curName}</strong> and removes the conflicting reference from transfer <span className="font-mono">{ld.refId}</span>.
+                                              </>
+                                            )}
+                                          </div>
+
+                                          <div className="flex flex-wrap items-center justify-end gap-2">
+                                            {!confirmAction ? (
+                                              <>
+                                                {ld.sourceType === 'branch_transfer' && (
+                                                  <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                      setLocConfirmAction({
+                                                        id: item.id,
+                                                        mode: 'remove_transfer_reference',
+                                                      })
+                                                    }
+                                                    disabled={
+                                                      isBusy ||
+                                                      staleReportDetected ||
+                                                      state === 'successfully_corrected' ||
+                                                      state === 'stale_report'
+                                                    }
+                                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-700 text-white text-xs font-semibold hover:bg-rose-800 disabled:opacity-40 cursor-pointer"
+                                                  >
+                                                    <Trash2 className="w-3.5 h-3.5" />
+                                                    <span>Keep at {curName} &amp; Remove Transfer Ref</span>
+                                                  </button>
+                                                )}
+                                                <button
+                                                  type="button"
+                                                  onClick={() =>
+                                                    setLocConfirmAction({
+                                                      id: item.id,
+                                                      mode: 'move_serial_to_expected',
+                                                    })
+                                                  }
+                                                  disabled={
+                                                    isBusy ||
+                                                    staleReportDetected ||
+                                                    state === 'successfully_corrected' ||
+                                                    state === 'stale_report'
+                                                  }
+                                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-semibold hover:bg-emerald-800 disabled:opacity-40 cursor-pointer"
+                                                >
+                                                  <ShieldCheck className="w-3.5 h-3.5" />
+                                                  <span>Move Serial to {expName}</span>
+                                                </button>
+                                              </>
+                                            ) : (
+                                              <>
+                                                <span className="text-[11px] font-semibold text-slate-800 mr-1">
+                                                  {confirmAction === 'remove_transfer_reference'
+                                                    ? `Keep "${ld.serialNo}" at ${curName} and remove from ${ld.refId}?`
+                                                    : `Update "${ld.serialNo}" branch to ${expName}?`}
+                                                </span>
+                                                <button
+                                                  type="button"
+                                                  onClick={() => setLocConfirmAction(null)}
+                                                  disabled={isBusy}
+                                                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                                                >
+                                                  Cancel
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  onClick={() => handleResolveLocationMismatch(item, confirmAction)}
+                                                  disabled={isBusy}
+                                                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-white text-xs font-semibold disabled:opacity-40 cursor-pointer ${
+                                                    confirmAction === 'remove_transfer_reference'
+                                                      ? 'bg-rose-700 hover:bg-rose-800'
+                                                      : 'bg-emerald-700 hover:bg-emerald-800'
+                                                  }`}
+                                                >
+                                                  {confirmAction === 'remove_transfer_reference' ? (
+                                                    <Trash2 className="w-3.5 h-3.5" />
+                                                  ) : (
+                                                    <ShieldCheck className="w-3.5 h-3.5" />
+                                                  )}
+                                                  <span>
+                                                    {isBusy
+                                                      ? 'Applying...'
+                                                      : confirmAction === 'remove_transfer_reference'
+                                                      ? 'Confirm Remove Ref'
+                                                      : 'Confirm Move'}
+                                                  </span>
+                                                </button>
+                                              </>
+                                            )}
+                                          </div>
+                                        </div>
+                                      );
+                                    })()}
                                 </div>
                               )}
 

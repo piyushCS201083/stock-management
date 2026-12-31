@@ -991,6 +991,8 @@ export interface ReconciliationCorrectionAuditRecord {
     | 'remove_duplicate_movement'
     | 'remove_missing_serial_reference'
     | 'register_missing_serial_master'
+    | 'resolve_location_mismatch_move_serial'
+    | 'resolve_location_mismatch_remove_transfer_ref'
     | 'resolve_all_discrepancies_and_undo';
   originalValues: Record<string, any>;
   correctedValues: Record<string, any>;
@@ -1066,6 +1068,19 @@ export interface MissingSerialDetails {
   transferReceived?: boolean;
 }
 
+export interface LocationMismatchDetails {
+  sourceType: 'branch_transfer' | 'factory_component';
+  refId: string;
+  refLabel: string;
+  serialNo: string;
+  currentBranchId: string;
+  expectedBranchId: string;
+  fromBranchId?: string;
+  toBranchId?: string;
+  transferReceived?: boolean;
+  eventDate?: string | null;
+}
+
 export interface ReconciliationReportFilter {
   categories?: StockCategoryId[];
   branchId?: string;
@@ -1103,6 +1118,7 @@ export interface ReconciliationReportItem {
   investigationReason?: string;
   duplicateMovementDetails?: DuplicateMovementDetails;
   missingSerialDetails?: MissingSerialDetails;
+  locationMismatchDetails?: LocationMismatchDetails;
 }
 
 export interface ReconciliationSlotSummary {

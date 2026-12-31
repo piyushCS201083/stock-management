@@ -121,6 +121,7 @@ import {
   approveAndApplyReconciliationCorrection,
   resolveDuplicateMovementDiscrepancy,
   resolveMissingSerialDiscrepancy,
+  resolveLocationMismatchDiscrepancy,
   resolveAllDiscrepanciesAndUndo,
   getReconciliationCorrectionAudits,
   ReconciliationReadError,
@@ -1572,6 +1573,50 @@ app.post(
       });
     } catch (err: any) {
       sendReconciliationError(res, err, 'Missing serial resolution failed');
+    }
+  }
+);
+
+app.post(
+  '/api/admin/reconciliation/resolve-location-mismatch',
+  requireAdmin,
+  async (req: express.Request & { admin?: AdminTokenClaims }, res) => {
+    try {
+      const outcome = await resolveLocationMismatchDiscrepancy({
+        reportId: typeof req.body?.reportId === 'string' ? req.body.reportId.trim() : '',
+        discrepancyId:
+          typeof req.body?.discrepancyId === 'string' ? req.body.discrepancyId.trim() : '',
+        expectedSnapshotVersion:
+          typeof req.body?.expectedSnapshotVersion === 'string'
+            ? req.body.expectedSnapshotVersion.trim()
+            : undefined,
+        resolutionMode:
+          req.body?.resolutionMode === 'remove_transfer_reference'
+            ? 'remove_transfer_reference'
+            : 'move_serial_to_expected',
+        confirmedByAdmin: req.body?.confirmedByAdmin === true,
+        adminUserId: req.admin?.sub || 'admin',
+        reason: typeof req.body?.reason === 'string' ? req.body.reason.trim() : undefined,
+      });
+
+      broadcastRealtime('PERMANENT_SYNC_COMPLETE', {
+        correctionAuditId: outcome.correctionAudit.correctionId,
+      });
+
+      const dbMeta = getDbResponseMeta();
+      res.json({
+        success: true,
+        correctionAudit: outcome.correctionAudit,
+        reportId: outcome.reportId,
+        discrepancyId: outcome.discrepancyId,
+        category: outcome.category,
+        resolutionMode: outcome.resolutionMode,
+        serialNo: outcome.serialNo,
+        ...dbMeta,
+        persistedToRemote: outcome.persistedToRemote,
+      });
+    } catch (err: any) {
+      sendReconciliationError(res, err, 'Location mismatch resolution failed');
     }
   }
 );

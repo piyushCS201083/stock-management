@@ -21522,6 +21522,15 @@ export async function generateReconciliationReport(
           description: `Factory-only component "${normSn}" (${category}) is assigned to "${rawBranch}" instead of "${FACTORY_BRANCH_ID}".`,
           relatedTransactionRef: key,
           eventDate: item.outwardDate || item.inwardDate || null,
+          locationMismatchDetails: {
+            sourceType: 'factory_component',
+            refId: key,
+            refLabel: `Serial ${normSn}`,
+            serialNo: normSn,
+            currentBranchId: rawBranch,
+            expectedBranchId: FACTORY_BRANCH_ID,
+            eventDate: item.outwardDate || item.inwardDate || null,
+          },
         });
       }
 
@@ -22127,6 +22136,18 @@ export async function generateReconciliationReport(
               description: `Pending transfer "${trf.id}" dispatches serial "${sn}" from "${trf.fromBranchId}", but master record places it at "${masterBranch}".`,
               relatedTransactionRef: trf.id,
               eventDate: trf.date || null,
+              locationMismatchDetails: {
+                sourceType: 'branch_transfer',
+                refId: trf.id,
+                refLabel: `Transfer ${trf.id}`,
+                serialNo: sn,
+                currentBranchId: masterBranch,
+                expectedBranchId: trf.fromBranchId,
+                fromBranchId: trf.fromBranchId,
+                toBranchId: trf.toBranchId,
+                transferReceived: false,
+                eventDate: trf.date || null,
+              },
             });
           }
         } else if (item.received && !item.discarded && master.status !== 'dispatched' && masterBranch === trf.fromBranchId && !isFactoryComponentCategory(cat)) {
@@ -22159,6 +22180,18 @@ export async function generateReconciliationReport(
               description: `Serial "${sn}" was received at "${trf.toBranchId}" (transfer "${trf.id}") but remains active at source branch "${trf.fromBranchId}".`,
               relatedTransactionRef: trf.id,
               eventDate: trf.date || null,
+              locationMismatchDetails: {
+                sourceType: 'branch_transfer',
+                refId: trf.id,
+                refLabel: `Transfer ${trf.id}`,
+                serialNo: sn,
+                currentBranchId: masterBranch,
+                expectedBranchId: trf.toBranchId,
+                fromBranchId: trf.fromBranchId,
+                toBranchId: trf.toBranchId,
+                transferReceived: true,
+                eventDate: trf.date || null,
+              },
             });
           }
         }
@@ -24461,6 +24494,575 @@ export async function resolveMissingSerialDiscrepancy(options: {
   });
 }
 
+export async function resolveLocationMismatchDiscrepancy(options: {
+  reportId: string;
+  discrepancyId: string;
+  expectedSnapshotVersion?: string;
+  resolutionMode: 'move_serial_to_expected' | 'remove_transfer_reference';
+  confirmedByAdmin: boolean;
+  adminUserId: string;
+  reason?: string;
+}): Promise<{
+  correctionAudit: ReconciliationCorrectionAuditRecord;
+  reportId: string;
+  discrepancyId: string;
+  category: StockCategoryId;
+  resolutionMode: 'move_serial_to_expected' | 'remove_transfer_reference';
+  serialNo: string;
+  persistedToRemote: boolean;
+}> {
+  if (!options.adminUserId || !options.adminUserId.trim()) {
+    throw new ReconciliationValidationError('Authenticated admin user ID is required.');
+  }
+  if (options.confirmedByAdmin !== true) {
+    throw new ReconciliationValidationError(
+      'Explicit admin confirmation (confirmedByAdmin: true) is required to resolve location mismatch discrepancies.'
+    );
+  }
+  const reportId = String(options.reportId || '').trim();
+  const discrepancyId = String(options.discrepancyId || '').trim();
+  const expectedSnapshotVersion = options.expectedSnapshotVersion
+    ? String(options.expectedSnapshotVersion).trim()
+    : undefined;
+  const resolutionMode = options.resolutionMode;
+
+  if (!reportId || !discrepancyId) {
+    throw new ReconciliationValidationError('reportId and discrepancyId are required.');
+  }
+  if (
+    resolutionMode !== 'move_serial_to_expected' &&
+    resolutionMode !== 'remove_transfer_reference'
+  ) {
+    throw new ReconciliationValidationError(
+      'resolutionMode must be either "move_serial_to_expected" or "remove_transfer_reference".'
+    );
+  }
+
+  const cachedReport = getCachedReconciliationReport(reportId);
+  if (!cachedReport) {
+    throw new ReconciliationStaleReportError(
+      `Reconciliation report "${reportId}" was not found or has expired. Refresh the report before retrying.`
+    );
+  }
+  if (expectedSnapshotVersion && cachedReport.snapshotVersion !== expectedSnapshotVersion) {
+    throw new ReconciliationStaleReportError(
+      'Reconciliation snapshot version does not match the report. Refresh the report before retrying.'
+    );
+  }
+
+  const targetItem = cachedReport.itemsById.get(discrepancyId);
+  if (!targetItem) {
+    throw new ReconciliationValidationError(
+      `Discrepancy "${discrepancyId}" does not exist in reconciliation report "${reportId}".`
+    );
+  }
+  if (targetItem.discrepancyType !== 'location_mismatch' || !targetItem.locationMismatchDetails) {
+    throw new ReconciliationValidationError(
+      `Discrepancy "${discrepancyId}" does not contain resolvable location mismatch details.`
+    );
+  }
+
+  const details = targetItem.locationMismatchDetails;
+  if (resolutionMode === 'remove_transfer_reference' && details.sourceType !== 'branch_transfer') {
+    throw new ReconciliationValidationError(
+      'Only branch_transfer location mismatches can remove a transfer reference.'
+    );
+  }
+
+  const category = targetItem.category;
+  const normSn = String(details.serialNo || '').trim().toUpperCase();
+  const catLocks = getCategoryLockKeysForReconciliation(category);
+  const lockKeys = sortDbLockKeysCanonical(
+    Array.from(
+      new Set([
+        catLocks.serialLockKey,
+        ...(details.sourceType === 'branch_transfer' ? ['meta:branch_transfers'] : []),
+        ...(category === 'charger' ? ['meta:charger_boxes'] : []),
+      ])
+    )
+  );
+
+  const correctedAt = new Date().toISOString();
+  const correctionId = `corr_loc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const adminReason =
+    options.reason?.trim() ||
+    (resolutionMode === 'move_serial_to_expected'
+      ? `Manual admin update: moved serial "${normSn}" from "${details.currentBranchId}" to "${details.expectedBranchId}" (${details.refLabel}).`
+      : `Manual admin cleanup: kept serial "${normSn}" at "${details.currentBranchId}" and removed conflicting transfer reference from ${details.refLabel}.`);
+
+  const findMasterKeyAndItem = (
+    serialsMap: Record<string, BatterySerialItem>
+  ): { key: string; item: BatterySerialItem } => {
+    const exact = serialsMap[normSn];
+    if (exact) return { key: normSn, item: deepCloneJson(exact) };
+    for (const [k, v] of Object.entries(serialsMap)) {
+      if (
+        v &&
+        (String(k || '').trim().toUpperCase() === normSn ||
+          String(v.serialNo || '').trim().toUpperCase() === normSn)
+      ) {
+        return { key: k, item: deepCloneJson(v) };
+      }
+    }
+    throw new ReconciliationStaleReportError(
+      `Serial "${normSn}" was not found in ${category} master records. Refresh the report.`
+    );
+  };
+
+  const applyMoveSerial = (
+    serialsMap: Record<string, BatterySerialItem>
+  ): {
+    targetKey: string;
+    origItem: BatterySerialItem;
+    updatedItem: BatterySerialItem;
+    nextSerialsMap: Record<string, BatterySerialItem>;
+  } => {
+    const found = findMasterKeyAndItem(serialsMap);
+    const origBranch = resolveSerialBranchIdServer(found.item, category);
+    if (origBranch !== details.currentBranchId) {
+      throw new ReconciliationStaleReportError(
+        `Serial "${normSn}" branch changed from "${details.currentBranchId}" to "${origBranch}". Refresh the report.`
+      );
+    }
+    const targetBranchName =
+      BRANCHES.find((b) => b.id === details.expectedBranchId)?.name || details.expectedBranchId;
+    const updatedItem: BatterySerialItem = {
+      ...found.item,
+      branchId: details.expectedBranchId,
+      ...(found.item.status !== 'dispatched' ? { currentHolderOrLocation: targetBranchName } : {}),
+      lastUpdatedBy: options.adminUserId.trim(),
+      lastModified: correctedAt,
+      updatedAt: correctedAt,
+    };
+    return {
+      targetKey: found.key,
+      origItem: found.item,
+      updatedItem,
+      nextSerialsMap: { ...serialsMap, [found.key]: updatedItem },
+    };
+  };
+
+  const applyRemoveTransferRef = (
+    origTransfers: BranchTransfer[]
+  ): {
+    origTransfer: BranchTransfer;
+    nextTransfers: BranchTransfer[];
+    transferRemoved: boolean;
+  } => {
+    const trfIdx = origTransfers.findIndex((t) => t && t.id === details.refId);
+    if (trfIdx < 0) {
+      throw new ReconciliationStaleReportError(
+        `Transfer "${details.refId}" no longer exists. Refresh the report.`
+      );
+    }
+    const origTransfer = origTransfers[trfIdx];
+    let matched = false;
+    let remainingTracked = 0;
+    const nextItems = (origTransfer.items || []).map((it) => {
+      if (!it) return it;
+      const origSns = Array.isArray(it.serialNos) ? it.serialNos : [];
+      const origDets = Array.isArray(it.serialDetails) ? it.serialDetails : [];
+      const hasSns = origSns.some((s) => String(s || '').trim().toUpperCase() === normSn);
+      const hasDets = origDets.some((d) => String(d?.serialNo || '').trim().toUpperCase() === normSn);
+      if (!hasSns && !hasDets) {
+        remainingTracked += Math.max(origSns.length, origDets.length);
+        return it;
+      }
+      matched = true;
+      const keptSns = origSns.filter((s) => String(s || '').trim().toUpperCase() !== normSn);
+      const keptDets = origDets.filter((d) => String(d?.serialNo || '').trim().toUpperCase() !== normSn);
+      remainingTracked += Math.max(keptSns.length, keptDets.length);
+      return {
+        ...it,
+        serialNos: keptSns,
+        serialDetails: keptDets,
+      };
+    });
+    if (!matched) {
+      throw new ReconciliationStaleReportError(
+        `Transfer "${details.refId}" no longer references serial "${normSn}". Refresh the report.`
+      );
+    }
+
+    const isUnreceived =
+      origTransfer.status === 'pending' &&
+      nextItems.every((i) => !i?.received && !i?.discarded);
+    if (isUnreceived && remainingTracked === 0) {
+      return {
+        origTransfer: deepCloneJson(origTransfer),
+        nextTransfers: origTransfers.filter((_, idx) => idx !== trfIdx),
+        transferRemoved: true,
+      };
+    }
+
+    const totalItems = nextItems.length;
+    const resolvedItems = nextItems.filter((i) => i?.received || i?.discarded).length;
+    const expectedStatus: BranchTransfer['status'] =
+      totalItems > 0 && resolvedItems === totalItems
+        ? 'received'
+        : resolvedItems > 0
+        ? 'partial'
+        : 'pending';
+    const nextTransfers = origTransfers.slice();
+    nextTransfers[trfIdx] = { ...origTransfer, items: nextItems, status: expectedStatus };
+    return {
+      origTransfer: deepCloneJson(origTransfer),
+      nextTransfers,
+      transferRemoved: false,
+    };
+  };
+
+  return withOrderedDbKeyLocks(lockKeys, async () => {
+    await assertRemoteDbReadyIfConfigured();
+
+    const alreadyApplied = await checkDuplicateCorrectionAuditExists(reportId, discrepancyId);
+    if (alreadyApplied) {
+      throw new ReconciliationConflictError(
+        `Discrepancy "${discrepancyId}" from report "${reportId}" has already been resolved.`
+      );
+    }
+
+    const buildAudit = (
+      originalValues: Record<string, any>,
+      correctedValues: Record<string, any>
+    ): ReconciliationCorrectionAuditRecord => ({
+      correctionId,
+      reportId,
+      discrepancyId,
+      category,
+      modelId: targetItem.modelId,
+      modelName: targetItem.modelName,
+      serialNo: normSn,
+      action:
+        resolutionMode === 'move_serial_to_expected'
+          ? 'resolve_location_mismatch_move_serial'
+          : 'resolve_location_mismatch_remove_transfer_ref',
+      originalValues,
+      correctedValues,
+      adminUserId: options.adminUserId.trim(),
+      approvedAt: correctedAt,
+      correctedAt,
+      reason: adminReason,
+      relatedTransactionRef: details.refId,
+      snapshotVersion: cachedReport.snapshotVersion,
+    });
+
+    let correctionAudit!: ReconciliationCorrectionAuditRecord;
+    let persistedToRemote = false;
+
+    // PATH A: PostgreSQL direct transaction
+    if (isPostgresConnected && pgPool) {
+      const activeCtx = pgTxStorage.getStore();
+      if (activeCtx) {
+        await ensurePgSharedMaintenanceLock(activeCtx.client, activeCtx, details.refId);
+      }
+      const readPgMeta = async <T>(key: string, fallback: T): Promise<{ exists: boolean; data: T }> => {
+        const res = await pgQueryWithRetry(
+          `SELECT data FROM battery_metadata WHERE key = $1 FOR UPDATE`,
+          [key]
+        );
+        if (res.rows.length === 0) return { exists: false, data: fallback };
+        return { exists: true, data: deepCloneJson(res.rows[0].data) as T };
+      };
+      const writePgMeta = async (
+        key: string,
+        expectedExists: boolean,
+        expectedData: any,
+        nextData: any
+      ) => {
+        if (!expectedExists) {
+          await pgQueryWithRetry(
+            `INSERT INTO battery_metadata (key, data, updated_at) VALUES ($1, $2::jsonb, $3)`,
+            [key, JSON.stringify(nextData), correctedAt]
+          );
+          return;
+        }
+        const upd = await pgQueryWithRetry(
+          `UPDATE battery_metadata SET data = $2::jsonb, updated_at = $3 WHERE key = $1 AND data IS NOT DISTINCT FROM $4::jsonb`,
+          [key, JSON.stringify(nextData), correctedAt, JSON.stringify(expectedData)]
+        );
+        if ((upd.rowCount || 0) < 1) {
+          throw new ConcurrentWriteConflictError(
+            key,
+            `Metadata "${key}" was modified concurrently. Refresh and retry.`
+          );
+        }
+      };
+
+      let origAuditVal: Record<string, any> = {};
+      let corrAuditVal: Record<string, any> = {};
+
+      if (resolutionMode === 'move_serial_to_expected') {
+        if (category === 'battery') {
+          const allBat = await pgQueryWithRetry(
+            `SELECT serial_no, data FROM battery_serials FOR UPDATE`,
+            []
+          );
+          const serialsMap: Record<string, BatterySerialItem> = {};
+          for (const row of allBat.rows) {
+            if (row?.serial_no && row?.data) {
+              serialsMap[String(row.serial_no)] = deepCloneJson(row.data);
+            }
+          }
+          const mut = applyMoveSerial(serialsMap);
+          const upd = await pgQueryWithRetry(
+            `UPDATE battery_serials SET data = $2::jsonb, updated_at = $3 WHERE serial_no = $1 AND data IS NOT DISTINCT FROM $4::jsonb`,
+            [mut.targetKey, JSON.stringify(mut.updatedItem), correctedAt, JSON.stringify(mut.origItem)]
+          );
+          if ((upd.rowCount || 0) < 1) {
+            throw new ConcurrentWriteConflictError(
+              mut.targetKey,
+              `Serial "${normSn}" changed concurrently. Refresh and retry.`
+            );
+          }
+          origAuditVal = { branchId: details.currentBranchId, serial: mut.origItem };
+          corrAuditVal = { mode: resolutionMode, branchId: details.expectedBranchId };
+        } else {
+          const sMeta = await readPgMeta<Record<string, BatterySerialItem>>(
+            catLocks.serialMetaKey!,
+            {}
+          );
+          const mut = applyMoveSerial(sMeta.data || {});
+          await writePgMeta(catLocks.serialMetaKey!, sMeta.exists, sMeta.data, mut.nextSerialsMap);
+          origAuditVal = { branchId: details.currentBranchId, serial: mut.origItem };
+          corrAuditVal = { mode: resolutionMode, branchId: details.expectedBranchId };
+        }
+      } else {
+        const trfMeta = await readPgMeta<BranchTransfer[]>('branch_transfers', []);
+        const mut = applyRemoveTransferRef(trfMeta.data || []);
+        await writePgMeta('branch_transfers', trfMeta.exists, trfMeta.data, mut.nextTransfers);
+        if (mut.transferRemoved) {
+          await recordSyncTombstone(
+            'transfer',
+            mut.origTransfer.id,
+            mut.origTransfer.fromBranchId,
+            category
+          );
+        }
+        origAuditVal = { transferId: details.refId, transfer: mut.origTransfer, serialNo: normSn };
+        corrAuditVal = {
+          mode: resolutionMode,
+          keptBranchId: details.currentBranchId,
+          transferRemoved: mut.transferRemoved,
+        };
+      }
+
+      correctionAudit = buildAudit(origAuditVal, corrAuditVal);
+      await insertRemoteReconciliationAuditStrict(correctionAudit);
+      persistedToRemote = true;
+    } else if (isSupabaseReady && supabaseClient) {
+      // PATH B: Supabase REST atomic RPC
+      const sb = supabaseClient;
+      const { error: preflightErr } = await sb
+        .from('reconciliation_correction_audits')
+        .select('correction_id')
+        .limit(0);
+      if (preflightErr) {
+        throw new ReconciliationAuditError(
+          sanitizeDbErrorMessage(preflightErr) || 'Reconciliation audit table is unavailable.'
+        );
+      }
+
+      const batterySerialUpdates: Array<{ serialNo: string; expectedData: any; data: any }> = [];
+      const metadataUpserts: Array<{ key: string; expectedExists: boolean; expectedData: any; data: any }> = [];
+      const tombstones: SupabaseBulkRpcPayload['tombstones'] = [];
+      let origAuditVal: Record<string, any> = {};
+      let corrAuditVal: Record<string, any> = {};
+
+      if (resolutionMode === 'move_serial_to_expected') {
+        if (category === 'battery') {
+          const rows = await fetchAllSupabaseRows<{ serial_no: string; data: any }>(
+            'battery_serials',
+            'serial_no, data'
+          );
+          const sMap: Record<string, BatterySerialItem> = {};
+          for (const r of rows) {
+            if (r?.serial_no && r?.data) sMap[String(r.serial_no)] = deepCloneJson(r.data);
+          }
+          const mut = applyMoveSerial(sMap);
+          batterySerialUpdates.push({
+            serialNo: mut.targetKey,
+            expectedData: mut.origItem,
+            data: mut.updatedItem,
+          });
+          origAuditVal = { branchId: details.currentBranchId, serial: mut.origItem };
+          corrAuditVal = { mode: resolutionMode, branchId: details.expectedBranchId };
+        } else {
+          const sEntry = await readSupabaseMetadataEntryStrict(catLocks.serialMetaKey!);
+          const sMap = (
+            sEntry.exists && sEntry.data && typeof sEntry.data === 'object'
+              ? deepCloneJson(sEntry.data)
+              : {}
+          ) as Record<string, BatterySerialItem>;
+          const mut = applyMoveSerial(sMap);
+          metadataUpserts.push({
+            key: catLocks.serialMetaKey!,
+            expectedExists: sEntry.exists,
+            expectedData: sEntry.exists ? sEntry.data : null,
+            data: mut.nextSerialsMap,
+          });
+          origAuditVal = { branchId: details.currentBranchId, serial: mut.origItem };
+          corrAuditVal = { mode: resolutionMode, branchId: details.expectedBranchId };
+        }
+      } else {
+        const trfEntry = await readSupabaseMetadataEntryStrict('branch_transfers');
+        const origTransfers = (
+          trfEntry.exists && Array.isArray(trfEntry.data) ? deepCloneJson(trfEntry.data) : []
+        ) as BranchTransfer[];
+        const mut = applyRemoveTransferRef(origTransfers);
+        metadataUpserts.push({
+          key: 'branch_transfers',
+          expectedExists: trfEntry.exists,
+          expectedData: trfEntry.exists ? trfEntry.data : null,
+          data: mut.nextTransfers,
+        });
+        if (mut.transferRemoved) {
+          tombstones.push({
+            entityType: 'transfer',
+            entityKey: mut.origTransfer.id,
+            branchId: mut.origTransfer.fromBranchId,
+            category,
+            deletedAt: correctedAt,
+          });
+        }
+        origAuditVal = { transferId: details.refId, transfer: mut.origTransfer, serialNo: normSn };
+        corrAuditVal = {
+          mode: resolutionMode,
+          keptBranchId: details.currentBranchId,
+          transferRemoved: mut.transferRemoved,
+        };
+      }
+
+      correctionAudit = buildAudit(origAuditVal, corrAuditVal);
+      const rpcPayload: SupabaseBulkRpcPayload = {
+        lockKeys,
+        batterySerialUpdates,
+        batterySerialDeletes: [],
+        stockRecordUpserts: [],
+        metadataUpserts,
+        auditRecord: correctionAudit,
+        tombstones,
+      };
+      const { error: rpcErr } = await (sb as any).rpc('rpc_apply_reconciliation_bulk', {
+        p_payload: rpcPayload,
+      });
+      if (rpcErr) {
+        const code = String(rpcErr.code || '');
+        const msg = String(rpcErr.message || '');
+        if (code === '23505') {
+          throw new ReconciliationConflictError(
+            `Discrepancy "${discrepancyId}" from report "${reportId}" has already been resolved.`
+          );
+        }
+        if (code === '40001' || /concurrent|modified concurrently/i.test(msg)) {
+          throw new ConcurrentWriteConflictError(
+            details.refId,
+            'Record was modified concurrently. Refresh the report and try again.'
+          );
+        }
+        throw new ReconciliationAuditError(
+          sanitizeDbErrorMessage(rpcErr) || 'Failed to resolve location mismatch discrepancy.'
+        );
+      }
+      for (const t of tombstones) {
+        memoryTombstones.unshift({
+          id: nextLocalTombstoneId++,
+          entityType: t.entityType,
+          entityKey: t.entityKey,
+          branchId: t.branchId,
+          category: t.category,
+          deletedAt: t.deletedAt,
+        });
+      }
+      if (memoryTombstones.length > MAX_TOMBSTONES) {
+        memoryTombstones = memoryTombstones.slice(0, MAX_TOMBSTONES);
+      }
+      setTombstonesTracked(memoryTombstones.length);
+      persistedToRemote = true;
+      lastVerifiedAt = new Date().toISOString();
+    } else {
+      // PATH C: Local JSON file atomic update
+      const localState = readLocalFileStrictForReconciliation();
+      const existingAudits = Array.isArray(localState.reconciliationCorrectionAudits)
+        ? localState.reconciliationCorrectionAudits
+        : [];
+      if (
+        existingAudits.some(
+          (a: ReconciliationCorrectionAuditRecord) =>
+            a && a.reportId === reportId && a.discrepancyId === discrepancyId
+        )
+      ) {
+        throw new ReconciliationConflictError(
+          `Discrepancy "${discrepancyId}" from report "${reportId}" has already been resolved.`
+        );
+      }
+
+      let origAuditVal: Record<string, any> = {};
+      let corrAuditVal: Record<string, any> = {};
+
+      if (resolutionMode === 'move_serial_to_expected') {
+        const serialsMap = {
+          ...(((localState as any)[catLocks.localSerialsField] as Record<
+            string,
+            BatterySerialItem
+          >) || {}),
+        };
+        const mut = applyMoveSerial(serialsMap);
+        (localState as any)[catLocks.localSerialsField] = mut.nextSerialsMap;
+        origAuditVal = { branchId: details.currentBranchId, serial: mut.origItem };
+        corrAuditVal = { mode: resolutionMode, branchId: details.expectedBranchId };
+      } else {
+        const origTransfers = Array.isArray(localState.branchTransfers)
+          ? deepCloneJson(localState.branchTransfers)
+          : [];
+        const mut = applyRemoveTransferRef(origTransfers);
+        localState.branchTransfers = mut.nextTransfers;
+        if (mut.transferRemoved) {
+          const tomb: SyncTombstoneEntry = {
+            id: nextLocalTombstoneId++,
+            entityType: 'transfer',
+            entityKey: mut.origTransfer.id,
+            branchId: mut.origTransfer.fromBranchId,
+            category,
+            deletedAt: correctedAt,
+          };
+          const existingTombs: SyncTombstoneEntry[] = Array.isArray(
+            (localState as any).syncTombstones
+          )
+            ? (localState as any).syncTombstones
+            : [];
+          (localState as any).syncTombstones = [tomb, ...existingTombs].slice(0, MAX_TOMBSTONES);
+          memoryTombstones.unshift(tomb);
+          if (memoryTombstones.length > MAX_TOMBSTONES) {
+            memoryTombstones = memoryTombstones.slice(0, MAX_TOMBSTONES);
+          }
+          setTombstonesTracked(memoryTombstones.length);
+        }
+        origAuditVal = { transferId: details.refId, transfer: mut.origTransfer, serialNo: normSn };
+        corrAuditVal = {
+          mode: resolutionMode,
+          keptBranchId: details.currentBranchId,
+          transferRemoved: mut.transferRemoved,
+        };
+      }
+
+      correctionAudit = buildAudit(origAuditVal, corrAuditVal);
+      localState.reconciliationCorrectionAudits = [correctionAudit, ...existingAudits];
+      writeJsonFileAtomically(getActiveDataFile(), JSON.stringify(localState, null, 2));
+    }
+
+    return {
+      correctionAudit,
+      reportId,
+      discrepancyId,
+      category,
+      resolutionMode,
+      serialNo: normSn,
+      persistedToRemote,
+    };
+  });
+}
+
 function getBulkReconciliationLockKeys(
   categories: StockCategoryId[],
   includePurge: boolean
@@ -26347,9 +26949,177 @@ function planFullDiscrepancyCleanupAndUndo(
   }
 
   // -----------------------------------------------------------------------
-  // PHASE 2: Clean & Undo Broken Branch Transfers (missing serials, pending conflicts, status mismatch)
+  // PHASE 2: Normalize & Fix Serial Master Issues FIRST
+  // (Deduplicate keys, invalid/factory branch, status drift, synthetic removal)
+  // Running this BEFORE branch transfers prevents status/duplicate drift from
+  // hiding location_mismatch on transfers.
   // -----------------------------------------------------------------------
-  // First resolve duplicate pending transfer claims for the same serial (keep newest valid)
+  for (const category of params.categories) {
+    const sMap = state.serialsByCategory[category] || {};
+    const columns = state.columnsByCategory[category] || [];
+
+    // 2A. Deduplicate identical normalized serial keys
+    const keysByNorm = new Map<string, Array<{ key: string; item: BatterySerialItem }>>();
+    for (const [k, item] of Object.entries(sMap)) {
+      if (!item) continue;
+      const normSn = String(item.serialNo || k || '').trim().toUpperCase();
+      if (!normSn) continue;
+      const list = keysByNorm.get(normSn) || [];
+      list.push({ key: k, item });
+      keysByNorm.set(normSn, list);
+    }
+
+    keysByNorm.forEach((entries, normSn) => {
+      if (entries.length <= 1) return;
+      const sorted = [...entries].sort((a, b) => {
+        const aExact = a.key === normSn ? 1 : 0;
+        const bExact = b.key === normSn ? 1 : 0;
+        if (aExact !== bExact) return bExact - aExact;
+        return getSerialKeepPriorityScore(b.item) - getSerialKeepPriorityScore(a.item);
+      });
+      const keeper = sorted[0];
+      const mergedHist = [...(keeper.item.history || [])];
+      const seenEvt = new Set(mergedHist.map((e) => e?.id).filter(Boolean));
+      for (let i = 1; i < sorted.length; i++) {
+        const dup = sorted[i];
+        if (branchFilter && resolveSerialBranchIdServer(dup.item, category) !== branchFilter) continue;
+        for (const evt of dup.item.history || []) {
+          if (evt && (!evt.id || !seenEvt.has(evt.id))) {
+            if (evt.id) seenEvt.add(evt.id);
+            mergedHist.push(evt);
+          }
+        }
+        delete sMap[dup.key];
+        deletedSerialKeysByCategory[category].add(dup.key);
+        removedSerialTombstones.push({
+          category,
+          branchId: resolveSerialBranchIdServer(dup.item, category),
+          serialNo: dup.item.serialNo || dup.key,
+          modelId: resolveSerialModelColumnForCapacity(dup.item, columns, category),
+        });
+        counters.deduplicatedSerials += 1;
+        recordRef(
+          category,
+          'duplicate_serial',
+          dup.key,
+          `Removed duplicate serial key "${dup.key}" (kept "${keeper.key}")`
+        );
+      }
+      keeper.item.history = sortSerialHistoryChronologically(mergedHist);
+      keeper.item.lastModified = nowIso;
+      keeper.item.updatedAt = nowIso;
+      changedSerialKeysByCategory[category].add(keeper.key);
+    });
+
+    // 2B. Fix invalid_location, factory location mismatch, status_mismatch, & delete synthetic serials
+    for (const [k, item] of Object.entries(sMap)) {
+      if (!item) continue;
+      const rawBranch = (item.branchId || DEFAULT_BRANCH_ID).trim();
+      const effectiveBranch = resolveSerialBranchIdServer(item, category);
+      if (branchFilter && effectiveBranch !== branchFilter && rawBranch !== branchFilter) continue;
+
+      if (!VALID_BRANCH_ID_SET.has(rawBranch)) {
+        const histValid = [...(item.history || [])]
+          .reverse()
+          .find((e) => e?.branchId && VALID_BRANCH_ID_SET.has(e.branchId.trim()));
+        item.branchId = histValid?.branchId?.trim() || DEFAULT_BRANCH_ID;
+        item.lastModified = nowIso;
+        item.updatedAt = nowIso;
+        changedSerialKeysByCategory[category].add(k);
+        counters.repairedSerialLocations += 1;
+        recordRef(
+          category,
+          'invalid_location',
+          k,
+          `Reassigned serial ${item.serialNo || k} from invalid branch "${rawBranch}" to "${item.branchId}"`
+        );
+      } else if (isFactoryComponentCategory(category) && rawBranch !== FACTORY_BRANCH_ID) {
+        item.branchId = FACTORY_BRANCH_ID;
+        item.lastModified = nowIso;
+        item.updatedAt = nowIso;
+        changedSerialKeysByCategory[category].add(k);
+        counters.repairedSerialLocations += 1;
+        recordRef(
+          category,
+          'location_mismatch',
+          k,
+          `Moved factory-only ${category} serial ${item.serialNo || k} from "${rawBranch}" to "${FACTORY_BRANCH_ID}"`
+        );
+      }
+
+      if (Array.isArray(item.history) && item.history.length > 0) {
+        const sorted = sortSerialHistoryChronologically(item.history);
+        const latestEvt = sorted[sorted.length - 1];
+        if (latestEvt) {
+          const isOutEvt = latestEvt.type === 'out' || latestEvt.type === 'repair_out';
+          const isInEvt =
+            latestEvt.type === 'in' || latestEvt.type === 'repair_in' || latestEvt.type === 'service';
+          if (item.status !== 'dispatched' && isOutEvt) {
+            item.status = 'dispatched';
+            item.outwardDate = item.outwardDate || latestEvt.date;
+            item.outwardCause = item.outwardCause || latestEvt.cause;
+            item.outwardPartner = item.outwardPartner || latestEvt.partner || latestEvt.vehicleOrLocation;
+            item.outwardBy = item.outwardBy || latestEvt.performedBy;
+            item.lastModified = nowIso;
+            item.updatedAt = nowIso;
+            changedSerialKeysByCategory[category].add(k);
+            counters.healedSerialStatuses += 1;
+            recordRef(category, 'status_mismatch', k, `Synced ${item.serialNo || k} status to dispatched`);
+          } else if (item.status === 'dispatched' && isInEvt) {
+            item.status =
+              latestEvt.type === 'repair_in'
+                ? 'in_repair'
+                : latestEvt.type === 'service'
+                ? 'service_standby'
+                : 'in_stock';
+            item.lastModified = nowIso;
+            item.updatedAt = nowIso;
+            changedSerialKeysByCategory[category].add(k);
+            counters.healedSerialStatuses += 1;
+            recordRef(category, 'status_mismatch', k, `Synced ${item.serialNo || k} status to ${item.status}`);
+          }
+        }
+      }
+
+      if (item.status === 'in_repair' && String(item.modelId || '').toLowerCase() !== 'repair') {
+        item.status = 'in_stock';
+        item.lastModified = nowIso;
+        item.updatedAt = nowIso;
+        changedSerialKeysByCategory[category].add(k);
+        counters.healedSerialStatuses += 1;
+      } else if (item.status === 'service_standby' && String(item.modelId || '').toLowerCase() !== 'service') {
+        item.status = 'in_stock';
+        item.lastModified = nowIso;
+        item.updatedAt = nowIso;
+        changedSerialKeysByCategory[category].add(k);
+        counters.healedSerialStatuses += 1;
+      }
+
+      if (item.status !== 'dispatched' && isAutoGeneratedSerialItem(item)) {
+        const bId = resolveSerialBranchIdServer(item, category);
+        const colId = resolveSerialModelColumnForCapacity(item, columns, category);
+        delete sMap[k];
+        deletedSerialKeysByCategory[category].add(k);
+        removedSerialTombstones.push({
+          category,
+          branchId: bId,
+          serialNo: item.serialNo || k,
+          modelId: colId,
+        });
+        counters.removedExcessOrSyntheticSerials += 1;
+        recordRef(
+          category,
+          'orphan_serial',
+          k,
+          `Removed synthetic/placeholder serial "${item.serialNo || k}"`
+        );
+      }
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // PHASE 3: Clean & Undo Broken Branch Transfers (missing serials, pending conflicts, location/status mismatches)
+  // -----------------------------------------------------------------------
   const pendingSerialClaims = new Map<string, Array<{ trfIdx: number; ts: number }>>();
   state.transfers.forEach((trf, trfIdx) => {
     if (!trf || !Array.isArray(trf.items)) return;
@@ -26376,12 +27146,11 @@ function planFullDiscrepancyCleanupAndUndo(
     }
   });
 
-  const duplicateClaimDrops = new Set<string>(); // `${trfIdx}::${normSn}`
+  const duplicateClaimDrops = new Set<string>();
   pendingSerialClaims.forEach((claims, claimKey) => {
     if (claims.length <= 1) return;
     const [, normSn] = claimKey.split('::');
     const sortedClaims = [...claims].sort((a, b) => b.ts - a.ts);
-    // Keep newest pending transfer; drop older duplicate pending claims
     for (let i = 1; i < sortedClaims.length; i++) {
       duplicateClaimDrops.add(`${sortedClaims[i].trfIdx}::${normSn}`);
     }
@@ -26448,7 +27217,6 @@ function planFullDiscrepancyCleanupAndUndo(
 
         if (!it.received && !it.discarded) {
           if (master.status === 'dispatched' || (masterBranch !== trf.fromBranchId && !isFactoryComponentCategory(cat))) {
-            // Check if this broken pending transfer itself marked master as dispatched from fromBranchId on trf.date
             if (master.status === 'dispatched' && Array.isArray(master.history) && master.history.length > 0) {
               const sortedH = sortSerialHistoryChronologically(master.history);
               const lastH = sortedH[sortedH.length - 1];
@@ -26494,26 +27262,49 @@ function planFullDiscrepancyCleanupAndUndo(
           masterBranch === trf.fromBranchId &&
           !isFactoryComponentCategory(cat)
         ) {
-          // Received transfer where serial didn't move to toBranchId
-          const colId = resolveSerialModelColumnForCapacity(master, cols, cat);
-          const toClose = Number(closingMap.get(trf.toBranchId)?.[colId] ?? 0);
-          const toActive = activeSlotCounts.get(`${trf.toBranchId}::${colId}`) || 0;
-          if (toClose > toActive) {
-            master.branchId = trf.toBranchId;
-            master.status = 'in_stock';
-            master.lastModified = nowIso;
-            master.updatedAt = nowIso;
-            changedSerialKeysByCategory[cat].add(masterFound.key);
-            counters.repairedSerialLocations += 1;
-            recordRef(
-              cat,
-              'location_mismatch',
-              trf.id,
-              `Synced ${sn} branch to ${trf.toBranchId} matching received transfer ${trf.id}`
-            );
-          } else {
-            // Transfer ledger never moved to toBranchId -> undo stale received ref
-            dropSet.add(sn);
+          const trfTs = Date.parse(it.receivedAt || trf.receivedAt || trf.createdAt || '') || 0;
+          const hasNewerReturn = state.transfers.some((other) => {
+            if (!other || other.id === trf.id || other.toBranchId !== trf.fromBranchId) return false;
+            const otherCat: StockCategoryId = VALID_RECONCILIATION_CATEGORIES.includes(
+              other.category as StockCategoryId
+            )
+              ? (other.category as StockCategoryId)
+              : 'battery';
+            if (otherCat !== cat) return false;
+            return (other.items || []).some((oi) => {
+              if (!oi?.received || oi.discarded) return false;
+              const oTs = Date.parse(oi.receivedAt || other.receivedAt || other.createdAt || '') || 0;
+              if (oTs <= trfTs) return false;
+              return (oi.serialNos || []).some((os) => String(os || '').trim().toUpperCase() === sn);
+            });
+          });
+          if (!hasNewerReturn) {
+            const colId = resolveSerialModelColumnForCapacity(master, cols, cat);
+            const toClose = Number(closingMap.get(trf.toBranchId)?.[colId] ?? 0);
+            const toSlot = `${trf.toBranchId}::${colId}`;
+            const fromSlot = `${trf.fromBranchId}::${colId}`;
+            const toActive = activeSlotCounts.get(toSlot) || 0;
+            if (toClose > toActive) {
+              const targetBranchName =
+                BRANCHES.find((b) => b.id === trf.toBranchId)?.name || trf.toBranchId;
+              master.branchId = trf.toBranchId;
+              master.status = 'in_stock';
+              master.currentHolderOrLocation = targetBranchName;
+              master.lastModified = nowIso;
+              master.updatedAt = nowIso;
+              changedSerialKeysByCategory[cat].add(masterFound.key);
+              activeSlotCounts.set(toSlot, toActive + 1);
+              activeSlotCounts.set(fromSlot, Math.max(0, (activeSlotCounts.get(fromSlot) || 1) - 1));
+              counters.repairedSerialLocations += 1;
+              recordRef(
+                cat,
+                'location_mismatch',
+                trf.id,
+                `Synced ${sn} branch to ${trf.toBranchId} matching received transfer ${trf.id}`
+              );
+            } else {
+              dropSet.add(sn);
+            }
           }
         }
       }
@@ -26543,7 +27334,6 @@ function planFullDiscrepancyCleanupAndUndo(
       return it;
     });
 
-    // If a non-received pending transfer had serials and now has 0 serials left, undo/remove it cleanly
     const totalItems = cleanedItems.length;
     const isUnreceived = trf.status === 'pending' && cleanedItems.every((i) => !i?.received && !i?.discarded);
     if (isUnreceived && hadAnySerialTrackedItems && remainingTrackedSerials === 0) {
@@ -26711,171 +27501,7 @@ function planFullDiscrepancyCleanupAndUndo(
     }
   }
 
-  // -----------------------------------------------------------------------
-  // PHASE 4: Fix Serial Master Issues (Duplicates, Location, Status, Synthetic)
-  // -----------------------------------------------------------------------
-  for (const category of params.categories) {
-    const sMap = state.serialsByCategory[category] || {};
-    const columns = state.columnsByCategory[category] || [];
-
-    // 4A. Deduplicate identical normalized serial keys
-    const keysByNorm = new Map<string, Array<{ key: string; item: BatterySerialItem }>>();
-    for (const [k, item] of Object.entries(sMap)) {
-      if (!item) continue;
-      const normSn = String(item.serialNo || k || '').trim().toUpperCase();
-      if (!normSn) continue;
-      const list = keysByNorm.get(normSn) || [];
-      list.push({ key: k, item });
-      keysByNorm.set(normSn, list);
-    }
-
-    keysByNorm.forEach((entries, normSn) => {
-      if (entries.length <= 1) return;
-      const sorted = [...entries].sort((a, b) => {
-        const aExact = a.key === normSn ? 1 : 0;
-        const bExact = b.key === normSn ? 1 : 0;
-        if (aExact !== bExact) return bExact - aExact;
-        return getSerialKeepPriorityScore(b.item) - getSerialKeepPriorityScore(a.item);
-      });
-      const keeper = sorted[0];
-      const mergedHist = [...(keeper.item.history || [])];
-      const seenEvt = new Set(mergedHist.map((e) => e?.id).filter(Boolean));
-      for (let i = 1; i < sorted.length; i++) {
-        const dup = sorted[i];
-        if (branchFilter && resolveSerialBranchIdServer(dup.item, category) !== branchFilter) continue;
-        for (const evt of dup.item.history || []) {
-          if (evt && (!evt.id || !seenEvt.has(evt.id))) {
-            if (evt.id) seenEvt.add(evt.id);
-            mergedHist.push(evt);
-          }
-        }
-        delete sMap[dup.key];
-        deletedSerialKeysByCategory[category].add(dup.key);
-        removedSerialTombstones.push({
-          category,
-          branchId: resolveSerialBranchIdServer(dup.item, category),
-          serialNo: dup.item.serialNo || dup.key,
-          modelId: resolveSerialModelColumnForCapacity(dup.item, columns, category),
-        });
-        counters.deduplicatedSerials += 1;
-        recordRef(
-          category,
-          'duplicate_serial',
-          dup.key,
-          `Removed duplicate serial key "${dup.key}" (kept "${keeper.key}")`
-        );
-      }
-      keeper.item.history = sortSerialHistoryChronologically(mergedHist);
-      keeper.item.lastModified = nowIso;
-      keeper.item.updatedAt = nowIso;
-      changedSerialKeysByCategory[category].add(keeper.key);
-    });
-
-    // 4B. Fix invalid_location, factory location mismatch, status_mismatch, & delete synthetic serials
-    for (const [k, item] of Object.entries(sMap)) {
-      if (!item) continue;
-      const rawBranch = (item.branchId || DEFAULT_BRANCH_ID).trim();
-      const effectiveBranch = resolveSerialBranchIdServer(item, category);
-      if (branchFilter && effectiveBranch !== branchFilter && rawBranch !== branchFilter) continue;
-
-      if (!VALID_BRANCH_ID_SET.has(rawBranch)) {
-        const histValid = [...(item.history || [])]
-          .reverse()
-          .find((e) => e?.branchId && VALID_BRANCH_ID_SET.has(e.branchId.trim()));
-        item.branchId = histValid?.branchId?.trim() || DEFAULT_BRANCH_ID;
-        item.lastModified = nowIso;
-        item.updatedAt = nowIso;
-        changedSerialKeysByCategory[category].add(k);
-        counters.repairedSerialLocations += 1;
-        recordRef(
-          category,
-          'invalid_location',
-          k,
-          `Reassigned serial ${item.serialNo || k} from invalid branch "${rawBranch}" to "${item.branchId}"`
-        );
-      } else if (isFactoryComponentCategory(category) && rawBranch !== FACTORY_BRANCH_ID) {
-        item.branchId = FACTORY_BRANCH_ID;
-        item.lastModified = nowIso;
-        item.updatedAt = nowIso;
-        changedSerialKeysByCategory[category].add(k);
-        counters.repairedSerialLocations += 1;
-        recordRef(
-          category,
-          'location_mismatch',
-          k,
-          `Moved factory-only ${category} serial ${item.serialNo || k} from "${rawBranch}" to "${FACTORY_BRANCH_ID}"`
-        );
-      }
-
-      if (Array.isArray(item.history) && item.history.length > 0) {
-        const sorted = sortSerialHistoryChronologically(item.history);
-        const latestEvt = sorted[sorted.length - 1];
-        if (latestEvt) {
-          const isOutEvt = latestEvt.type === 'out' || latestEvt.type === 'repair_out';
-          const isInEvt =
-            latestEvt.type === 'in' || latestEvt.type === 'repair_in' || latestEvt.type === 'service';
-          if (item.status !== 'dispatched' && isOutEvt) {
-            item.status = 'dispatched';
-            item.outwardDate = item.outwardDate || latestEvt.date;
-            item.outwardCause = item.outwardCause || latestEvt.cause;
-            item.outwardPartner = item.outwardPartner || latestEvt.partner || latestEvt.vehicleOrLocation;
-            item.outwardBy = item.outwardBy || latestEvt.performedBy;
-            item.lastModified = nowIso;
-            item.updatedAt = nowIso;
-            changedSerialKeysByCategory[category].add(k);
-            counters.healedSerialStatuses += 1;
-            recordRef(category, 'status_mismatch', k, `Synced ${item.serialNo || k} status to dispatched`);
-          } else if (item.status === 'dispatched' && isInEvt) {
-            item.status =
-              latestEvt.type === 'repair_in'
-                ? 'in_repair'
-                : latestEvt.type === 'service'
-                ? 'service_standby'
-                : 'in_stock';
-            item.lastModified = nowIso;
-            item.updatedAt = nowIso;
-            changedSerialKeysByCategory[category].add(k);
-            counters.healedSerialStatuses += 1;
-            recordRef(category, 'status_mismatch', k, `Synced ${item.serialNo || k} status to ${item.status}`);
-          }
-        }
-      }
-
-      if (item.status === 'in_repair' && String(item.modelId || '').toLowerCase() !== 'repair') {
-        item.status = 'in_stock';
-        item.lastModified = nowIso;
-        item.updatedAt = nowIso;
-        changedSerialKeysByCategory[category].add(k);
-        counters.healedSerialStatuses += 1;
-      } else if (item.status === 'service_standby' && String(item.modelId || '').toLowerCase() !== 'service') {
-        item.status = 'in_stock';
-        item.lastModified = nowIso;
-        item.updatedAt = nowIso;
-        changedSerialKeysByCategory[category].add(k);
-        counters.healedSerialStatuses += 1;
-      }
-
-      if (item.status !== 'dispatched' && isAutoGeneratedSerialItem(item)) {
-        const bId = resolveSerialBranchIdServer(item, category);
-        const colId = resolveSerialModelColumnForCapacity(item, columns, category);
-        delete sMap[k];
-        deletedSerialKeysByCategory[category].add(k);
-        removedSerialTombstones.push({
-          category,
-          branchId: bId,
-          serialNo: item.serialNo || k,
-          modelId: colId,
-        });
-        counters.removedExcessOrSyntheticSerials += 1;
-        recordRef(
-          category,
-          'orphan_serial',
-          k,
-          `Removed synthetic/placeholder serial "${item.serialNo || k}"`
-        );
-      }
-    }
-  }
+  // (Serial Master Normalization/Repair was completed in Phase 2 above.)
 
   // -----------------------------------------------------------------------
   // PHASE 5: Ledger Location Cleanup, Excess/Zero-Stock Serials, Negative & Serial-Less Stock Alignment
@@ -27230,10 +27856,41 @@ function planFullDiscrepancyCleanupAndUndo(
         ? (trf.category as StockCategoryId)
         : 'battery';
       if (tCat !== cat) continue;
+      if (branchFilter && trf.fromBranchId !== branchFilter && trf.toBranchId !== branchFilter) continue;
       for (const it of trf.items) {
+        if (!it) continue;
         for (const rawSn of [...(it.serialNos || []), ...(it.serialDetails || []).map((d) => d?.serialNo || '')]) {
           const sn = String(rawSn || '').trim().toUpperCase();
-          if (sn && !upperLook.has(sn)) remainingDiscrepanciesAfterPlan += 1;
+          if (!sn) continue;
+          const mFound = upperLook.get(sn);
+          if (!mFound) {
+            remainingDiscrepanciesAfterPlan += 1;
+            continue;
+          }
+          const mBranch = resolveSerialBranchIdServer(mFound.item, cat);
+          if (!it.received && !it.discarded) {
+            if (mFound.item.status === 'dispatched' || (mBranch !== trf.fromBranchId && !isFactoryComponentCategory(cat))) {
+              remainingDiscrepanciesAfterPlan += 1;
+            }
+          } else if (it.received && !it.discarded && mFound.item.status !== 'dispatched' && mBranch === trf.fromBranchId && !isFactoryComponentCategory(cat)) {
+            const trfTs = Date.parse(it.receivedAt || trf.receivedAt || trf.createdAt || '') || 0;
+            const hasNewerReturn = state.transfers.some((other) => {
+              if (!other || other.id === trf.id || other.toBranchId !== trf.fromBranchId) return false;
+              const otherCat: StockCategoryId = VALID_RECONCILIATION_CATEGORIES.includes(other.category as StockCategoryId)
+                ? (other.category as StockCategoryId)
+                : 'battery';
+              if (otherCat !== cat) return false;
+              return (other.items || []).some((oi) => {
+                if (!oi?.received || oi.discarded) return false;
+                const oTs = Date.parse(oi.receivedAt || other.receivedAt || other.createdAt || '') || 0;
+                if (oTs <= trfTs) return false;
+                return (oi.serialNos || []).some((os) => String(os || '').trim().toUpperCase() === sn);
+              });
+            });
+            if (!hasNewerReturn) {
+              remainingDiscrepanciesAfterPlan += 1;
+            }
+          }
         }
       }
     }

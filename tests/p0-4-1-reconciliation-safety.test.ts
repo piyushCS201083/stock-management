@@ -20,6 +20,7 @@ import {
   getReconciliationCorrectionAudits,
   resolveDuplicateMovementDiscrepancy,
   resolveMissingSerialDiscrepancy,
+  resolveLocationMismatchDiscrepancy,
   resolveAllDiscrepanciesAndUndo,
 } from '../server/db.ts';
 import {
@@ -2179,5 +2180,401 @@ test('P0-7: resolveAllDiscrepanciesAndUndo dry-run previews and atomically undoe
     );
   } finally {
     ctx.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// P0-8: location_mismatch on branch transfers (xfr-...)
+//   1) Status drift + location_mismatch healed completely by resolveAllDiscrepanciesAndUndo
+//   2) Direct manual resolution via resolveLocationMismatchDiscrepancy (both modes + 409 replay)
+// ---------------------------------------------------------------------------
+test('P0-8: location_mismatch from received transfer + status drift heals cleanly in resolveAll and resolves manually both ways', async () => {
+  // Part A: Status drift ('dispatched' on serial whose history ends in 'in') + received transfer location_mismatch
+  const ctxA = setupIsolatedLocalDb({
+    records: {
+      '30-12-2026': {
+        date: '30-12-2026',
+        stock: { '60x36_flat': 0, repair: 0 },
+        inStock: {},
+        outStock: {},
+      },
+      '30-12-2026__morar': {
+        date: '30-12-2026',
+        branchId: 'morar',
+        stock: { '60x36_flat': 1, repair: 0 },
+        inStock: { '60x36_flat': 1 },
+        outStock: {},
+      },
+    },
+    serials: {
+      'BAT-LOC-DRIFT': {
+        serialNo: 'BAT-LOC-DRIFT',
+        modelId: '60x36_flat',
+        modelName: '60×36 FLAT',
+        category: 'battery',
+        branchId: 'chandravadni_naka',
+        status: 'dispatched',
+        inwardDate: '29-12-2026',
+        currentHolderOrLocation: 'Customer X',
+        history: [
+          {
+            id: 'tx_in_loc_1',
+            timestamp: '2026-12-29T09:00:00.000Z',
+            date: '29-12-2026',
+            type: 'in',
+            cause: 'inward',
+            branchId: 'chandravadni_naka',
+          },
+        ],
+      },
+    },
+    branchTransfers: [
+      {
+        id: 'xfr-1797252851828-x1sct4',
+        category: 'battery',
+        date: '30-12-2026',
+        fromBranchId: 'chandravadni_naka',
+        toBranchId: 'morar',
+        status: 'received',
+        createdBy: 'Admin',
+        createdAt: 1797252851828,
+        updatedAt: 1797252900000,
+        items: [
+          {
+            modelId: '60x36_flat',
+            modelName: '60×36 FLAT',
+            qty: 1,
+            received: true,
+            serialNos: ['BAT-LOC-DRIFT'],
+            serialDetails: [{ serialNo: 'BAT-LOC-DRIFT' }],
+          },
+        ],
+      },
+    ],
+  });
+
+  try {
+    const rptA = await generateReconciliationReport({ categories: ['battery'] });
+    assert.ok(
+      rptA.discrepancies.some(
+        (d) => d.serialNo === 'BAT-LOC-DRIFT' && d.discrepancyType === 'status_mismatch'
+      ),
+      'Expected status_mismatch on BAT-LOC-DRIFT in initial report'
+    );
+
+    const previewA = await resolveAllDiscrepanciesAndUndo({ confirmedByAdmin: false });
+    assert.equal(
+      previewA.summary.remainingDiscrepanciesAfterPlan,
+      0,
+      'Plan must resolve both status drift and latent transfer location_mismatch cleanly'
+    );
+
+    const appliedA = await resolveAllDiscrepanciesAndUndo({
+      confirmedByAdmin: true,
+      reportId: previewA.report.reportId!,
+      expectedSnapshotVersion: previewA.report.snapshotVersion,
+      adminUserId: 'admin_loc_a',
+    });
+    assert.equal(
+      appliedA.report.summary.totalDiscrepancies,
+      0,
+      'Fresh report after Undo Tx & Clean All must have 0 discrepancies (no leftover location_mismatch)'
+    );
+    assert.equal(ctxA.readDb().serials['BAT-LOC-DRIFT'].branchId, 'morar');
+  } finally {
+    ctxA.cleanup();
+  }
+
+  // Part A2: Explicit location_mismatch on received transfer -> resolved cleanly by resolveAllDiscrepanciesAndUndo
+  const ctxA2 = setupIsolatedLocalDb({
+    records: {
+      '30-12-2026': {
+        date: '30-12-2026',
+        stock: { '60x36_flat': 0, repair: 0 },
+        inStock: {},
+        outStock: {},
+      },
+      '30-12-2026__morar': {
+        date: '30-12-2026',
+        branchId: 'morar',
+        stock: { '60x36_flat': 1, repair: 0 },
+        inStock: { '60x36_flat': 1 },
+        outStock: {},
+      },
+    },
+    serials: {
+      'BAT-LOC-RECV': {
+        serialNo: 'BAT-LOC-RECV',
+        modelId: '60x36_flat',
+        modelName: '60×36 FLAT',
+        category: 'battery',
+        branchId: 'chandravadni_naka',
+        status: 'in_stock',
+        inwardDate: '29-12-2026',
+        currentHolderOrLocation: '1 - Chandravadni Naka',
+        history: [
+          {
+            id: 'tx_in_loc_2',
+            timestamp: '2026-12-29T09:00:00.000Z',
+            date: '29-12-2026',
+            type: 'in',
+            cause: 'inward',
+            branchId: 'chandravadni_naka',
+          },
+        ],
+      },
+    },
+    branchTransfers: [
+      {
+        id: 'xfr-1797252851828-x1sct4',
+        category: 'battery',
+        date: '30-12-2026',
+        fromBranchId: 'chandravadni_naka',
+        toBranchId: 'morar',
+        status: 'received',
+        createdBy: 'Admin',
+        createdAt: 1797252851828,
+        updatedAt: 1797252900000,
+        items: [
+          {
+            modelId: '60x36_flat',
+            modelName: '60×36 FLAT',
+            qty: 1,
+            received: true,
+            serialNos: ['BAT-LOC-RECV'],
+            serialDetails: [{ serialNo: 'BAT-LOC-RECV' }],
+          },
+        ],
+      },
+    ],
+  });
+
+  try {
+    const rptA2 = await generateReconciliationReport({ categories: ['battery'] });
+    const locItemA2 = rptA2.discrepancies.find(
+      (d) =>
+        d.discrepancyType === 'location_mismatch' &&
+        d.relatedTransactionRef === 'xfr-1797252851828-x1sct4'
+    );
+    assert.ok(locItemA2, 'Expected location_mismatch item in initial report');
+    assert.equal(locItemA2.locationMismatchDetails?.sourceType, 'branch_transfer');
+    assert.equal(locItemA2.locationMismatchDetails?.currentBranchId, 'chandravadni_naka');
+    assert.equal(locItemA2.locationMismatchDetails?.expectedBranchId, 'morar');
+
+    const previewA2 = await resolveAllDiscrepanciesAndUndo({ confirmedByAdmin: false });
+    assert.equal(previewA2.summary.remainingDiscrepanciesAfterPlan, 0);
+
+    const appliedA2 = await resolveAllDiscrepanciesAndUndo({
+      confirmedByAdmin: true,
+      reportId: previewA2.report.reportId!,
+      expectedSnapshotVersion: previewA2.report.snapshotVersion,
+      adminUserId: 'admin_loc_a2',
+    });
+    assert.equal(appliedA2.report.summary.totalDiscrepancies, 0);
+    assert.equal(ctxA2.readDb().serials['BAT-LOC-RECV'].branchId, 'morar');
+  } finally {
+    ctxA2.cleanup();
+  }
+
+  // Part B: Direct manual resolveLocationMismatchDiscrepancy ('move_serial_to_expected' & replay 409)
+  const ctxB = setupIsolatedLocalDb({
+    records: {
+      '30-12-2026': {
+        date: '30-12-2026',
+        stock: { '60x36_flat': 0, repair: 0 },
+        inStock: {},
+        outStock: {},
+      },
+      '30-12-2026__morar': {
+        date: '30-12-2026',
+        branchId: 'morar',
+        stock: { '60x36_flat': 1, repair: 0 },
+        inStock: { '60x36_flat': 1 },
+        outStock: {},
+      },
+    },
+    serials: {
+      'BAT-LOC-MOVE': {
+        serialNo: 'BAT-LOC-MOVE',
+        modelId: '60x36_flat',
+        modelName: '60×36 FLAT',
+        category: 'battery',
+        branchId: 'chandravadni_naka',
+        status: 'in_stock',
+        inwardDate: '30-12-2026',
+        currentHolderOrLocation: '1 - Chandravadni Naka',
+        history: [
+          {
+            id: 'tx_in_move',
+            timestamp: '2026-12-30T09:00:00.000Z',
+            date: '30-12-2026',
+            type: 'in',
+            cause: 'inward',
+            branchId: 'morar',
+          },
+        ],
+      },
+    },
+    branchTransfers: [
+      {
+        id: 'xfr-manual-move-1',
+        category: 'battery',
+        date: '30-12-2026',
+        fromBranchId: 'chandravadni_naka',
+        toBranchId: 'morar',
+        status: 'received',
+        createdBy: 'Admin',
+        createdAt: 1797252851828,
+        updatedAt: 1797252900000,
+        items: [
+          {
+            modelId: '60x36_flat',
+            modelName: '60×36 FLAT',
+            qty: 1,
+            received: true,
+            serialNos: ['BAT-LOC-MOVE'],
+            serialDetails: [{ serialNo: 'BAT-LOC-MOVE' }],
+          },
+        ],
+      },
+    ],
+  });
+
+  try {
+    const rptB = await generateReconciliationReport({ categories: ['battery'] });
+    const locB = rptB.discrepancies.find((d) => d.discrepancyType === 'location_mismatch');
+    assert.ok(locB && locB.locationMismatchDetails);
+
+    const moved = await resolveLocationMismatchDiscrepancy({
+      reportId: rptB.reportId!,
+      discrepancyId: locB.id,
+      expectedSnapshotVersion: rptB.snapshotVersion,
+      resolutionMode: 'move_serial_to_expected',
+      confirmedByAdmin: true,
+      adminUserId: 'admin_loc_b',
+      reason: 'Confirmed physical unit in Morar',
+    });
+    assert.equal(moved.resolutionMode, 'move_serial_to_expected');
+    assert.equal(moved.correctionAudit.action, 'resolve_location_mismatch_move_serial');
+    assert.equal(ctxB.readDb().serials['BAT-LOC-MOVE'].branchId, 'morar');
+
+    // Replay of same discrepancy in same report must fail with 409 Conflict
+    await assert.rejects(
+      () =>
+        resolveLocationMismatchDiscrepancy({
+          reportId: rptB.reportId!,
+          discrepancyId: locB.id,
+          expectedSnapshotVersion: rptB.snapshotVersion,
+          resolutionMode: 'move_serial_to_expected',
+          confirmedByAdmin: true,
+          adminUserId: 'admin_loc_b',
+        }),
+      (err: any) => err instanceof ReconciliationConflictError && err.statusCode === 409
+    );
+
+    const afterB = await generateReconciliationReport({ categories: ['battery'] });
+    assert.equal(
+      afterB.discrepancies.filter((d) => d.discrepancyType === 'location_mismatch').length,
+      0
+    );
+  } finally {
+    ctxB.cleanup();
+  }
+
+  // Part C: Direct manual resolveLocationMismatchDiscrepancy ('remove_transfer_reference' on pending transfer)
+  const ctxC = setupIsolatedLocalDb({
+    records: {
+      '30-12-2026__yard_city_center': {
+        date: '30-12-2026',
+        branchId: 'yard_city_center',
+        stock: { '60x36_flat': 1, repair: 0 },
+        inStock: { '60x36_flat': 1 },
+        outStock: {},
+      },
+    },
+    serials: {
+      'BAT-LOC-KEEP': {
+        serialNo: 'BAT-LOC-KEEP',
+        modelId: '60x36_flat',
+        modelName: '60×36 FLAT',
+        category: 'battery',
+        branchId: 'yard_city_center',
+        status: 'in_stock',
+        inwardDate: '30-12-2026',
+        currentHolderOrLocation: '3 - Yard City Center',
+        history: [
+          {
+            id: 'tx_in_keep',
+            timestamp: '2026-12-30T09:00:00.000Z',
+            date: '30-12-2026',
+            type: 'in',
+            cause: 'inward',
+            branchId: 'yard_city_center',
+          },
+        ],
+      },
+    },
+    branchTransfers: [
+      {
+        id: 'xfr-1797252851828-x1sct4',
+        category: 'battery',
+        date: '30-12-2026',
+        fromBranchId: 'chandravadni_naka',
+        toBranchId: 'morar',
+        status: 'pending',
+        createdBy: 'Admin',
+        createdAt: 1797252851828,
+        updatedAt: 1797252851828,
+        items: [
+          {
+            modelId: '60x36_flat',
+            modelName: '60×36 FLAT',
+            qty: 1,
+            received: false,
+            serialNos: ['BAT-LOC-KEEP'],
+            serialDetails: [{ serialNo: 'BAT-LOC-KEEP' }],
+          },
+        ],
+      },
+    ],
+  });
+
+  try {
+    const rptC = await generateReconciliationReport({ categories: ['battery'] });
+    const locC = rptC.discrepancies.find((d) => d.discrepancyType === 'location_mismatch');
+    assert.ok(locC && locC.locationMismatchDetails);
+
+    const removed = await resolveLocationMismatchDiscrepancy({
+      reportId: rptC.reportId!,
+      discrepancyId: locC.id,
+      expectedSnapshotVersion: rptC.snapshotVersion,
+      resolutionMode: 'remove_transfer_reference',
+      confirmedByAdmin: true,
+      adminUserId: 'admin_loc_c',
+      reason: 'Serial verified at Yard City Center; pending transfer stale',
+    });
+    assert.equal(removed.resolutionMode, 'remove_transfer_reference');
+    assert.equal(removed.correctionAudit.action, 'resolve_location_mismatch_remove_transfer_ref');
+
+    const dbC = ctxC.readDb();
+    assert.equal(dbC.serials['BAT-LOC-KEEP'].branchId, 'yard_city_center');
+    assert.equal(
+      dbC.branchTransfers.find((t: any) => t.id === 'xfr-1797252851828-x1sct4'),
+      undefined,
+      'Empty pending transfer removed & tombstoned'
+    );
+    assert.ok(
+      dbC.syncTombstones.some(
+        (t: any) => t.entityType === 'transfer' && t.entityKey === 'xfr-1797252851828-x1sct4'
+      )
+    );
+
+    const afterC = await generateReconciliationReport({ categories: ['battery'] });
+    assert.equal(
+      afterC.discrepancies.filter((d) => d.discrepancyType === 'location_mismatch').length,
+      0
+    );
+  } finally {
+    ctxC.cleanup();
   }
 });
