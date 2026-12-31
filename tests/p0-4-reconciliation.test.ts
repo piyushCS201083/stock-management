@@ -702,13 +702,13 @@ test('P0-4 10: applyReconciliationWithReport requires confirmedByAdmin: true and
     assert.equal(dry.reconciled.removedCount, 0);
     assert.ok(fs.readFileSync(env.dbFile).equals(env.initialBytes), 'Unconfirmed apply must not modify DB');
 
-    // Confirmed call removes excess serial and reports updated clean state
+    // Confirmed call preserves active excess serial (0 auto-deleted) and flags it for admin investigation
     const applied = await applyReconciliationWithReport({ confirmedByAdmin: true, categories: ['battery'] });
-    assert.equal(applied.reconciled.removedCount, 1);
-    assert.equal(applied.report.summary.successfullyReconciled, 1);
-    assert.equal(applied.report.summary.orphanSerials, 0);
+    assert.equal(applied.reconciled.removedCount, 0);
+    assert.ok((applied.reconciled.flaggedCount ?? 0) >= 1);
+    assert.ok((applied.report.summary.preservedActiveSerialsCount ?? 0) >= 1);
     const afterDb = JSON.parse(fs.readFileSync(env.dbFile, 'utf-8'));
-    assert.equal(afterDb.serials['BAT-EXCESS-1'], undefined);
+    assert.ok(afterDb.serials['BAT-EXCESS-1'], 'Active serial MUST NEVER be auto-deleted during reconciliation');
   } finally {
     env.cleanup();
   }

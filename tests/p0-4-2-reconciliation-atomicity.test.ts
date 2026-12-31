@@ -555,10 +555,10 @@ test('P0-4.2 #1 [SIMULATED PG ADAPTER]: Bulk audit failure inside applyReconcili
       adminUserId: 'admin_pg_bulk',
     });
     assert.ok(res.correctionAuditId);
-    assert.equal(serialRows.has('BAT-PG-BULK-1'), false);
+    assert.equal(serialRows.has('BAT-PG-BULK-1'), true, 'Active serial must remain preserved');
     assert.equal(serialRows.get('BAT-PG-BULK-2').status, 'dispatched');
     assert.equal(auditRows.length, 1);
-    assert.equal(tombstoneRows.length, 1);
+    assert.equal(tombstoneRows.length, 0);
     const commitSegment = txLog.slice(txLenBefore);
     assert.equal(commitSegment.filter((t) => t === 'BEGIN').length, 1);
     assert.equal(commitSegment.filter((t) => t === 'COMMIT').length, 1);

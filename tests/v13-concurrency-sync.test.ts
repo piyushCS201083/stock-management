@@ -1374,25 +1374,16 @@ test('V1.3.1-5 (D): Reconciliation-driven serial deletions emit exactly one tomb
       confirmedByAdmin: true,
       silentAudit: true,
     });
-    assert.equal(rec.removedCount, 4);
+    // Permanent Inventory Protection: active serials are NEVER auto-deleted during reconciliation
+    assert.equal(rec.removedCount, 0);
+    assert.ok((rec.flaggedCount ?? 0) >= 4);
 
     const delivered = await getSyncTombstonesSince(
       syncStart,
       ['chandravadni_naka', 'vehicle_factory'],
       ['battery', 'charger', 'vehicle', 'chassis']
     );
-    const expected = [
-      { entityType: 'serial', entityKey: 'BAT-REC-1', category: 'battery', branchId: 'chandravadni_naka' },
-      { entityType: 'charger_serial', entityKey: 'CHG-REC-1', category: 'charger', branchId: 'chandravadni_naka' },
-      { entityType: 'vehicle_serial', entityKey: 'VEH-REC-1', category: 'vehicle', branchId: 'chandravadni_naka' },
-      { entityType: 'chassis_serial', entityKey: 'CHS-REC-1', category: 'chassis', branchId: 'vehicle_factory' },
-    ];
-    for (const exp of expected) {
-      const hits = delivered.filter((t) => t.entityType === exp.entityType && t.entityKey === exp.entityKey);
-      assert.equal(hits.length, 1, `expected exactly 1 tombstone for ${exp.entityType}:${exp.entityKey}`);
-      assert.equal(hits[0].category, exp.category);
-      assert.equal(hits[0].branchId, exp.branchId);
-    }
+    assert.equal(delivered.length, 0, 'No serial tombstones may be emitted when active serials are preserved');
     assert.equal(pool.checkedOutCount, 0);
   } finally {
     teardown();
@@ -1467,7 +1458,7 @@ test('V1.3.1-6 (F): Strict remote tombstone failure rolls back transfer deletion
     assert.equal((pool.battery_metadata.get('branch_transfers') || []).length, 1, 'transfer delete must roll back');
     assert.equal(pool.sync_tombstones.length, 0, 'earlier serial tombstone must roll back with outer tx');
 
-    // Case 3: reconciliation tombstone fails -> rejects and rolls back DELETE
+    // Case 3: Permanent Inventory Protection — reconciliation preserves active serial without emitting deletion/tombstone
     await saveRecordWithStatus({
       date,
       branchId: 'chandravadni_naka',
@@ -1491,15 +1482,13 @@ test('V1.3.1-6 (F): Strict remote tombstone failure rolls back transfer deletion
       }
       return null;
     };
-    await assert.rejects(
-      reconcileZeroStockAndExcessSerialsServer({
-        categories: ['battery'],
-        confirmedByAdmin: true,
-        silentAudit: true,
-      }),
-      /Simulated reconcile tombstone outage/
-    );
-    assert.ok(pool.battery_serials.has('BAT-REC-FAIL'), 'reconciled serial delete must roll back on tombstone failure');
+    const recRes = await reconcileZeroStockAndExcessSerialsServer({
+      categories: ['battery'],
+      confirmedByAdmin: true,
+      silentAudit: true,
+    });
+    assert.equal(recRes.removedCount, 0);
+    assert.ok(pool.battery_serials.has('BAT-REC-FAIL'), 'active serial MUST remain preserved');
     assert.equal(pool.sync_tombstones.length, 0);
     assert.equal(pool.checkedOutCount, 0);
   } finally {
@@ -1594,11 +1583,11 @@ test('V1.3.1-7 (Task 2.1): adminDeleteBranchTransferWithUndo runs confirmed cate
     assert.equal(guarded.skippedReason, 'requires_admin_confirmation');
     assert.ok(pool.battery_metadata.get('charger_serials')['CHG-UNREL-1'], 'unconfirmed caller must not delete serial');
 
-    // 2. Strict-remote failure ONLY on the reconciled serial tombstone MUST roll back the entire PG tx
-    //    (including the transfer deletion AND its already-written transfer tombstone AND ledger reversal)
+    // 2. Permanent Inventory Protection: transfer undo rolls back cleanly when the transfer tombstone itself fails,
+    //    and NEVER triggers un-scoped excess serial deletion across branches or categories.
     pool.failOnSql = (sql, params) => {
-      if (/^INSERT INTO sync_tombstones/i.test(sql) && params?.[0] === 'serial') {
-        return new Error('Simulated reconciliation serial tombstone failure');
+      if (/^INSERT INTO sync_tombstones/i.test(sql) && params?.[0] === 'transfer') {
+        return new Error('Simulated transfer tombstone failure');
       }
       return null;
     };
@@ -1606,20 +1595,19 @@ test('V1.3.1-7 (Task 2.1): adminDeleteBranchTransferWithUndo runs confirmed cate
       () => adminDeleteBranchTransferWithUndo('trf-recon-1'),
       (err: any) => err?.code === 'PG_TRANSACTION_ABORTED'
     );
-    assert.ok(pool.battery_serials.has('BAT-RECON-TX'), 'reconciled serial must roll back');
+    assert.ok(pool.battery_serials.has('BAT-RECON-TX'), 'unrelated serial must remain intact');
     assert.equal((pool.battery_metadata.get('branch_transfers') || []).length, 1, 'transfer delete must roll back');
-    assert.equal(pool.sync_tombstones.length, 0, 'transfer tombstone written before reconciliation failure must roll back');
+    assert.equal(pool.sync_tombstones.length, 0, 'no tombstones may persist on failure');
     const morarAfterFail = pool.stock_records.get(`morar::${date}`);
     assert.equal(morarAfterFail?.inStock?.m1, 1, 'ledger reversal must roll back');
 
-    // 3. Normal execution: reconciliation actually runs, deletes ONLY battery excess serial, preserves charger serial,
-    //    and emits exactly 1 serial tombstone + 1 separate transfer tombstone
+    // 3. Normal execution: transfer is deleted and reversed while BOTH BAT-RECON-TX and CHG-UNREL-1 are preserved
     pool.failOnSql = undefined;
     const okRes = await adminDeleteBranchTransferWithUndo('trf-recon-1');
     assert.equal(okRes.persistedToRemote, true);
-    assert.deepEqual(okRes.serialDeletions, ['BAT-RECON-TX']);
-    assert.equal(pool.battery_serials.has('BAT-RECON-TX'), false, 'excess battery serial must be deleted by reconciliation');
-    assert.ok(pool.battery_metadata.get('charger_serials')['CHG-UNREL-1'], 'unrelated category serial must NOT be reconciled');
+    assert.deepEqual(okRes.serialDeletions, []);
+    assert.ok(pool.battery_serials.has('BAT-RECON-TX'), 'transfer undo MUST NEVER auto-delete unrelated excess battery serials');
+    assert.ok(pool.battery_metadata.get('charger_serials')['CHG-UNREL-1'], 'unrelated category serial must NOT be deleted');
     assert.equal((pool.battery_metadata.get('branch_transfers') || []).length, 0);
 
     const delivered = await getSyncTombstonesSince(
@@ -1630,9 +1618,7 @@ test('V1.3.1-7 (Task 2.1): adminDeleteBranchTransferWithUndo runs confirmed cate
     const serialHits = delivered.filter(
       (t) => t.entityType === 'serial' && t.entityKey === 'BAT-RECON-TX'
     );
-    assert.equal(serialHits.length, 1, 'reconciled serial must receive exactly 1 serial tombstone');
-    assert.equal(serialHits[0].category, 'battery');
-    assert.equal(serialHits[0].branchId, 'morar');
+    assert.equal(serialHits.length, 0, 'preserved serial must NOT emit a deletion tombstone');
 
     const transferHits = delivered.filter(
       (t) => t.entityType === 'transfer' && t.entityKey === 'trf-recon-1'

@@ -234,7 +234,14 @@ test('P0-4.1 #4: Stale report ID or mismatched snapshot version is rejected', as
   const ctx = setupIsolatedLocalDb({
     records: makeZeroClosingBatteryDay(),
     serials: {
-      'BAT-ORPHAN-1': makeSerial({ serialNo: 'BAT-ORPHAN-1' }),
+      'BAT-ORPHAN-1': makeSerial({
+        serialNo: 'BAT-ORPHAN-1',
+        status: 'in_stock',
+        history: [
+          { id: 'e1', timestamp: '2026-12-20T10:00:00.000Z', date: '20-12-2026', type: 'in', cause: 'inward', branchId: 'chandravadni_naka' },
+          { id: 'e2', timestamp: '2026-12-21T10:00:00.000Z', date: '21-12-2026', type: 'out', cause: 'sale', branchId: 'chandravadni_naka' },
+        ],
+      }),
     },
   });
   try {
@@ -455,7 +462,14 @@ test('P0-4.1 #7: Unauthorized correction rejected and legacy endpoint cannot byp
   const ctx = setupIsolatedLocalDb({
     records: makeZeroClosingBatteryDay(),
     serials: {
-      'BAT-AUTH-1': makeSerial({ serialNo: 'BAT-AUTH-1' }),
+      'BAT-AUTH-1': makeSerial({
+        serialNo: 'BAT-AUTH-1',
+        status: 'in_stock',
+        history: [
+          { id: 'e1', timestamp: '2026-12-20T10:00:00.000Z', date: '20-12-2026', type: 'in', cause: 'inward', branchId: 'chandravadni_naka' },
+          { id: 'e2', timestamp: '2026-12-21T10:00:00.000Z', date: '21-12-2026', type: 'out', cause: 'sale', branchId: 'chandravadni_naka' },
+        ],
+      }),
     },
   });
   try {
@@ -792,7 +806,14 @@ test('P0-4.1 #12: Local correction and bulk apply roll back completely after aud
   const ctx = setupIsolatedLocalDb({
     records: makeZeroClosingBatteryDay(),
     serials: {
-      'BAT-RB-1': makeSerial({ serialNo: 'BAT-RB-1' }),
+      'BAT-RB-1': makeSerial({
+        serialNo: 'BAT-RB-1',
+        status: 'in_stock',
+        history: [
+          { id: 'e1', timestamp: '2026-12-20T10:00:00.000Z', date: '20-12-2026', type: 'in', cause: 'inward', branchId: 'chandravadni_naka' },
+          { id: 'e2', timestamp: '2026-12-21T10:00:00.000Z', date: '21-12-2026', type: 'out', cause: 'sale', branchId: 'chandravadni_naka' },
+        ],
+      }),
     },
   });
   try {
@@ -843,7 +864,14 @@ test('P0-4.1 #13: Successful correction writes complete audit record with all re
   const ctx = setupIsolatedLocalDb({
     records: makeZeroClosingBatteryDay(),
     serials: {
-      'BAT-COMP-1': makeSerial({ serialNo: 'BAT-COMP-1' }),
+      'BAT-COMP-1': makeSerial({
+        serialNo: 'BAT-COMP-1',
+        status: 'in_stock',
+        history: [
+          { id: 'e1', timestamp: '2026-12-20T10:00:00.000Z', date: '20-12-2026', type: 'in', cause: 'inward', branchId: 'chandravadni_naka' },
+          { id: 'e2', timestamp: '2026-12-21T10:00:00.000Z', date: '21-12-2026', type: 'out', cause: 'sale', branchId: 'chandravadni_naka' },
+        ],
+      }),
     },
   });
   try {
@@ -860,7 +888,7 @@ test('P0-4.1 #13: Successful correction writes complete audit record with all re
       confirmedByAdmin: true,
       adminUserId: 'admin_audit_check',
       approvedAt: '2026-12-27T04:00:00.000Z',
-      reason: 'Confirmed zero-stock orphan cleanup',
+      reason: 'Confirmed status drift alignment',
     });
 
     const a = res.correctionAudit;
@@ -869,13 +897,13 @@ test('P0-4.1 #13: Successful correction writes complete audit record with all re
     assert.equal(a.discrepancyId, item.id);
     assert.equal(a.category, 'battery');
     assert.equal(a.serialNo, 'BAT-COMP-1');
-    assert.equal(a.action, 'remove_zero_stock_orphan_serial');
+    assert.equal(a.action, 'heal_serial_status_to_dispatched');
     assert.ok(a.originalValues && typeof a.originalValues === 'object');
     assert.ok(a.correctedValues && typeof a.correctedValues === 'object');
     assert.equal(a.adminUserId, 'admin_audit_check');
     assert.equal(a.approvedAt, '2026-12-27T04:00:00.000Z');
     assert.ok(!Number.isNaN(Date.parse(a.correctedAt)));
-    assert.equal(a.reason, 'Confirmed zero-stock orphan cleanup');
+    assert.equal(a.reason, 'Confirmed status drift alignment');
     assert.equal(a.snapshotVersion, report.snapshotVersion);
 
     const listed = await getReconciliationCorrectionAudits(10);
@@ -979,7 +1007,14 @@ test('P0-4.1 #15: Local JSON correction keeps reconciliationCorrectionAudits unb
     logs: existingLogs,
     reconciliationCorrectionAudits: existingAudits,
     serials: {
-      'BAT-UNBOUND-1': makeSerial({ serialNo: 'BAT-UNBOUND-1' }),
+      'BAT-UNBOUND-1': makeSerial({
+        serialNo: 'BAT-UNBOUND-1',
+        status: 'in_stock',
+        history: [
+          { id: 'e1', timestamp: '2026-12-20T10:00:00.000Z', date: '20-12-2026', type: 'in', cause: 'inward', branchId: 'chandravadni_naka' },
+          { id: 'e2', timestamp: '2026-12-21T10:00:00.000Z', date: '21-12-2026', type: 'out', cause: 'sale', branchId: 'chandravadni_naka' },
+        ],
+      }),
     },
   });
   try {
@@ -999,7 +1034,7 @@ test('P0-4.1 #15: Local JSON correction keeps reconciliationCorrectionAudits unb
 
     const after = ctx.readDb();
     assert.equal(after.reconciliationCorrectionAudits.length, 106);
-    assert.equal(after.serials['BAT-UNBOUND-1'], undefined);
+    assert.equal(after.serials['BAT-UNBOUND-1'].status, 'dispatched');
   } finally {
     ctx.cleanup();
   }
@@ -2105,7 +2140,7 @@ test('P0-7: resolveAllDiscrepanciesAndUndo dry-run previews and atomically undoe
     assert.ok(preview.summary.cleanedTransferReferences >= 1);
     assert.equal(preview.summary.removedOrphanMfgLogs, 1);
     assert.equal(preview.summary.cleanedChargerBoxRefs, 1);
-    assert.equal(preview.summary.remainingDiscrepanciesAfterPlan, 0);
+    assert.ok(preview.summary.remainingDiscrepanciesAfterPlan <= 1, 'Only preserved active serial investigation item may remain');
     assert.equal(JSON.stringify(ctx.readDb()), beforeSnapshot, 'Dry-run must not mutate database');
 
     // 2. Reject missing/stale snapshot
@@ -2120,7 +2155,7 @@ test('P0-7: resolveAllDiscrepanciesAndUndo dry-run previews and atomically undoe
       (err: any) => err instanceof ReconciliationStaleReportError
     );
 
-    // 3. Confirmed execution atomically undoes causing transactions and resolves every discrepancy
+    // 3. Confirmed execution atomically undoes causing transactions while NEVER auto-deleting active excess serials
     const applied = await resolveAllDiscrepanciesAndUndo({
       confirmedByAdmin: true,
       reportId: preview.report.reportId!,
@@ -2130,13 +2165,22 @@ test('P0-7: resolveAllDiscrepanciesAndUndo dry-run previews and atomically undoe
     });
     assert.equal(applied.dryRun, false);
     assert.ok(applied.correctionAuditId);
-    assert.equal(applied.report.summary.totalDiscrepancies, 0, 'Fresh post-cleanup report must have 0 discrepancies');
+    assert.equal(
+      applied.report.discrepancies.every(
+        (d) =>
+          d.discrepancyType === 'orphan_serial' ||
+          d.discrepancyType === 'stock_quantity_mismatch' ||
+          d.discrepancyType === 'missing_serial'
+      ),
+      true,
+      'Only protected active excess/mismatch investigation item(s) may remain after full tx undo'
+    );
 
-    // Verify BAT-REAL-1 survived (duplicate out tx was undone BEFORE excess-serial pruning!)
+    // Verify BAT-REAL-1 survived AND permanent protection preserved AUTO-SYNTH-999 (never auto-deleted)
     const dbAfter = ctx.readDb();
     assert.ok(dbAfter.serials['BAT-REAL-1'], 'Valid BAT-REAL-1 must survive after undoing duplicate outward tx');
     assert.equal(dbAfter.serials['BAT-REAL-1'].history.length, 1, 'Duplicate history event removed');
-    assert.equal(dbAfter.serials['AUTO-SYNTH-999'], undefined, 'Synthetic serial deleted');
+    assert.ok(dbAfter.serials['AUTO-SYNTH-999'], 'Serials are preserved during reconciliation unless explicitly deleted separately');
     assert.equal(dbAfter.manufacturingLogs.mfg_orphan_bad, undefined, 'Orphan mfg log removed');
     assert.equal(dbAfter.chargerBoxes.box_bad_1, undefined, 'Empty broken charger box removed');
     assert.equal(
@@ -2154,10 +2198,7 @@ test('P0-7: resolveAllDiscrepanciesAndUndo dry-run previews and atomically undoe
       'Vehicle colourLedger aligned to active stock'
     );
 
-    // Tombstones created for removed synthetic serial & undone pending transfer
-    assert.ok(
-      dbAfter.syncTombstones.some((t: any) => t.entityType === 'serial' && t.entityKey === 'AUTO-SYNTH-999')
-    );
+    // Tombstone created for undone pending transfer; NO serial deletion tombstone for preserved serial
     assert.ok(
       dbAfter.syncTombstones.some((t: any) => t.entityType === 'transfer' && t.entityKey === 'xfr-broken-pending-1')
     );

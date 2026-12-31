@@ -24,6 +24,7 @@ import type {
   DayRecord,
   DuplicateMovementCandidate,
   DuplicateMovementDetails,
+  FactoryResetPreviewCounts,
   ManufacturingRecord,
   MissingSerialDetails,
   ReconciliationActionability,
@@ -9838,6 +9839,8 @@ export async function restoreFullDatabaseSnapshot(
 
       const restoreRpcPayload = {
         mode,
+        confirmed: mode === 'replace' ? true : undefined,
+        confirmationPhrase: mode === 'replace' ? 'RESTORE REPLACE' : undefined,
         hasSerials: validated.hasSerials,
         safetyBackupSha256: safetySha256,
         stockRecords: Object.entries(mode === 'replace' ? nextRecords : validated.records).map(
@@ -12033,9 +12036,9 @@ function resolveCategoryColumnKeyServer(
 
   const caseMatch = columns.find(
     (c) =>
-      c.id.toLowerCase() === lowerId ||
-      (lowerName && c.name.toLowerCase() === lowerName) ||
-      (lowerId && c.name.toLowerCase() === lowerId)
+      String(c.id || '').toLowerCase() === lowerId ||
+      (lowerName && String(c.name || '').toLowerCase() === lowerName) ||
+      (lowerId && String(c.name || '').toLowerCase() === lowerId)
   );
   if (caseMatch) return caseMatch.id;
 
@@ -12049,7 +12052,7 @@ function resolveCategoryColumnKeyServer(
     return cleanId;
   }
 
-  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const norm = (s: string) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
   const normId = norm(cleanId);
   const normName = norm(cleanName);
   const normMatch = columns.find(
@@ -13599,13 +13602,28 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
 }): Promise<{
   removedCount: number;
   removed: Array<{ category: StockCategoryId; branchId: string; serialNo: string; modelId: string }>;
+  healedCount?: number;
+  flaggedCount?: number;
+  flaggedDiscrepancies?: Array<{
+    category: StockCategoryId;
+    branchId: string;
+    modelId: string;
+    closingQty: number;
+    activeSerialCount: number;
+    missingLedger: boolean;
+    affectedSerials: string[];
+    reason: string;
+  }>;
   skippedReason?: string;
 }> {
-  // Safety guard: never automatically delete serial histories without explicit Admin approval.
+  // Safety guard: never automatically heal or inspect mutations without explicit Admin confirmation.
   if (options?.confirmedByAdmin !== true) {
     return {
       removedCount: 0,
       removed: [],
+      healedCount: 0,
+      flaggedCount: 0,
+      flaggedDiscrepancies: [],
       skippedReason: 'requires_admin_confirmation',
     };
   }
@@ -13620,6 +13638,17 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
     serialNo: string;
     modelId: string;
   }> = [];
+  const allFlagged: Array<{
+    category: StockCategoryId;
+    branchId: string;
+    modelId: string;
+    closingQty: number;
+    activeSerialCount: number;
+    missingLedger: boolean;
+    affectedSerials: string[];
+    reason: string;
+  }> = [];
+  let totalHealedCount = 0;
 
   for (const category of targetCategories) {
     const lockKeys =
@@ -13652,7 +13681,8 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
         category === 'battery'
       );
 
-      // Heal any non-dispatched serial whose latest history movement is already an outward/repair_out dispatch
+      // Heal any non-dispatched serial whose latest history movement is already an outward/repair_out dispatch.
+      // This ONLY updates status/outward fields — it NEVER deletes serial records or movement history.
       const healedItems: Array<{ key: string; item: BatterySerialItem }> = [];
       const workingSerialsMap: Record<string, BatterySerialItem> = { ...(serialsMap || {}) };
       Object.entries(workingSerialsMap).forEach(([key, item]) => {
@@ -13701,7 +13731,11 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
         }
       });
 
-      // Group all remaining non-dispatched serials by branch + resolved column
+      // Group all remaining non-dispatched serials by branch + resolved column.
+      // PERMANENT INVENTORY DATA PROTECTION:
+      // NEVER delete active serials because ledger closing quantity is 0, serial count exceeds
+      // ledger closing quantity, model/master reference is missing, branch mismatched, or ledger
+      // record is missing. Flag all discrepancies for administrator investigation instead.
       const grouped = new Map<
         string,
         Array<{ key: string; item: BatterySerialItem; branchId: string; colId: string }>
@@ -13732,24 +13766,40 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
 
       grouped.forEach((entries) => {
         const { branchId, colId } = entries[0];
-        const latestClosing = Math.max(0, Number(closingByBranch.get(branchId)?.[colId] ?? 0));
-        if (entries.length <= latestClosing) return;
-
-        // Sort oldest/real first, trim tail beyond latestClosing (all when latestClosing === 0)
-        const sorted = [...entries].sort(
-          (a, b) => getSerialKeepPriorityScore(a.item) - getSerialKeepPriorityScore(b.item)
+        const branchClosing = closingByBranch.get(branchId);
+        const hasLedgerSlot = Boolean(
+          branchClosing && Object.prototype.hasOwnProperty.call(branchClosing, colId)
         );
-        const excess = sorted.slice(latestClosing);
-        excess.forEach(({ key, item }) => {
-          keysToRemove.push(key);
-          removedMeta.push({
+        const latestClosing = hasLedgerSlot ? Math.max(0, Number(branchClosing![colId] ?? 0)) : 0;
+        if (!hasLedgerSlot) {
+          allFlagged.push({
             category,
             branchId,
-            serialNo: item.serialNo || key,
             modelId: colId,
+            closingQty: 0,
+            activeSerialCount: entries.length,
+            missingLedger: true,
+            affectedSerials: entries.map(({ key, item }) => item.serialNo || key),
+            reason: `Preserved ${entries.length} active serial(s): ledger record is missing for branch "${branchId}" / model "${colId}". Flagged for investigation.`,
           });
-        });
+        } else if (entries.length > latestClosing) {
+          allFlagged.push({
+            category,
+            branchId,
+            modelId: colId,
+            closingQty: latestClosing,
+            activeSerialCount: entries.length,
+            missingLedger: false,
+            affectedSerials: entries.map(({ key, item }) => item.serialNo || key),
+            reason:
+              latestClosing === 0
+                ? `Preserved ${entries.length} active serial(s) despite closing stock = 0 for branch "${branchId}" / model "${colId}". Flagged for investigation.`
+                : `Preserved ${entries.length} active serial(s) exceeding ledger closing stock (${latestClosing}) for branch "${branchId}" / model "${colId}". Flagged for investigation.`,
+          });
+        }
       });
+
+      totalHealedCount += healedItems.length;
 
       if (keysToRemove.length === 0 && healedItems.length === 0) {
         return [];
@@ -14067,23 +14117,19 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
     }
   }
 
-  if (allRemoved.length > 0 && !options?.deferEffects) {
-    if (!pgTxStorage.getStore()) {
-      scheduleCloudSpaceBackup(`reconcileSerials:${allRemoved.length}`);
-    }
-    if (!options?.silentAudit) {
-      await logAudit('AUTO_CLEAN_ZERO_STOCK_SERIAL', {
-        removedCount: allRemoved.length,
-        removed: allRemoved.slice(0, 100),
-      }).catch(() => {});
-    }
+  if (allFlagged.length > 0 && !options?.silentAudit && !options?.deferEffects) {
     console.log(
-      `[DBMS] Reconciled & removed ${allRemoved.length} zero-stock/excess active serial(s):`,
-      allRemoved.map((r) => `${r.category}:${r.branchId}:${r.serialNo}`).join(', ')
+      `[DBMS][PROTECTION] Preserved active serials in ${allFlagged.length} mismatched/zero-stock/missing-ledger slot(s) for admin investigation.`
     );
   }
 
-  return { removedCount: allRemoved.length, removed: allRemoved };
+  return {
+    removedCount: allRemoved.length,
+    removed: allRemoved,
+    healedCount: totalHealedCount,
+    flaggedCount: allFlagged.length,
+    flaggedDiscrepancies: allFlagged,
+  };
 }
 
 /**
@@ -14220,6 +14266,8 @@ export async function purgeSerialLessStockServer(options?: {
   branchId?: string;
   silentAudit?: boolean;
   confirmedByAdmin?: boolean;
+  allowDestructivePurge?: boolean;
+  confirmationText?: string;
   deferEffects?: boolean;
   strictErrors?: boolean;
   deferLocalMirror?: boolean;
@@ -14243,6 +14291,18 @@ export async function purgeSerialLessStockServer(options?: {
       purgedStockEntries: [],
       cleanedTransferItems: 0,
       skippedReason: 'requires_admin_confirmation',
+    };
+  }
+  // Additional destructive-operation safeguard: require separate explicit authorization & typed confirmation.
+  if (
+    options?.allowDestructivePurge !== true ||
+    String(options?.confirmationText || '').trim().toUpperCase() !== 'DELETE'
+  ) {
+    return {
+      removedSyntheticSerials: [],
+      purgedStockEntries: [],
+      cleanedTransferItems: 0,
+      skippedReason: 'requires_explicit_destructive_confirmation',
     };
   }
   const targetCategories: StockCategoryId[] =
@@ -15980,41 +16040,9 @@ export async function adminDeleteBranchTransferWithUndo(
     };
   }
 
-  let reconciled: {
-    removedCount: number;
-    removed: Array<{ category: StockCategoryId; branchId: string; serialNo: string; modelId: string }>;
-  } = { removedCount: 0, removed: [] };
-  try {
-    reconciled = await reconcileZeroStockAndExcessSerialsServer({
-      categories: [category],
-      confirmedByAdmin: true,
-    });
-  } catch (err: any) {
-    if (err instanceof ConcurrentWriteConflictError) {
-      throw err;
-    }
-    if (isStrictRemoteRequired()) {
-      const activeTx = pgTxStorage.getStore();
-      if (activeTx) {
-        activeTx.aborted = true;
-      }
-      return {
-        deleted: target,
-        category,
-        transfers: existing,
-        updatedRecords: [],
-        serialUpdates: [],
-        serialDeletions: [],
-        persistedToRemote: false,
-        remoteError: err?.message || 'Tombstone persistence failed',
-      };
-    }
-  }
-  reconciled.removed.forEach((r) => {
-    serialDeletionsSet.add(r.serialNo);
-    serialUpdatesMap.delete(r.serialNo);
-  });
-
+  // PERMANENT INVENTORY DATA PROTECTION:
+  // Transfer undo already reverses the exact serials and ledger rows belonging to this transfer.
+  // Never run un-scoped cross-branch excess/zero-stock serial deletion on transfer deletion.
   const persistedToRemote = delTransferRes.persistedToRemote && allRemoteOk;
   const remoteError = delTransferRes.remoteError || firstError;
   const updatedRecords = Array.from(updatedMap.values());
@@ -16164,14 +16192,194 @@ export async function adminUpdateBranchTransfer(input: {
   });
 }
 
-export async function factoryResetAllData(): Promise<{
+export interface FactoryResetConfirmationOptions {
+  confirmed?: boolean;
+  confirmationPhrase?: string;
+}
+
+export async function previewFactoryResetCounts(options: {
+  scope: 'all' | 'branch' | 'category';
+  branchId?: string;
+  category?: StockCategoryId;
+}): Promise<FactoryResetPreviewCounts> {
+  const { scope } = options;
+  const cleanBranchId = typeof options.branchId === 'string' ? options.branchId.trim() : '';
+  const targetCategory = options.category;
+
+  const [
+    records,
+    batSerials,
+    chgLedgers,
+    chgSerials,
+    chgBoxes,
+    vehLedgers,
+    vehSerials,
+    chsLedgers,
+    chsSerials,
+    mtrLedgers,
+    mtrSerials,
+    ctlLedgers,
+    ctlSerials,
+    transfers,
+    mfgLogs,
+  ] = await Promise.all([
+    getAllRecords(),
+    getAllSerials(),
+    getAllChargerLedgers(),
+    getAllChargerSerials(),
+    getChargerBoxes(),
+    getAllVehicleLedgers(),
+    getAllVehicleSerials(),
+    getAllComponentLedgers('chassis').catch(() => ({} as Record<string, DayRecord>)),
+    getAllComponentSerials('chassis').catch(() => ({} as Record<string, BatterySerialItem>)),
+    getAllComponentLedgers('motor').catch(() => ({} as Record<string, DayRecord>)),
+    getAllComponentSerials('motor').catch(() => ({} as Record<string, BatterySerialItem>)),
+    getAllComponentLedgers('controller').catch(() => ({} as Record<string, DayRecord>)),
+    getAllComponentSerials('controller').catch(() => ({} as Record<string, BatterySerialItem>)),
+    getBranchTransfers(),
+    getAllManufacturingLogs().catch(() => ({} as Record<string, any>)),
+  ]);
+
+  const countLedgers = (map: Record<string, DayRecord>) =>
+    Object.entries(map || {}).filter(([k, r]) => {
+      if (scope !== 'branch') return true;
+      const b = (r?.branchId || parseBatteryRecordKey(k).branchId || DEFAULT_BRANCH_ID).trim();
+      return b === cleanBranchId;
+    }).length;
+
+  const countSerials = (map: Record<string, BatterySerialItem>, isComp = false) =>
+    Object.values(map || {}).filter((s) => {
+      if (!s) return false;
+      if (scope !== 'branch') return true;
+      const b = (isComp ? FACTORY_BRANCH_ID : s.branchId || DEFAULT_BRANCH_ID).trim();
+      return b === cleanBranchId;
+    }).length;
+
+  const serialsByCategory: Record<StockCategoryId, number> = {
+    battery: scope === 'category' && targetCategory !== 'battery' ? 0 : countSerials(batSerials),
+    charger: scope === 'category' && targetCategory !== 'charger' ? 0 : countSerials(chgSerials),
+    vehicle: scope === 'category' && targetCategory !== 'vehicle' ? 0 : countSerials(vehSerials),
+    chassis:
+      scope === 'category' && targetCategory !== 'chassis'
+        ? 0
+        : scope === 'branch' && cleanBranchId !== FACTORY_BRANCH_ID
+        ? 0
+        : countSerials(chsSerials, true),
+    motor:
+      scope === 'category' && targetCategory !== 'motor'
+        ? 0
+        : scope === 'branch' && cleanBranchId !== FACTORY_BRANCH_ID
+        ? 0
+        : countSerials(mtrSerials, true),
+    controller:
+      scope === 'category' && targetCategory !== 'controller'
+        ? 0
+        : scope === 'branch' && cleanBranchId !== FACTORY_BRANCH_ID
+        ? 0
+        : countSerials(ctlSerials, true),
+  };
+
+  let ledgerRecords = 0;
+  if (scope === 'category') {
+    if (targetCategory === 'battery') ledgerRecords = countLedgers(records);
+    else if (targetCategory === 'charger') ledgerRecords = countLedgers(chgLedgers);
+    else if (targetCategory === 'vehicle') ledgerRecords = countLedgers(vehLedgers);
+    else if (targetCategory === 'chassis') ledgerRecords = countLedgers(chsLedgers);
+    else if (targetCategory === 'motor') ledgerRecords = countLedgers(mtrLedgers);
+    else if (targetCategory === 'controller') ledgerRecords = countLedgers(ctlLedgers);
+  } else {
+    ledgerRecords =
+      countLedgers(records) +
+      countLedgers(chgLedgers) +
+      countLedgers(vehLedgers) +
+      (scope === 'all' || cleanBranchId === FACTORY_BRANCH_ID
+        ? countLedgers(chsLedgers) + countLedgers(mtrLedgers) + countLedgers(ctlLedgers)
+        : 0);
+  }
+
+  const chargerBoxes =
+    scope === 'category' && targetCategory !== 'charger'
+      ? 0
+      : Object.values(chgBoxes || {}).filter((b) =>
+          scope === 'branch' ? b?.branchId === cleanBranchId : true
+        ).length;
+
+  const branchTransfers = (transfers || []).filter((t) => {
+    if (scope === 'category') return (t?.category || 'battery') === targetCategory;
+    if (scope === 'branch') return t?.fromBranchId === cleanBranchId || t?.toBranchId === cleanBranchId;
+    return true;
+  }).length;
+
+  const manufacturingLogs =
+    scope === 'category' && targetCategory !== 'vehicle'
+      ? 0
+      : scope === 'branch' && cleanBranchId !== FACTORY_BRANCH_ID
+      ? 0
+      : Object.keys(mfgLogs || {}).length;
+
+  const totalSerials = Object.values(serialsByCategory).reduce((a, b) => a + b, 0);
+  const confirmationPhrase =
+    scope === 'all' ? 'RESET ALL' : scope === 'branch' ? 'RESET BRANCH' : 'RESET CATEGORY';
+
+  return {
+    scope,
+    ...(scope === 'branch' ? { branchId: cleanBranchId } : {}),
+    ...(scope === 'category' && targetCategory ? { category: targetCategory } : {}),
+    confirmationPhrase,
+    ledgerRecords,
+    serialsByCategory,
+    totalSerials,
+    chargerBoxes,
+    branchTransfers,
+    manufacturingLogs,
+  };
+}
+
+function assertFactoryResetConfirmed(
+  expectedPhrase: 'RESET ALL' | 'RESET BRANCH' | 'RESET CATEGORY',
+  options?: FactoryResetConfirmationOptions
+): void {
+  if (
+    options?.confirmed !== true ||
+    String(options?.confirmationPhrase || '').trim().toUpperCase() !== expectedPhrase
+  ) {
+    throw createHttpError(
+      `Destructive reset blocked. Explicit confirmation required: pass { confirmed: true, confirmationPhrase: "${expectedPhrase}" } after reviewing affected record counts.`,
+      400
+    );
+  }
+}
+
+async function createPreResetSafetyBackupBestEffort(label: string): Promise<string | undefined> {
+  try {
+    const snap = await exportFullDatabaseSnapshot(`pre_reset_${label}`);
+    const dir = path.join(path.dirname(getActiveDataFile()), 'safety-backups');
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const safeName = `pre-reset-${label.replace(/[^a-zA-Z0-9_-]/g, '_')}-${Date.now()}.json`;
+    const filePath = path.join(dir, safeName);
+    writeJsonFileAtomically(filePath, JSON.stringify(snap, null, 2));
+    return filePath;
+  } catch (err: any) {
+    console.warn(`[SAFETY] Pre-reset backup warning (${label}):`, err?.message || err);
+    return undefined;
+  }
+}
+
+export async function factoryResetAllData(
+  options?: FactoryResetConfirmationOptions
+): Promise<{
   success: boolean;
   resetEpoch: string;
   todayIST: string;
   branchesInitialized: number;
+  safetyBackupPath?: string;
   cloudSpace?: CloudinaryBackupResult;
 }> {
+  assertFactoryResetConfirmed('RESET ALL', options);
   await assertRemoteDbReadyIfConfigured();
+  const safetyBackupPath = await createPreResetSafetyBackupBestEffort('all');
 
   const todayIST = getIndianTodayDateServer();
   const resetEpoch = new Date().toISOString();
@@ -16253,10 +16461,11 @@ export async function factoryResetAllData(): Promise<{
     revokedAdminTokens: prevLocal.revokedAdminTokens,
     apiRateLimits: prevLocal.apiRateLimits,
     logs: [
+      ...(Array.isArray(prevLocal.logs) ? prevLocal.logs : []),
       {
         action: 'FACTORY_RESET',
         timestamp: resetEpoch,
-        details: `Factory reset all stock data and history; starting fresh from ${todayIST}`,
+        details: `Factory reset all stock data and history; starting fresh from ${todayIST} (prior audit logs preserved)`,
       },
     ],
   };
@@ -16292,6 +16501,8 @@ export async function factoryResetAllData(): Promise<{
       ];
       const metadataEntries = metaPairsPayload.map(([key, data]) => ({ key, data }));
       await callRemoteRpc('rpc_factory_reset_all', {
+        confirmed: true,
+        confirmationPhrase: 'RESET ALL',
         resetEpoch,
         todayIST,
         stockRecords: stockRecordsPayload,
@@ -16362,19 +16573,25 @@ export async function factoryResetAllData(): Promise<{
     resetEpoch,
     todayIST,
     branchesInitialized: BRANCHES.length,
+    safetyBackupPath,
     cloudSpace,
   };
 }
 
-export async function factoryResetBranchData(branchId: string): Promise<{
+export async function factoryResetBranchData(
+  branchId: string,
+  options?: FactoryResetConfirmationOptions
+): Promise<{
   success: boolean;
   scope: 'branch';
   branchId: string;
   branchName: string;
   todayIST: string;
   resetEpoch?: string;
+  safetyBackupPath?: string;
   summary: string;
 }> {
+  assertFactoryResetConfirmed('RESET BRANCH', options);
   const cleanBranchId = typeof branchId === 'string' ? branchId.trim() : '';
   const branch = BRANCHES.find((b) => b.id === cleanBranchId);
   if (!branch) {
@@ -16382,6 +16599,7 @@ export async function factoryResetBranchData(branchId: string): Promise<{
   }
 
   await assertRemoteDbReadyIfConfigured();
+  const safetyBackupPath = await createPreResetSafetyBackupBestEffort(`branch_${cleanBranchId}`);
 
   const todayIST = getIndianTodayDateServer();
   const nowIso = new Date().toISOString();
@@ -16554,6 +16772,8 @@ export async function factoryResetBranchData(branchId: string): Promise<{
   if (isPostgresConnected && pgPool || (isSupabaseReady && supabaseClient)) {
     try {
       await callRemoteRpc('rpc_factory_reset_branch', {
+        confirmed: true,
+        confirmationPhrase: 'RESET BRANCH',
         branchId: cleanBranchId,
         branchName: branch.name,
         todayIST,
@@ -16613,23 +16833,30 @@ export async function factoryResetBranchData(branchId: string): Promise<{
     branchName: branch.name,
     todayIST,
     resetEpoch: currentResetEpoch || undefined,
+    safetyBackupPath,
     summary: `Branch "${branch.name}" factory reset — fresh register started from ${todayIST}`,
   };
 }
 
-export async function factoryResetCategoryData(category: StockCategoryId): Promise<{
+export async function factoryResetCategoryData(
+  category: StockCategoryId,
+  options?: FactoryResetConfirmationOptions
+): Promise<{
   success: boolean;
   scope: 'category';
   category: StockCategoryId;
   todayIST: string;
   resetEpoch?: string;
+  safetyBackupPath?: string;
   summary: string;
 }> {
+  assertFactoryResetConfirmed('RESET CATEGORY', options);
   if (!ALL_FACTORY_CATEGORIES.includes(category)) {
     throw new Error('Valid item stock category is required');
   }
 
   await assertRemoteDbReadyIfConfigured();
+  const safetyBackupPath = await createPreResetSafetyBackupBestEffort(`category_${category}`);
 
   const todayIST = getIndianTodayDateServer();
   const nowIso = new Date().toISOString();
@@ -16702,6 +16929,8 @@ export async function factoryResetCategoryData(category: StockCategoryId): Promi
         .filter(([key]) => key !== 'branch_transfers')
         .map(([key, data]) => ({ key, data }));
       await callRemoteRpc('rpc_factory_reset_category', {
+        confirmed: true,
+        confirmationPhrase: 'RESET CATEGORY',
         category,
         todayIST,
         nowIso,
@@ -16758,6 +16987,7 @@ export async function factoryResetCategoryData(category: StockCategoryId): Promi
     category,
     todayIST,
     resetEpoch: currentResetEpoch || undefined,
+    safetyBackupPath,
     summary: `${catLabel} stock factory reset — fresh register started from ${todayIST}`,
   };
 }
@@ -22126,13 +22356,66 @@ export async function generateReconciliationReport(
 
     allSlots.forEach((slot) => {
       const [branchId, modelId] = slot.split('::');
-      const rawClosing = Number(closingByBranch.get(branchId)?.[modelId] ?? 0);
+      const branchClosingMap = closingByBranch.get(branchId);
+      const hasLedgerRecord = Boolean(
+        branchClosingMap && Object.prototype.hasOwnProperty.call(branchClosingMap, modelId)
+      );
+      const knownModelIds = new Set([
+        ...columns.map((c) => c.id),
+        ...(category === 'battery' ? [LEAD_ACID_BATTERY_COL_ID] : []),
+        'repair',
+        'service',
+      ]);
+      const missingModelRef = !knownModelIds.has(modelId);
+      const rawClosing = hasLedgerRecord ? Number(branchClosingMap![modelId] ?? 0) : 0;
       const closingQty = Math.max(0, rawClosing);
       const slotEntries = activeBySlot.get(slot) || [];
       const serialList = slotEntries.map((e) => e.normSn);
       const activeSerialCount = slotEntries.length;
       const modelName = resolveModelLabel(modelId, columns, category);
       const eventDate = latestDateByBranch.get(branchId) || null;
+
+      if (!hasLedgerRecord && activeSerialCount > 0) {
+        slotSummary.push({
+          category,
+          branchId,
+          modelId,
+          modelName,
+          closingQty: 0,
+          activeSerialCount,
+          difference: activeSerialCount,
+          missingLedger: true,
+          missingModelRef,
+          status: 'missing_ledger',
+        });
+        pushItem({
+          discrepancyType: 'stock_quantity_mismatch',
+          severity: 'warning',
+          category,
+          modelId,
+          modelName,
+          serialNo: serialList[0] || null,
+          currentLocation: branchId,
+          expectedLocation: branchId,
+          currentStatus: `${activeSerialCount} active serial(s)`,
+          expectedStatus: 'missing_ledger_record',
+          description: `Ledger record is missing for "${modelName}" at "${branchId}", while ${activeSerialCount} active serial(s) exist. Active serials are protected and were NOT deleted.`,
+          relatedTransactionRef: eventDate ? `${branchId}::${eventDate}` : null,
+          eventDate,
+          closingQty: 0,
+          activeSerialCount,
+          difference: activeSerialCount,
+          sampleSerials: serialList.slice(0, 10),
+          affectedSerials: serialList,
+          missingLedger: true,
+          missingModelRef,
+          isPotentiallyDestructive: false,
+          actionability: 'investigation_only',
+          investigationReason:
+            'Missing ledger record is NOT proof that inventory does not exist. All active serials are preserved; investigate ledger history manually.',
+        });
+        return;
+      }
 
       if (rawClosing < 0) {
         slotSummary.push({
@@ -22143,6 +22426,7 @@ export async function generateReconciliationReport(
           closingQty: rawClosing,
           activeSerialCount,
           difference: activeSerialCount - rawClosing,
+          missingModelRef,
           status: 'negative_stock',
         });
         return;
@@ -22158,6 +22442,7 @@ export async function generateReconciliationReport(
             closingQty,
             activeSerialCount,
             difference: 0,
+            missingModelRef,
             status: 'matched',
           });
         }
@@ -22174,48 +22459,35 @@ export async function generateReconciliationReport(
           closingQty,
           activeSerialCount,
           difference: diff,
+          missingModelRef,
           status: 'excess_serials',
         });
 
-        let proposed: ReconciliationProposedCorrection | undefined;
-        let recordVersion: string | undefined;
-        let investigationReason: string | undefined;
-        if (closingQty === 0 && slotEntries.length === 1) {
-          const single = slotEntries[0];
-          const isDup = (normKeyCounts.get(single.normSn) || 0) > 1;
-          const touchingTransfers = getTouchingTransfersForSerial(transfers, category, single.normSn);
-          const touchingBoxes = getTouchingBoxesForSerial(chargerBoxes, category, single.normSn, single.item.boxId);
-          const pendingTrf = hasPendingTransferForSerial(transfers, category, single.normSn);
-          const hasBoxLink = touchingBoxes.length > 0;
-          recordVersion = computeSerialRecordVersionServer({
-            category,
-            targetKey: single.key,
-            item: single.item,
-            slotClosingQty: closingQty,
-            touchingTransfers,
-            touchingBoxes,
-          });
-          if (!isDup && !pendingTrf && !hasBoxLink) {
-            proposed = {
-              action: 'remove_zero_stock_orphan_serial',
-              targetKey: single.key,
-              originalRecord: single.item,
-              proposedRecord: null,
-              reason: `Slot closing stock is strictly 0 with a single unreferenced active serial "${single.normSn}". Approving removes it from active stock while archiving its complete movement history in the reconciliation audit table.`,
-              expectedRecordVersion: recordVersion,
-              relatedTransactionRef: eventDate ? `${branchId}::${eventDate}` : single.key,
-              requiresExplicitAdminApproval: true,
-            };
-          } else {
-            investigationReason = isDup
-              ? 'Serial has duplicate master keys; resolve duplicate ownership manually first.'
-              : pendingTrf
-              ? 'Serial is referenced by a pending branch transfer; resolve transfer before removal.'
-              : 'Serial is linked to a charger box; inspect box integrity before removal.';
-          }
-        } else if (closingQty === 0 && slotEntries.length > 1) {
-          investigationReason = `Multiple (${slotEntries.length}) active serials exist in a zero-stock slot; investigate manually before removing individual records.`;
-        }
+        // PERMANENT INVENTORY DATA PROTECTION:
+        // Never propose automatic/bulk deletion of active serials because closing stock is 0,
+        // serial count exceeds closing stock, or a model/master reference is missing.
+        // Flag all discrepancies as investigation_only with affected serials preserved.
+        const recordVersion =
+          slotEntries.length === 1
+            ? computeSerialRecordVersionServer({
+                category,
+                targetKey: slotEntries[0].key,
+                item: slotEntries[0].item,
+                slotClosingQty: closingQty,
+                touchingTransfers: getTouchingTransfersForSerial(transfers, category, slotEntries[0].normSn),
+                touchingBoxes: getTouchingBoxesForSerial(
+                  chargerBoxes,
+                  category,
+                  slotEntries[0].normSn,
+                  slotEntries[0].item.boxId
+                ),
+              })
+            : undefined;
+        const investigationReason = missingModelRef
+          ? `Model/master reference "${modelId}" is missing. All ${activeSerialCount} active serial(s) are preserved for administrator investigation.`
+          : closingQty === 0
+          ? `All ${activeSerialCount} active serial(s) are preserved despite closing stock = 0. Automatic deletion is permanently disabled; investigate ledger history or authorize individual removal separately if genuinely required.`
+          : `All ${activeSerialCount} active serial(s) are preserved even though count exceeds closing stock (${closingQty}). Automatic deletion is permanently disabled; investigate ledger discrepancy manually.`;
 
         pushItem({
           discrepancyType: closingQty === 0 ? 'orphan_serial' : 'stock_quantity_mismatch',
@@ -22230,18 +22502,21 @@ export async function generateReconciliationReport(
           expectedStatus: `${closingQty} closing stock`,
           description:
             closingQty === 0
-              ? `Found ${activeSerialCount} active serial(s) with 0 closing stock for "${modelName}" at "${branchId}".`
-              : `Active serial count (${activeSerialCount}) exceeds closing stock (${closingQty}) by ${diff} for "${modelName}" at "${branchId}".`,
+              ? `Found ${activeSerialCount} active serial(s) with 0 closing stock for "${modelName}" at "${branchId}". Preserved — will NOT be auto-deleted.`
+              : `Active serial count (${activeSerialCount}) exceeds closing stock (${closingQty}) by ${diff} for "${modelName}" at "${branchId}". Preserved — will NOT be auto-deleted.`,
           relatedTransactionRef: eventDate ? `${branchId}::${eventDate}` : null,
           eventDate,
           closingQty,
           activeSerialCount,
           difference: diff,
           sampleSerials: serialList.slice(0, 10),
+          affectedSerials: serialList,
+          missingLedger: false,
+          missingModelRef,
+          isPotentiallyDestructive: false,
           recordVersion,
-          actionability: proposed ? 'correctable' : 'investigation_only',
-          ...(proposed ? { proposedCorrection: proposed } : {}),
-          ...(investigationReason ? { investigationReason } : {}),
+          actionability: 'investigation_only',
+          investigationReason,
         });
       } else {
         const diff = closingQty - activeSerialCount;
@@ -22253,6 +22528,7 @@ export async function generateReconciliationReport(
           closingQty,
           activeSerialCount,
           difference: -diff,
+          missingModelRef,
           status: 'missing_serials',
         });
         pushItem({
@@ -22272,6 +22548,8 @@ export async function generateReconciliationReport(
           closingQty,
           activeSerialCount,
           difference: diff,
+          missingModelRef,
+          isPotentiallyDestructive: false,
         });
       }
     });
@@ -22712,9 +22990,25 @@ export async function generateReconciliationReport(
       warningCount: filteredDiscrepancies.filter((d) => d.severity === 'warning').length,
       correctableCount,
       investigationOnlyCount,
+      preservedActiveSerialsCount: filteredDiscrepancies.reduce(
+        (sum, d) =>
+          d.missingLedger ||
+          d.discrepancyType === 'orphan_serial' ||
+          d.discrepancyType === 'stock_quantity_mismatch'
+            ? sum + Number(d.activeSerialCount || 0)
+            : sum,
+        0
+      ),
+      missingLedgerCount: filteredDiscrepancies.filter((d) => Boolean(d.missingLedger)).length,
+      missingModelRefCount: filteredDiscrepancies.filter((d) => Boolean(d.missingModelRef)).length,
     },
     discrepancies: filteredDiscrepancies,
     slotSummary: filteredSlots,
+    safetyPolicy: {
+      autoSerialDeletionDisabled: true,
+      explicitIndividualDeleteAuthRequired: true,
+      categoriesProtected: VALID_RECONCILIATION_CATEGORIES,
+    },
   };
 }
 
@@ -22725,6 +23019,7 @@ export async function approveAndApplyReconciliationCorrection(options: {
   expectedRecordVersion: string;
   expectedSnapshotVersion?: string;
   confirmedByAdmin: boolean;
+  individualDeleteAuthorized?: boolean;
   adminUserId: string;
   approvedAt?: string;
   reason?: string;
@@ -22947,6 +23242,26 @@ export async function approveAndApplyReconciliationCorrection(options: {
       nextItem = { ...currentItem, status: targetActiveStatus };
       correctedValues = { serial: nextItem, targetKey: proposed.targetKey };
     } else if (action === 'remove_zero_stock_orphan_serial') {
+      if (options.individualDeleteAuthorized !== true) {
+        throw new ReconciliationValidationError(
+          'Individual serial deletion requires separate explicit authorization (individualDeleteAuthorized: true).'
+        );
+      }
+      const trimmedReason = String(options.reason || '').trim();
+      if (trimmedReason.length < 10) {
+        throw new ReconciliationValidationError(
+          'Individual serial deletion requires an explicit audit reason of at least 10 characters.'
+        );
+      }
+      const branchClosingMap = closingByBranch.get(effectiveBranch);
+      const hasLedgerSlot = Boolean(
+        branchClosingMap && Object.prototype.hasOwnProperty.call(branchClosingMap, colId)
+      );
+      if (!hasLedgerSlot) {
+        throw new ReconciliationValidationError(
+          `Cannot remove serial "${normSerial}" because the ledger record is missing for branch "${effectiveBranch}" / model "${colId}".`
+        );
+      }
       if (currentClosingQty !== 0) {
         throw new ReconciliationStaleReportError(
           `Slot closing stock is now ${currentClosingQty} instead of 0. Generate a fresh report.`
@@ -22962,6 +23277,7 @@ export async function approveAndApplyReconciliationCorrection(options: {
         removedActiveKey: proposed.targetKey,
         removedSerialNo,
         historyArchivedInAudit: true,
+        individualDeleteAuthorized: true,
       };
     }
 
@@ -23130,6 +23446,8 @@ export async function approveAndApplyReconciliationCorrection(options: {
         targetKey: proposed.targetKey,
         metaKey: catLocks.serialMetaKey || null,
         operation: category === 'battery' ? (nextItem ? 'update' : 'delete') : 'update',
+        individualDeleteAuthorized: action === 'remove_zero_stock_orphan_serial' && options.individualDeleteAuthorized === true,
+        expectedBranchId: effectiveBranch || null,
         expectedData:
           category === 'battery' ? deepCloneJson(currentItem) : deepCloneJson(serialsMap),
         newData:
@@ -25595,6 +25913,9 @@ export async function restoreAndVerifySupabaseIndividualSerial(params: {
 
 interface SupabaseBulkRpcPayload {
   lockKeys: string[];
+  allowBulkSerialDeletion?: boolean;
+  maxApprovedDeletes?: number;
+  deletionReason?: string;
   batterySerialUpdates: Array<{ serialNo: string; expectedData: any; data: any }>;
   batterySerialDeletes: Array<{ serialNo: string; expectedData: any }>;
   stockRecordUpserts: Array<{ date: string; expectedExists: boolean; expectedData: any; data: any }>;
@@ -25844,44 +26165,10 @@ async function planSupabaseBulkReconciliation(params: {
       }
     });
 
-    const grouped = new Map<
-      string,
-      Array<{ key: string; item: BatterySerialItem; branchId: string; colId: string }>
-    >();
-    Object.entries(workingSerialsMap).forEach(([key, item]) => {
-      if (!item || item.status === 'dispatched') return;
-      const bId = (
-        isFactoryComponentCategory(category)
-          ? FACTORY_BRANCH_ID
-          : item.branchId || DEFAULT_BRANCH_ID
-      ).trim();
-      if (branchFilter && bId !== branchFilter) return;
-      const colId = resolveSerialModelColumnForCapacity(item, columns, category);
-      const slotKey = `${bId}::${colId}`;
-      const list = grouped.get(slotKey) || [];
-      list.push({ key, item, branchId: bId, colId });
-      grouped.set(slotKey, list);
-    });
-
-    grouped.forEach((entries) => {
-      const { branchId, colId } = entries[0];
-      const latestClosing = Math.max(0, Number(closingByBranch.get(branchId)?.[colId] ?? 0));
-      if (entries.length <= latestClosing) return;
-      const sorted = [...entries].sort(
-        (a, b) => getSerialKeepPriorityScore(a.item) - getSerialKeepPriorityScore(b.item)
-      );
-      const excess = sorted.slice(latestClosing);
-      excess.forEach(({ key, item }) => {
-        removedKeys.add(key);
-        delete workingSerialsMap[key];
-        allRemoved.push({
-          category,
-          branchId,
-          serialNo: item.serialNo || key,
-          modelId: colId,
-        });
-      });
-    });
+    // PERMANENT INVENTORY DATA PROTECTION:
+    // Never delete active serials during reconciliation because ledger closing qty is 0,
+    // serial count exceeds closing qty, model reference is missing, or ledger is missing.
+    // Only status-drift heals above are planned automatically.
 
     // Phase 2: Optional purge of synthetic serials & unserialed ledger stock
     const changedLedgerRecords = new Map<string, DayRecord>();
@@ -26185,6 +26472,8 @@ export async function applyReconciliationWithReport(options: {
   categories?: StockCategoryId[];
   branchId?: string;
   purgeSerialLess?: boolean;
+  allowDestructivePurge?: boolean;
+  confirmationText?: string;
   reportId?: string;
   expectedSnapshotVersion?: string;
   requireSnapshotMatch?: boolean;
@@ -26197,6 +26486,18 @@ export async function applyReconciliationWithReport(options: {
   reconciled: {
     removedCount: number;
     removed: Array<{ category: StockCategoryId; branchId: string; serialNo: string; modelId: string }>;
+    healedCount?: number;
+    flaggedCount?: number;
+    flaggedDiscrepancies?: Array<{
+      category: StockCategoryId;
+      branchId: string;
+      modelId: string;
+      closingQty: number;
+      activeSerialCount: number;
+      missingLedger: boolean;
+      affectedSerials: string[];
+      reason: string;
+    }>;
     skippedReason?: string;
   };
   purged?: Awaited<ReturnType<typeof purgeSerialLessStockServer>>;
@@ -26219,6 +26520,15 @@ export async function applyReconciliationWithReport(options: {
       ? options.categories
       : VALID_RECONCILIATION_CATEGORIES;
   const includePurge = Boolean(options.purgeSerialLess);
+  if (
+    includePurge &&
+    (options.allowDestructivePurge !== true ||
+      String(options.confirmationText || '').trim().toUpperCase() !== 'DELETE')
+  ) {
+    throw new ReconciliationValidationError(
+      'Serial-less stock cleanup is a destructive operation. Pass allowDestructivePurge: true and confirmationText: "DELETE" after reviewing dry-run counts.'
+    );
+  }
   const lockKeys = getBulkReconciliationLockKeys(targetCategories, includePurge);
 
   const mustVerifySnapshot =
@@ -26366,6 +26676,8 @@ export async function applyReconciliationWithReport(options: {
             strictErrors: true,
             deferLocalMirror: true,
             confirmedByAdmin: true,
+            allowDestructivePurge: options.allowDestructivePurge,
+            confirmationText: options.confirmationText,
           })
         : undefined;
 
@@ -26484,6 +26796,8 @@ export async function applyReconciliationWithReport(options: {
 
       const rpcPayload: SupabaseBulkRpcPayload = {
         lockKeys: plan.lockKeys,
+        allowBulkSerialDeletion: false,
+        maxApprovedDeletes: 0,
         batterySerialUpdates: plan.batterySerialUpdates,
         batterySerialDeletes: plan.batterySerialDeletes,
         stockRecordUpserts: plan.stockRecordUpserts,
@@ -26652,6 +26966,8 @@ export async function applyReconciliationWithReport(options: {
             deferEffects: true,
             strictErrors: true,
             confirmedByAdmin: true,
+            allowDestructivePurge: options.allowDestructivePurge,
+            confirmationText: options.confirmationText,
           })
         : undefined;
 
@@ -27804,7 +28120,9 @@ function planFullDiscrepancyCleanupAndUndo(
       }
     }
 
-    // 5B. Remove excess/zero-stock active serials exceeding closing stock
+    // 5B. PERMANENT INVENTORY DATA PROTECTION:
+    // NEVER delete active excess/zero-stock/missing-ledger serials during discrepancy cleanup.
+    // All active serials are preserved and counted for administrator investigation.
     const closingByBranch = computeLatestClosingStockByBranchServer(
       ledgersMap,
       columns,
@@ -27824,30 +28142,15 @@ function planFullDiscrepancyCleanupAndUndo(
       list.push({ key, item, branchId: bId, colId });
       grouped.set(slot, list);
     });
-
     grouped.forEach((entries) => {
       const { branchId, colId } = entries[0];
       const latestClosing = Math.max(0, Number(closingByBranch.get(branchId)?.[colId] ?? 0));
-      if (entries.length <= latestClosing) return;
-      const sorted = [...entries].sort(
-        (a, b) => getSerialKeepPriorityScore(a.item) - getSerialKeepPriorityScore(b.item)
-      );
-      const excess = sorted.slice(latestClosing);
-      for (const { key, item } of excess) {
-        delete sMap[key];
-        deletedSerialKeysByCategory[category].add(key);
-        removedSerialTombstones.push({
-          category,
-          branchId,
-          serialNo: item.serialNo || key,
-          modelId: colId,
-        });
-        counters.removedExcessOrSyntheticSerials += 1;
+      if (entries.length > latestClosing) {
         recordRef(
           category,
           latestClosing === 0 ? 'orphan_serial' : 'stock_quantity_mismatch',
-          key,
-          `Removed excess/orphan serial "${item.serialNo || key}" (closing=${latestClosing})`
+          `${branchId}::${colId}`,
+          `Preserved ${entries.length} active serial(s) (closing=${latestClosing}) for manual investigation`
         );
       }
     });
@@ -28885,6 +29188,8 @@ export async function resolveAllDiscrepanciesAndUndo(options: {
 
       const rpcPayload: SupabaseBulkRpcPayload = {
         lockKeys,
+        allowBulkSerialDeletion: false,
+        maxApprovedDeletes: 0,
         batterySerialUpdates,
         batterySerialDeletes,
         stockRecordUpserts,

@@ -100,6 +100,7 @@ import {
   restoreFullDatabaseSnapshot,
   getResetEpoch,
   getResetDateIST,
+  previewFactoryResetCounts,
   factoryResetAllData,
   factoryResetBranchData,
   factoryResetCategoryData,
@@ -1283,6 +1284,11 @@ app.post(
         categories: rawCats && rawCats.length > 0 ? (rawCats as StockCategoryId[]) : undefined,
         branchId,
         purgeSerialLess: req.body?.purgeSerialLess === true,
+        allowDestructivePurge: req.body?.allowDestructivePurge === true,
+        confirmationText:
+          typeof req.body?.confirmationText === 'string'
+            ? req.body.confirmationText.trim()
+            : undefined,
         reportId: typeof req.body?.reportId === 'string' ? req.body.reportId.trim() : undefined,
         expectedSnapshotVersion:
           typeof req.body?.expectedSnapshotVersion === 'string'
@@ -1383,6 +1389,11 @@ app.post(
         categories: rawCats && rawCats.length > 0 ? (rawCats as StockCategoryId[]) : undefined,
         branchId,
         purgeSerialLess,
+        allowDestructivePurge: req.body?.allowDestructivePurge === true,
+        confirmationText:
+          typeof req.body?.confirmationText === 'string'
+            ? req.body.confirmationText.trim()
+            : undefined,
         reportId: typeof req.body?.reportId === 'string' ? req.body.reportId.trim() : undefined,
         expectedSnapshotVersion:
           typeof req.body?.expectedSnapshotVersion === 'string'
@@ -1444,6 +1455,7 @@ app.post(
             ? req.body.expectedSnapshotVersion.trim()
             : undefined,
         confirmedByAdmin: req.body?.confirmedByAdmin === true,
+        individualDeleteAuthorized: req.body?.individualDeleteAuthorized === true,
         adminUserId: req.admin?.sub || 'admin',
         approvedAt: typeof req.body?.approvedAt === 'string' ? req.body.approvedAt.trim() : undefined,
         reason: typeof req.body?.reason === 'string' ? req.body.reason.trim() : undefined,
@@ -4843,28 +4855,58 @@ app.post('/api/cloud/cloudinary/restore', requireAdmin, async (req, res) => {
   }
 });
 
+// Preview affected record counts before any factory reset (Admin Only, Read-Only)
+app.get('/api/system/factory-reset/preview', requireAdmin, async (req, res) => {
+  try {
+    const rawScope = String(req.query.scope || 'all').trim();
+    const scope: 'all' | 'branch' | 'category' =
+      rawScope === 'branch' || rawScope === 'category' ? rawScope : 'all';
+    const branchId = typeof req.query.branchId === 'string' ? req.query.branchId.trim() : undefined;
+    const category =
+      typeof req.query.category === 'string' &&
+      ALL_FACTORY_CATEGORIES.includes(req.query.category.trim() as StockCategoryId)
+        ? (req.query.category.trim() as StockCategoryId)
+        : undefined;
+    const preview = await previewFactoryResetCounts({ scope, branchId, category });
+    res.json({ success: true, preview });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to compute reset preview' });
+  }
+});
+
 // Factory Reset All Stock Data, Serials, Transfers, History & Cloud Space (Admin Only)
 app.post('/api/system/factory-reset', requireAdmin, async (req, res) => {
   try {
-    const result = await factoryResetAllData();
+    const { confirmed, confirmationPhrase } = req.body || {};
+    const result = await factoryResetAllData({
+      confirmed: confirmed === true,
+      confirmationPhrase: typeof confirmationPhrase === 'string' ? confirmationPhrase : '',
+    });
     broadcastRealtime('FACTORY_RESET', {
       resetEpoch: result.resetEpoch,
       todayIST: result.todayIST,
     });
     res.json(result);
   } catch (err: any) {
-    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, error: err.message });
+    const code = Number(err?.statusCode);
+    res.status(code === 400 || code === 409 || code === 503 ? code : 500).json({
+      success: false,
+      error: err.message,
+    });
   }
 });
 
 // Factory Reset Specific Branch Only (Admin Only)
 app.post('/api/system/factory-reset/branch', requireAdmin, async (req, res) => {
   try {
-    const { branchId } = req.body || {};
+    const { branchId, confirmed, confirmationPhrase } = req.body || {};
     if (typeof branchId !== 'string' || !branchId.trim()) {
       return res.status(400).json({ success: false, error: 'Valid branchId is required' });
     }
-    const result = await factoryResetBranchData(branchId.trim());
+    const result = await factoryResetBranchData(branchId.trim(), {
+      confirmed: confirmed === true,
+      confirmationPhrase: typeof confirmationPhrase === 'string' ? confirmationPhrase : '',
+    });
     broadcastRealtime('FACTORY_RESET', {
       scope: 'branch',
       branchId: result.branchId,
@@ -4874,18 +4916,22 @@ app.post('/api/system/factory-reset/branch', requireAdmin, async (req, res) => {
     });
     res.json(result);
   } catch (err: any) {
-    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+    const code = Number(err?.statusCode);
+    res.status(code === 409 || code === 503 ? code : 400).json({ success: false, error: err.message });
   }
 });
 
 // Factory Reset Specific Item Stock Category Only (Admin Only)
 app.post('/api/system/factory-reset/category', requireAdmin, async (req, res) => {
   try {
-    const { category } = req.body || {};
+    const { category, confirmed, confirmationPhrase } = req.body || {};
     if (typeof category !== 'string' || !category.trim()) {
       return res.status(400).json({ success: false, error: 'Valid item stock category is required' });
     }
-    const result = await factoryResetCategoryData(category.trim() as StockCategoryId);
+    const result = await factoryResetCategoryData(category.trim() as StockCategoryId, {
+      confirmed: confirmed === true,
+      confirmationPhrase: typeof confirmationPhrase === 'string' ? confirmationPhrase : '',
+    });
     broadcastRealtime('FACTORY_RESET', {
       scope: 'category',
       category: result.category,
@@ -4895,7 +4941,8 @@ app.post('/api/system/factory-reset/category', requireAdmin, async (req, res) =>
     });
     res.json(result);
   } catch (err: any) {
-    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 400).json({ success: false, error: err.message });
+    const code = Number(err?.statusCode);
+    res.status(code === 409 || code === 503 ? code : 400).json({ success: false, error: err.message });
   }
 });
 

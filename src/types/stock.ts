@@ -1112,6 +1112,10 @@ export interface ReconciliationReportItem {
   activeSerialCount?: number;
   difference?: number;
   sampleSerials?: string[];
+  affectedSerials?: string[];
+  missingLedger?: boolean;
+  missingModelRef?: boolean;
+  isPotentiallyDestructive?: boolean;
   actionability?: ReconciliationActionability;
   correctionState?: ReconciliationCorrectionState;
   recordVersion?: string;
@@ -1130,7 +1134,9 @@ export interface ReconciliationSlotSummary {
   closingQty: number;
   activeSerialCount: number;
   difference: number;
-  status: 'matched' | 'excess_serials' | 'missing_serials' | 'negative_stock';
+  missingLedger?: boolean;
+  missingModelRef?: boolean;
+  status: 'matched' | 'excess_serials' | 'missing_serials' | 'negative_stock' | 'missing_ledger';
 }
 
 export interface ReconciliationReportSummary {
@@ -1152,6 +1158,9 @@ export interface ReconciliationReportSummary {
   warningCount: number;
   correctableCount?: number;
   investigationOnlyCount?: number;
+  preservedActiveSerialsCount?: number;
+  missingLedgerCount?: number;
+  missingModelRefCount?: number;
 }
 
 export interface ReconciliationReport {
@@ -1165,6 +1174,24 @@ export interface ReconciliationReport {
   summary: ReconciliationReportSummary;
   discrepancies: ReconciliationReportItem[];
   slotSummary: ReconciliationSlotSummary[];
+  safetyPolicy?: {
+    autoSerialDeletionDisabled: true;
+    explicitIndividualDeleteAuthRequired: true;
+    categoriesProtected: StockCategoryId[];
+  };
+}
+
+export interface FactoryResetPreviewCounts {
+  scope: 'all' | 'branch' | 'category';
+  branchId?: string;
+  category?: StockCategoryId;
+  confirmationPhrase: 'RESET ALL' | 'RESET BRANCH' | 'RESET CATEGORY';
+  ledgerRecords: number;
+  serialsByCategory: Record<StockCategoryId, number>;
+  totalSerials: number;
+  chargerBoxes: number;
+  branchTransfers: number;
+  manufacturingLogs: number;
 }
 
 

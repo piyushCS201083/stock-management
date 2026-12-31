@@ -12,6 +12,7 @@ import {
   DayRecord,
   DEFAULT_BRANCH_ID,
   FACTORY_BRANCH_ID,
+  FactoryResetPreviewCounts,
   ManufacturingRecord,
   ReconciliationCorrectionAction,
   ReconciliationCorrectionAuditRecord,
@@ -1656,11 +1657,51 @@ export async function apiRestoreCloudinaryBackup(
   }
 }
 
-export async function apiFactoryReset(adminToken?: string | null): Promise<{
+export async function apiPreviewFactoryReset(
+  scope: 'all' | 'branch' | 'category',
+  adminToken?: string | null,
+  options?: { branchId?: string; category?: StockCategoryId }
+): Promise<{
+  success: boolean;
+  preview?: FactoryResetPreviewCounts;
+  error?: string;
+  unauthorized?: boolean;
+}> {
+  const base = getApiBaseUrl();
+  const params = new URLSearchParams({ scope });
+  if (scope === 'branch' && options?.branchId) {
+    params.set('branchId', options.branchId);
+  }
+  if (scope === 'category' && options?.category) {
+    params.set('category', options.category);
+  }
+  try {
+    const res = await fetch(`${base}/api/system/factory-reset/preview?${params.toString()}`, {
+      method: 'GET',
+      headers: buildAdminHeaders(adminToken, false),
+    });
+    const json = await safeParseJsonResponse(res);
+    if (res.status === 401) {
+      return { success: false, unauthorized: true, error: json?.error || 'Admin authentication required' };
+    }
+    if (!res.ok || !json?.success) {
+      return { success: false, error: json?.error || `HTTP ${res.status}` };
+    }
+    return { success: true, preview: json.preview };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Failed to load reset preview' };
+  }
+}
+
+export async function apiFactoryReset(
+  adminToken?: string | null,
+  confirmation?: { confirmed: boolean; confirmationPhrase: string }
+): Promise<{
   success: boolean;
   resetEpoch?: string;
   todayIST?: string;
   branchesInitialized?: number;
+  safetyBackupPath?: string | null;
   error?: string;
   unauthorized?: boolean;
 }> {
@@ -1669,6 +1710,10 @@ export async function apiFactoryReset(adminToken?: string | null): Promise<{
     const res = await fetch(`${base}/api/system/factory-reset`, {
       method: 'POST',
       headers: buildAdminHeaders(adminToken, true),
+      body: JSON.stringify({
+        confirmed: confirmation?.confirmed ?? false,
+        confirmationPhrase: confirmation?.confirmationPhrase ?? '',
+      }),
     });
     const json = await res.json();
     if (res.status === 401) {
@@ -1685,7 +1730,8 @@ export async function apiFactoryReset(adminToken?: string | null): Promise<{
 
 export async function apiFactoryResetBranch(
   branchId: string,
-  adminToken?: string | null
+  adminToken?: string | null,
+  confirmation?: { confirmed: boolean; confirmationPhrase: string }
 ): Promise<{
   success: boolean;
   branchId?: string;
@@ -1693,6 +1739,7 @@ export async function apiFactoryResetBranch(
   todayIST?: string;
   resetEpoch?: string;
   summary?: string;
+  safetyBackupPath?: string | null;
   error?: string;
   unauthorized?: boolean;
 }> {
@@ -1701,7 +1748,11 @@ export async function apiFactoryResetBranch(
     const res = await fetch(`${base}/api/system/factory-reset/branch`, {
       method: 'POST',
       headers: buildAdminHeaders(adminToken, true),
-      body: JSON.stringify({ branchId }),
+      body: JSON.stringify({
+        branchId,
+        confirmed: confirmation?.confirmed ?? false,
+        confirmationPhrase: confirmation?.confirmationPhrase ?? '',
+      }),
     });
     const json = await res.json();
     if (res.status === 401) {
@@ -1718,13 +1769,15 @@ export async function apiFactoryResetBranch(
 
 export async function apiFactoryResetCategory(
   category: StockCategoryId,
-  adminToken?: string | null
+  adminToken?: string | null,
+  confirmation?: { confirmed: boolean; confirmationPhrase: string }
 ): Promise<{
   success: boolean;
   category?: StockCategoryId;
   todayIST?: string;
   resetEpoch?: string;
   summary?: string;
+  safetyBackupPath?: string | null;
   error?: string;
   unauthorized?: boolean;
 }> {
@@ -1733,7 +1786,11 @@ export async function apiFactoryResetCategory(
     const res = await fetch(`${base}/api/system/factory-reset/category`, {
       method: 'POST',
       headers: buildAdminHeaders(adminToken, true),
-      body: JSON.stringify({ category }),
+      body: JSON.stringify({
+        category,
+        confirmed: confirmation?.confirmed ?? false,
+        confirmationPhrase: confirmation?.confirmationPhrase ?? '',
+      }),
     });
     const json = await res.json();
     if (res.status === 401) {
@@ -7034,6 +7091,8 @@ export async function apiApplyReconciliation(
     categories?: StockCategoryId[];
     branchId?: string;
     purgeSerialLess?: boolean;
+    allowDestructivePurge?: boolean;
+    confirmationText?: string;
     reportId?: string;
     expectedSnapshotVersion?: string;
     reason?: string;
@@ -7047,6 +7106,18 @@ export async function apiApplyReconciliation(
   reconciled?: {
     removedCount: number;
     removed: Array<{ category: StockCategoryId; branchId: string; serialNo: string; modelId: string }>;
+    healedCount?: number;
+    flaggedCount?: number;
+    flaggedDiscrepancies?: Array<{
+      category: StockCategoryId;
+      branchId: string;
+      modelId: string;
+      reason: string;
+      closingQty: number;
+      activeSerialCount: number;
+      missingLedger?: boolean;
+      affectedSerialNos: string[];
+    }>;
     skippedReason?: string;
   };
   purged?: {
@@ -7108,6 +7179,7 @@ export async function apiApproveReconciliationCorrection(
     expectedRecordVersion: string;
     expectedSnapshotVersion?: string;
     confirmedByAdmin: boolean;
+    individualDeleteAuthorized?: boolean;
     reason?: string;
   }
 ): Promise<{

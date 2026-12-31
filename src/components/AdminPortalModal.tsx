@@ -64,6 +64,7 @@ import {
   apiFactoryReset,
   apiFactoryResetBranch,
   apiFactoryResetCategory,
+  apiPreviewFactoryReset,
   apiFetchAdminAnalytics,
   apiFetchAdminDiagnostics,
   apiFetchBranchCredentials,
@@ -86,6 +87,7 @@ import {
   BranchTransfer,
   BRANCHES,
   DayRecord,
+  FactoryResetPreviewCounts,
   DEFAULT_CHARGER_COLUMNS,
   DEFAULT_CHASSIS_COLUMNS,
   DEFAULT_CONTROLLER_COLUMNS,
@@ -278,6 +280,10 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
   const [categoryResetId, setCategoryResetId] = useState<StockCategoryId>('battery');
   const [categoryResetConfirmText, setCategoryResetConfirmText] = useState('');
   const [isCategoryResetting, setIsCategoryResetting] = useState(false);
+  const [resetPreviewAll, setResetPreviewAll] = useState<FactoryResetPreviewCounts | null>(null);
+  const [resetPreviewBranch, setResetPreviewBranch] = useState<FactoryResetPreviewCounts | null>(null);
+  const [resetPreviewCategory, setResetPreviewCategory] = useState<FactoryResetPreviewCounts | null>(null);
+  const [resetPreviewLoading, setResetPreviewLoading] = useState(false);
 
   // Change password state (only in claimed mode)
   const [curPwd, setCurPwd] = useState('');
@@ -608,11 +614,37 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     }
   };
 
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'security' || !adminToken) return;
+    let cancelled = false;
+    setResetPreviewLoading(true);
+    Promise.all([
+      apiPreviewFactoryReset('all', adminToken),
+      apiPreviewFactoryReset('branch', adminToken, { branchId: branchResetId }),
+      apiPreviewFactoryReset('category', adminToken, { category: categoryResetId }),
+    ])
+      .then(([allRes, branchRes, catRes]) => {
+        if (cancelled) return;
+        if (allRes.success && allRes.preview) setResetPreviewAll(allRes.preview);
+        if (branchRes.success && branchRes.preview) setResetPreviewBranch(branchRes.preview);
+        if (catRes.success && catRes.preview) setResetPreviewCategory(catRes.preview);
+      })
+      .finally(() => {
+        if (!cancelled) setResetPreviewLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, activeTab, adminToken, branchResetId, categoryResetId]);
+
   const handleConfirmFactoryReset = async () => {
-    if (!adminToken || resetConfirmText.trim().toUpperCase() !== 'RESET') return;
+    if (!adminToken || resetConfirmText.trim().toUpperCase() !== 'RESET ALL') return;
     setIsResetting(true);
     setActionMessage(null);
-    const res = await apiFactoryReset(adminToken);
+    const res = await apiFactoryReset(adminToken, {
+      confirmed: true,
+      confirmationPhrase: 'RESET ALL',
+    });
     setIsResetting(false);
     setResetConfirmText('');
     if (res.unauthorized) {
@@ -622,7 +654,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     if (res.success) {
       setActionMessage({
         type: 'ok',
-        text: `Factory reset complete. All history wiped cleanly; fresh register initialized from ${res.todayIST}.`,
+        text: `Factory reset complete. Fresh register initialized from ${res.todayIST}. Audit history preserved${res.safetyBackupPath ? ` and safety backup saved (${res.safetyBackupPath})` : ''}.`,
       });
       onShowToast(`Factory reset complete — fresh register started from ${res.todayIST}`);
       onDataReload();
@@ -633,10 +665,13 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
   };
 
   const handleConfirmBranchFactoryReset = async () => {
-    if (!adminToken || branchResetConfirmText.trim().toUpperCase() !== 'RESET') return;
+    if (!adminToken || branchResetConfirmText.trim().toUpperCase() !== 'RESET BRANCH') return;
     setIsBranchResetting(true);
     setActionMessage(null);
-    const res = await apiFactoryResetBranch(branchResetId, adminToken);
+    const res = await apiFactoryResetBranch(branchResetId, adminToken, {
+      confirmed: true,
+      confirmationPhrase: 'RESET BRANCH',
+    });
     setIsBranchResetting(false);
     setBranchResetConfirmText('');
     if (res.unauthorized) {
@@ -656,10 +691,13 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
   };
 
   const handleConfirmCategoryFactoryReset = async () => {
-    if (!adminToken || categoryResetConfirmText.trim().toUpperCase() !== 'RESET') return;
+    if (!adminToken || categoryResetConfirmText.trim().toUpperCase() !== 'RESET CATEGORY') return;
     setIsCategoryResetting(true);
     setActionMessage(null);
-    const res = await apiFactoryResetCategory(categoryResetId, adminToken);
+    const res = await apiFactoryResetCategory(categoryResetId, adminToken, {
+      confirmed: true,
+      confirmationPhrase: 'RESET CATEGORY',
+    });
     setIsCategoryResetting(false);
     setCategoryResetConfirmText('');
     if (res.unauthorized) {
@@ -5205,28 +5243,43 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                           Factory Reset All Data & History
                         </h3>
                         <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                          Permanently clears all battery, charger, and vehicle stock ledgers, serial history, inter-branch transfers, audit logs, and Cloudinary/disk backup archives, initializing a clean zero baseline starting today ({analytics?.todayIST || 'IST'}). Your Admin password is preserved.
+                          Clears all battery, charger, vehicle, chassis, motor, and controller stock ledgers, serial history, and inter-branch transfers, initializing a clean zero baseline starting today ({analytics?.todayIST || 'IST'}). A safety backup is created automatically before execution, and your Admin password and audit logs are preserved.
                         </p>
                       </div>
                     </div>
 
+                    {resetPreviewAll && (
+                      <div className="p-3 bg-rose-50/40 border border-rose-200 rounded-lg text-[11px] text-rose-950 grid grid-cols-2 sm:grid-cols-4 gap-2">
+                        <div>Ledgers: <strong>{resetPreviewAll.ledgerRecords}</strong></div>
+                        <div>Total Serials: <strong>{resetPreviewAll.totalSerials}</strong></div>
+                        <div>Transfers: <strong>{resetPreviewAll.branchTransfers}</strong></div>
+                        <div>Charger Boxes: <strong>{resetPreviewAll.chargerBoxes}</strong></div>
+                        <div className="col-span-2 sm:col-span-4 text-[10px] text-slate-600">
+                          Batteries: {resetPreviewAll.serialsByCategory.battery} · Chargers: {resetPreviewAll.serialsByCategory.charger} · Vehicles: {resetPreviewAll.serialsByCategory.vehicle} · Chassis: {resetPreviewAll.serialsByCategory.chassis} · Motors: {resetPreviewAll.serialsByCategory.motor} · Controllers: {resetPreviewAll.serialsByCategory.controller} · Mfg Logs: {resetPreviewAll.manufacturingLogs}
+                        </div>
+                      </div>
+                    )}
+                    {resetPreviewLoading && !resetPreviewAll && (
+                      <div className="text-[11px] text-slate-500">Calculating affected record counts...</div>
+                    )}
+
                     <div className="p-3.5 bg-rose-50/70 border border-rose-200 rounded-lg space-y-3 text-xs">
                       <label className="block font-semibold text-rose-950">
-                        Type <code className="font-mono bg-white px-1.5 py-0.5 rounded border border-rose-200">RESET</code> to confirm Factory Reset:
+                        Type <code className="font-mono bg-white px-1.5 py-0.5 rounded border border-rose-200">RESET ALL</code> to confirm Factory Reset:
                       </label>
                       <div className="flex flex-col sm:flex-row gap-2">
                         <input
                           type="text"
                           value={resetConfirmText}
                           onChange={(e) => setResetConfirmText(e.target.value)}
-                          placeholder="Type RESET"
+                          placeholder="Type RESET ALL"
                           className="flex-1 px-3 py-2 border border-rose-300 rounded-lg bg-white font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-rose-600"
                         />
                         <button
                           type="button"
                           onClick={handleConfirmFactoryReset}
                           disabled={
-                            isResetting || resetConfirmText.trim().toUpperCase() !== 'RESET'
+                            isResetting || resetConfirmText.trim().toUpperCase() !== 'RESET ALL'
                           }
                           className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-45 rounded-lg cursor-pointer shrink-0"
                         >
@@ -5270,11 +5323,16 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                           ))}
                         </select>
                       </div>
+                      {resetPreviewBranch && (
+                        <div className="p-2.5 bg-white/80 border border-amber-200 rounded text-[11px] text-amber-950">
+                          Affected records: <strong>{resetPreviewBranch.ledgerRecords}</strong> ledgers · <strong>{resetPreviewBranch.totalSerials}</strong> serials · <strong>{resetPreviewBranch.branchTransfers}</strong> transfers · <strong>{resetPreviewBranch.chargerBoxes}</strong> charger boxes · <strong>{resetPreviewBranch.manufacturingLogs}</strong> mfg logs
+                        </div>
+                      )}
                       <div>
                         <label className="block font-semibold text-amber-950 mb-1">
                           Type{' '}
                           <code className="font-mono bg-white px-1.5 py-0.5 rounded border border-amber-200">
-                            RESET
+                            RESET BRANCH
                           </code>{' '}
                           to confirm resetting{' '}
                           <span className="font-bold">
@@ -5287,7 +5345,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                             type="text"
                             value={branchResetConfirmText}
                             onChange={(e) => setBranchResetConfirmText(e.target.value)}
-                            placeholder="Type RESET"
+                            placeholder="Type RESET BRANCH"
                             className="flex-1 px-3 py-2 border border-amber-300 rounded-lg bg-white font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-600"
                           />
                           <button
@@ -5295,7 +5353,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                             onClick={handleConfirmBranchFactoryReset}
                             disabled={
                               isBranchResetting ||
-                              branchResetConfirmText.trim().toUpperCase() !== 'RESET'
+                              branchResetConfirmText.trim().toUpperCase() !== 'RESET BRANCH'
                             }
                             className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-45 rounded-lg cursor-pointer shrink-0"
                           >
@@ -5347,11 +5405,16 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                           })}
                         </select>
                       </div>
+                      {resetPreviewCategory && (
+                        <div className="p-2.5 bg-white/80 border border-orange-200 rounded text-[11px] text-orange-950">
+                          Affected records: <strong>{resetPreviewCategory.ledgerRecords}</strong> ledgers · <strong>{resetPreviewCategory.totalSerials}</strong> serials · <strong>{resetPreviewCategory.branchTransfers}</strong> transfers · <strong>{resetPreviewCategory.chargerBoxes}</strong> charger boxes · <strong>{resetPreviewCategory.manufacturingLogs}</strong> mfg logs
+                        </div>
+                      )}
                       <div>
                         <label className="block font-semibold text-orange-950 mb-1">
                           Type{' '}
                           <code className="font-mono bg-white px-1.5 py-0.5 rounded border border-orange-200">
-                            RESET
+                            RESET CATEGORY
                           </code>{' '}
                           to confirm resetting{' '}
                           <span className="font-bold">
@@ -5364,7 +5427,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                             type="text"
                             value={categoryResetConfirmText}
                             onChange={(e) => setCategoryResetConfirmText(e.target.value)}
-                            placeholder="Type RESET"
+                            placeholder="Type RESET CATEGORY"
                             className="flex-1 px-3 py-2 border border-orange-300 rounded-lg bg-white font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-orange-600"
                           />
                           <button
@@ -5372,7 +5435,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                             onClick={handleConfirmCategoryFactoryReset}
                             disabled={
                               isCategoryResetting ||
-                              categoryResetConfirmText.trim().toUpperCase() !== 'RESET'
+                              categoryResetConfirmText.trim().toUpperCase() !== 'RESET CATEGORY'
                             }
                             className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-orange-600 hover:bg-orange-700 disabled:opacity-45 rounded-lg cursor-pointer shrink-0"
                           >

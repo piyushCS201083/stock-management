@@ -1480,8 +1480,9 @@ function getClientSerialKeepPriorityScore(item: BatterySerialItem): number {
 }
 
 /**
- * Remove any non-dispatched serial numbers whose branch + model latest closing stock is <= 0
- * or whose count exceeds the latest closing stock quantity.
+ * Safely heals chronological status drift only. NEVER deletes active serial numbers
+ * because ledger closing stock is 0, count exceeds closing qty, or ledger record is absent.
+ * Flags excess/zero-stock serials in flaggedExcessSerialNos for admin investigation.
  */
 export function reconcileBranchCategorySerials(options: {
   category: StockCategoryId;
@@ -1492,6 +1493,7 @@ export function reconcileBranchCategorySerials(options: {
 }): {
   reconciledSerials: Record<string, BatterySerialItem>;
   removedSerialNos: string[];
+  flaggedExcessSerialNos?: string[];
 } {
   const { category, recordsMap, serialsMap, columns, branchId: branchFilter } = options;
   const isComponent =
@@ -1530,6 +1532,10 @@ export function reconcileBranchCategorySerials(options: {
     }
   });
 
+  // PERMANENT INVENTORY DATA PROTECTION:
+  // Never automatically delete active serials on the client because closing stock is 0,
+  // serial count exceeds ledger quantity, or a ledger record is missing.
+  // Only flag discrepancies for administrator investigation.
   const grouped = new Map<
     string,
     Array<{ key: string; item: BatterySerialItem; branchId: string; colId: string }>
@@ -1546,35 +1552,29 @@ export function reconcileBranchCategorySerials(options: {
     grouped.set(slotKey, list);
   });
 
-  const keysToRemove = new Set<string>();
-  const removedSerialNos: string[] = [];
+  const flaggedExcessSerialNos: string[] = [];
 
   grouped.forEach((entries) => {
     const { branchId, colId } = entries[0];
-    const latestClosing = Math.max(0, Number(closingByBranch.get(branchId)?.[colId] ?? 0));
-    if (entries.length <= latestClosing) return;
-    const sorted = [...entries].sort(
-      (a, b) => getClientSerialKeepPriorityScore(a.item) - getClientSerialKeepPriorityScore(b.item)
-    );
-    const excess = sorted.slice(latestClosing);
-    excess.forEach(({ key, item }) => {
-      keysToRemove.add(key);
-      removedSerialNos.push((item.serialNo || key).trim().toUpperCase());
-    });
+    const branchClosing = closingByBranch.get(branchId);
+    const hasLedgerSlot = Boolean(branchClosing && Object.prototype.hasOwnProperty.call(branchClosing, colId));
+    const latestClosing = hasLedgerSlot ? Math.max(0, Number(branchClosing![colId] ?? 0)) : 0;
+    if (!hasLedgerSlot || entries.length > latestClosing) {
+      const sorted = [...entries].sort(
+        (a, b) => getClientSerialKeepPriorityScore(a.item) - getClientSerialKeepPriorityScore(b.item)
+      );
+      const flagged = hasLedgerSlot ? sorted.slice(latestClosing) : sorted;
+      flagged.forEach(({ key, item }) => {
+        flaggedExcessSerialNos.push((item.serialNo || key).trim().toUpperCase());
+      });
+    }
   });
 
-  if (keysToRemove.size === 0) {
-    return {
-      reconciledSerials: didHealStatus ? healedMap : serialsMap,
-      removedSerialNos: [],
-    };
-  }
-
-  const nextSerials: Record<string, BatterySerialItem> = { ...healedMap };
-  keysToRemove.forEach((k) => {
-    delete nextSerials[k];
-  });
-  return { reconciledSerials: nextSerials, removedSerialNos };
+  return {
+    reconciledSerials: didHealStatus ? healedMap : serialsMap,
+    removedSerialNos: [],
+    flaggedExcessSerialNos,
+  };
 }
 
 

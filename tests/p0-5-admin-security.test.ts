@@ -668,7 +668,7 @@ test('P0-5.4 [LOCAL JSON]: 10-character minimum enforced without truncation, and
     await revokeAdminTokenPersistent(tokJti, Date.now() + 3600_000, 'logout');
     await consumePersistentRateLimit('admin_claim:persist_check', 60_000, 5);
 
-    await factoryResetAllData();
+    await factoryResetAllData({ confirmed: true, confirmationPhrase: 'RESET ALL' });
     const afterReset = JSON.parse(fs.readFileSync(tmp.filePath, 'utf-8'));
     assert.ok(afterReset.revokedAdminTokens?.[hashTokenJti(tokJti)]);
     assert.ok(afterReset.apiRateLimits?.['admin_claim:persist_check']);

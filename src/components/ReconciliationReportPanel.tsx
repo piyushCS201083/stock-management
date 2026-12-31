@@ -640,7 +640,7 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
       purgeSerialLess: false,
       reportId: report.reportId,
       expectedSnapshotVersion: report.snapshotVersion,
-      reason: 'Admin-confirmed bulk excess/zero-stock serial reconciliation',
+      reason: 'Admin-confirmed non-destructive status-drift reconciliation (active serials preserved)',
     });
     setApplying(false);
     setConfirmOpen(false);
@@ -657,11 +657,12 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
     }
     setReport(res.report);
     setStaleReportDetected(false);
-    const removed = res.reconciled?.removedCount || 0;
+    const healed = res.reconciled?.healedCount || 0;
+    const flagged = res.reconciled?.flaggedCount || 0;
     const msg =
-      removed > 0
-        ? `Reconciled ${removed} excess/zero-stock serial record(s) with strict audit trail.`
-        : 'Reconciliation check complete. No excess or status-drift serials needed removal.';
+      healed > 0 || flagged > 0
+        ? `Healed ${healed} status-drift serial(s). Preserved all active serials (0 auto-deleted); ${flagged} discrepancy group(s) remain flagged for admin investigation.`
+        : 'Reconciliation check complete. All active serials preserved (0 auto-deleted) and no status-drift heals were needed.';
     setApplyBanner({ message: msg, auditId: res.correctionAuditId });
     onShowToast(msg);
     onDataReload();
@@ -686,6 +687,8 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
       categories,
       branchId: branchFilter || undefined,
       purgeSerialLess: true,
+      allowDestructivePurge: true,
+      confirmationText: 'DELETE',
       reportId: report.reportId,
       expectedSnapshotVersion: report.snapshotVersion,
       reason: 'Admin-confirmed permanent deletion of serial-less stock and synthetic serials',
@@ -823,6 +826,9 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
     return [
       { label: 'Correctable', value: summary.correctableCount ?? 0 },
       { label: 'Investigation Only', value: summary.investigationOnlyCount ?? 0 },
+      { label: 'Protected Serials', value: summary.preservedActiveSerialsCount ?? 0 },
+      { label: 'Missing Ledger', value: summary.missingLedgerCount ?? 0 },
+      { label: 'Missing Model Ref', value: summary.missingModelRefCount ?? 0 },
       { label: 'Orphan Serials', value: summary.orphanSerials },
       { label: 'Negative Stock', value: summary.negativeStock },
       { label: 'Duplicate Movements', value: summary.duplicateMovements },
@@ -918,9 +924,10 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
                 summary?.statusMismatches === 0)
             }
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+            title="Safely heals chronological status drift only. Active serials are never auto-deleted."
           >
             <ShieldAlert className="w-3.5 h-3.5" />
-            <span>Reconcile Excess Serials</span>
+            <span>Heal Status Drift</span>
           </button>
           <button
             type="button"
@@ -947,6 +954,15 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
             <RotateCcw className={`w-3.5 h-3.5 ${resolveAllLoading ? 'animate-spin' : ''}`} />
             <span>{resolveAllLoading ? 'Scanning...' : 'Undo Tx & Clean All'}</span>
           </button>
+        </div>
+      </div>
+
+      {/* Permanent Inventory Data Protection Policy Banner */}
+      <div className="bg-emerald-50 border border-emerald-200 rounded-lg px-3.5 py-2.5 flex items-start gap-2.5 text-xs text-emerald-950">
+        <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+        <div className="leading-relaxed">
+          <span className="font-bold">Inventory Data Protection Active:</span>{' '}
+          Reconciliation is read-only by default (Dry Run) and <span className="font-semibold">never automatically deletes active serials</span> across Batteries, Chargers, Vehicles, Chassis, Motors, or Controllers — even when ledger closing stock is 0, serial count exceeds ledger quantity, a model reference is missing, or a ledger record is absent. All discrepancies are flagged for administrator review.
         </div>
       </div>
 
@@ -979,11 +995,11 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
           <div className="flex items-start gap-2.5 text-amber-950">
             <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
             <div>
-              <div className="font-bold">Confirm Bulk Serial Reconciliation</div>
+              <div className="font-bold">Confirm Safe Status-Drift Reconciliation</div>
               <p className="text-amber-900 mt-0.5">
-                This runs the snapshot-verified, audited server reconciliation for status-drift and excess/zero-stock serial entries
+                This runs the snapshot-verified, audited server check to heal chronological status drift only (for example, marking a unit dispatched when its latest history event is an outward/repair-out)
                 {categoryFilter !== 'all' ? ` in ${getCategoryMeta(categoryFilter as StockCategoryId).label}` : ' across all 6 categories'}
-                {branchFilter ? ` at ${getBranchName(branchFilter)}` : ''}. Physical closing stock quantities are never deleted. Investigation-only issues are untouched.
+                {branchFilter ? ` at ${getBranchName(branchFilter)}` : ''}. <strong className="font-semibold">Active serials and physical closing stock quantities are never deleted.</strong> Zero-stock, excess-serial, missing-ledger, and investigation-only discrepancies remain preserved for manual review.
               </p>
             </div>
           </div>
@@ -1018,7 +1034,7 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
               <p className="text-rose-900 mt-0.5">
                 Permanently deletes unbacked aggregate stock quantities without valid active serial numbers and removes synthetic placeholder serials
                 {categoryFilter !== 'all' ? ` in ${getCategoryMeta(categoryFilter as StockCategoryId).label}` : ' across all 6 categories'}
-                {branchFilter ? ` at ${getBranchName(branchFilter)}` : ''}. Valid serials, dispatched history, charger boxes, and manufacturing logs are preserved.
+                {branchFilter ? ` at ${getBranchName(branchFilter)}` : ''}. Valid active serials, dispatched history, charger boxes, and manufacturing logs are always preserved. Current missing-serial slots flagged in report: <strong>{summary?.missingSerials ?? 0}</strong>.
               </p>
             </div>
           </div>
@@ -1287,7 +1303,7 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
             </div>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2 text-[11px]">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 xl:grid-cols-9 gap-2 text-[11px]">
             {secondaryCounts.map((c) => (
               <div key={c.label} className="bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5 flex items-center justify-between gap-2">
                 <span className="text-slate-600 truncate">{c.label}</span>
@@ -1537,7 +1553,23 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
                               {RECONCILIATION_DISCREPANCY_LABELS[item.discrepancyType]}
                             </span>
                           </td>
-                          <td className="px-3 py-2 text-slate-700 leading-relaxed">{item.description}</td>
+                          <td className="px-3 py-2 text-slate-700 leading-relaxed">
+                            <div>{item.description}</div>
+                            {(item.missingLedger || item.missingModelRef) && (
+                              <div className="mt-1 flex flex-wrap gap-1">
+                                {item.missingLedger && (
+                                  <span className="inline-block px-1.5 py-0.5 border rounded text-[10px] font-semibold bg-amber-50 text-amber-900 border-amber-200">
+                                    Missing Ledger Record
+                                  </span>
+                                )}
+                                {item.missingModelRef && (
+                                  <span className="inline-block px-1.5 py-0.5 border rounded text-[10px] font-semibold bg-sky-50 text-sky-900 border-sky-200">
+                                    Missing Model Reference
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </td>
                           <td className="px-3 py-2 text-slate-700 whitespace-nowrap text-[11px]">
                             {getBranchName(item.currentLocation)} → {getBranchName(item.expectedLocation)}
                           </td>
@@ -1638,14 +1670,24 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
                                     (item.discrepancyType === 'location_mismatch' &&
                                       Boolean(item.locationMismatchDetails))
                                   ) && (
-                                    <div className="bg-purple-50 border border-purple-200 rounded-lg p-3 text-purple-950 space-y-1">
+                                    <div className="bg-purple-50 border border-purple-200 rounded-lg p-3 text-purple-950 space-y-2">
                                       <div className="font-bold text-[11px] uppercase tracking-wide">
-                                        Investigation Required — Automatic Correction Unavailable
+                                        Investigation Required — Automatic Deletion Blocked
                                       </div>
                                       <p className="text-xs text-purple-900">
                                         {item.investigationReason ||
                                           'This discrepancy involves ambiguous ownership, historical movement state, or conflicting records and must be investigated manually.'}
                                       </p>
+                                      {item.affectedSerials && item.affectedSerials.length > 0 && (
+                                        <div className="pt-1.5 border-t border-purple-200/80 space-y-1">
+                                          <div className="text-[11px] font-semibold text-purple-900">
+                                            Protected Affected Serials ({item.affectedSerials.length}):
+                                          </div>
+                                          <div className="max-h-36 overflow-auto bg-white border border-purple-200 rounded p-2 font-mono text-[10px] text-slate-800 break-words">
+                                            {item.affectedSerials.join(', ')}
+                                          </div>
+                                        </div>
+                                      )}
                                     </div>
                                   )}
 
@@ -2011,7 +2053,7 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
                                   {item.discrepancyType === 'missing_serial' &&
                                     !item.missingSerialDetails && (
                                       <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-900">
-                                        Slot closing stock is higher than active serial count. Either inward/assign the missing physical serial number(s) for this model, or click <strong>Delete Serial-Less Stock</strong> in the toolbar above to align ledger stock with active serials.
+                                        Slot closing stock is higher than active serial count. Verify the physical inventory and inward/assign the missing serial number(s) for this model. Active serial records are never automatically removed. Only use <strong>Delete Serial-Less Stock</strong> if an administrator explicitly confirms the excess ledger quantity is synthetic/unbacked.
                                       </div>
                                     )}
 
@@ -2243,7 +2285,9 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
                         {slot.status === 'matched'
                           ? 'Matched'
                           : slot.status === 'excess_serials'
-                          ? 'Excess Serials'
+                          ? 'Excess Serials (Protected)'
+                          : slot.status === 'missing_ledger'
+                          ? 'Missing Ledger (Protected)'
                           : slot.status === 'missing_serials'
                           ? 'Missing Serials'
                           : 'Negative Stock'}

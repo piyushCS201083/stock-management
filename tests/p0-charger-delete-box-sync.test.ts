@@ -808,7 +808,8 @@ test('Test 8: Empty-box transition, admin movement/tx deletion, and reconciliati
       },
       'master'
     );
-    // Drop closing stock from 30 down to 28 so reconciliation removes 2 excess serials
+    // Permanent Inventory Protection: reconciliation MUST preserve active charger serials & box membership
+    // even when ledger closing stock drops below active serial count.
     const ledgersNow = ctx.metadata.get('charger_ledgers')!;
     ledgersNow.data[ledgerKey].inStock.chg_48v = 28;
     const recRes = await reconcileZeroStockAndExcessSerialsServer({
@@ -816,13 +817,11 @@ test('Test 8: Empty-box transition, admin movement/tx deletion, and reconciliati
       branchId: DEFAULT_BRANCH_ID,
       confirmedByAdmin: true,
     });
-    assert.equal(recRes.removedCount, 2);
+    assert.equal(recRes.removedCount, 0);
+    assert.ok((recRes.flaggedCount ?? 0) >= 1);
     const box3After = (await getChargerBoxes())[box3.box.id];
-    assert.equal(box3After.serialNos.length, 28);
-    assert.equal(box3After.status, 'partial');
-    for (const r of recRes.removed) {
-      assert.equal(box3After.serialNos.includes(r.serialNo), false);
-    }
+    assert.equal(box3After.serialNos.length, 30);
+    assert.equal(box3After.status, 'full');
   } finally {
     teardown();
   }
