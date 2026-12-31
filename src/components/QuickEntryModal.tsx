@@ -1984,8 +1984,23 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     return matchedSearchSerialItems;
   }, [inStockSerialsForOutModel, activeOutSearchQuery, outSearchShowAll, matchedSearchSerialItems]);
 
+  const isEffectiveOutLeadAcid = useMemo(() => {
+    const colObj = resolveModel(effectiveOutSerialModelId);
+    return (
+      isBattery &&
+      (isLeadAcidBatteryColumn(effectiveOutSerialModelId) ||
+        isLeadAcidBatteryColumn(colObj) ||
+        isLeadAcidBatteryModel(category, effectiveOutSerialModelId, colObj?.name) ||
+        inStockSerialsForOutModel.some(
+          (s) =>
+            Boolean(s.groupNo && s.groupNo.trim()) ||
+            isLeadAcidBatteryColumn({ id: s.modelId, name: s.modelName || '' })
+        ))
+    );
+  }, [isBattery, category, effectiveOutSerialModelId, columns, inStockSerialsForOutModel]);
+
   const primaryMatchedLeadAcidLots = useMemo(() => {
-    if (!isLeadAcidBatteryColumn(effectiveOutSerialModelId)) return [] as LeadAcidLotMatch[];
+    if (!isEffectiveOutLeadAcid) return [] as LeadAcidLotMatch[];
     return resolveMatchedLeadAcidLots(
       inStockSerialsForOutModel,
       buildSerialList(serialInput),
@@ -1993,12 +2008,22 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       activeOutSearchQuery
     );
   }, [
-    effectiveOutSerialModelId,
+    isEffectiveOutLeadAcid,
     inStockSerialsForOutModel,
     serialInput,
     matchedSearchSerialItems,
     activeOutSearchQuery,
   ]);
+
+  const primaryLotSiblingSerialSet = useMemo(() => {
+    const set = new Set<string>();
+    primaryMatchedLeadAcidLots.forEach((lot) => {
+      if (lot.pickedCount > 0) {
+        lot.items.forEach((it) => set.add(it.serialNo.trim().toUpperCase()));
+      }
+    });
+    return set;
+  }, [primaryMatchedLeadAcidLots]);
 
   const [currentMatchIndex, setCurrentMatchIndex] = useState<number>(0);
 
@@ -3983,6 +4008,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           ...(existingItem?.chassisLotNo ? { chassisLotNo: existingItem.chassisLotNo } : {}),
           ...(existingItem?.motorLotNo ? { motorLotNo: existingItem.motorLotNo } : {}),
           ...(existingItem?.controllerLotNo ? { controllerLotNo: existingItem.controllerLotNo } : {}),
+          ...(existingItem?.groupNo ? { groupNo: existingItem.groupNo } : {}),
           ...(resolvedBatch ? { batchNo: resolvedBatch } : {}),
         };
       });
@@ -5948,7 +5974,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                 })}
                               </div>
                             )}
-                            {isLeadAcidBatteryColumn(extra.modelId) &&
+                            {(isLeadAcidBatteryModel(category, extra.modelId, extraColName) ||
+                              extraInStockSerials.some((s) => Boolean(s.groupNo?.trim()))) &&
                               renderLeadAcidLotQuickSelect(
                                 resolveMatchedLeadAcidLots(
                                   extraInStockSerials,
@@ -6196,10 +6223,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                           ? primaryMatchedSerialSet.has(upperSn)
                           : false;
                         const isGroupMatched = Boolean(
-                          isLeadAcidBatteryColumn(effectiveOutSerialModelId) &&
-                            s.groupNo &&
-                            s.groupNo.trim() &&
-                            leadAcidMatchedGroupNos.has(s.groupNo.trim().toUpperCase())
+                          primaryLotSiblingSerialSet.has(upperSn) ||
+                            (isLeadAcidBatteryColumn(effectiveOutSerialModelId) &&
+                              s.groupNo &&
+                              s.groupNo.trim() &&
+                              leadAcidMatchedGroupNos.has(s.groupNo.trim().toUpperCase()))
                         );
                         return (
                           <button
@@ -7842,10 +7870,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                             ? primaryMatchedSerialSet.has(upperSn)
                             : false;
                           const isGroupMatched = Boolean(
-                            isLeadAcidBatteryColumn(effectiveOutSerialModelId) &&
-                              s.groupNo &&
-                              s.groupNo.trim() &&
-                              leadAcidMatchedGroupNos.has(s.groupNo.trim().toUpperCase())
+                            primaryLotSiblingSerialSet.has(upperSn) ||
+                              (isLeadAcidBatteryColumn(effectiveOutSerialModelId) &&
+                                s.groupNo &&
+                                s.groupNo.trim() &&
+                                leadAcidMatchedGroupNos.has(s.groupNo.trim().toUpperCase()))
                           );
                           return (
                             <button
@@ -9511,7 +9540,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                 })}
                               </div>
                             )}
-                            {isLeadAcidBatteryColumn(extra.modelId) &&
+                            {(isLeadAcidBatteryModel(category, extra.modelId, extraName) ||
+                              extraInStockSerials.some((s) => Boolean(s.groupNo?.trim()))) &&
                               renderLeadAcidLotQuickSelect(
                                 resolveMatchedLeadAcidLots(
                                   extraInStockSerials,

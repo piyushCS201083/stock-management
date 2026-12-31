@@ -5670,6 +5670,9 @@ export default function App() {
               knownMfg?.colour ||
               item.batchNo ||
               item.modelName;
+            const linkedGroupNo =
+              detail?.groupNo?.trim().toUpperCase() ||
+              (trfCategory === 'battery' ? serials[cleanSn]?.groupNo?.trim().toUpperCase() : undefined);
             serialEntriesToSave.push({
               serialNo: cleanSn,
               ...(linkedChassis ? { chassisNo: linkedChassis } : {}),
@@ -5679,6 +5682,7 @@ export default function App() {
               ...(linkedChsLot ? { chassisLotNo: linkedChsLot } : {}),
               ...(linkedMtrLot ? { motorLotNo: linkedMtrLot } : {}),
               ...(linkedCtlLot ? { controllerLotNo: linkedCtlLot } : {}),
+              ...(linkedGroupNo ? { groupNo: linkedGroupNo } : {}),
               batchNo: unitBatch,
               modelId: item.modelId,
               modelName: item.modelName,

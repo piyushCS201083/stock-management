@@ -177,6 +177,7 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
             ...(cleanMtrLot ? { motorLotNo: cleanMtrLot } : {}),
             ...(cleanCtlLot ? { controllerLotNo: cleanCtlLot } : {}),
             ...(d.batchNo ? { batchNo: d.batchNo.trim() } : {}),
+            ...(d.groupNo ? { groupNo: d.groupNo.trim().toUpperCase() } : {}),
           });
         });
         const mergedSerialNos = Array.from(
@@ -200,6 +201,7 @@ export const ReceiveTransferModal: React.FC<ReceiveTransferModalProps> = ({
             ...(d?.chassisLotNo ? { chassisLotNo: d.chassisLotNo } : {}),
             ...(d?.motorLotNo ? { motorLotNo: d.motorLotNo } : {}),
             ...(d?.controllerLotNo ? { controllerLotNo: d.controllerLotNo } : {}),
+            ...(d?.groupNo ? { groupNo: d.groupNo } : {}),
             batchNo: d?.batchNo || resolvedBatch,
           };
         });

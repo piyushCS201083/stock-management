@@ -711,4 +711,56 @@ test('Lead Acid lot resolver surfaces all 5 batteries in the lot from any search
   assert.deepEqual(afterRemove, ['LAB-201']);
 });
 
+test('Lead Acid lot resolver infers 5-battery lots from consecutive +1 serials and same-batch inward records when groupNo is missing', () => {
+  const ungroupedRun = [
+    'LAB-101',
+    'LAB-102',
+    'LAB-103',
+    'LAB-104',
+    'LAB-105',
+    'LAB-106',
+    'LAB-107',
+    'LAB-108',
+    'LAB-109',
+    'LAB-110',
+  ].map((sn) =>
+    makeSerial(sn, { modelId: 'lead_acid_battery', modelName: 'Lead Acid Battery' })
+  );
+  const nonConsecutiveSameLot = ['BCX-A', 'BCX-B', 'BCX-C', 'BCX-D', 'BCX-E'].map((sn) =>
+    makeSerial(sn, {
+      modelId: 'lead_acid_battery',
+      modelName: 'Lead Acid Battery',
+      containerLotNo: 'CONT-77',
+      inwardDate: '2026-12-30',
+    })
+  );
+  const all = [...ungroupedRun, ...nonConsecutiveSameLot];
+
+  // Searching or selecting LAB-108 yields its 5-battery set [LAB-106..LAB-110]
+  const matches = filterAndSortOutSerialMatches(all, '108');
+  const lotsFromSearch = resolveMatchedLeadAcidLots(all, [], matches, '108');
+  assert.equal(lotsFromSearch.length, 1);
+  assert.deepEqual(
+    lotsFromSearch[0].items.map((i) => i.serialNo),
+    ['LAB-106', 'LAB-107', 'LAB-108', 'LAB-109', 'LAB-110']
+  );
+
+  const lotsFromPicked = resolveMatchedLeadAcidLots(all, ['LAB-108'], [], '');
+  assert.equal(lotsFromPicked.length, 1);
+  assert.equal(lotsFromPicked[0].pickedCount, 1);
+  assert.deepEqual(
+    lotsFromPicked[0].items.map((i) => i.serialNo),
+    ['LAB-106', 'LAB-107', 'LAB-108', 'LAB-109', 'LAB-110']
+  );
+
+  // Non-consecutive serials in same containerLotNo + inwardDate also form a 5-battery lot
+  const lotsNonConsec = resolveMatchedLeadAcidLots(all, ['BCX-C'], [], '');
+  assert.equal(lotsNonConsec.length, 1);
+  assert.deepEqual(
+    lotsNonConsec[0].items.map((i) => i.serialNo),
+    ['BCX-A', 'BCX-B', 'BCX-C', 'BCX-D', 'BCX-E']
+  );
+});
+
+
 

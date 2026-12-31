@@ -649,6 +649,7 @@ export interface BranchTransferSerialDetail {
   motorNo?: string;
   controllerNo?: string;
   batchNo?: string;
+  groupNo?: string;
   containerLotNo?: string;
   chassisLotNo?: string;
   motorLotNo?: string;

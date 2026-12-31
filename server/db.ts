@@ -3217,6 +3217,8 @@ function applySerialActorAttribution(
   const resolvedMotorNo = item.motorNo?.trim().toUpperCase() || prevItem?.motorNo;
   const resolvedControllerNo = item.controllerNo?.trim().toUpperCase() || prevItem?.controllerNo;
   const resolvedBatchNo = item.batchNo || prevItem?.batchNo;
+  const resolvedGroupNo =
+    item.groupNo?.trim().toUpperCase() || prevItem?.groupNo?.trim().toUpperCase();
   const resolvedContainerLotNo = cleanLot(item.containerLotNo) || cleanLot(prevItem?.containerLotNo);
   const resolvedChassisLotNo = cleanLot(item.chassisLotNo) || cleanLot(prevItem?.chassisLotNo);
   const resolvedMotorLotNo = cleanLot(item.motorLotNo) || cleanLot(prevItem?.motorLotNo);
@@ -3230,6 +3232,7 @@ function applySerialActorAttribution(
     ...(resolvedMotorNo ? { motorNo: resolvedMotorNo } : {}),
     ...(resolvedControllerNo ? { controllerNo: resolvedControllerNo } : {}),
     ...(resolvedBatchNo ? { batchNo: resolvedBatchNo } : {}),
+    ...(resolvedGroupNo ? { groupNo: resolvedGroupNo } : {}),
     ...(resolvedContainerLotNo ? { containerLotNo: resolvedContainerLotNo } : {}),
     ...(resolvedChassisLotNo ? { chassisLotNo: resolvedChassisLotNo } : {}),
     ...(resolvedMotorLotNo ? { motorLotNo: resolvedMotorLotNo } : {}),
