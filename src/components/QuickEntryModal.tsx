@@ -23,6 +23,11 @@ import {
 } from '../types/stock';
 import { calculateRecordTotals } from '../utils/storage';
 import {
+  extractActiveOutSearchToken,
+  filterAndSortOutSerialMatches,
+  resolveActiveOutSearchQuery,
+} from '../utils/serialSearch';
+import {
   PlusCircle,
   MinusCircle,
   ArrowLeftRight,
@@ -1052,38 +1057,33 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
   const isAnyOutwardMode = isPrimaryOutwardMode || entryType === 'both';
 
-  const matchesSerialSearchQuery = (item: BatterySerialItem, query: string): boolean => {
-    const q = query.trim().toUpperCase();
-    if (!q) return true;
-    const qCompact = q.replace(/[^A-Z0-9]/g, '');
-    return [item.serialNo, item.chassisNo, item.motorNo, item.controllerNo, item.groupNo].some(
-      (val) => {
-        if (!val) return false;
-        const upper = val.trim().toUpperCase();
-        if (upper.includes(q)) return true;
-        if (qCompact.length >= 2) {
-          return upper.replace(/[^A-Z0-9]/g, '').includes(qCompact);
-        }
-        return false;
-      }
-    );
-  };
-
   const renderHighlightedSerialText = (text: string, query: string): React.ReactNode => {
     const q = query.trim().toUpperCase();
     if (!q || !text) return text;
     const upper = text.toUpperCase();
-    const directIdx = upper.indexOf(q);
-    if (directIdx >= 0) {
-      return (
-        <>
-          {text.slice(0, directIdx)}
-          <mark className="bg-amber-300 text-slate-950 rounded-xs px-0.5 font-black">
-            {text.slice(directIdx, directIdx + q.length)}
+    if (upper.includes(q)) {
+      const nodes: React.ReactNode[] = [];
+      let cursor = 0;
+      let matchIdx = upper.indexOf(q, cursor);
+      while (matchIdx >= 0) {
+        if (matchIdx > cursor) {
+          nodes.push(text.slice(cursor, matchIdx));
+        }
+        nodes.push(
+          <mark
+            key={`${matchIdx}-${cursor}`}
+            className="bg-yellow-300 text-slate-950 underline decoration-amber-700 decoration-2 rounded-xs px-0.5 font-black"
+          >
+            {text.slice(matchIdx, matchIdx + q.length)}
           </mark>
-          {text.slice(directIdx + q.length)}
-        </>
-      );
+        );
+        cursor = matchIdx + q.length;
+        matchIdx = upper.indexOf(q, cursor);
+      }
+      if (cursor < text.length) {
+        nodes.push(text.slice(cursor));
+      }
+      return <>{nodes}</>;
     }
     const qCompact = q.replace(/[^A-Z0-9]/g, '');
     if (qCompact.length >= 2) {
@@ -1102,7 +1102,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         return (
           <>
             {text.slice(0, startOrig)}
-            <mark className="bg-amber-300 text-slate-950 rounded-xs px-0.5 font-black">
+            <mark className="bg-yellow-300 text-slate-950 underline decoration-amber-700 decoration-2 rounded-xs px-0.5 font-black">
               {text.slice(startOrig, endOrig)}
             </mark>
             {text.slice(endOrig)}
@@ -1114,8 +1114,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   };
 
   const extractActiveSearchToken = (raw: string): string => {
-    const parts = raw.split(/[\n,;]+/);
-    return (parts[parts.length - 1] || '').trim().toUpperCase();
+    return extractActiveOutSearchToken(raw);
   };
 
   const resolveInStockItemForToken = (
@@ -1204,6 +1203,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       if ((s.branchId || DEFAULT_BRANCH_ID) !== activeBranch.id) return false;
       const modelOk =
         s.modelId === outModelId ||
+        (isLeadAcidBatteryColumn(outModelId) &&
+          (isLeadAcidBatteryColumn(s.modelId) ||
+            isLeadAcidBatteryColumn(s.modelName || '') ||
+            (!isVehicle && isLeadAcidBatteryColumn(s.batchNo || '')))) ||
         (outCol && (s.modelName === outCol.name || (!isVehicle && s.batchNo === outCol.name)));
       if (!modelOk) return false;
       if (isVehicle && normSelectedColour) {
@@ -1315,6 +1318,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         if ((s.branchId || DEFAULT_BRANCH_ID) !== activeBranch.id) return false;
         const modelOk =
           s.modelId === extraItem?.modelId ||
+          (isLeadAcidBatteryColumn(extraItem?.modelId) &&
+            (isLeadAcidBatteryColumn(s.modelId) ||
+              isLeadAcidBatteryColumn(s.modelName || '') ||
+              (!isVehicle && isLeadAcidBatteryColumn(s.batchNo || '')))) ||
           (extraCol &&
             (s.modelName === extraCol.name || (!isVehicle && s.batchNo === extraCol.name)));
         if (!modelOk) return false;
@@ -1954,15 +1961,19 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
   const inStockSerialsForOutModel = inStockSerialsForOutModelBase;
 
-  const activeOutSearchQuery = isFilteringOutSearch ? extractActiveSearchToken(serialInput) : '';
+  const activeOutSearchQuery = useMemo(
+    () =>
+      resolveActiveOutSearchQuery(serialInput, isFilteringOutSearch, (token) =>
+        Boolean(resolveInStockItemForToken(token, inStockSerialsForOutModel))
+      ),
+    [serialInput, isFilteringOutSearch, inStockSerialsForOutModel]
+  );
 
   const serialButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   const matchedSearchSerialItems = useMemo(() => {
     if (!activeOutSearchQuery) return [];
-    return inStockSerialsForOutModel.filter((s) =>
-      matchesSerialSearchQuery(s, activeOutSearchQuery)
-    );
+    return filterAndSortOutSerialMatches(inStockSerialsForOutModel, activeOutSearchQuery);
   }, [inStockSerialsForOutModel, activeOutSearchQuery]);
 
   const filteredInStockSerialsForOut = useMemo(() => {
@@ -5490,12 +5501,13 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                       const extraRaw = extra.serialInput || '';
                       const extraTokens = buildSerialList(extraRaw);
                       const extraPickedSet = new Set(extraTokens);
-                      const extraSearchQuery =
-                        filteringExtraOutIdx === idx ? extractActiveSearchToken(extraRaw) : '';
+                      const extraSearchQuery = resolveActiveOutSearchQuery(
+                        extraRaw,
+                        filteringExtraOutIdx === idx,
+                        (token) => Boolean(resolveInStockItemForToken(token, extraInStockSerials))
+                      );
                       const extraMatchedSerials = extraSearchQuery
-                        ? extraInStockSerials.filter((s) =>
-                            matchesSerialSearchQuery(s, extraSearchQuery)
-                          )
+                        ? filterAndSortOutSerialMatches(extraInStockSerials, extraSearchQuery)
                         : [];
                       const isExtraShowAll = Boolean(extraOutShowAll[idx]);
                       const filteredExtraInStockSerials =
@@ -5758,9 +5770,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                             ? 'bg-rose-600 text-white border-amber-300 ring-2 ring-amber-400'
                                             : 'bg-rose-600 text-white border-rose-700'
                                           : isCurrentMatch
-                                          ? 'bg-amber-200 text-amber-950 border-amber-600 ring-2 ring-amber-500 shadow-sm'
+                                          ? 'bg-amber-100 text-slate-950 border-amber-600 ring-2 ring-amber-500 font-extrabold shadow-sm'
                                           : isMatched
-                                          ? 'bg-amber-50 text-amber-950 border-amber-400 ring-1 ring-amber-300'
+                                          ? 'bg-amber-50 text-amber-950 border-amber-500 ring-1 ring-amber-400 font-extrabold'
                                           : 'bg-white text-rose-900 border-rose-200 hover:bg-rose-100'
                                       }`}
                                     >
@@ -5768,9 +5780,17 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                       {extraSearchQuery && isMatched
                                         ? renderHighlightedSerialText(s.serialNo, extraSearchQuery)
                                         : s.serialNo}
-                                      {s.chassisNo && s.chassisNo.trim().toUpperCase() !== upperSn
-                                        ? ` [${s.chassisNo}]`
-                                        : ''}
+                                      {s.chassisNo && s.chassisNo.trim().toUpperCase() !== upperSn ? (
+                                        <>
+                                          {' ['}
+                                          {extraSearchQuery && isMatched
+                                            ? renderHighlightedSerialText(s.chassisNo, extraSearchQuery)
+                                            : s.chassisNo}
+                                          {']'}
+                                        </>
+                                      ) : (
+                                        ''
+                                      )}
                                       {isVehicle && s.batchNo ? ` (${s.batchNo})` : ''}
                                     </button>
                                   );
@@ -6038,9 +6058,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                   ? 'bg-rose-600 text-white border-amber-300 ring-2 ring-amber-400'
                                   : 'bg-rose-600 text-white border-rose-700'
                                 : isCurrentMatch
-                                ? 'bg-amber-200 text-amber-950 border-amber-600 ring-2 ring-amber-500 font-extrabold shadow-sm'
+                                ? 'bg-amber-100 text-slate-950 border-amber-600 ring-2 ring-amber-500 font-extrabold shadow-sm'
                                 : isMatched
-                                ? 'bg-amber-50 text-amber-950 border-amber-400 ring-1 ring-amber-300 font-extrabold'
+                                ? 'bg-amber-50 text-amber-950 border-amber-500 ring-1 ring-amber-400 font-extrabold'
                                 : isGroupMatched
                                 ? 'bg-amber-100 text-amber-950 border-amber-500 ring-2 ring-amber-400 font-extrabold shadow-sm'
                                 : 'bg-rose-50 text-rose-900 border-rose-200 hover:bg-rose-100'
@@ -6050,9 +6070,17 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                             {activeOutSearchQuery && isMatched
                               ? renderHighlightedSerialText(s.serialNo, activeOutSearchQuery)
                               : s.serialNo}
-                            {s.chassisNo && s.chassisNo.trim().toUpperCase() !== upperSn
-                              ? ` [${s.chassisNo}]`
-                              : ''}
+                            {s.chassisNo && s.chassisNo.trim().toUpperCase() !== upperSn ? (
+                              <>
+                                {' ['}
+                                {activeOutSearchQuery && isMatched
+                                  ? renderHighlightedSerialText(s.chassisNo, activeOutSearchQuery)
+                                  : s.chassisNo}
+                                {']'}
+                              </>
+                            ) : (
+                              ''
+                            )}
                             {isVehicle && s.batchNo ? ` (${s.batchNo})` : ''}
                           </button>
                         );
@@ -7669,9 +7697,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                     ? 'bg-blue-600 text-white border-amber-300 ring-2 ring-amber-400'
                                     : 'bg-blue-600 text-white border-blue-700'
                                   : isCurrentMatch
-                                  ? 'bg-amber-200 text-amber-950 border-amber-600 ring-2 ring-amber-500 font-extrabold shadow-sm'
+                                  ? 'bg-amber-100 text-slate-950 border-amber-600 ring-2 ring-amber-500 font-extrabold shadow-sm'
                                   : isMatched
-                                  ? 'bg-amber-50 text-amber-950 border-amber-400 ring-1 ring-amber-300 font-extrabold'
+                                  ? 'bg-amber-50 text-amber-950 border-amber-500 ring-1 ring-amber-400 font-extrabold'
                                   : isGroupMatched
                                   ? 'bg-amber-100 text-amber-950 border-amber-500 ring-2 ring-amber-400 font-extrabold shadow-sm'
                                   : 'bg-blue-50 text-blue-900 border-blue-200 hover:bg-blue-100'
@@ -7681,9 +7709,17 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                               {activeOutSearchQuery && isMatched
                                 ? renderHighlightedSerialText(s.serialNo, activeOutSearchQuery)
                                 : s.serialNo}
-                              {s.chassisNo && s.chassisNo.trim().toUpperCase() !== upperSn
-                                ? ` [${s.chassisNo}]`
-                                : ''}
+                              {s.chassisNo && s.chassisNo.trim().toUpperCase() !== upperSn ? (
+                                <>
+                                  {' ['}
+                                  {activeOutSearchQuery && isMatched
+                                    ? renderHighlightedSerialText(s.chassisNo, activeOutSearchQuery)
+                                    : s.chassisNo}
+                                  {']'}
+                                </>
+                              ) : (
+                                ''
+                              )}
                               {isVehicle && s.batchNo ? ` (${s.batchNo})` : ''}
                             </button>
                           );
@@ -9091,12 +9127,13 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                       const extraRaw = extra.serialInput || '';
                       const extraTokens = buildSerialList(extraRaw);
                       const extraPickedSet = new Set(extraTokens);
-                      const extraSearchQuery =
-                        filteringExtraOutIdx === idx ? extractActiveSearchToken(extraRaw) : '';
+                      const extraSearchQuery = resolveActiveOutSearchQuery(
+                        extraRaw,
+                        filteringExtraOutIdx === idx,
+                        (token) => Boolean(resolveInStockItemForToken(token, extraInStockSerials))
+                      );
                       const extraMatchedSerials = extraSearchQuery
-                        ? extraInStockSerials.filter((s) =>
-                            matchesSerialSearchQuery(s, extraSearchQuery)
-                          )
+                        ? filterAndSortOutSerialMatches(extraInStockSerials, extraSearchQuery)
                         : [];
                       const isExtraShowAll = Boolean(extraOutShowAll[idx]);
                       const filteredExtraInStockSerials =
@@ -9269,9 +9306,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                             ? 'bg-blue-600 text-white border-amber-300 ring-2 ring-amber-400'
                                             : 'bg-blue-600 text-white border-blue-700'
                                           : isCurrentMatch
-                                          ? 'bg-amber-200 text-amber-950 border-amber-600 ring-2 ring-amber-500 shadow-sm'
+                                          ? 'bg-amber-100 text-slate-950 border-amber-600 ring-2 ring-amber-500 font-extrabold shadow-sm'
                                           : isMatched
-                                          ? 'bg-amber-50 text-amber-950 border-amber-400 ring-1 ring-amber-300'
+                                          ? 'bg-amber-50 text-amber-950 border-amber-500 ring-1 ring-amber-400 font-extrabold'
                                           : 'bg-white text-blue-900 border-blue-200 hover:bg-blue-100'
                                       }`}
                                     >
@@ -9279,9 +9316,17 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
                                       {extraSearchQuery && isMatched
                                         ? renderHighlightedSerialText(s.serialNo, extraSearchQuery)
                                         : s.serialNo}
-                                      {s.chassisNo && s.chassisNo.trim().toUpperCase() !== upperSn
-                                        ? ` [${s.chassisNo}]`
-                                        : ''}
+                                      {s.chassisNo && s.chassisNo.trim().toUpperCase() !== upperSn ? (
+                                        <>
+                                          {' ['}
+                                          {extraSearchQuery && isMatched
+                                            ? renderHighlightedSerialText(s.chassisNo, extraSearchQuery)
+                                            : s.chassisNo}
+                                          {']'}
+                                        </>
+                                      ) : (
+                                        ''
+                                      )}
                                       {isVehicle && s.batchNo ? ` (${s.batchNo})` : ''}
                                     </button>
                                   );

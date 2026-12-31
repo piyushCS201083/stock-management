@@ -19,6 +19,12 @@ import {
   saveSerialWithStatus,
   saveVehicleSerialWithStatus,
 } from '../server/db.ts';
+import {
+  extractActiveOutSearchToken,
+  filterAndSortOutSerialMatches,
+  matchesSerialSearchQuery,
+  resolveActiveOutSearchQuery,
+} from '../src/utils/serialSearch.ts';
 
 class StrictSerialMockPgPool {
   stock_records = new Map<string, any>();
@@ -611,3 +617,42 @@ test('P0-6 Follow-up: Complete forward migration 20261230010000 covers all stock
   // Must NEVER reference Neon
   assert.doesNotMatch(sql, /\bneon\b/i);
 });
+
+test('Outward serial search matches last 3 digits, ranks suffix matches first, and resolves partial queries even without active typing state', () => {
+  const leadAcidSerials: BatterySerialItem[] = [
+    makeSerial('LAB-105-900', { modelId: 'lead_acid', modelName: 'Lead Acid Battery', groupNo: 'Group 1' }),
+    makeSerial('LAB-2026-00105', { modelId: 'lead_acid', modelName: 'Lead Acid Battery', groupNo: 'Group 2' }),
+    makeSerial('LAB-2026-01105', { modelId: 'lead_acid', modelName: 'Lead Acid Battery', groupNo: 'Group 3' }),
+    makeSerial('LAB-2026-00106', { modelId: 'lead_acid', modelName: 'Lead Acid Battery', groupNo: 'Group 2' }),
+  ];
+  const exactSet = new Set(leadAcidSerials.map((s) => s.serialNo.toUpperCase()));
+  const isExact = (t: string) => exactSet.has(t.trim().toUpperCase());
+
+  // Entering only the last 3 digits matches all serials containing those digits (even when typing state is false)
+  const query = resolveActiveOutSearchQuery('105', false, isExact);
+  assert.equal(query, '105');
+
+  const matches = filterAndSortOutSerialMatches(leadAcidSerials, query);
+  assert.deepEqual(
+    matches.map((m) => m.serialNo),
+    ['LAB-2026-00105', 'LAB-2026-01105', 'LAB-105-900']
+  );
+
+  // Suffix matches rank ahead of mid-string matches
+  assert.equal(matches[0].serialNo, 'LAB-2026-00105');
+  assert.equal(matches[1].serialNo, 'LAB-2026-01105');
+  assert.equal(matches[2].serialNo, 'LAB-105-900');
+
+  // Comma-separated previous full serial + new last-3-digit query works seamlessly
+  assert.equal(resolveActiveOutSearchQuery('LAB-2026-00106, 105', false, isExact), '105');
+
+  // Trailing comma after partial token keeps partial query active
+  assert.equal(extractActiveOutSearchToken('105,', isExact), '105');
+
+  // Exact full serial without active typing clears search filter so Lead Acid group chips stay visible
+  assert.equal(resolveActiveOutSearchQuery('LAB-2026-00105', false, isExact), '');
+
+  // Compact digit match ignoring hyphens also works
+  assert.equal(matchesSerialSearchQuery(leadAcidSerials[1], '600105'), true);
+});
+
