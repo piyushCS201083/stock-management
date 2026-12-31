@@ -1575,12 +1575,18 @@ test('V1.3.1-7 (Task 2.1): adminDeleteBranchTransferWithUndo runs confirmed cate
       },
     ]);
 
-    // 1. Ordinary caller WITHOUT confirmedByAdmin MUST remain guarded
+    // 1. Ordinary caller WITHOUT confirmedByAdmin reports protected discrepancies and NEVER deletes serials
     const guarded = await reconcileZeroStockAndExcessSerialsServer({
       categories: ['charger'],
     });
     assert.equal(guarded.removedCount, 0);
-    assert.equal(guarded.skippedReason, 'requires_admin_confirmation');
+    assert.equal(guarded.deletionPolicy, 'permanently_disabled');
+    assert.equal(guarded.statusHealingAllowed, true);
+    assert.ok((guarded.flaggedCount ?? 0) >= 1, 'protected discrepancies must be reported without confirmedByAdmin');
+    assert.ok(
+      guarded.flaggedDiscrepancies?.some((d) => d.affectedSerials.includes('CHG-UNREL-1')),
+      'affected protected serial must appear in flaggedDiscrepancies'
+    );
     assert.ok(pool.battery_metadata.get('charger_serials')['CHG-UNREL-1'], 'unconfirmed caller must not delete serial');
 
     // 2. Permanent Inventory Protection: transfer undo rolls back cleanly when the transfer tombstone itself fails,

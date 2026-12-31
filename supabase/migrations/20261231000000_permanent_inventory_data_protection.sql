@@ -286,6 +286,22 @@ BEGIN
           USING ERRCODE = '22023';
       END IF;
       IF v_found AND jsonb_typeof(v_current_data) = 'object' THEN
+        IF v_expected_branch_id IS NOT NULL THEN
+          IF EXISTS (
+            SELECT 1
+            FROM jsonb_each(v_current_data) AS old_kv(k, v)
+            WHERE (NOT (v_new_data ? old_kv.k) OR (v_new_data->old_kv.k) IS DISTINCT FROM old_kv.v)
+              AND COALESCE(
+                NULLIF(btrim(COALESCE(old_kv.v->>'branchId', '')), ''),
+                CASE WHEN v_key IN ('chassis_serials', 'motor_serials', 'controller_serials') THEN 'vehicle_factory' ELSE v_default_branch END
+              ) <> v_expected_branch_id
+          ) THEN
+            RAISE EXCEPTION 'Branch ownership violation in %: attempted to modify or remove a serial belonging to another branch (expected %).',
+              v_key, v_expected_branch_id
+              USING ERRCODE = '42501', DETAIL = 'BRANCH_OWNERSHIP_MISMATCH';
+          END IF;
+        END IF;
+
         SELECT count(*)
           INTO v_meta_keys_removed
         FROM jsonb_object_keys(v_current_data) AS old_key
@@ -624,6 +640,10 @@ BEGIN
         RAISE EXCEPTION 'Individual battery serial deletion blocked: audit reason (>= 10 characters) is required.'
           USING ERRCODE = '42501', DETAIL = 'INDIVIDUAL_DELETE_NOT_AUTHORIZED';
       END IF;
+      IF v_expected_branch_id IS NULL THEN
+        RAISE EXCEPTION 'Individual battery serial deletion blocked: expectedBranchId is required for branch ownership verification.'
+          USING ERRCODE = '42501', DETAIL = 'BRANCH_OWNERSHIP_REQUIRED';
+      END IF;
       DELETE FROM public.battery_serials
       WHERE serial_no = v_target_key
         AND data IS NOT DISTINCT FROM v_expected_data;
@@ -635,6 +655,16 @@ BEGIN
   ELSE
     IF v_meta_key IS NULL THEN
       RAISE EXCEPTION 'Invalid non-battery reconciliation payload: metaKey is required'
+        USING ERRCODE = '22023';
+    END IF;
+    IF (v_category = 'charger' AND v_meta_key <> 'charger_serials')
+       OR (v_category = 'vehicle' AND v_meta_key <> 'vehicle_serials')
+       OR (v_category = 'chassis' AND v_meta_key <> 'chassis_serials')
+       OR (v_category = 'motor' AND v_meta_key <> 'motor_serials')
+       OR (v_category = 'controller' AND v_meta_key <> 'controller_serials')
+       OR v_category NOT IN ('charger', 'vehicle', 'chassis', 'motor', 'controller') THEN
+      RAISE EXCEPTION 'Invalid non-battery reconciliation category/metaKey pairing: % / %',
+        v_category, v_meta_key
         USING ERRCODE = '22023';
     END IF;
     IF v_new_data IS NULL OR jsonb_typeof(v_new_data) <> 'object' THEN
@@ -651,6 +681,24 @@ BEGIN
     IF NOT v_found OR v_current_data IS DISTINCT FROM v_expected_data THEN
       RAISE EXCEPTION 'Stale or concurrently modified metadata key: %', v_meta_key
         USING ERRCODE = '40001', DETAIL = 'CONFLICT_STALE_DATA';
+    END IF;
+
+    IF v_expected_branch_id IS NOT NULL
+       AND jsonb_typeof(v_current_data) = 'object'
+       AND (v_current_data ? v_target_key)
+       AND COALESCE(
+         NULLIF(btrim(COALESCE((v_current_data->v_target_key)->>'branchId', '')), ''),
+         CASE WHEN v_category IN ('chassis', 'motor', 'controller') THEN 'vehicle_factory' ELSE v_default_branch END
+       ) <> v_expected_branch_id THEN
+      RAISE EXCEPTION 'Branch ownership violation for % serial %: expected %, found %',
+        v_category,
+        v_target_key,
+        v_expected_branch_id,
+        COALESCE(
+          NULLIF(btrim(COALESCE((v_current_data->v_target_key)->>'branchId', '')), ''),
+          CASE WHEN v_category IN ('chassis', 'motor', 'controller') THEN 'vehicle_factory' ELSE v_default_branch END
+        )
+        USING ERRCODE = '42501', DETAIL = 'BRANCH_OWNERSHIP_MISMATCH';
     END IF;
 
     IF jsonb_typeof(v_current_data) = 'object' THEN
@@ -674,6 +722,21 @@ BEGIN
           RAISE EXCEPTION 'Individual serial deletion from % blocked: audit reason (>= 10 characters) is required.',
             v_meta_key
             USING ERRCODE = '42501', DETAIL = 'INDIVIDUAL_DELETE_NOT_AUTHORIZED';
+        END IF;
+        IF v_expected_branch_id IS NULL THEN
+          RAISE EXCEPTION 'Individual serial deletion from % blocked: expectedBranchId is required for branch ownership verification.',
+            v_meta_key
+            USING ERRCODE = '42501', DETAIL = 'BRANCH_OWNERSHIP_REQUIRED';
+        END IF;
+        IF EXISTS (
+          SELECT 1
+          FROM jsonb_object_keys(v_current_data) AS old_key
+          WHERE NOT (v_new_data ? old_key)
+            AND old_key <> v_target_key
+        ) THEN
+          RAISE EXCEPTION 'Individual serial deletion from % blocked: removed key does not match targetKey %.',
+            v_meta_key, v_target_key
+            USING ERRCODE = '42501', DETAIL = 'TARGET_KEY_MISMATCH';
         END IF;
       END IF;
     END IF;

@@ -17,6 +17,7 @@ import {
   factoryResetBranchData,
   factoryResetCategoryData,
   generateReconciliationReport,
+  getAllChargerSerials,
   getAllManufacturingLogs,
   getAllRecords,
   getAllSerials,
@@ -1017,6 +1018,182 @@ test('PROTECTION PG (PGlite) #10-#13: Database rejects unapproved bulk/individua
       (err: any) => err?.code === '42501'
     );
 
+    // 8b. Non-battery branch ownership, required expectedBranchId, short reason, metaKey mismatch, and targetKey mismatch checks
+    // (Executed before rpc_factory_reset_all clears seeded test rows)
+    await assert.rejects(
+      () =>
+        db.query(`SELECT public.rpc_apply_individual_reconciliation_correction($1::jsonb)`, [
+          JSON.stringify({
+            category: 'battery',
+            operation: 'delete',
+            targetKey: 'BAT-PG-001',
+            individualDeleteAuthorized: true,
+            expectedData: { serialNo: 'BAT-PG-001', branchId: 'chandravadni_naka', modelId: '60x24_flat', status: 'in_stock' },
+            auditRecord: {
+              correctionId: 'aud_no_br_bat',
+              reportId: 'rpt_no_br_bat',
+              discrepancyId: 'disc_no_br_bat',
+              category: 'battery',
+              branchId: 'chandravadni_naka',
+              action: 'remove_zero_stock_orphan_serial',
+              adminUserId: 'admin',
+              reason: 'Valid length reason missing branch ownership',
+            },
+          }),
+        ]),
+      (err: any) => err?.code === '42501' && /expectedBranchId is required/i.test(String(err?.message))
+    );
+
+    await assert.rejects(
+      () =>
+        db.query(`SELECT public.rpc_apply_individual_reconciliation_correction($1::jsonb)`, [
+          JSON.stringify({
+            category: 'battery',
+            operation: 'delete',
+            targetKey: 'BAT-PG-001',
+            expectedBranchId: 'chandravadni_naka',
+            individualDeleteAuthorized: true,
+            expectedData: { serialNo: 'BAT-PG-001', branchId: 'chandravadni_naka', modelId: '60x24_flat', status: 'in_stock' },
+            auditRecord: {
+              correctionId: 'aud_short_rsn',
+              reportId: 'rpt_short_rsn',
+              discrepancyId: 'disc_short_rsn',
+              category: 'battery',
+              branchId: 'chandravadni_naka',
+              action: 'remove_zero_stock_orphan_serial',
+              adminUserId: 'admin',
+              reason: '   short  ',
+            },
+          }),
+        ]),
+      (err: any) => err?.code === '42501' && /reason/i.test(String(err?.message))
+    );
+
+    await assert.rejects(
+      () =>
+        db.query(`SELECT public.rpc_apply_individual_reconciliation_correction($1::jsonb)`, [
+          JSON.stringify({
+            category: 'charger',
+            operation: 'delete',
+            metaKey: 'vehicle_serials',
+            targetKey: 'CHG-PG-001',
+            expectedBranchId: 'chandravadni_naka',
+            individualDeleteAuthorized: true,
+            expectedData: {},
+            newData: {},
+            auditRecord: {
+              correctionId: 'aud_metakey_mm',
+              reportId: 'rpt_metakey_mm',
+              discrepancyId: 'disc_metakey_mm',
+              category: 'charger',
+              branchId: 'chandravadni_naka',
+              action: 'remove_zero_stock_orphan_serial',
+              adminUserId: 'admin',
+              reason: 'Attempted wrong category and metaKey pair',
+            },
+          }),
+        ]),
+      (err: any) => err?.code === '22023' && /category\/metaKey/i.test(String(err?.message))
+    );
+
+    await assert.rejects(
+      () =>
+        db.query(`SELECT public.rpc_apply_individual_reconciliation_correction($1::jsonb)`, [
+          JSON.stringify({
+            category: 'charger',
+            operation: 'delete',
+            metaKey: 'charger_serials',
+            targetKey: 'CHG-PG-001',
+            expectedBranchId: 'morar',
+            individualDeleteAuthorized: true,
+            expectedData: {
+              'CHG-PG-001': { serialNo: 'CHG-PG-001', branchId: 'chandravadni_naka', status: 'in_stock' },
+              'CHG-PG-002': { serialNo: 'CHG-PG-002', branchId: 'chandravadni_naka', status: 'in_stock' },
+            },
+            newData: {
+              'CHG-PG-002': { serialNo: 'CHG-PG-002', branchId: 'chandravadni_naka', status: 'in_stock' },
+            },
+            auditRecord: {
+              correctionId: 'aud_chg_br_mm',
+              reportId: 'rpt_chg_br_mm',
+              discrepancyId: 'disc_chg_br_mm',
+              category: 'charger',
+              branchId: 'morar',
+              action: 'remove_zero_stock_orphan_serial',
+              adminUserId: 'admin',
+              reason: 'Attempted cross-branch charger serial delete',
+            },
+          }),
+        ]),
+      (err: any) => err?.code === '42501' && /branch ownership/i.test(String(err?.message))
+    );
+
+    await assert.rejects(
+      () =>
+        db.query(`SELECT public.rpc_apply_individual_reconciliation_correction($1::jsonb)`, [
+          JSON.stringify({
+            category: 'charger',
+            operation: 'delete',
+            metaKey: 'charger_serials',
+            targetKey: 'CHG-PG-001',
+            expectedBranchId: 'chandravadni_naka',
+            individualDeleteAuthorized: true,
+            expectedData: {
+              'CHG-PG-001': { serialNo: 'CHG-PG-001', branchId: 'chandravadni_naka', status: 'in_stock' },
+              'CHG-PG-002': { serialNo: 'CHG-PG-002', branchId: 'chandravadni_naka', status: 'in_stock' },
+            },
+            newData: {
+              'CHG-PG-001': { serialNo: 'CHG-PG-001', branchId: 'chandravadni_naka', status: 'in_stock' },
+            },
+            auditRecord: {
+              correctionId: 'aud_chg_key_mm',
+              reportId: 'rpt_chg_key_mm',
+              discrepancyId: 'disc_chg_key_mm',
+              category: 'charger',
+              branchId: 'chandravadni_naka',
+              action: 'remove_zero_stock_orphan_serial',
+              adminUserId: 'admin',
+              reason: 'Attempted mismatched targetKey removal test',
+            },
+          }),
+        ]),
+      (err: any) => err?.code === '42501' && /targetKey/i.test(String(err?.message))
+    );
+
+    await assert.rejects(
+      () =>
+        db.query(`SELECT public.rpc_apply_reconciliation_bulk($1::jsonb)`, [
+          JSON.stringify({
+            expectedBranchId: 'morar',
+            allowBulkSerialDeletion: false,
+            metadataUpserts: [
+              {
+                key: 'charger_serials',
+                expectedExists: true,
+                expectedData: {
+                  'CHG-PG-001': { serialNo: 'CHG-PG-001', branchId: 'chandravadni_naka', status: 'in_stock' },
+                  'CHG-PG-002': { serialNo: 'CHG-PG-002', branchId: 'chandravadni_naka', status: 'in_stock' },
+                },
+                data: {
+                  'CHG-PG-001': { serialNo: 'CHG-PG-001', branchId: 'chandravadni_naka', status: 'dispatched' },
+                  'CHG-PG-002': { serialNo: 'CHG-PG-002', branchId: 'chandravadni_naka', status: 'in_stock' },
+                },
+              },
+            ],
+            auditRecord: {
+              correctionId: 'aud_bulk_chg_br',
+              reportId: 'rpt_bulk_chg_br',
+              discrepancyId: 'disc_bulk_chg_br',
+              category: 'charger',
+              branchId: 'morar',
+              action: 'bulk_excess_serial_cleanup',
+              adminUserId: 'admin',
+            },
+          }),
+        ]),
+      (err: any) => err?.code === '42501' && /branch ownership/i.test(String(err?.message))
+    );
+
     // 9. Authorized rpc_factory_reset_all preserves audit_logs!
     await db.query(`SELECT public.rpc_factory_reset_all($1::jsonb)`, [
       JSON.stringify({
@@ -1042,5 +1219,132 @@ test('PROTECTION PG (PGlite) #10-#13: Database rejects unapproved bulk/individua
     await db.exec(`RESET ROLE;`);
   } finally {
     await db.close();
+  }
+});
+
+test('PROTECTION SEPARATION: Normal status-drift healing & discrepancy reporting run without confirmedByAdmin while protecting all serials and isolating branches', async () => {
+  const ctx = makeIsolatedLocalEnv({
+    records: {
+      'chandravadni_naka::2026-12-21': makeZeroDay('chandravadni_naka', '60x24_flat'),
+    },
+    serials: {
+      'BAT-DRIFT-CN': makeSerial({
+        serialNo: 'BAT-DRIFT-CN',
+        branchId: 'chandravadni_naka',
+        modelId: '60x24_flat',
+        status: 'in_stock',
+        history: [
+          { id: 'h1', timestamp: '2026-12-20T09:00:00.000Z', date: '20-12-2026', type: 'in', cause: 'Factory Inward', branchId: 'chandravadni_naka' },
+          { id: 'h2', timestamp: '2026-12-21T10:00:00.000Z', date: '21-12-2026', type: 'out', cause: 'Sale', branchId: 'chandravadni_naka' },
+        ],
+      }),
+      'BAT-DRIFT-MORAR': makeSerial({
+        serialNo: 'BAT-DRIFT-MORAR',
+        branchId: 'morar',
+        modelId: '60x24_flat',
+        status: 'in_stock',
+        history: [
+          { id: 'h3', timestamp: '2026-12-20T09:00:00.000Z', date: '20-12-2026', type: 'in', cause: 'Factory Inward', branchId: 'morar' },
+          { id: 'h4', timestamp: '2026-12-21T10:00:00.000Z', date: '21-12-2026', type: 'out', cause: 'Sale', branchId: 'morar' },
+        ],
+      }),
+      'BAT-PROTECT-ZERO': makeSerial({
+        serialNo: 'BAT-PROTECT-ZERO',
+        branchId: 'chandravadni_naka',
+        modelId: '60x24_flat',
+        status: 'in_stock',
+      }),
+      'BAT-PROTECT-NOMODEL': makeSerial({
+        serialNo: 'BAT-PROTECT-NOMODEL',
+        branchId: 'chandravadni_naka',
+        modelId: 'deleted_legacy_model_xyz',
+        modelName: '',
+        status: 'in_stock',
+      }),
+      'BAT-PROTECT-NOLEDGER': makeSerial({
+        serialNo: 'BAT-PROTECT-NOLEDGER',
+        branchId: 'gwalior_branch',
+        modelId: '60x24_flat',
+        status: 'in_stock',
+      }),
+    },
+    chargerLedgers: {
+      'chandravadni_naka::2026-12-21': makeZeroDay('chandravadni_naka', 'chg_60v'),
+    },
+    chargerSerials: {
+      'CHG-DRIFT-CN': makeSerial({
+        serialNo: 'CHG-DRIFT-CN',
+        branchId: 'chandravadni_naka',
+        modelId: 'chg_60v',
+        modelName: '60V Charger',
+        status: 'in_stock',
+        history: [
+          { id: 'ch1', timestamp: '2026-12-20T09:00:00.000Z', date: '20-12-2026', type: 'in', cause: 'Factory Inward', branchId: 'chandravadni_naka' },
+          { id: 'ch2', timestamp: '2026-12-21T10:00:00.000Z', date: '21-12-2026', type: 'out', cause: 'Sale', branchId: 'chandravadni_naka' },
+        ],
+      }),
+      'CHG-PROTECT-ZERO': makeSerial({
+        serialNo: 'CHG-PROTECT-ZERO',
+        branchId: 'chandravadni_naka',
+        modelId: 'chg_60v',
+        modelName: '60V Charger',
+        status: 'in_stock',
+      }),
+    },
+  });
+
+  try {
+    // 1. Read-only scan (dryRun: true, NO confirmedByAdmin) reports ALL protected discrepancies and writes nothing
+    const dryRes = await reconcileZeroStockAndExcessSerialsServer({
+      categories: ['battery', 'charger'],
+      dryRun: true,
+    });
+    assert.equal(dryRes.removedCount, 0);
+    assert.equal(dryRes.healedCount, 0);
+    assert.equal(dryRes.deletionPolicy, 'permanently_disabled');
+    assert.equal(dryRes.statusHealingAllowed, false);
+    assert.equal(dryRes.skippedReason, 'dry_run');
+    assert.ok((dryRes.flaggedCount ?? 0) >= 4);
+    assert.ok(dryRes.flaggedDiscrepancies?.some((d) => d.missingModelRef === true && d.affectedSerials.includes('BAT-PROTECT-NOMODEL')));
+    assert.ok(dryRes.flaggedDiscrepancies?.some((d) => d.missingLedger === true && d.affectedSerials.includes('BAT-PROTECT-NOLEDGER')));
+    assert.ok(dryRes.flaggedDiscrepancies?.some((d) => d.closingQty === 0 && d.affectedSerials.includes('BAT-PROTECT-ZERO')));
+    assert.ok(dryRes.flaggedDiscrepancies?.some((d) => d.category === 'charger' && d.affectedSerials.includes('CHG-PROTECT-ZERO')));
+    assert.equal((await getAllSerials())['BAT-DRIFT-CN'].status, 'in_stock', 'dryRun must not mutate status');
+
+    // 2. Normal scoped call WITHOUT confirmedByAdmin heals ONLY chandravadni_naka drift & preserves morar + all protected serials
+    const scopedRes = await reconcileZeroStockAndExcessSerialsServer({
+      categories: ['battery', 'charger'],
+      branchId: 'chandravadni_naka',
+    });
+    assert.equal(scopedRes.removedCount, 0);
+    assert.equal(scopedRes.healedCount, 2);
+    assert.equal(scopedRes.statusHealingAllowed, true);
+    assert.equal(scopedRes.deletionPolicy, 'permanently_disabled');
+    assert.ok((scopedRes.flaggedCount ?? 0) >= 3);
+
+    const batAfter = await getAllSerials();
+    assert.equal(batAfter['BAT-DRIFT-CN'].status, 'dispatched', 'Scoped battery drift must heal without confirmedByAdmin');
+    assert.equal(batAfter['BAT-DRIFT-MORAR'].status, 'in_stock', 'Other branch drift must NOT be touched by scoped call');
+    assert.ok(batAfter['BAT-PROTECT-ZERO'], 'Zero-stock active battery serial must be preserved');
+    assert.ok(batAfter['BAT-PROTECT-NOMODEL'], 'Missing-model active battery serial must be preserved');
+    assert.ok(batAfter['BAT-PROTECT-NOLEDGER'], 'Missing-ledger active battery serial must be preserved');
+
+    const chgAfter = await getAllChargerSerials();
+    assert.equal(chgAfter['CHG-DRIFT-CN'].status, 'dispatched', 'Scoped charger drift must heal without confirmedByAdmin');
+    assert.ok(chgAfter['CHG-PROTECT-ZERO'], 'Zero-stock active charger serial must be preserved');
+
+    // 3. Explicit allowStatusDriftHealing: false leaves remaining morar drift untouched while still reporting discrepancies
+    const reportOnly = await reconcileZeroStockAndExcessSerialsServer({
+      categories: ['battery'],
+      branchId: 'morar',
+      allowStatusDriftHealing: false,
+    });
+    assert.equal(reportOnly.removedCount, 0);
+    assert.equal(reportOnly.healedCount, 0);
+    assert.equal(reportOnly.statusHealingAllowed, false);
+    assert.ok(reportOnly.flaggedDiscrepancies?.some((d) => d.branchId === 'morar' && d.affectedSerials.includes('BAT-DRIFT-MORAR')));
+    assert.equal((await getAllSerials())['BAT-DRIFT-MORAR'].status, 'in_stock');
+  } finally {
+    ctx.cleanup();
   }
 });

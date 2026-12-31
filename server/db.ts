@@ -13595,7 +13595,19 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
   categories?: StockCategoryId[];
   branchId?: string;
   silentAudit?: boolean;
+  /**
+   * Deprecated for automatic deletion (permanently disabled). Kept for caller
+   * compatibility; does NOT gate discrepancy reporting or safe status-drift healing.
+   */
   confirmedByAdmin?: boolean;
+  /**
+   * Safe, non-destructive status-only healing (marks non-dispatched serials as
+   * 'dispatched' when their latest movement history entry is already an outward/repair_out).
+   * Defaults to true unless dryRun is true.
+   */
+  allowStatusDriftHealing?: boolean;
+  /** Read-only scan mode: reports all protected discrepancies without writing status heals. */
+  dryRun?: boolean;
   deferEffects?: boolean;
   strictErrors?: boolean;
   deferLocalMirror?: boolean;
@@ -13611,22 +13623,20 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
     closingQty: number;
     activeSerialCount: number;
     missingLedger: boolean;
+    missingModelRef?: boolean;
     affectedSerials: string[];
     reason: string;
   }>;
+  statusHealingAllowed?: boolean;
+  deletionPolicy?: 'permanently_disabled';
   skippedReason?: string;
 }> {
-  // Safety guard: never automatically heal or inspect mutations without explicit Admin confirmation.
-  if (options?.confirmedByAdmin !== true) {
-    return {
-      removedCount: 0,
-      removed: [],
-      healedCount: 0,
-      flaggedCount: 0,
-      flaggedDiscrepancies: [],
-      skippedReason: 'requires_admin_confirmation',
-    };
-  }
+  // Separation of permissions:
+  // - Safe, non-destructive status-drift healing is allowed during normal operations
+  //   (unless explicitly disabled via allowStatusDriftHealing: false or dryRun: true).
+  // - Discrepancy reporting ALWAYS runs and returns affected serials.
+  // - Automatic serial deletion is PERMANENTLY DISABLED regardless of confirmedByAdmin.
+  const canHealStatusDrift = options?.dryRun !== true && options?.allowStatusDriftHealing !== false;
   const targetCategories: StockCategoryId[] =
     options?.categories && options.categories.length > 0
       ? options.categories
@@ -13645,6 +13655,7 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
     closingQty: number;
     activeSerialCount: number;
     missingLedger: boolean;
+    missingModelRef?: boolean;
     affectedSerials: string[];
     reason: string;
   }> = [];
@@ -13726,7 +13737,9 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
             outwardPartner: item.outwardPartner || latestEvt.partner || latestEvt.vehicleOrLocation,
             outwardBy: item.outwardBy || latestEvt.performedBy,
           };
-          workingSerialsMap[key] = healed;
+          if (canHealStatusDrift) {
+            workingSerialsMap[key] = healed;
+          }
           healedItems.push({ key, item: healed });
         }
       });
@@ -13764,6 +13777,15 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
         modelId: string;
       }> = [];
 
+      const knownColumnIds = new Set<string>(
+        (columns || []).map((c) => String(c.id || '').trim()).filter(Boolean)
+      );
+      knownColumnIds.add('repair');
+      knownColumnIds.add('service');
+      if (category === 'battery') {
+        knownColumnIds.add(LEAD_ACID_BATTERY_COL_ID);
+      }
+
       grouped.forEach((entries) => {
         const { branchId, colId } = entries[0];
         const branchClosing = closingByBranch.get(branchId);
@@ -13771,7 +13793,20 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
           branchClosing && Object.prototype.hasOwnProperty.call(branchClosing, colId)
         );
         const latestClosing = hasLedgerSlot ? Math.max(0, Number(branchClosing![colId] ?? 0)) : 0;
-        if (!hasLedgerSlot) {
+        const missingModelRef = !knownColumnIds.has(colId);
+        if (missingModelRef) {
+          allFlagged.push({
+            category,
+            branchId,
+            modelId: colId,
+            closingQty: hasLedgerSlot ? latestClosing : 0,
+            activeSerialCount: entries.length,
+            missingLedger: !hasLedgerSlot,
+            missingModelRef: true,
+            affectedSerials: entries.map(({ key, item }) => item.serialNo || key),
+            reason: `Preserved ${entries.length} active serial(s): model/master reference "${colId}" is missing for branch "${branchId}". Flagged for investigation.`,
+          });
+        } else if (!hasLedgerSlot) {
           allFlagged.push({
             category,
             branchId,
@@ -13779,6 +13814,7 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
             closingQty: 0,
             activeSerialCount: entries.length,
             missingLedger: true,
+            missingModelRef: false,
             affectedSerials: entries.map(({ key, item }) => item.serialNo || key),
             reason: `Preserved ${entries.length} active serial(s): ledger record is missing for branch "${branchId}" / model "${colId}". Flagged for investigation.`,
           });
@@ -13790,6 +13826,7 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
             closingQty: latestClosing,
             activeSerialCount: entries.length,
             missingLedger: false,
+            missingModelRef: false,
             affectedSerials: entries.map(({ key, item }) => item.serialNo || key),
             reason:
               latestClosing === 0
@@ -13799,9 +13836,18 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
         }
       });
 
+      // Defense-in-depth invariant: automatic serial deletion is permanently impossible here.
+      if (keysToRemove.length > 0) {
+        throw new Error('Automatic serial deletion inside reconciliation is permanently disabled.');
+      }
+
+      if (!canHealStatusDrift) {
+        return [];
+      }
+
       totalHealedCount += healedItems.length;
 
-      if (keysToRemove.length === 0 && healedItems.length === 0) {
+      if (healedItems.length === 0) {
         return [];
       }
 
@@ -14129,6 +14175,9 @@ export async function reconcileZeroStockAndExcessSerialsServer(options?: {
     healedCount: totalHealedCount,
     flaggedCount: allFlagged.length,
     flaggedDiscrepancies: allFlagged,
+    statusHealingAllowed: canHealStatusDrift,
+    deletionPolicy: 'permanently_disabled',
+    ...(options?.dryRun ? { skippedReason: 'dry_run' } : {}),
   };
 }
 
@@ -15260,16 +15309,29 @@ export async function adminUpdateSerialMovement(input: {
     });
   }
 
-  const reconciled = await reconcileZeroStockAndExcessSerialsServer({
-    categories: [category],
-  }).catch(() => ({ removedCount: 0, removed: [] }));
+  const affectedBranches = Array.from(
+    new Set([oldBranchId, cleanBranchId].map((b) => String(b || '').trim()).filter(Boolean))
+  );
+  const reconciledDeletedSerials: string[] = [];
+  for (const targetBranch of affectedBranches) {
+    const rec = await reconcileZeroStockAndExcessSerialsServer({
+      categories: [category],
+      branchId: targetBranch,
+      allowStatusDriftHealing: true,
+    }).catch(() => ({ removedCount: 0, removed: [] as Array<{ serialNo: string }> }));
+    rec.removed.forEach((r) => {
+      if (!reconciledDeletedSerials.includes(r.serialNo)) {
+        reconciledDeletedSerials.push(r.serialNo);
+      }
+    });
+  }
 
   return {
     category,
     item: saveRes.item,
     ...(isRenamed ? { renamedFromSerialNo: oldSerialNo } : {}),
     updatedRecords,
-    reconciledDeletedSerials: reconciled.removed.map((r) => r.serialNo),
+    reconciledDeletedSerials,
     persistedToRemote: overallPersisted,
     remoteError: overallError,
   };
