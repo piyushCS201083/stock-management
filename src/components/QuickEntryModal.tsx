@@ -531,6 +531,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   const aiTypingTimerRef = React.useRef<number | null>(null);
   const aiTypingTargetRef = React.useRef<string | null>(null);
   const sessionTransferIdRef = React.useRef<string>('');
+  const isSavingRef = React.useRef<boolean>(false);
+  const clientRequestIdRef = React.useRef<string>('');
+  const clientRequestSignatureRef = React.useRef<string>('');
 
   const knownContainerLots = useMemo(() => {
     const lotSet = new Set<string>();
@@ -1528,8 +1531,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
 
       if (availableClosing <= 0) {
         issues.push(
-          `${modelLabel} has ${Math.max(0, baseClosing)} in stock (Closing: ${baseClosing}) — cannot send ${requested} unit(s) out.`
+          `${modelLabel} has ${baseClosing} unit(s) in stock (Closing: ${baseClosing}) — cannot send ${requested} unit(s) out.`
         );
+      } else if (!Number.isInteger(requested) || requested <= 0) {
+        issues.push(`Invalid outward quantity (${requested}) for ${modelLabel}.`);
       } else if (requested > availableClosing) {
         issues.push(
           `${modelLabel} only has ${availableClosing} unit(s) in stock — cannot send ${requested} unit(s) out.`
@@ -1803,6 +1808,9 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     if (isOpen) {
       setValidationAttempted(false);
       setSaveError(null);
+      isSavingRef.current = false;
+      clientRequestIdRef.current = '';
+      clientRequestSignatureRef.current = '';
       setIsSaving(false);
       setExcelImportStatus(null);
       setIsFilteringOutSearch(false);
@@ -3780,10 +3788,15 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
   };
 
   const handleSave = async (andSendWhatsApp = false) => {
-    const effectiveSerialInput = aiTypingTargetRef.current ?? serialInput;
-    if (aiTypingTargetRef.current !== null) {
-      cancelAiTyping(true);
-    }
+    if (isSavingRef.current || isSaving) return;
+    isSavingRef.current = true;
+    setIsSaving(true);
+    setSaveError(null);
+    try {
+      const effectiveSerialInput = aiTypingTargetRef.current ?? serialInput;
+      if (aiTypingTargetRef.current !== null) {
+        cancelAiTyping(true);
+      }
 
     const normalizedPrimaryLot = normalizeContainerLotNo(containerLotNo);
     const normalizedBothInLot = normalizeContainerLotNo(inContainerLotNo);
@@ -4730,10 +4743,27 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       }
     }
 
-    if (isSaving) return;
-    setIsSaving(true);
-    setSaveError(null);
-    try {
+      const reqSig = JSON.stringify({
+        b: activeBranch.id,
+        d: updated.date,
+        t: entryType,
+        c: selectedColId,
+        q: quantity,
+        s: effectiveSerialInput,
+        ic: inColId,
+        iq: inQuantity,
+        is: inSerialInput,
+        eo: extraOutItems,
+        ei: extraInItems,
+        p: partnerName,
+        tb: targetBranchId,
+        rlm: record.lastModified || '',
+      });
+      if (!clientRequestIdRef.current || clientRequestSignatureRef.current !== reqSig) {
+        clientRequestIdRef.current = `qe-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        clientRequestSignatureRef.current = reqSig;
+      }
+
       // Atomic Charger Box inward when in Whole Box mode or >= 30 chargers inwarded via Excel/batch
       if (
         isCharger &&
@@ -4822,6 +4852,12 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       }
 
       updated.lastModified = new Date().toISOString();
+      (updated as DayRecord & { clientRequestId?: string; expectedLastModified?: string }).clientRequestId =
+        clientRequestIdRef.current;
+      if (record.lastModified) {
+        (updated as DayRecord & { clientRequestId?: string; expectedLastModified?: string }).expectedLastModified =
+          record.lastModified;
+      }
       const saveOutcome = await onSaveRecord(updated, andSendWhatsApp, allSerialEntries);
       if (saveOutcome && saveOutcome.ok === false) {
         setSaveError(
@@ -4830,6 +4866,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         );
         return;
       }
+      clientRequestIdRef.current = '';
+      clientRequestSignatureRef.current = '';
       if (transferPayload && onCreateBranchTransfer) {
         const transferOutcome = await onCreateBranchTransfer(transferPayload);
         if (transferOutcome && transferOutcome.ok === false) {
@@ -4880,6 +4918,7 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
     } catch (err: any) {
       setSaveError(err?.message || 'Failed to save transaction to Supabase.');
     } finally {
+      isSavingRef.current = false;
       setIsSaving(false);
     }
   };

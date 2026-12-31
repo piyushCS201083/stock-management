@@ -1458,7 +1458,7 @@ export function resolveSerialColumnIdClient(
   if (isServiceText(mName) || (category !== 'vehicle' && isServiceText(bNo))) {
     return 'service';
   }
-  return mId || columns[0]?.id || 'repair';
+  return mId || columns[0]?.id || 'unassigned';
 }
 
 function getClientSerialKeepPriorityScore(item: BatterySerialItem): number {
@@ -1558,12 +1558,13 @@ export function reconcileBranchCategorySerials(options: {
     const { branchId, colId } = entries[0];
     const branchClosing = closingByBranch.get(branchId);
     const hasLedgerSlot = Boolean(branchClosing && Object.prototype.hasOwnProperty.call(branchClosing, colId));
-    const latestClosing = hasLedgerSlot ? Math.max(0, Number(branchClosing![colId] ?? 0)) : 0;
-    if (!hasLedgerSlot || entries.length > latestClosing) {
+    const latestClosing = hasLedgerSlot ? Number(branchClosing![colId] ?? 0) : 0;
+    const nonNegSliceStart = latestClosing > 0 ? latestClosing : 0;
+    if (!hasLedgerSlot || latestClosing < 0 || entries.length > latestClosing) {
       const sorted = [...entries].sort(
         (a, b) => getClientSerialKeepPriorityScore(a.item) - getClientSerialKeepPriorityScore(b.item)
       );
-      const flagged = hasLedgerSlot ? sorted.slice(latestClosing) : sorted;
+      const flagged = hasLedgerSlot ? sorted.slice(nonNegSliceStart) : sorted;
       flagged.forEach(({ key, item }) => {
         flaggedExcessSerialNos.push((item.serialNo || key).trim().toUpperCase());
       });

@@ -516,9 +516,9 @@ test('PROTECTION SCENARIOS #15-#18: Inward/outward, FIFO, branch transfer undo s
       'BAT-MORAR-UNRELATED': makeSerial({ serialNo: 'BAT-MORAR-UNRELATED', branchId: 'morar' }),
     },
     chassisLedgers: {
-      'vehicle_factory::2026-12-21': {
+      'vehicle_factory::21-12-2026': {
         branchId: 'vehicle_factory',
-        date: '2026-12-21',
+        date: '21-12-2026',
         inStock: { chs_std: 1 },
         outStock: { chs_std: 0 },
         stock: { chs_std: 1 },
@@ -528,9 +528,9 @@ test('PROTECTION SCENARIOS #15-#18: Inward/outward, FIFO, branch transfer undo s
       'CHS-001': makeSerial({ serialNo: 'CHS-001', branchId: 'vehicle_factory', modelId: 'chs_std' }),
     },
     motorLedgers: {
-      'vehicle_factory::2026-12-21': {
+      'vehicle_factory::21-12-2026': {
         branchId: 'vehicle_factory',
-        date: '2026-12-21',
+        date: '21-12-2026',
         inStock: { mtr_1200: 1 },
         outStock: { mtr_1200: 0 },
         stock: { mtr_1200: 1 },
@@ -540,9 +540,9 @@ test('PROTECTION SCENARIOS #15-#18: Inward/outward, FIFO, branch transfer undo s
       'MTR-001': makeSerial({ serialNo: 'MTR-001', branchId: 'vehicle_factory', modelId: 'mtr_1200' }),
     },
     controllerLedgers: {
-      'vehicle_factory::2026-12-21': {
+      'vehicle_factory::21-12-2026': {
         branchId: 'vehicle_factory',
-        date: '2026-12-21',
+        date: '21-12-2026',
         inStock: { ctl_60v: 1 },
         outStock: { ctl_60v: 0 },
         stock: { ctl_60v: 1 },
@@ -552,7 +552,7 @@ test('PROTECTION SCENARIOS #15-#18: Inward/outward, FIFO, branch transfer undo s
       'CTL-001': makeSerial({ serialNo: 'CTL-001', branchId: 'vehicle_factory', modelId: 'ctl_60v' }),
     },
     vehicleLedgers: {
-      'vehicle_factory::2026-12-21': makeZeroDay('vehicle_factory', 'veh_pro'),
+      'vehicle_factory::21-12-2026': { ...makeZeroDay('vehicle_factory', 'veh_pro'), date: '21-12-2026' },
     },
   });
 

@@ -609,11 +609,21 @@ export async function apiFetchRecords(protectedKeys?: Set<string>): Promise<Reco
   return res.records;
 }
 
+export interface SaveRecordWriteOptions {
+  clientRequestId?: string;
+  expectedLastModified?: string;
+}
+
 export interface SaveRecordResponse {
   record: DayRecord;
   persistedToServer: boolean;
   persistedToRemote: boolean;
   isLocalMode?: boolean;
+  rejected4xx?: boolean;
+  statusCode?: number;
+  code?: string;
+  details?: Record<string, unknown>;
+  updatedRecords?: DayRecord[];
   storage?: string;
   connectionState?: 'supabase_connected' | 'disconnected' | 'local_mode';
   reconciledDeletedSerials?: string[];
@@ -653,26 +663,49 @@ export interface SaveMetadataResult<T> {
 }
 
 // Save single day record to cloud database with explicit persistence metadata & retry queue
-export async function apiSaveRecordWithMeta(record: DayRecord): Promise<SaveRecordResponse> {
+export async function apiSaveRecordWithMeta(
+  record: DayRecord,
+  writeOptions?: SaveRecordWriteOptions
+): Promise<SaveRecordResponse> {
   const key = getBatteryRecordKey(record.branchId, record.date);
+  const rawRec = record as DayRecord & {
+    clientRequestId?: string;
+    expectedLastModified?: string;
+  };
+  const clientRequestId = (writeOptions?.clientRequestId || rawRec.clientRequestId || '').trim();
+  const expectedLastModified = (
+    writeOptions?.expectedLastModified ||
+    rawRec.expectedLastModified ||
+    ''
+  ).trim();
+  const { clientRequestId: _omitReqId, expectedLastModified: _omitExpLm, ...cleanInput } = rawRec;
   const recordWithBranch: DayRecord = {
-    ...record,
-    branchId: record.branchId || DEFAULT_BRANCH_ID,
-    lastModified: record.lastModified || new Date().toISOString(),
+    ...cleanInput,
+    branchId: cleanInput.branchId || DEFAULT_BRANCH_ID,
+    lastModified: cleanInput.lastModified || new Date().toISOString(),
   };
 
   // Persist locally & queue immediately so no edit can vanish during network/DB interruption
   const local = loadLocalRecords();
+  const prevEntry = local[key];
   local[key] = recordWithBranch;
   saveLocalRecords(local);
   addPendingSyncKey(key);
 
   const base = getApiBaseUrl();
   try {
+    const headers = buildBranchHeaders(true);
+    if (clientRequestId) headers['x-idempotency-key'] = clientRequestId;
+    if (expectedLastModified) headers['x-expected-last-modified'] = expectedLastModified;
+
     const res = await fetch(`${base}/api/records`, {
       method: 'POST',
-      headers: buildBranchHeaders(true),
-      body: JSON.stringify(recordWithBranch),
+      headers,
+      body: JSON.stringify({
+        ...recordWithBranch,
+        ...(clientRequestId ? { clientRequestId } : {}),
+        ...(expectedLastModified ? { expectedLastModified } : {}),
+      }),
     });
     handleMaybeUnauthorized(res);
     const json = await safeParseJsonResponse(res);
@@ -688,6 +721,17 @@ export async function apiSaveRecordWithMeta(record: DayRecord): Promise<SaveReco
         removePendingSyncKey(key);
       }
       const refreshedLocal = loadLocalRecords();
+      const updatedRecords: DayRecord[] = Array.isArray(json.updatedRecords)
+        ? json.updatedRecords
+        : [];
+      updatedRecords.forEach((uRec) => {
+        if (!uRec?.date) return;
+        const uKey = getBatteryRecordKey(uRec.branchId || recordWithBranch.branchId, uRec.date);
+        refreshedLocal[uKey] = uRec;
+        if (canClearPending) {
+          removePendingSyncKey(uKey);
+        }
+      });
       refreshedLocal[key] = json.data;
       saveLocalRecords(refreshedLocal);
       return {
@@ -695,6 +739,7 @@ export async function apiSaveRecordWithMeta(record: DayRecord): Promise<SaveReco
         persistedToServer: true,
         persistedToRemote,
         isLocalMode,
+        updatedRecords: updatedRecords.length > 0 ? updatedRecords : undefined,
         storage: json.storage,
         connectionState,
         reconciledDeletedSerials: Array.isArray(json.reconciledDeletedSerials)
@@ -703,11 +748,26 @@ export async function apiSaveRecordWithMeta(record: DayRecord): Promise<SaveReco
         error: json.remoteError,
       };
     }
+    const isRejected4xx = !res.ok && res.status >= 400 && res.status < 500;
+    if (isRejected4xx) {
+      const rolledBack = loadLocalRecords();
+      if (prevEntry) {
+        rolledBack[key] = prevEntry;
+      } else {
+        delete rolledBack[key];
+      }
+      saveLocalRecords(rolledBack);
+      removePendingSyncKey(key);
+    }
     return {
-      record: json?.data || recordWithBranch,
+      record: isRejected4xx && prevEntry ? prevEntry : json?.data || recordWithBranch,
       persistedToServer: false,
       persistedToRemote: false,
       isLocalMode: false,
+      rejected4xx: isRejected4xx,
+      statusCode: res.status,
+      code: json?.code,
+      details: json?.details,
       storage: json?.storage,
       connectionState: 'disconnected',
       error: json?.error || json?.remoteError || `Database rejected save (HTTP ${res.status})`,
@@ -2838,25 +2898,48 @@ export async function apiFetchChargerLedgersWithMeta(
   }
 }
 
-export async function apiSaveChargerLedgerWithMeta(record: DayRecord): Promise<SaveRecordResponse> {
+export async function apiSaveChargerLedgerWithMeta(
+  record: DayRecord,
+  writeOptions?: SaveRecordWriteOptions
+): Promise<SaveRecordResponse> {
   const key = getBatteryRecordKey(record.branchId, record.date);
+  const rawRec = record as DayRecord & {
+    clientRequestId?: string;
+    expectedLastModified?: string;
+  };
+  const clientRequestId = (writeOptions?.clientRequestId || rawRec.clientRequestId || '').trim();
+  const expectedLastModified = (
+    writeOptions?.expectedLastModified ||
+    rawRec.expectedLastModified ||
+    ''
+  ).trim();
+  const { clientRequestId: _omitReqId, expectedLastModified: _omitExpLm, ...cleanInput } = rawRec;
   const recordWithBranch: DayRecord = {
-    ...record,
-    branchId: record.branchId || DEFAULT_BRANCH_ID,
-    lastModified: record.lastModified || new Date().toISOString(),
+    ...cleanInput,
+    branchId: cleanInput.branchId || DEFAULT_BRANCH_ID,
+    lastModified: cleanInput.lastModified || new Date().toISOString(),
   };
 
   const local = loadLocalChargerLedgers();
+  const prevEntry = local[key];
   local[key] = recordWithBranch;
   saveLocalChargerLedgers(local);
   addPendingChargerSyncKey(key);
 
   const base = getApiBaseUrl();
   try {
+    const headers = buildBranchHeaders(true);
+    if (clientRequestId) headers['x-idempotency-key'] = clientRequestId;
+    if (expectedLastModified) headers['x-expected-last-modified'] = expectedLastModified;
+
     const res = await fetch(`${base}/api/charger-records`, {
       method: 'POST',
-      headers: buildBranchHeaders(true),
-      body: JSON.stringify(recordWithBranch),
+      headers,
+      body: JSON.stringify({
+        ...recordWithBranch,
+        ...(clientRequestId ? { clientRequestId } : {}),
+        ...(expectedLastModified ? { expectedLastModified } : {}),
+      }),
     });
     handleMaybeUnauthorized(res);
     const json = await safeParseJsonResponse(res);
@@ -2872,6 +2955,17 @@ export async function apiSaveChargerLedgerWithMeta(record: DayRecord): Promise<S
         removePendingChargerSyncKey(key);
       }
       const refreshedLocal = loadLocalChargerLedgers();
+      const updatedRecords: DayRecord[] = Array.isArray(json.updatedRecords)
+        ? json.updatedRecords
+        : [];
+      updatedRecords.forEach((uRec) => {
+        if (!uRec?.date) return;
+        const uKey = getBatteryRecordKey(uRec.branchId || recordWithBranch.branchId, uRec.date);
+        refreshedLocal[uKey] = uRec;
+        if (canClearPending) {
+          removePendingChargerSyncKey(uKey);
+        }
+      });
       refreshedLocal[key] = json.data;
       saveLocalChargerLedgers(refreshedLocal);
       return {
@@ -2879,6 +2973,7 @@ export async function apiSaveChargerLedgerWithMeta(record: DayRecord): Promise<S
         persistedToServer: true,
         persistedToRemote,
         isLocalMode,
+        updatedRecords: updatedRecords.length > 0 ? updatedRecords : undefined,
         storage: json.storage,
         connectionState,
         reconciledDeletedSerials: Array.isArray(json.reconciledDeletedSerials)
@@ -2887,11 +2982,26 @@ export async function apiSaveChargerLedgerWithMeta(record: DayRecord): Promise<S
         error: json.remoteError,
       };
     }
+    const isRejected4xx = !res.ok && res.status >= 400 && res.status < 500;
+    if (isRejected4xx) {
+      const rolledBack = loadLocalChargerLedgers();
+      if (prevEntry) {
+        rolledBack[key] = prevEntry;
+      } else {
+        delete rolledBack[key];
+      }
+      saveLocalChargerLedgers(rolledBack);
+      removePendingChargerSyncKey(key);
+    }
     return {
-      record: json?.data || recordWithBranch,
+      record: isRejected4xx && prevEntry ? prevEntry : json?.data || recordWithBranch,
       persistedToServer: false,
       persistedToRemote: false,
       isLocalMode: false,
+      rejected4xx: isRejected4xx,
+      statusCode: res.status,
+      code: json?.code,
+      details: json?.details,
       storage: json?.storage,
       connectionState: 'disconnected',
       error: json?.error || json?.remoteError || `Database rejected save (HTTP ${res.status})`,
@@ -3602,25 +3712,48 @@ export async function apiFetchVehicleLedgersWithMeta(
   };
 }
 
-export async function apiSaveVehicleLedgerWithMeta(record: DayRecord): Promise<SaveRecordResponse> {
+export async function apiSaveVehicleLedgerWithMeta(
+  record: DayRecord,
+  writeOptions?: SaveRecordWriteOptions
+): Promise<SaveRecordResponse> {
   const key = getBatteryRecordKey(record.branchId, record.date);
+  const rawRec = record as DayRecord & {
+    clientRequestId?: string;
+    expectedLastModified?: string;
+  };
+  const clientRequestId = (writeOptions?.clientRequestId || rawRec.clientRequestId || '').trim();
+  const expectedLastModified = (
+    writeOptions?.expectedLastModified ||
+    rawRec.expectedLastModified ||
+    ''
+  ).trim();
+  const { clientRequestId: _omitReqId, expectedLastModified: _omitExpLm, ...cleanInput } = rawRec;
   const recordWithBranch: DayRecord = {
-    ...record,
-    branchId: record.branchId || DEFAULT_BRANCH_ID,
-    lastModified: record.lastModified || new Date().toISOString(),
+    ...cleanInput,
+    branchId: cleanInput.branchId || DEFAULT_BRANCH_ID,
+    lastModified: cleanInput.lastModified || new Date().toISOString(),
   };
 
   const local = loadLocalVehicleLedgers();
+  const prevEntry = local[key];
   local[key] = recordWithBranch;
   saveLocalVehicleLedgers(local);
   addPendingVehicleLedgerSyncKey(key);
 
   const base = getApiBaseUrl();
   try {
+    const headers = buildBranchHeaders(true);
+    if (clientRequestId) headers['x-idempotency-key'] = clientRequestId;
+    if (expectedLastModified) headers['x-expected-last-modified'] = expectedLastModified;
+
     const res = await fetch(`${base}/api/vehicle-records`, {
       method: 'POST',
-      headers: buildBranchHeaders(true),
-      body: JSON.stringify(recordWithBranch),
+      headers,
+      body: JSON.stringify({
+        ...recordWithBranch,
+        ...(clientRequestId ? { clientRequestId } : {}),
+        ...(expectedLastModified ? { expectedLastModified } : {}),
+      }),
     });
     handleMaybeUnauthorized(res);
     const json = await safeParseJsonResponse(res);
@@ -3636,6 +3769,17 @@ export async function apiSaveVehicleLedgerWithMeta(record: DayRecord): Promise<S
         removePendingVehicleLedgerSyncKey(key);
       }
       const refreshedLocal = loadLocalVehicleLedgers();
+      const updatedRecords: DayRecord[] = Array.isArray(json.updatedRecords)
+        ? json.updatedRecords
+        : [];
+      updatedRecords.forEach((uRec) => {
+        if (!uRec?.date) return;
+        const uKey = getBatteryRecordKey(uRec.branchId || recordWithBranch.branchId, uRec.date);
+        refreshedLocal[uKey] = uRec;
+        if (canClearPending) {
+          removePendingVehicleLedgerSyncKey(uKey);
+        }
+      });
       refreshedLocal[key] = json.data;
       saveLocalVehicleLedgers(refreshedLocal);
       return {
@@ -3643,6 +3787,7 @@ export async function apiSaveVehicleLedgerWithMeta(record: DayRecord): Promise<S
         persistedToServer: true,
         persistedToRemote,
         isLocalMode,
+        updatedRecords: updatedRecords.length > 0 ? updatedRecords : undefined,
         storage: json.storage,
         connectionState,
         reconciledDeletedSerials: Array.isArray(json.reconciledDeletedSerials)
@@ -3651,11 +3796,26 @@ export async function apiSaveVehicleLedgerWithMeta(record: DayRecord): Promise<S
         error: json.remoteError,
       };
     }
+    const isRejected4xx = !res.ok && res.status >= 400 && res.status < 500;
+    if (isRejected4xx) {
+      const rolledBack = loadLocalVehicleLedgers();
+      if (prevEntry) {
+        rolledBack[key] = prevEntry;
+      } else {
+        delete rolledBack[key];
+      }
+      saveLocalVehicleLedgers(rolledBack);
+      removePendingVehicleLedgerSyncKey(key);
+    }
     return {
-      record: json?.data || recordWithBranch,
+      record: isRejected4xx && prevEntry ? prevEntry : json?.data || recordWithBranch,
       persistedToServer: false,
       persistedToRemote: false,
       isLocalMode: false,
+      rejected4xx: isRejected4xx,
+      statusCode: res.status,
+      code: json?.code,
+      details: json?.details,
       storage: json?.storage,
       connectionState: 'disconnected',
       error: json?.error || json?.remoteError || `Database rejected save (HTTP ${res.status})`,
@@ -4901,27 +5061,48 @@ export async function apiFetchComponentLedgersWithMeta(
 
 export async function apiSaveComponentLedgerWithMeta(
   category: FactoryComponentCategory,
-  record: DayRecord
+  record: DayRecord,
+  writeOptions?: SaveRecordWriteOptions
 ): Promise<SaveRecordResponse> {
   const cfg = COMPONENT_API_CFG[category];
   const key = getBatteryRecordKey(FACTORY_BRANCH_ID, record.date);
+  const rawRec = record as DayRecord & {
+    clientRequestId?: string;
+    expectedLastModified?: string;
+  };
+  const clientRequestId = (writeOptions?.clientRequestId || rawRec.clientRequestId || '').trim();
+  const expectedLastModified = (
+    writeOptions?.expectedLastModified ||
+    rawRec.expectedLastModified ||
+    ''
+  ).trim();
+  const { clientRequestId: _omitReqId, expectedLastModified: _omitExpLm, ...cleanInput } = rawRec;
   const recordWithBranch: DayRecord = {
-    ...record,
+    ...cleanInput,
     branchId: FACTORY_BRANCH_ID,
-    lastModified: record.lastModified || new Date().toISOString(),
+    lastModified: cleanInput.lastModified || new Date().toISOString(),
   };
 
   const local = cfg.loadLedgers();
+  const prevEntry = local[key];
   local[key] = recordWithBranch;
   cfg.saveLedgers(local);
   addPendingComponentLedgerSyncKey(category, key);
 
   const base = getApiBaseUrl();
   try {
+    const headers = buildBranchHeaders(true);
+    if (clientRequestId) headers['x-idempotency-key'] = clientRequestId;
+    if (expectedLastModified) headers['x-expected-last-modified'] = expectedLastModified;
+
     const res = await fetch(`${base}/api/${category}-records`, {
       method: 'POST',
-      headers: buildBranchHeaders(true),
-      body: JSON.stringify(recordWithBranch),
+      headers,
+      body: JSON.stringify({
+        ...recordWithBranch,
+        ...(clientRequestId ? { clientRequestId } : {}),
+        ...(expectedLastModified ? { expectedLastModified } : {}),
+      }),
     });
     handleMaybeUnauthorized(res);
     const json = await safeParseJsonResponse(res);
@@ -4937,6 +5118,17 @@ export async function apiSaveComponentLedgerWithMeta(
         removePendingComponentLedgerSyncKey(category, key);
       }
       const refreshedLocal = cfg.loadLedgers();
+      const updatedRecords: DayRecord[] = Array.isArray(json.updatedRecords)
+        ? json.updatedRecords
+        : [];
+      updatedRecords.forEach((uRec) => {
+        if (!uRec?.date) return;
+        const uKey = getBatteryRecordKey(FACTORY_BRANCH_ID, uRec.date);
+        refreshedLocal[uKey] = uRec;
+        if (canClearPending) {
+          removePendingComponentLedgerSyncKey(category, uKey);
+        }
+      });
       refreshedLocal[key] = json.data;
       cfg.saveLedgers(refreshedLocal);
       return {
@@ -4944,6 +5136,7 @@ export async function apiSaveComponentLedgerWithMeta(
         persistedToServer: true,
         persistedToRemote,
         isLocalMode,
+        updatedRecords: updatedRecords.length > 0 ? updatedRecords : undefined,
         storage: json.storage,
         connectionState,
         reconciledDeletedSerials: Array.isArray(json.reconciledDeletedSerials)
@@ -4952,11 +5145,26 @@ export async function apiSaveComponentLedgerWithMeta(
         error: json.remoteError,
       };
     }
+    const isRejected4xx = !res.ok && res.status >= 400 && res.status < 500;
+    if (isRejected4xx) {
+      const rolledBack = cfg.loadLedgers();
+      if (prevEntry) {
+        rolledBack[key] = prevEntry;
+      } else {
+        delete rolledBack[key];
+      }
+      cfg.saveLedgers(rolledBack);
+      removePendingComponentLedgerSyncKey(category, key);
+    }
     return {
-      record: json?.data || recordWithBranch,
+      record: isRejected4xx && prevEntry ? prevEntry : json?.data || recordWithBranch,
       persistedToServer: false,
       persistedToRemote: false,
       isLocalMode: false,
+      rejected4xx: isRejected4xx,
+      statusCode: res.status,
+      code: json?.code,
+      details: json?.details,
       storage: json?.storage,
       connectionState: 'disconnected',
       error: json?.error || json?.remoteError || `Database rejected save (HTTP ${res.status})`,

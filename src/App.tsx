@@ -2518,8 +2518,9 @@ export default function App() {
           ...Array.from(inFlightRecordKeysRef.current),
         ]);
         setRecords((prev) => {
-          const next = { ...prev };
+          let next = { ...prev };
           let changed = false;
+          const earliestByBranch = new Map<string, { iso: string; date: string }>();
           Object.entries(delta.records!).forEach(([key, rec]) => {
             if (!rec || protectedSet.has(key)) return;
             const existing = next[key];
@@ -2528,9 +2529,18 @@ export default function App() {
             if (!existing || nextTs >= prevTs) {
               next[key] = rec;
               changed = true;
+              const bId = (rec.branchId || DEFAULT_BRANCH_ID).trim();
+              const iso = toISODateString(rec.date);
+              const curMin = earliestByBranch.get(bId);
+              if (!curMin || iso < curMin.iso) {
+                earliestByBranch.set(bId, { iso, date: rec.date });
+              }
             }
           });
           if (!changed) return prev;
+          earliestByBranch.forEach(({ date }, bId) => {
+            next = cascadeBranchOpeningStock(next, bId, date, columnsRef.current).updatedRecordsMap;
+          });
           recordsRef.current = next;
           saveRecords(next);
           return next;
@@ -2579,9 +2589,28 @@ export default function App() {
           ...Array.from(inFlightChargerRecordKeysRef.current),
         ]);
         setChargerLedgers((prev) => {
-          const next = { ...prev };
+          let next = { ...prev };
+          let changed = false;
+          const earliestByBranch = new Map<string, { iso: string; date: string }>();
           Object.entries(delta.chargerLedgers!).forEach(([k, v]) => {
-            if (!protectedSet.has(k)) next[k] = v;
+            if (!v || protectedSet.has(k)) return;
+            const existing = next[k];
+            const prevTs = existing?.lastModified ? Date.parse(existing.lastModified) : 0;
+            const nextTs = v.lastModified ? Date.parse(v.lastModified) : 0;
+            if (!existing || nextTs >= prevTs) {
+              next[k] = v;
+              changed = true;
+              const bId = (v.branchId || DEFAULT_BRANCH_ID).trim();
+              const iso = toISODateString(v.date);
+              const curMin = earliestByBranch.get(bId);
+              if (!curMin || iso < curMin.iso) {
+                earliestByBranch.set(bId, { iso, date: v.date });
+              }
+            }
+          });
+          if (!changed) return prev;
+          earliestByBranch.forEach(({ date }, bId) => {
+            next = cascadeBranchOpeningStock(next, bId, date, chargerColumnsRef.current).updatedRecordsMap;
           });
           chargerLedgersRef.current = next;
           saveChargerRecords(next);
@@ -2618,9 +2647,28 @@ export default function App() {
           ...Array.from(inFlightVehicleRecordKeysRef.current),
         ]);
         setVehicleLedgers((prev) => {
-          const next = { ...prev };
+          let next = { ...prev };
+          let changed = false;
+          const earliestByBranch = new Map<string, { iso: string; date: string }>();
           Object.entries(delta.vehicleLedgers!).forEach(([k, v]) => {
-            if (!protectedSet.has(k)) next[k] = v;
+            if (!v || protectedSet.has(k)) return;
+            const existing = next[k];
+            const prevTs = existing?.lastModified ? Date.parse(existing.lastModified) : 0;
+            const nextTs = v.lastModified ? Date.parse(v.lastModified) : 0;
+            if (!existing || nextTs >= prevTs) {
+              next[k] = v;
+              changed = true;
+              const bId = (v.branchId || DEFAULT_BRANCH_ID).trim();
+              const iso = toISODateString(v.date);
+              const curMin = earliestByBranch.get(bId);
+              if (!curMin || iso < curMin.iso) {
+                earliestByBranch.set(bId, { iso, date: v.date });
+              }
+            }
+          });
+          if (!changed) return prev;
+          earliestByBranch.forEach(({ date }, bId) => {
+            next = cascadeBranchOpeningStock(next, bId, date, vehicleColumnsRef.current).updatedRecordsMap;
           });
           vehicleLedgersRef.current = next;
           saveVehicleRecords(next);
@@ -2668,14 +2716,29 @@ export default function App() {
         if (ledgerDelta && Object.keys(ledgerDelta).length > 0) {
           const protectedSet = new Set(getPendingComponentLedgerSyncKeys(compCat));
           hooks.setLedgers((prev) => {
-            const next = { ...prev };
+            let next = { ...prev };
             let changed = false;
+            const earliestByBranch = new Map<string, { iso: string; date: string }>();
             Object.entries(ledgerDelta).forEach(([k, v]) => {
               if (!v || protectedSet.has(k)) return;
-              next[k] = v;
-              changed = true;
+              const existing = next[k];
+              const prevTs = existing?.lastModified ? Date.parse(existing.lastModified) : 0;
+              const nextTs = v.lastModified ? Date.parse(v.lastModified) : 0;
+              if (!existing || nextTs >= prevTs) {
+                next[k] = v;
+                changed = true;
+                const bId = (v.branchId || FACTORY_BRANCH_ID).trim();
+                const iso = toISODateString(v.date);
+                const curMin = earliestByBranch.get(bId);
+                if (!curMin || iso < curMin.iso) {
+                  earliestByBranch.set(bId, { iso, date: v.date });
+                }
+              }
             });
             if (!changed) return prev;
+            earliestByBranch.forEach(({ date }, bId) => {
+              next = cascadeBranchOpeningStock(next, bId, date, hooks.columnsRef.current).updatedRecordsMap;
+            });
             hooks.ledgersRef.current = next;
             hooks.saveLedgersLocal(next);
             return next;
@@ -4366,8 +4429,8 @@ export default function App() {
           const cur = modelMap[defaultClr] || { opening: 0, in: 0, out: 0 };
           modelMap[defaultClr] = {
             opening: (cur.opening || 0) + openDelta,
-            in: Math.max(0, (cur.in || 0) + inDelta),
-            out: Math.min(0, (cur.out || 0) + outDelta),
+            in: (cur.in || 0) + inDelta,
+            out: (cur.out || 0) + outDelta,
           };
           nextLedger[col.id] = modelMap;
           syncedColourLedger = nextLedger;
@@ -4546,9 +4609,12 @@ export default function App() {
       }
     }
 
-    // Strict stock-quantity rule: outward dispatch cannot drive closing stock below 0
+    // Universal non-negative stock invariant: every branch/category/column (and vehicle colourLedger)
+    // must keep integer opening >= 0, inward >= 0, outward <= 0, and closing = opening + in + out >= 0
+    // on both the edited day and every forward-cascaded day.
     if (!unserialedViolation) {
-      const colsToVerify: Array<{ id: string; name: string }> = [
+      const colNameById = new Map<string, string>();
+      const baseTrackedCols: Array<{ id: string; name: string }> = [
         ...(targetCategory === 'battery'
           ? targetCols.filter((c) => !isStandaloneBatteryColumn(c))
           : targetCols
@@ -4564,40 +4630,116 @@ export default function App() {
             ]
           : []),
       ];
+      baseTrackedCols.forEach((c) => colNameById.set(c.id, c.name));
+      Object.keys(updated.stock || {}).forEach((id) => {
+        if (!colNameById.has(id)) colNameById.set(id, id);
+      });
+      Object.keys(updated.inStock || {}).forEach((id) => {
+        if (!colNameById.has(id)) colNameById.set(id, id);
+      });
+      Object.keys(updated.outStock || {}).forEach((id) => {
+        if (!colNameById.has(id)) colNameById.set(id, id);
+      });
 
-      for (const col of colsToVerify) {
-        const prevOutMag = Math.abs(Number(prevRecordSnapshot?.outStock?.[col.id] || 0));
-        const nextOutMag = Math.abs(Number(updated.outStock?.[col.id] || 0));
-        if (nextOutMag > prevOutMag) {
-          const closingNow =
-            Number(updated.stock?.[col.id] || 0) +
-            Number(updated.inStock?.[col.id] || 0) -
-            nextOutMag;
-          if (closingNow < 0) {
-            const availableBeforeOut = Math.max(
-              0,
-              Number(updated.stock?.[col.id] || 0) + Number(updated.inStock?.[col.id] || 0) - prevOutMag
-            );
-            unserialedViolation = `Strict rule: "${col.name}" only has ${availableBeforeOut} unit(s) in stock — cannot send ${nextOutMag - prevOutMag} unit(s) out.`;
-            break;
+      const assertRecordStockValid = (
+        nextRec: DayRecord,
+        prevRec: DayRecord | undefined,
+        dateLabel: string
+      ): string | null => {
+        const allIds = Array.from(
+          new Set([
+            ...Array.from(colNameById.keys()),
+            ...Object.keys(nextRec.stock || {}),
+            ...Object.keys(nextRec.inStock || {}),
+            ...Object.keys(nextRec.outStock || {}),
+          ])
+        );
+        for (const colId of allIds) {
+          const colName = colNameById.get(colId) || colId;
+          const openRaw = nextRec.stock?.[colId] ?? 0;
+          const inRaw = nextRec.inStock?.[colId] ?? 0;
+          const outRaw = nextRec.outStock?.[colId] ?? 0;
+          if (
+            !Number.isFinite(openRaw) ||
+            !Number.isInteger(openRaw) ||
+            !Number.isFinite(inRaw) ||
+            !Number.isInteger(inRaw) ||
+            !Number.isFinite(outRaw) ||
+            !Number.isInteger(outRaw)
+          ) {
+            return `Invalid stock quantity for "${colName}" on ${dateLabel}: quantities must be whole integers.`;
           }
-          for (const dRec of cascadedChanged) {
-            const prevD = currentRecsMap[getBatteryRecordKey(dRec.branchId || targetBranch, dRec.date)];
-            const prevDClosing = prevD
-              ? Number(prevD.stock?.[col.id] || 0) +
-                Number(prevD.inStock?.[col.id] || 0) -
-                Math.abs(Number(prevD.outStock?.[col.id] || 0))
-              : 0;
-            const nextDClosing =
-              Number(dRec.stock?.[col.id] || 0) +
-              Number(dRec.inStock?.[col.id] || 0) -
-              Math.abs(Number(dRec.outStock?.[col.id] || 0));
-            if (nextDClosing < 0 && nextDClosing < prevDClosing) {
-              unserialedViolation = `Strict rule: "${col.name}" outward dispatch on ${updated.date} makes closing stock negative (${nextDClosing}) on ${dRec.date}.`;
-              break;
+          if (inRaw < 0) {
+            return `Invalid inward quantity (${inRaw}) for "${colName}" on ${dateLabel}: inward stock cannot be negative.`;
+          }
+          if (outRaw > 0) {
+            return `Invalid outward sign (+${outRaw}) for "${colName}" on ${dateLabel}: outward deductions must be negative (<= 0).`;
+          }
+
+          const prevOpen = Number(prevRec?.stock?.[colId] || 0);
+          const prevIn = Number(prevRec?.inStock?.[colId] || 0);
+          const prevOut = Number(prevRec?.outStock?.[colId] || 0);
+          const prevClosing = prevOpen + prevIn + prevOut;
+          const nextClosing = openRaw + inRaw + outRaw;
+
+          if (openRaw < 0 && !(prevRec && openRaw === prevOpen)) {
+            return `Negative opening stock (${openRaw}) is not allowed for "${colName}" on ${dateLabel}.`;
+          }
+          if (nextClosing < 0 && (!prevRec || prevClosing >= 0 || nextClosing < prevClosing)) {
+            if (Math.abs(outRaw) > Math.abs(prevOut)) {
+              const availableBeforeOut = prevClosing >= 0 ? openRaw + inRaw + prevOut : prevClosing;
+              return `Insufficient "${colName}" stock on ${dateLabel}: available ${availableBeforeOut} unit(s), closing cannot become negative (${nextClosing}).`;
+            }
+            return `Insufficient "${colName}" stock on ${dateLabel}: closing stock cannot become negative (${nextClosing}).`;
+          }
+        }
+
+        if (nextRec.colourLedger) {
+          for (const [mId, clrMap] of Object.entries(nextRec.colourLedger)) {
+            const mLabel = colNameById.get(mId) || mId;
+            for (const [clrName, cell] of Object.entries(clrMap || {})) {
+              const cOpen = Number(cell?.opening ?? 0);
+              const cIn = Number(cell?.in ?? 0);
+              const cOut = Number(cell?.out ?? 0);
+              if (
+                !Number.isFinite(cOpen) ||
+                !Number.isInteger(cOpen) ||
+                !Number.isFinite(cIn) ||
+                !Number.isInteger(cIn) ||
+                !Number.isFinite(cOut) ||
+                !Number.isInteger(cOut)
+              ) {
+                return `Invalid colour ledger quantity for "${mLabel} (${clrName})" on ${dateLabel}.`;
+              }
+              if (cIn < 0 || cOut > 0) {
+                return `Invalid colour ledger movement for "${mLabel} (${clrName})" on ${dateLabel} (in=${cIn}, out=${cOut}).`;
+              }
+              const prevCell = prevRec?.colourLedger?.[mId]?.[clrName];
+              const prevCellClosing = prevCell
+                ? Number(prevCell.opening || 0) + Number(prevCell.in || 0) + Number(prevCell.out || 0)
+                : 0;
+              const nextCellClosing = cOpen + cIn + cOut;
+              if (
+                nextCellClosing < 0 &&
+                (!prevCell || prevCellClosing >= 0 || nextCellClosing < prevCellClosing)
+              ) {
+                return `Negative colour closing stock (${nextCellClosing}) is not allowed for "${mLabel} (${clrName})" on ${dateLabel}.`;
+              }
             }
           }
-          if (unserialedViolation) break;
+        }
+        return null;
+      };
+
+      unserialedViolation = assertRecordStockValid(updated, prevRecordSnapshot, updated.date);
+      if (!unserialedViolation) {
+        for (const dRec of cascadedChanged) {
+          const prevD = currentRecsMap[getBatteryRecordKey(dRec.branchId || targetBranch, dRec.date)];
+          const dErr = assertRecordStockValid(dRec, prevD, dRec.date);
+          if (dErr) {
+            unserialedViolation = dErr;
+            break;
+          }
         }
       }
     }
@@ -4871,7 +5013,15 @@ export default function App() {
     } = { ok: false, persistedToRemote: false, isLocalMode: false };
 
     try {
-      // Step 2: Save primary ledger and cascaded follow-up ledgers first (which auto-reconcile excess/0-stock serials on server)
+      if (
+        prevRecordSnapshot?.lastModified &&
+        !(updated as DayRecord & { expectedLastModified?: string }).expectedLastModified
+      ) {
+        (updated as DayRecord & { expectedLastModified?: string }).expectedLastModified =
+          prevRecordSnapshot.lastModified;
+      }
+
+      // Step 2: Save primary ledger (server runs atomic forward cascade & returns all updatedRecords)
       const saveResult = await apiSaveRecFn(updated);
       const saved = saveResult.record;
       const savedKey = getBatteryRecordKey(saved.branchId || targetBranch, saved.date);
@@ -4879,33 +5029,62 @@ export default function App() {
         (saveResult.reconciledDeletedSerials || []).map((sn) => sn.trim().toUpperCase())
       );
 
-      if ((editSeqMap[savedKey] || 0) === sentEditSeq) {
+      let anyRejected4xx = Boolean(saveResult.rejected4xx);
+      let rejected4xxError = saveResult.rejected4xx ? saveResult.error : undefined;
+
+      if (!anyRejected4xx && (editSeqMap[savedKey] || 0) === sentEditSeq) {
         setRecsState((prev) => {
           const next = { ...prev, [savedKey]: saved };
+          (saveResult.updatedRecords || []).forEach((uRec) => {
+            if (!uRec?.date) return;
+            const uKey = getBatteryRecordKey(uRec.branchId || targetBranch, uRec.date);
+            next[uKey] = uRec;
+          });
           bundle.recordsRef.current = next;
           saveRecsLocal(next);
           return next;
         });
       }
 
-      // Persist any cascaded later days so their opening stock proceeds from this edit directly in DB
+      // Persist any cascaded later days not already superseded by server updatedRecords
+      const serverUpdatedKeys = new Set(
+        (saveResult.updatedRecords || [])
+          .filter((r) => Boolean(r?.date))
+          .map((r) => getBatteryRecordKey(r.branchId || targetBranch, r.date))
+      );
       let allCascadedPersisted = true;
       let allCascadedRemote = true;
       for (const downstreamRec of cascadedChanged) {
         const dKey = getBatteryRecordKey(downstreamRec.branchId || targetBranch, downstreamRec.date);
+        if (anyRejected4xx || serverUpdatedKeys.has(dKey)) {
+          inFlightRecSet.delete(dKey);
+          continue;
+        }
         try {
-          const dRes = await apiSaveRecFn(downstreamRec);
+          const prevDownstream = currentRecsMap[dKey];
+          const downstreamPayload = prevDownstream?.lastModified
+            ? {
+                ...downstreamRec,
+                expectedLastModified: prevDownstream.lastModified,
+              }
+            : downstreamRec;
+          const dRes = await apiSaveRecFn(downstreamPayload);
           const dSaved = dRes.record;
           (dRes.reconciledDeletedSerials || []).forEach((sn) =>
             serverReconciledDeleted.add(sn.trim().toUpperCase())
           );
-          if (!dRes.persistedToServer) {
+          if (dRes.rejected4xx) {
+            anyRejected4xx = true;
+            if (!rejected4xxError) rejected4xxError = dRes.error;
+            allCascadedPersisted = false;
+            allCascadedRemote = false;
+          } else if (!dRes.persistedToServer) {
             allCascadedPersisted = false;
             allCascadedRemote = false;
           } else if (dRes.isLocalMode || !dRes.persistedToRemote) {
             allCascadedRemote = false;
           }
-          if ((editSeqMap[dKey] || 0) === cascadedEditSeqs[dKey]) {
+          if (!dRes.rejected4xx && (editSeqMap[dKey] || 0) === cascadedEditSeqs[dKey]) {
             setRecsState((prev) => {
               const next = { ...prev, [dKey]: dSaved };
               bundle.recordsRef.current = next;
@@ -4919,6 +5098,37 @@ export default function App() {
         } finally {
           inFlightRecSet.delete(dKey);
         }
+      }
+
+      if (anyRejected4xx) {
+        // Server explicitly rejected this save (400 invariant violation or 409 optimistic conflict):
+        // roll back local optimistic ledger & serials so client mirrors server truth.
+        const revertSerialSnapshots = dispatchedUpdates
+          .map((s) => prevSerialsSnapshot[s.serialNo])
+          .filter((s): s is BatterySerialItem => Boolean(s));
+        if (revertSerialSnapshots.length > 0) {
+          await apiBulkSaveSerialsFn(revertSerialSnapshots).catch(() => {});
+        }
+        bundle.recordsRef.current = currentRecsMap;
+        saveRecsLocal(currentRecsMap);
+        setRecsState(currentRecsMap);
+        bundle.serialsRef.current = prevSerialsSnapshot;
+        saveSerialsLocal(prevSerialsSnapshot);
+        setSerialsState(prevSerialsSnapshot);
+        if (saveResult.statusCode === 409) {
+          syncWithCloudBackend(true, true).catch(() => {});
+        }
+        const rejMsg = rejected4xxError || saveResult.error || 'Rejected by stock invariant';
+        setPendingSyncCount(countAllPendingSyncKeys());
+        setDbSyncError(rejMsg);
+        setSaveState('saved');
+        showToast(`❌ ${rejMsg}`);
+        return {
+          ok: false,
+          persistedToRemote: false,
+          isLocalMode: false,
+          error: rejMsg,
+        };
       }
 
       // Step 3: Save new/updated active inward serials now that server ledgers reflect updated closing stock

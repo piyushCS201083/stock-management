@@ -790,7 +790,7 @@ test('V1.3-6: Duplicate transfer receipt prevention & concurrent stock outward s
       branchId: 'main_branch',
       stock: { m1: 5 },
       inStock: { m1: 0 },
-      outStock: { m1: 4 },
+      outStock: { m1: -4 },
       transactions: [],
       lastModified: new Date().toISOString(),
     } as any);
@@ -800,7 +800,7 @@ test('V1.3-6: Duplicate transfer receipt prevention & concurrent stock outward s
       branchId: 'main_branch',
       stock: { m1: 5 },
       inStock: { m1: 0 },
-      outStock: { m1: 7 },
+      outStock: { m1: -7 },
       transactions: [],
       lastModified: new Date().toISOString(),
     } as any);

@@ -266,6 +266,559 @@ export class PgTxAbortedError extends Error {
   }
 }
 
+export class StockInvariantError extends Error {
+  readonly statusCode = 400;
+  readonly code = 'NEGATIVE_STOCK_INVARIANT_VIOLATION';
+  readonly details?: Record<string, any>;
+  constructor(message: string, details?: Record<string, any>) {
+    super(message);
+    this.name = 'StockInvariantError';
+    this.details = details;
+  }
+}
+
+interface CachedIdempotencyEntry {
+  expiresAt: number;
+  payloadHash: string;
+  result: any;
+}
+
+const MAX_STOCK_IDEMPOTENCY_ENTRIES = 2000;
+const STOCK_IDEMPOTENCY_TTL_MS = 10 * 60 * 1000;
+const stockWriteIdempotencyCache = new Map<string, CachedIdempotencyEntry>();
+
+function pruneStockWriteIdempotencyCache(): void {
+  const now = Date.now();
+  for (const [k, v] of stockWriteIdempotencyCache.entries()) {
+    if (v.expiresAt <= now) stockWriteIdempotencyCache.delete(k);
+  }
+  while (stockWriteIdempotencyCache.size > MAX_STOCK_IDEMPOTENCY_ENTRIES) {
+    const oldestKey = stockWriteIdempotencyCache.keys().next().value;
+    if (!oldestKey) break;
+    stockWriteIdempotencyCache.delete(oldestKey);
+  }
+}
+
+function hashIdempotencyPayload(payload: unknown): string {
+  try {
+    return crypto.createHash('sha256').update(JSON.stringify(payload ?? null)).digest('hex');
+  } catch {
+    return crypto.createHash('sha256').update(String(payload ?? '')).digest('hex');
+  }
+}
+
+async function runWithServerIdempotency<T>(
+  scope: string,
+  clientRequestId: string | undefined,
+  payloadForHash: unknown,
+  executor: () => Promise<T>
+): Promise<T> {
+  const cleanReqId = typeof clientRequestId === 'string' ? clientRequestId.trim() : '';
+  if (!cleanReqId) {
+    return executor();
+  }
+  const cacheKey = `${scope}::${cleanReqId}`;
+  const payloadHash = hashIdempotencyPayload(payloadForHash);
+  pruneStockWriteIdempotencyCache();
+
+  const memHit = stockWriteIdempotencyCache.get(cacheKey);
+  if (memHit && memHit.expiresAt > Date.now()) {
+    if (memHit.payloadHash !== payloadHash) {
+      throw new ConcurrentWriteConflictError(
+        cacheKey,
+        `Idempotency key "${cleanReqId}" was reused with a different payload.`
+      );
+    }
+    return deepCloneJson(memHit.result);
+  }
+
+  if (isPostgresConnected && pgPool) {
+    const existingPg = await withPgSavepoint(() =>
+      pgQueryWithRetry(
+        `SELECT payload_hash, response_json FROM stock_write_idempotency WHERE idempotency_key = $1`,
+        [cacheKey]
+      )
+    ).catch(() => null);
+    if (existingPg && existingPg.rows && existingPg.rows.length > 0) {
+      const row = existingPg.rows[0];
+      if (row.payload_hash && row.payload_hash !== payloadHash) {
+        throw new ConcurrentWriteConflictError(
+          cacheKey,
+          `Idempotency key "${cleanReqId}" was already used with a different payload.`
+        );
+      }
+      const parsedResp =
+        typeof row.response_json === 'string' ? JSON.parse(row.response_json) : row.response_json;
+      stockWriteIdempotencyCache.set(cacheKey, {
+        expiresAt: Date.now() + STOCK_IDEMPOTENCY_TTL_MS,
+        payloadHash,
+        result: deepCloneJson(parsedResp),
+      });
+      return deepCloneJson(parsedResp);
+    }
+  }
+
+  const result = await executor();
+
+  stockWriteIdempotencyCache.set(cacheKey, {
+    expiresAt: Date.now() + STOCK_IDEMPOTENCY_TTL_MS,
+    payloadHash,
+    result: deepCloneJson(result),
+  });
+
+  if (isPostgresConnected && pgPool) {
+    await withPgSavepoint(() =>
+      pgQueryWithRetry(
+        `INSERT INTO stock_write_idempotency (idempotency_key, scope, payload_hash, response_json, created_at)
+         VALUES ($1, $2, $3, $4::jsonb, NOW())
+         ON CONFLICT (idempotency_key) DO NOTHING`,
+        [cacheKey, scope, payloadHash, JSON.stringify(result)]
+      )
+    ).catch(() => {});
+  }
+
+  return result;
+}
+
+function assertExpectedLastModified(
+  prevRecord: DayRecord | null,
+  expectedLastModified: unknown,
+  targetLabel: string
+): void {
+  const cleanExpected =
+    typeof expectedLastModified === 'string' ? expectedLastModified.trim() : '';
+  if (!cleanExpected || !prevRecord || !prevRecord.lastModified) return;
+  if (prevRecord.lastModified !== cleanExpected) {
+    throw new ConcurrentWriteConflictError(
+      targetLabel,
+      `Stale ledger snapshot for "${targetLabel}" (expected lastModified ${cleanExpected}, server has ${prevRecord.lastModified}). Refresh and retry.`
+    );
+  }
+}
+
+function parseStrictStockInteger(
+  raw: unknown,
+  fieldLabel: string,
+  opts?: {
+    allowNegative?: boolean;
+    maxNegativeOnly?: boolean;
+  }
+): number {
+  if (raw === undefined || raw === null || raw === '') return 0;
+  if (typeof raw === 'boolean' || typeof raw === 'object') {
+    throw new StockInvariantError(`Invalid stock value type in ${fieldLabel}.`, {
+      field: fieldLabel,
+      value: raw,
+    });
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num) || !Number.isInteger(num)) {
+    throw new StockInvariantError(
+      `Invalid non-integer stock quantity in ${fieldLabel}: "${String(raw)}".`,
+      { field: fieldLabel, value: raw }
+    );
+  }
+  if (opts?.maxNegativeOnly && num > 0) {
+    throw new StockInvariantError(
+      `Invalid positive outward quantity (${num}) in ${fieldLabel}: outward quantities must be 0 or negative.`,
+      { field: fieldLabel, value: num }
+    );
+  }
+  if (!opts?.allowNegative && num < 0) {
+    throw new StockInvariantError(
+      `Negative quantity (${num}) is not allowed in ${fieldLabel}.`,
+      { field: fieldLabel, value: num }
+    );
+  }
+  return num === 0 ? 0 : num;
+}
+
+function resolveColumnLabelForInvariant(
+  colId: string,
+  columns: BatteryColumn[],
+  category: StockCategoryId
+): string {
+  const matched = columns.find((c) => c.id === colId);
+  if (matched?.name) return matched.name;
+  if (colId === 'repair') return getSpecialModelLabel('repair', category);
+  if (colId === 'service') return getSpecialModelLabel('service', category, 'short');
+  if (category === 'battery' && colId === LEAD_ACID_BATTERY_COL_ID) {
+    return getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, 'battery', 'short');
+  }
+  return colId;
+}
+
+function validateDayRecordInvariantServer(
+  prevRecord: DayRecord | null,
+  nextRecord: DayRecord,
+  columns: BatteryColumn[],
+  category: StockCategoryId,
+  options?: {
+    disallowLegacyNegative?: boolean;
+    strictColumnIds?: Set<string>;
+    cascadeSourceDate?: string;
+  }
+): void {
+  if (!nextRecord || typeof nextRecord !== 'object') {
+    throw new StockInvariantError('Stock ledger record must be an object.');
+  }
+
+  const branchId = String(nextRecord.branchId || DEFAULT_BRANCH_ID).trim();
+  const dateStr = String(nextRecord.date || '').trim();
+  const modelIds = new Set<string>([
+    ...columns.map((c) => c.id),
+    'repair',
+    'service',
+    ...(category === 'battery' ? [LEAD_ACID_BATTERY_COL_ID] : []),
+    ...Object.keys(nextRecord.stock || {}),
+    ...Object.keys(nextRecord.inStock || {}),
+    ...Object.keys(nextRecord.outStock || {}),
+    ...(prevRecord ? Object.keys(prevRecord.stock || {}) : []),
+    ...(prevRecord ? Object.keys(prevRecord.inStock || {}) : []),
+    ...(prevRecord ? Object.keys(prevRecord.outStock || {}) : []),
+  ]);
+
+  for (const colId of modelIds) {
+    if (!colId) continue;
+    const colLabel = resolveColumnLabelForInvariant(colId, columns, category);
+    const contextSuffix = options?.cascadeSourceDate
+      ? ` (cascaded from ${options.cascadeSourceDate} to ${dateStr})`
+      : ` on ${dateStr}`;
+
+    const nextOpen = parseStrictStockInteger(
+      nextRecord.stock?.[colId],
+      `${category}.${branchId}.${dateStr}.stock.${colId}`,
+      { allowNegative: true }
+    );
+    const nextIn = parseStrictStockInteger(
+      nextRecord.inStock?.[colId],
+      `${category}.${branchId}.${dateStr}.inStock.${colId}`,
+      { allowNegative: true }
+    );
+    const nextOut = parseStrictStockInteger(
+      nextRecord.outStock?.[colId],
+      `${category}.${branchId}.${dateStr}.outStock.${colId}`,
+      { allowNegative: true, maxNegativeOnly: true }
+    );
+    const nextOutMag = Math.abs(nextOut);
+    const nextClosing = nextOpen + nextIn - nextOutMag;
+
+    const prevOpen = prevRecord ? Number(prevRecord.stock?.[colId] || 0) : 0;
+    const prevIn = prevRecord ? Number(prevRecord.inStock?.[colId] || 0) : 0;
+    const prevOutMag = prevRecord ? Math.abs(Number(prevRecord.outStock?.[colId] || 0)) : 0;
+    const prevClosing = prevRecord ? prevOpen + prevIn - prevOutMag : 0;
+
+    if (nextIn < 0) {
+      if (
+        options?.disallowLegacyNegative ||
+        !prevRecord ||
+        prevIn >= 0 ||
+        nextIn < prevIn
+      ) {
+        throw new StockInvariantError(
+          `Strict stock rule: "${colLabel}" cannot have negative inward stock (${nextIn})${contextSuffix}.`,
+          { category, branchId, date: dateStr, columnId: colId, field: 'inStock', value: nextIn }
+        );
+      }
+    }
+
+    if (nextOpen < 0) {
+      if (
+        options?.disallowLegacyNegative ||
+        !prevRecord ||
+        nextRecord.hasManualOpeningOverride ||
+        prevOpen >= 0 ||
+        nextOpen < prevOpen
+      ) {
+        throw new StockInvariantError(
+          `Strict stock rule: "${colLabel}" cannot have negative opening stock (${nextOpen})${contextSuffix}.`,
+          { category, branchId, date: dateStr, columnId: colId, field: 'stock', value: nextOpen }
+        );
+      }
+    }
+
+    if (nextClosing < 0) {
+      const strictThisCol =
+        options?.disallowLegacyNegative ||
+        Boolean(options?.strictColumnIds && options.strictColumnIds.has(colId));
+
+      if (!prevRecord || prevClosing >= 0 || strictThisCol) {
+        throw new StockInvariantError(
+          `Strict stock rule: "${colLabel}" closing stock cannot be negative (${nextClosing})${contextSuffix} (Opening ${nextOpen} + In ${nextIn} - Out ${nextOutMag} = ${nextClosing}).`,
+          {
+            category,
+            branchId,
+            date: dateStr,
+            columnId: colId,
+            opening: nextOpen,
+            inStock: nextIn,
+            outStock: nextOut,
+            closing: nextClosing,
+          }
+        );
+      }
+
+      if (nextClosing < prevClosing || nextOutMag > prevOutMag) {
+        throw new StockInvariantError(
+          `Strict stock rule: "${colLabel}" already has deficit (${prevClosing}) and cannot dispatch more or drop further to ${nextClosing}${contextSuffix}.`,
+          {
+            category,
+            branchId,
+            date: dateStr,
+            columnId: colId,
+            prevClosing,
+            closing: nextClosing,
+          }
+        );
+      }
+    }
+  }
+
+  // Validate vehicle colourLedger cells when present
+  if (nextRecord.colourLedger && typeof nextRecord.colourLedger === 'object') {
+    for (const [mId, colourMap] of Object.entries(nextRecord.colourLedger)) {
+      if (!colourMap || typeof colourMap !== 'object') continue;
+      for (const [clrKey, vals] of Object.entries(colourMap)) {
+        if (!vals || typeof vals !== 'object') continue;
+        const prevClrKey =
+          Object.keys(prevRecord?.colourLedger?.[mId] || {}).find(
+            (k) => normalizeVehicleColourName(k) === normalizeVehicleColourName(clrKey)
+          ) || clrKey;
+        const prevVals = prevRecord?.colourLedger?.[mId]?.[prevClrKey];
+        const prevOpen = prevVals ? Number(prevVals.opening || 0) : 0;
+        const prevIn = prevVals ? Number(prevVals.in || 0) : 0;
+        const prevOutMag = prevVals ? Math.abs(Number(prevVals.out || 0)) : 0;
+        const prevClosing = prevVals ? prevOpen + prevIn - prevOutMag : 0;
+
+        const open = parseStrictStockInteger(
+          (vals as any).opening,
+          `${category}.${branchId}.${dateStr}.colourLedger.${mId}.${clrKey}.opening`,
+          { allowNegative: true }
+        );
+        const inn = parseStrictStockInteger(
+          (vals as any).in,
+          `${category}.${branchId}.${dateStr}.colourLedger.${mId}.${clrKey}.in`,
+          { allowNegative: true }
+        );
+        const out = parseStrictStockInteger(
+          (vals as any).out,
+          `${category}.${branchId}.${dateStr}.colourLedger.${mId}.${clrKey}.out`,
+          { allowNegative: true, maxNegativeOnly: true }
+        );
+        const outMag = Math.abs(out);
+        const closing = open + inn - outMag;
+        const colLabel = resolveColumnLabelForInvariant(mId, columns, category);
+
+        if (inn < 0 && (!prevRecord || prevIn >= 0 || inn < prevIn || options?.disallowLegacyNegative)) {
+          throw new StockInvariantError(
+            `Strict stock rule: "${colLabel} (${clrKey})" cannot have negative inward (${inn}) on ${dateStr}.`
+          );
+        }
+        if (open < 0 && (!prevRecord || prevOpen >= 0 || open < prevOpen || options?.disallowLegacyNegative)) {
+          throw new StockInvariantError(
+            `Strict stock rule: "${colLabel} (${clrKey})" cannot have negative opening (${open}) on ${dateStr}.`
+          );
+        }
+        if (closing < 0) {
+          if (!prevRecord || prevClosing >= 0 || options?.disallowLegacyNegative || closing < prevClosing || outMag > prevOutMag) {
+            throw new StockInvariantError(
+              `Strict stock rule: "${colLabel} (${clrKey})" closing stock cannot be negative (${closing}) on ${dateStr}.`
+            );
+          }
+        }
+      }
+    }
+  }
+}
+
+function simulateAndValidateBranchLedgerCascadeServer(options: {
+  ledgersMap: Record<string, DayRecord>;
+  branchId: string;
+  editedRecord: DayRecord;
+  prevRecord: DayRecord | null;
+  columns: BatteryColumn[];
+  category: StockCategoryId;
+  stampIso?: string;
+  includeLeadAcid?: boolean;
+  disallowLegacyNegative?: boolean;
+}): {
+  updatedRecord: DayRecord;
+  cascadedRecords: DayRecord[];
+  nextLedgersMap: Record<string, DayRecord>;
+} {
+  const {
+    ledgersMap,
+    branchId,
+    editedRecord,
+    prevRecord,
+    columns,
+    category,
+    stampIso,
+    includeLeadAcid = category === 'battery',
+    disallowLegacyNegative = false,
+  } = options;
+
+  validateDayRecordInvariantServer(prevRecord, editedRecord, columns, category, {
+    disallowLegacyNegative,
+  });
+
+  const storageKey = getBatteryRecordKey(branchId, editedRecord.date);
+  const simMap: Record<string, DayRecord> = {
+    ...ledgersMap,
+    [storageKey]: editedRecord,
+  };
+
+  const cascadedRecords = cascadeBranchLedgerForwardServer(
+    simMap,
+    branchId,
+    editedRecord.date,
+    columns,
+    category === 'vehicle',
+    stampIso,
+    includeLeadAcid
+  );
+
+  for (const dRec of cascadedRecords) {
+    const dKey = getBatteryRecordKey(dRec.branchId || branchId, dRec.date);
+    const prevDRec = ledgersMap[dKey] || null;
+    validateDayRecordInvariantServer(prevDRec, dRec, columns, category, {
+      disallowLegacyNegative,
+      cascadeSourceDate: editedRecord.date,
+    });
+  }
+
+  return {
+    updatedRecord: editedRecord,
+    cascadedRecords,
+    nextLedgersMap: simMap,
+  };
+}
+
+function computeDeleteRecordCascadePlanServer(options: {
+  ledgersMap: Record<string, DayRecord>;
+  deleteKey: string;
+  columns: BatteryColumn[];
+  category: StockCategoryId;
+  stampIso?: string;
+}): {
+  existed: boolean;
+  nextLedgersMap: Record<string, DayRecord>;
+  cascadedRecords: DayRecord[];
+} {
+  const { ledgersMap, deleteKey, columns, category, stampIso } = options;
+  const target = ledgersMap[deleteKey];
+  if (!target) {
+    return { existed: false, nextLedgersMap: { ...ledgersMap }, cascadedRecords: [] };
+  }
+  const branchId = (target.branchId || parseBatteryRecordKey(deleteKey).branchId || DEFAULT_BRANCH_ID).trim();
+  const targetIso = toIsoDateServer(target.date);
+  const simMap: Record<string, DayRecord> = { ...ledgersMap };
+  delete simMap[deleteKey];
+
+  const remainingBranchEntries = Object.entries(simMap)
+    .filter(([k, r]) => {
+      const bId = (r?.branchId || parseBatteryRecordKey(k).branchId || DEFAULT_BRANCH_ID).trim();
+      return bId === branchId && r?.date;
+    })
+    .sort(([, a], [, b]) => toIsoDateServer(a.date).localeCompare(toIsoDateServer(b.date)));
+
+  const nextIdx = remainingBranchEntries.findIndex(
+    ([, r]) => toIsoDateServer(r.date) > targetIso
+  );
+  if (nextIdx === -1) {
+    return { existed: true, nextLedgersMap: simMap, cascadedRecords: [] };
+  }
+
+  const [firstAfterKey, firstAfterRec] = remainingBranchEntries[nextIdx];
+  if (firstAfterRec.hasManualOpeningOverride) {
+    return { existed: true, nextLedgersMap: simMap, cascadedRecords: [] };
+  }
+
+  const prevRec = nextIdx > 0 ? remainingBranchEntries[nextIdx - 1][1] : null;
+  const allCols = Array.from(
+    new Set([
+      ...columns.map((c) => c.id),
+      ...(category === 'battery' ? [LEAD_ACID_BATTERY_COL_ID] : []),
+      'repair',
+      'service',
+    ])
+  );
+
+  const nextStock = { ...(firstAfterRec.stock || {}) };
+  allCols.forEach((colId) => {
+    nextStock[colId] = prevRec
+      ? Number(prevRec.stock?.[colId] || 0) +
+        Number(prevRec.inStock?.[colId] || 0) +
+        Number(prevRec.outStock?.[colId] || 0)
+      : 0;
+  });
+
+  let nextColourLedger = firstAfterRec.colourLedger
+    ? JSON.parse(JSON.stringify(firstAfterRec.colourLedger))
+    : undefined;
+  if (category === 'vehicle' && (prevRec?.colourLedger || firstAfterRec.colourLedger)) {
+    const prevColoursRoot = prevRec?.colourLedger || {};
+    if (!nextColourLedger) nextColourLedger = {};
+    const allModelIds = new Set([
+      ...Object.keys(prevColoursRoot),
+      ...Object.keys(nextColourLedger),
+    ]);
+    allModelIds.forEach((mId) => {
+      if (!nextColourLedger![mId]) nextColourLedger![mId] = {};
+      Object.entries(nextColourLedger![mId]).forEach(([cKey, cell]: [string, any]) => {
+        const matchPrevKey = Object.keys(prevColoursRoot[mId] || {}).find(
+          (k) => normalizeVehicleColourName(k) === normalizeVehicleColourName(cKey)
+        );
+        const pVals = matchPrevKey ? prevColoursRoot[mId][matchPrevKey] : undefined;
+        const pClosing = pVals
+          ? Number(pVals.opening || 0) + Number(pVals.in || 0) + Number(pVals.out || 0)
+          : 0;
+        nextColourLedger![mId][cKey] = {
+          opening: pClosing,
+          in: Number(cell?.in || 0),
+          out: Number(cell?.out || 0),
+        };
+      });
+    });
+  }
+
+  const reseededFirstAfter: DayRecord = {
+    ...firstAfterRec,
+    branchId,
+    stock: nextStock,
+    ...(nextColourLedger ? { colourLedger: nextColourLedger } : {}),
+    ...(stampIso ? { lastModified: stampIso } : {}),
+  };
+
+  validateDayRecordInvariantServer(firstAfterRec, reseededFirstAfter, columns, category, {
+    cascadeSourceDate: target.date,
+  });
+
+  simMap[firstAfterKey] = reseededFirstAfter;
+  const furtherCascaded = cascadeBranchLedgerForwardServer(
+    simMap,
+    branchId,
+    reseededFirstAfter.date,
+    columns,
+    category === 'vehicle',
+    stampIso,
+    category === 'battery'
+  );
+  const allCascaded = [reseededFirstAfter, ...furtherCascaded];
+  for (const dRec of furtherCascaded) {
+    const dKey = getBatteryRecordKey(dRec.branchId || branchId, dRec.date);
+    validateDayRecordInvariantServer(ledgersMap[dKey] || null, dRec, columns, category, {
+      cascadeSourceDate: target.date,
+    });
+  }
+
+  return {
+    existed: true,
+    nextLedgersMap: simMap,
+    cascadedRecords: allCascaded,
+  };
+}
+
 interface SupabaseExpectedSnapshot {
   exists: boolean;
   data: any;
@@ -2446,10 +2999,14 @@ export interface SaveRecordResult {
 
 export async function saveRecordWithStatus(
   record: DayRecord,
-  actorLoginId?: string
-): Promise<SaveRecordResult> {
+  actorLoginId?: string,
+  options?: {
+    expectedLastModified?: string;
+    clientRequestId?: string;
+  }
+): Promise<SaveRecordResult & { updatedRecords?: DayRecord[] }> {
   if (!record || typeof record.date !== 'string' || !record.date.trim()) {
-    throw new Error('Valid record date is required');
+    throw new StockInvariantError('Valid record date is required');
   }
 
   const branchId =
@@ -2457,287 +3014,408 @@ export async function saveRecordWithStatus(
       ? record.branchId.trim()
       : DEFAULT_BRANCH_ID;
   const storageKey = getBatteryRecordKey(branchId, record.date);
+  const cleanReqId =
+    (options?.clientRequestId && String(options.clientRequestId).trim()) ||
+    (typeof (record as any).clientRequestId === 'string' ? (record as any).clientRequestId.trim() : '');
+  const expectedLastModified =
+    (options?.expectedLastModified && String(options.expectedLastModified).trim()) ||
+    (typeof (record as any).expectedLastModified === 'string'
+      ? (record as any).expectedLastModified.trim()
+      : '');
 
-  const lockResult: SaveRecordResult = await withDbKeyLock(`record:${storageKey}`, async () => {
-    await assertRemoteDbReadyIfConfigured();
+  const lockResult: SaveRecordResult & { updatedRecords?: DayRecord[] } = await withOrderedDbKeyLocks(
+    [`battery_ledgers:branch:${branchId}`, `record:${storageKey}`],
+    () =>
+      runWithServerIdempotency(
+        `battery_record:${storageKey}`,
+        cleanReqId || undefined,
+        { storageKey, date: record.date, branchId, stock: record.stock, inStock: record.inStock, outStock: record.outStock },
+        async () => {
+          await assertRemoteDbReadyIfConfigured();
 
-    const nowIso = new Date().toISOString();
-    const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
+          const nowIso = new Date().toISOString();
+          const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
 
-    const [prevRecord, columns] = await Promise.all([
-      getRecord(storageKey),
-      isStrictRemoteRequired()
-        ? getColumns()
-        : getColumns().catch(() => DEFAULT_BATTERY_COLUMNS),
-    ]);
-    const expectedStockSnapshot: SupabaseExpectedSnapshot = {
-      exists: prevRecord !== null,
-      data: prevRecord !== null ? deepCloneJson(prevRecord) : null,
-    };
+          const [allRecords, columns] = await Promise.all([
+            getAllRecords(),
+            isStrictRemoteRequired()
+              ? getColumns()
+              : getColumns().catch(() => DEFAULT_BATTERY_COLUMNS),
+          ]);
+          const prevRecord = allRecords[storageKey] || null;
+          assertExpectedLastModified(prevRecord, expectedLastModified, `stock_records:${storageKey}`);
 
-  const prevTxIds = new Set((prevRecord?.transactions || []).map((t) => t.id));
-  const incomingTx = Array.isArray(record.transactions) ? record.transactions : [];
-  const stampedIncomingTx: StockTransactionEntry[] = incomingTx.map((tx) =>
-    prevTxIds.has(tx.id)
-      ? tx
-      : {
-          ...tx,
-          branchId: tx.branchId || branchId,
-          performedBy: cleanActor || tx.performedBy || 'system',
-        }
-  );
-  const mergedTx = mergeServerTransactions(prevRecord?.transactions || [], stampedIncomingTx);
-  const newlyAddedTx = stampedIncomingTx.filter((tx) => !prevTxIds.has(tx.id));
+          const expectedStockSnapshot: SupabaseExpectedSnapshot = {
+            exists: prevRecord !== null,
+            data: prevRecord !== null ? deepCloneJson(prevRecord) : null,
+          };
 
-  // Detect any IN/OUT delta not already captured by newlyAddedTx (e.g., direct ExcelGrid edits)
-  const mainCols = (columns.length > 0 ? columns : DEFAULT_BATTERY_COLUMNS).filter(
-    (c) => !isStandaloneBatteryColumn(c)
-  );
-  const trackedModels: Array<{ id: string; name: string }> = [
-    ...mainCols.map((c) => ({ id: c.id, name: c.name })),
-    { id: LEAD_ACID_BATTERY_COL_ID, name: getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, 'battery', 'short') },
-    { id: 'repair', name: 'OLD BATTERY FOR REPAIR' },
-    { id: 'service', name: 'SERVICE BATTERY' },
-  ];
-
-  const hasNewTxFor = (modelId: string, isOut: boolean) =>
-    newlyAddedTx.some(
-      (t) =>
-        t.modelId === modelId &&
-        (isOut ? t.quantity < 0 || t.action === 'out' || t.action === 'repair_out' : t.quantity > 0)
-    );
-
-  const syntheticTx: StockTransactionEntry[] = [];
-  const effectiveActor = cleanActor || record.lastModifiedBy || prevRecord?.lastModifiedBy || '';
-
-  if (effectiveActor) {
-    trackedModels.forEach((m) => {
-      const prevIn = Number(prevRecord?.inStock?.[m.id] || 0);
-      const nextIn = Number(record.inStock?.[m.id] || 0);
-      const deltaIn = nextIn - prevIn;
-      const inCause =
-        (m.id === 'repair' ? record.repairInCause : record.inCause?.[m.id]) ||
-        (isLeadAcidBatteryColumn(m.id) ? '' : record.totalInCause) ||
-        '';
-
-      if (deltaIn !== 0 && !hasNewTxFor(m.id, false)) {
-        syntheticTx.push({
-          id: `tx_srv_${Date.now()}_${m.id}_in_${Math.random().toString(36).slice(2, 6)}`,
-          timestamp: nowIso,
-          date: record.date,
-          branchId,
-          category: 'battery',
-          action: m.id === 'repair' ? 'repair_in' : m.id === 'service' ? 'service' : 'in',
-          modelId: m.id,
-          modelName: m.name,
-          quantity: deltaIn,
-          cause: inCause || undefined,
-          performedBy: effectiveActor,
-        });
-      } else if (deltaIn === 0 && nextIn > 0 && inCause) {
-        // If user added/edited remarks right after changing quantity, attach remarks to latest matching entry by same actor
-        const latestIdx = [...mergedTx]
-          .reverse()
-          .findIndex(
-            (t) =>
-              t.category === 'battery' &&
-              t.modelId === m.id &&
-              t.quantity > 0 &&
-              t.performedBy === effectiveActor
+          const prevTxIds = new Set((prevRecord?.transactions || []).map((t) => t.id));
+          const incomingTx = Array.isArray(record.transactions) ? record.transactions : [];
+          const stampedIncomingTx: StockTransactionEntry[] = incomingTx.map((tx) =>
+            prevTxIds.has(tx.id)
+              ? tx
+              : {
+                  ...tx,
+                  branchId: tx.branchId || branchId,
+                  performedBy: cleanActor || tx.performedBy || 'system',
+                }
           );
-        if (latestIdx !== -1) {
-          const actualIdx = mergedTx.length - 1 - latestIdx;
-          mergedTx[actualIdx] = { ...mergedTx[actualIdx], cause: inCause };
-        }
-      }
+          const mergedTx = mergeServerTransactions(prevRecord?.transactions || [], stampedIncomingTx);
+          const newlyAddedTx = stampedIncomingTx.filter((tx) => !prevTxIds.has(tx.id));
 
-      const prevOut = Number(prevRecord?.outStock?.[m.id] || 0);
-      const nextOut = Number(record.outStock?.[m.id] || 0);
-      const deltaOut = nextOut - prevOut;
-      const outCause =
-        (m.id === 'repair' ? record.repairOutCause : record.outCause?.[m.id]) ||
-        (isLeadAcidBatteryColumn(m.id) ? '' : record.totalOutCause) ||
-        '';
-
-      if (deltaOut !== 0 && !hasNewTxFor(m.id, true)) {
-        syntheticTx.push({
-          id: `tx_srv_${Date.now()}_${m.id}_out_${Math.random().toString(36).slice(2, 6)}`,
-          timestamp: nowIso,
-          date: record.date,
-          branchId,
-          category: 'battery',
-          action: m.id === 'repair' ? 'repair_out' : m.id === 'service' ? 'service' : 'out',
-          modelId: m.id,
-          modelName: m.name,
-          quantity: deltaOut,
-          cause: outCause || undefined,
-          performedBy: effectiveActor,
-        });
-      } else if (deltaOut === 0 && nextOut !== 0 && outCause) {
-        const latestIdx = [...mergedTx]
-          .reverse()
-          .findIndex(
-            (t) =>
-              t.category === 'battery' &&
-              t.modelId === m.id &&
-              t.quantity < 0 &&
-              t.performedBy === effectiveActor
+          // Detect any IN/OUT delta not already captured by newlyAddedTx (e.g., direct ExcelGrid edits)
+          const mainCols = (columns.length > 0 ? columns : DEFAULT_BATTERY_COLUMNS).filter(
+            (c) => !isStandaloneBatteryColumn(c)
           );
-        if (latestIdx !== -1) {
-          const actualIdx = mergedTx.length - 1 - latestIdx;
-          mergedTx[actualIdx] = { ...mergedTx[actualIdx], cause: outCause };
-        }
-      }
-    });
-  }
+          const trackedModels: Array<{ id: string; name: string }> = [
+            ...mainCols.map((c) => ({ id: c.id, name: c.name })),
+            { id: LEAD_ACID_BATTERY_COL_ID, name: getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, 'battery', 'short') },
+            { id: 'repair', name: 'OLD BATTERY FOR REPAIR' },
+            { id: 'service', name: 'SERVICE BATTERY' },
+          ];
 
-  const finalTransactions = mergeServerTransactions(mergedTx, syntheticTx).slice(-500);
+          const hasNewTxFor = (modelId: string, isOut: boolean) =>
+            newlyAddedTx.some(
+              (t) =>
+                t.modelId === modelId &&
+                (isOut ? t.quantity < 0 || t.action === 'out' || t.action === 'repair_out' : t.quantity > 0)
+            );
 
-  const hasMovementOrRemarks =
-    finalTransactions.length > 0 ||
-    Object.values(record.inStock || {}).some((v) => Number(v || 0) !== 0) ||
-    Object.values(record.outStock || {}).some((v) => Number(v || 0) !== 0) ||
-    Object.values(record.inCause || {}).some((v) => typeof v === 'string' && v.trim() !== '') ||
-    Object.values(record.outCause || {}).some((v) => typeof v === 'string' && v.trim() !== '') ||
-    Boolean(record.totalInCause?.trim()) ||
-    Boolean(record.totalOutCause?.trim()) ||
-    Boolean(record.repairInCause?.trim()) ||
-    Boolean(record.repairOutCause?.trim()) ||
-    Boolean(record.hasManualOpeningOverride);
-  const preserveAuto = Boolean(record.isAutoGenerated && !hasMovementOrRemarks);
+          const syntheticTx: StockTransactionEntry[] = [];
+          const effectiveActor = cleanActor || record.lastModifiedBy || prevRecord?.lastModifiedBy || '';
 
-  const updatedRecord: DayRecord = {
-    ...record,
-    branchId,
-    isAutoGenerated: preserveAuto,
-    lastModified: preserveAuto
-      ? record.lastModified || prevRecord?.lastModified || nowIso
-      : nowIso,
-    lastModifiedBy: cleanActor || record.lastModifiedBy || prevRecord?.lastModifiedBy,
-    transactions: finalTransactions,
-  };
+          if (effectiveActor) {
+            trackedModels.forEach((m) => {
+              const prevIn = Number(prevRecord?.inStock?.[m.id] || 0);
+              const nextIn = Number(record.inStock?.[m.id] || 0);
+              const deltaIn = nextIn - prevIn;
+              const inCause =
+                (m.id === 'repair' ? record.repairInCause : record.inCause?.[m.id]) ||
+                (isLeadAcidBatteryColumn(m.id) ? '' : record.totalInCause) ||
+                '';
 
-  assertLedgerOutwardNotNegativeServer(
-    prevRecord,
-    updatedRecord,
-    columns.length > 0 ? columns : DEFAULT_BATTERY_COLUMNS,
-    'battery'
-  );
+              if (deltaIn !== 0 && !hasNewTxFor(m.id, false)) {
+                syntheticTx.push({
+                  id: `tx_srv_${Date.now()}_${m.id}_in_${Math.random().toString(36).slice(2, 6)}`,
+                  timestamp: nowIso,
+                  date: record.date,
+                  branchId,
+                  category: 'battery',
+                  action: m.id === 'repair' ? 'repair_in' : m.id === 'service' ? 'service' : 'in',
+                  modelId: m.id,
+                  modelName: m.name,
+                  quantity: deltaIn,
+                  cause: inCause || undefined,
+                  performedBy: effectiveActor,
+                });
+              } else if (deltaIn === 0 && nextIn > 0 && inCause) {
+                const latestIdx = [...mergedTx]
+                  .reverse()
+                  .findIndex(
+                    (t) =>
+                      t.category === 'battery' &&
+                      t.modelId === m.id &&
+                      t.quantity > 0 &&
+                      t.performedBy === effectiveActor
+                  );
+                if (latestIdx !== -1) {
+                  const actualIdx = mergedTx.length - 1 - latestIdx;
+                  mergedTx[actualIdx] = { ...mergedTx[actualIdx], cause: inCause };
+                }
+              }
 
-  await assertRemoteDbReadyIfConfigured();
+              const prevOut = Number(prevRecord?.outStock?.[m.id] || 0);
+              const nextOut = Number(record.outStock?.[m.id] || 0);
+              const deltaOut = nextOut - prevOut;
+              const outCause =
+                (m.id === 'repair' ? record.repairOutCause : record.outCause?.[m.id]) ||
+                (isLeadAcidBatteryColumn(m.id) ? '' : record.totalOutCause) ||
+                '';
 
-  let persistedToRemote = false;
-  let remoteError: string | undefined;
+              if (deltaOut !== 0 && !hasNewTxFor(m.id, true)) {
+                syntheticTx.push({
+                  id: `tx_srv_${Date.now()}_${m.id}_out_${Math.random().toString(36).slice(2, 6)}`,
+                  timestamp: nowIso,
+                  date: record.date,
+                  branchId,
+                  category: 'battery',
+                  action: m.id === 'repair' ? 'repair_out' : m.id === 'service' ? 'service' : 'out',
+                  modelId: m.id,
+                  modelName: m.name,
+                  quantity: deltaOut,
+                  cause: outCause || undefined,
+                  performedBy: effectiveActor,
+                });
+              } else if (deltaOut === 0 && nextOut !== 0 && outCause) {
+                const latestIdx = [...mergedTx]
+                  .reverse()
+                  .findIndex(
+                    (t) =>
+                      t.category === 'battery' &&
+                      t.modelId === m.id &&
+                      t.quantity < 0 &&
+                      t.performedBy === effectiveActor
+                  );
+                if (latestIdx !== -1) {
+                  const actualIdx = mergedTx.length - 1 - latestIdx;
+                  mergedTx[actualIdx] = { ...mergedTx[actualIdx], cause: outCause };
+                }
+              }
+            });
+          }
 
-  if (isPostgresConnected && pgPool) {
-    try {
-      const pgRes = expectedStockSnapshot.exists
-        ? await pgQueryWithRetry(
-            `UPDATE stock_records
-             SET data = $2::jsonb, updated_at = NOW()
-             WHERE date = $1 AND data IS NOT DISTINCT FROM $3::jsonb
-             RETURNING date`,
-            [storageKey, JSON.stringify(updatedRecord), JSON.stringify(expectedStockSnapshot.data)]
-          )
-        : await pgQueryWithRetry(
-            `INSERT INTO stock_records (date, data, updated_at)
-             VALUES ($1, $2::jsonb, NOW())
-             ON CONFLICT (date) DO NOTHING
-             RETURNING date`,
-            [storageKey, JSON.stringify(updatedRecord)]
-          );
-      if ((pgRes.rowCount || 0) !== 1) {
-        throw new ConcurrentWriteConflictError(
-          `stock_records:${storageKey}`,
-          expectedStockSnapshot.exists
-            ? `Stale write rejected for stock record "${storageKey}" because it was modified concurrently. Refresh and retry.`
-            : `A competing writer inserted stock record "${storageKey}" concurrently. Refresh and retry.`
-        );
-      }
+          const finalTransactions = mergeServerTransactions(mergedTx, syntheticTx).slice(-500);
 
-      await withPgSavepoint(() =>
-        pgQueryWithRetry('INSERT INTO audit_logs (action, details) VALUES ($1, $2)', [
-          'SAVE_RECORD',
-          JSON.stringify({
-            key: storageKey,
-            date: record.date,
+          const hasMovementOrRemarks =
+            finalTransactions.length > 0 ||
+            Object.values(record.inStock || {}).some((v) => Number(v || 0) !== 0) ||
+            Object.values(record.outStock || {}).some((v) => Number(v || 0) !== 0) ||
+            Object.values(record.inCause || {}).some((v) => typeof v === 'string' && v.trim() !== '') ||
+            Object.values(record.outCause || {}).some((v) => typeof v === 'string' && v.trim() !== '') ||
+            Boolean(record.totalInCause?.trim()) ||
+            Boolean(record.totalOutCause?.trim()) ||
+            Boolean(record.repairInCause?.trim()) ||
+            Boolean(record.repairOutCause?.trim()) ||
+            Boolean(record.hasManualOpeningOverride);
+          const preserveAuto = Boolean(record.isAutoGenerated && !hasMovementOrRemarks);
+
+          const updatedRecord: DayRecord = {
+            ...record,
             branchId,
-            performedBy: updatedRecord.lastModifiedBy || 'system',
-          }),
-        ])
-      ).catch(() => {});
+            isAutoGenerated: preserveAuto,
+            lastModified: preserveAuto
+              ? record.lastModified || prevRecord?.lastModified || nowIso
+              : nowIso,
+            lastModifiedBy: cleanActor || record.lastModifiedBy || prevRecord?.lastModifiedBy,
+            transactions: finalTransactions,
+          };
+          delete (updatedRecord as any).expectedLastModified;
+          delete (updatedRecord as any).clientRequestId;
 
-      persistedToRemote = true;
-      lastVerifiedAt = new Date().toISOString();
-      supabaseLastError = '';
-    } catch (err: any) {
-      maybeRethrowPgConflictError(err, `stock_records:${storageKey}`);
-      remoteError = markRemoteDbFailure('postgresql', err);
-      console.error('[DBMS] PG saveRecord error:', remoteError);
-    }
-  } else if (isSupabaseReady && supabaseClient) {
-    try {
-      if (process.env.NODE_ENV !== 'production' && reconciliationTestAdapters.beforeRestWrite) {
-        await reconciliationTestAdapters.beforeRestWrite({
-          table: 'stock_records',
-          key: storageKey,
-          expectedExists: expectedStockSnapshot.exists,
-        });
-      }
-      await callSupabaseConditionalWriteRpc(
-        'rpc_conditional_write_stock_record',
-        {
-          p_date: storageKey,
-          p_expected_exists: expectedStockSnapshot.exists,
-          p_expected_data: expectedStockSnapshot.data,
-          p_data: updatedRecord,
-        },
-        `stock_records:${storageKey}`
-      );
-      persistedToRemote = true;
-      lastVerifiedAt = new Date().toISOString();
-      supabaseLastError = '';
-      supabaseClient
-        .from('audit_logs')
-        .insert({
-          action: 'SAVE_RECORD',
-          details: {
-            key: storageKey,
-            date: record.date,
+          const effCols = columns.length > 0 ? columns : DEFAULT_BATTERY_COLUMNS;
+          const cascadePlan = simulateAndValidateBranchLedgerCascadeServer({
+            ledgersMap: allRecords,
             branchId,
-            performedBy: updatedRecord.lastModifiedBy || 'system',
-          },
-        })
-        .then(() => {}, () => {});
-    } catch (err: any) {
-      if (err instanceof ConcurrentWriteConflictError) {
-        throw err;
-      }
-      remoteError = markRemoteDbFailure('supabase', err);
-      console.error('[DBMS] Supabase saveRecord conditional RPC error:', remoteError);
-    }
-  }
+            editedRecord: updatedRecord,
+            prevRecord,
+            columns: effCols,
+            category: 'battery',
+            stampIso: nowIso,
+            includeLeadAcid: true,
+          });
+          const allChangedRecords = [cascadePlan.updatedRecord, ...cascadePlan.cascadedRecords];
 
-  if (!isStrictRemoteRequired() || persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      local.records[storageKey] = updatedRecord;
-      local.logs.unshift({
-        action: 'SAVE_RECORD',
-        date: storageKey,
-        performedBy: updatedRecord.lastModifiedBy || 'system',
-        timestamp: updatedRecord.lastModified,
-      });
-      if (local.logs.length > 200) local.logs = local.logs.slice(0, 200);
-    });
-    scheduleCloudSpaceBackup(`saveRecord:${storageKey}`);
-  }
+          await assertRemoteDbReadyIfConfigured();
 
-  return {
-    record: updatedRecord,
-    persistedToRemote,
-    remoteError,
-  };
-  });
+          let persistedToRemote = false;
+          let remoteError: string | undefined;
+
+          if (isPostgresConnected && pgPool) {
+            try {
+              const firstRes = expectedStockSnapshot.exists
+                ? await pgQueryWithRetry(
+                    `UPDATE stock_records
+                     SET data = $2::jsonb, updated_at = NOW()
+                     WHERE date = $1 AND data IS NOT DISTINCT FROM $3::jsonb
+                     RETURNING date`,
+                    [storageKey, JSON.stringify(updatedRecord), JSON.stringify(expectedStockSnapshot.data)]
+                  )
+                : await pgQueryWithRetry(
+                    `INSERT INTO stock_records (date, data, updated_at)
+                     VALUES ($1, $2::jsonb, NOW())
+                     ON CONFLICT (date) DO NOTHING
+                     RETURNING date`,
+                    [storageKey, JSON.stringify(updatedRecord)]
+                  );
+              if ((firstRes.rowCount || 0) !== 1) {
+                throw new ConcurrentWriteConflictError(
+                  `stock_records:${storageKey}`,
+                  expectedStockSnapshot.exists
+                    ? `Stale write rejected for stock record "${storageKey}" because it was modified concurrently. Refresh and retry.`
+                    : `A competing writer inserted stock record "${storageKey}" concurrently. Refresh and retry.`
+                );
+              }
+
+              for (const dRec of cascadePlan.cascadedRecords) {
+                const dKey = getBatteryRecordKey(dRec.branchId || branchId, dRec.date);
+                const prevD = allRecords[dKey];
+                const dRes = prevD
+                  ? await pgQueryWithRetry(
+                      `UPDATE stock_records
+                       SET data = $2::jsonb, updated_at = NOW()
+                       WHERE date = $1 AND data IS NOT DISTINCT FROM $3::jsonb
+                       RETURNING date`,
+                      [dKey, JSON.stringify(dRec), JSON.stringify(prevD)]
+                    )
+                  : await pgQueryWithRetry(
+                      `INSERT INTO stock_records (date, data, updated_at)
+                       VALUES ($1, $2::jsonb, NOW())
+                       ON CONFLICT (date) DO NOTHING
+                       RETURNING date`,
+                      [dKey, JSON.stringify(dRec)]
+                    );
+                if ((dRes.rowCount || 0) !== 1) {
+                  throw new ConcurrentWriteConflictError(
+                    `stock_records:${dKey}`,
+                    `Stale write rejected while cascading stock record "${dKey}". Refresh and retry.`
+                  );
+                }
+              }
+
+              await withPgSavepoint(() =>
+                pgQueryWithRetry('INSERT INTO audit_logs (action, details) VALUES ($1, $2)', [
+                  'SAVE_RECORD',
+                  JSON.stringify({
+                    key: storageKey,
+                    date: record.date,
+                    branchId,
+                    cascadedDays: cascadePlan.cascadedRecords.length,
+                    performedBy: updatedRecord.lastModifiedBy || 'system',
+                  }),
+                ])
+              ).catch(() => {});
+
+              persistedToRemote = true;
+              lastVerifiedAt = new Date().toISOString();
+              supabaseLastError = '';
+            } catch (err: any) {
+              if (err instanceof StockInvariantError) {
+                throw err;
+              }
+              if (String(err?.code || '') === '23514' || String(err?.code || '') === 'P0001') {
+                throw new StockInvariantError(err?.message || 'PostgreSQL rejected negative stock write.');
+              }
+              maybeRethrowPgConflictError(err, `stock_records:${storageKey}`);
+              remoteError = markRemoteDbFailure('postgresql', err);
+              console.error('[DBMS] PG saveRecord error:', remoteError);
+            }
+          } else if (isSupabaseReady && supabaseClient) {
+            try {
+              if (cascadePlan.cascadedRecords.length > 0) {
+                let usedCascadeRpc = false;
+                const rpcItems = allChangedRecords.map((rec) => {
+                  const k = getBatteryRecordKey(rec.branchId || branchId, rec.date);
+                  const prevItem = allRecords[k] || null;
+                  return {
+                    key: k,
+                    data: rec,
+                    expectedLastModified: prevItem?.lastModified || null,
+                  };
+                });
+                const cascadeRpcRes = await supabaseClient.rpc('rpc_atomic_commit_ledger_cascade', {
+                  p_table: 'stock_records',
+                  p_records: rpcItems,
+                  p_meta_key: null,
+                });
+                if (!cascadeRpcRes.error) {
+                  usedCascadeRpc = true;
+                } else {
+                  const rCode = String(cascadeRpcRes.error?.code || '');
+                  const rMsg = String(cascadeRpcRes.error?.message || '');
+                  if (/NEGATIVE_STOCK|INVARIANT|23514/i.test(`${rCode} ${rMsg}`)) {
+                    throw new StockInvariantError(rMsg);
+                  }
+                  if (/CONFLICT_STALE_DATA|CONFLICT_CONCURRENT_INSERT|40001|55P03/i.test(`${rCode} ${rMsg}`)) {
+                    throw new ConcurrentWriteConflictError(`stock_records:${storageKey}`, rMsg);
+                  }
+                  if (rCode !== '42883' && rCode !== 'PGRST202' && !/could not find the function|does not exist/i.test(rMsg)) {
+                    throw cascadeRpcRes.error;
+                  }
+                }
+                if (!usedCascadeRpc) {
+                  for (const rec of allChangedRecords) {
+                    const k = getBatteryRecordKey(rec.branchId || branchId, rec.date);
+                    const prevItem = allRecords[k] || null;
+                    if (process.env.NODE_ENV !== 'production' && reconciliationTestAdapters.beforeRestWrite) {
+                      await reconciliationTestAdapters.beforeRestWrite({
+                        table: 'stock_records',
+                        key: k,
+                        expectedExists: prevItem !== null,
+                      });
+                    }
+                    await callSupabaseConditionalWriteRpc(
+                      'rpc_conditional_write_stock_record',
+                      {
+                        p_date: k,
+                        p_expected_exists: prevItem !== null,
+                        p_expected_data: prevItem ? deepCloneJson(prevItem) : null,
+                        p_data: rec,
+                      },
+                      `stock_records:${k}`
+                    );
+                  }
+                }
+              } else {
+                if (process.env.NODE_ENV !== 'production' && reconciliationTestAdapters.beforeRestWrite) {
+                  await reconciliationTestAdapters.beforeRestWrite({
+                    table: 'stock_records',
+                    key: storageKey,
+                    expectedExists: expectedStockSnapshot.exists,
+                  });
+                }
+                await callSupabaseConditionalWriteRpc(
+                  'rpc_conditional_write_stock_record',
+                  {
+                    p_date: storageKey,
+                    p_expected_exists: expectedStockSnapshot.exists,
+                    p_expected_data: expectedStockSnapshot.data,
+                    p_data: updatedRecord,
+                  },
+                  `stock_records:${storageKey}`
+                );
+              }
+              persistedToRemote = true;
+              lastVerifiedAt = new Date().toISOString();
+              supabaseLastError = '';
+              supabaseClient
+                .from('audit_logs')
+                .insert({
+                  action: 'SAVE_RECORD',
+                  details: {
+                    key: storageKey,
+                    date: record.date,
+                    branchId,
+                    cascadedDays: cascadePlan.cascadedRecords.length,
+                    performedBy: updatedRecord.lastModifiedBy || 'system',
+                  },
+                })
+                .then(() => {}, () => {});
+            } catch (err: any) {
+              if (err instanceof StockInvariantError || err instanceof ConcurrentWriteConflictError) {
+                throw err;
+              }
+              remoteError = markRemoteDbFailure('supabase', err);
+              console.error('[DBMS] Supabase saveRecord conditional RPC error:', remoteError);
+            }
+          }
+
+          if (!isStrictRemoteRequired() || persistedToRemote) {
+            mirrorToLocalFile((local) => {
+              allChangedRecords.forEach((rec) => {
+                const k = getBatteryRecordKey(rec.branchId || branchId, rec.date);
+                local.records[k] = rec;
+              });
+              local.logs.unshift({
+                action: 'SAVE_RECORD',
+                date: storageKey,
+                performedBy: updatedRecord.lastModifiedBy || 'system',
+                timestamp: updatedRecord.lastModified,
+              });
+              if (local.logs.length > 200) local.logs = local.logs.slice(0, 200);
+            });
+            scheduleCloudSpaceBackup(`saveRecord:${storageKey}`);
+          }
+
+          return {
+            record: updatedRecord,
+            updatedRecords: allChangedRecords,
+            persistedToRemote,
+            remoteError,
+          };
+        }
+      )
+  );
 
   if (!isStrictRemoteRequired() || lockResult.persistedToRemote) {
     const recRes = await reconcileZeroStockAndExcessSerialsServer({
@@ -2775,112 +3453,198 @@ export async function deleteRecord(date: string): Promise<{
   };
 
   try {
-    lockRes = await withDbKeyLock(`record:${date}`, async () => {
-      await assertRemoteDbReadyIfConfigured();
+    lockRes = await withOrderedDbKeyLocks(
+      [`battery_ledgers:branch:${parsedBranch}`, `record:${date}`],
+      async () => {
+        await assertRemoteDbReadyIfConfigured();
 
-      const persistTombstoneInsideTx = async () => {
-        try {
-          await recordSyncTombstone('record', date, parsedBranch, 'battery');
-        } catch (err: any) {
-          if (isStrictRemoteRequired()) {
-            throw new Error(err?.message || 'Tombstone persistence failed');
+        const [allRecords, columns] = await Promise.all([
+          getAllRecords(),
+          isStrictRemoteRequired()
+            ? getColumns()
+            : getColumns().catch(() => DEFAULT_BATTERY_COLUMNS),
+        ]);
+        const effCols = columns.length > 0 ? columns : DEFAULT_BATTERY_COLUMNS;
+        const nowIso = new Date().toISOString();
+        let exactRawRow: DayRecord | null = allRecords[date] || null;
+        if (!exactRawRow && isPostgresConnected && pgPool) {
+          const rawCheck = await pgQueryWithRetry(
+            'SELECT data FROM stock_records WHERE date = $1',
+            [date]
+          );
+          if (rawCheck.rows.length > 0) {
+            exactRawRow =
+              typeof rawCheck.rows[0].data === 'string'
+                ? JSON.parse(rawCheck.rows[0].data)
+                : rawCheck.rows[0].data;
           }
+        } else if (!exactRawRow && isSupabaseReady && supabaseClient) {
+          exactRawRow = await getRecord(date).catch(() => null);
         }
-      };
 
-      if (isPostgresConnected && pgPool) {
-        try {
-          const existingRecord = await getRecord(date);
-          if (existingRecord !== null) {
-            const delRes = await pgQueryWithRetry(
-              `DELETE FROM stock_records
-               WHERE date = $1 AND data IS NOT DISTINCT FROM $2::jsonb
-               RETURNING date`,
-              [date, JSON.stringify(existingRecord)]
-            );
-            if ((delRes.rowCount || 0) !== 1) {
-              throw new ConcurrentWriteConflictError(
-                `stock_records:${date}`,
-                `Stock record "${date}" was concurrently modified or deleted before delete. Refresh and retry.`
-              );
+        const delLookupKey = allRecords[date]
+          ? date
+          : exactRawRow?.date
+          ? getBatteryRecordKey(exactRawRow.branchId || parsedBranch, exactRawRow.date)
+          : date;
+
+        const delPlan = computeDeleteRecordCascadePlanServer({
+          ledgersMap: allRecords,
+          deleteKey: delLookupKey,
+          columns: effCols,
+          category: 'battery',
+          stampIso: nowIso,
+        });
+
+        const persistTombstoneInsideTx = async () => {
+          try {
+            await recordSyncTombstone('record', date, parsedBranch, 'battery');
+          } catch (err: any) {
+            if (isStrictRemoteRequired()) {
+              throw new Error(err?.message || 'Tombstone persistence failed');
             }
           }
-          await persistTombstoneInsideTx();
-          lastVerifiedAt = new Date().toISOString();
-          supabaseLastError = '';
-          scheduleCloudSpaceBackup(`deleteRecord:${date}`);
-          return { success: true, persistedToRemote: true };
-        } catch (err: any) {
-          maybeRethrowPgConflictError(err, `stock_records:${date}`);
-          if (isStrictRemoteRequired() && /tombstone/i.test(String(err?.message || ''))) {
-            throw err;
-          }
-          const remoteError = markRemoteDbFailure('postgresql', err);
-          console.error('[DBMS] PG deleteRecord error:', remoteError);
-          if (pgTxStorage.getStore()) {
-            throw err;
-          }
-          return { success: false, persistedToRemote: false, remoteError };
-        }
-      }
-
-      if (isSupabaseReady && supabaseClient) {
-        try {
-          const existingRecord = await getRecord(date);
-          if (existingRecord !== null) {
-            if (process.env.NODE_ENV !== 'production' && reconciliationTestAdapters.beforeRestWrite) {
-              await reconciliationTestAdapters.beforeRestWrite({
-                table: 'stock_records',
-                key: date,
-                expectedExists: true,
-              });
-            }
-            await callSupabaseConditionalWriteRpc(
-              'rpc_conditional_delete_stock_record',
-              {
-                p_date: date,
-                p_expected_data: deepCloneJson(existingRecord),
-              },
-              `stock_records:${date}`
-            );
-          }
-          await persistTombstoneInsideTx();
-          lastVerifiedAt = new Date().toISOString();
-          supabaseLastError = '';
-          scheduleCloudSpaceBackup(`deleteRecord:${date}`);
-          return { success: true, persistedToRemote: true };
-        } catch (err: any) {
-          if (err instanceof ConcurrentWriteConflictError) {
-            throw err;
-          }
-          if (isStrictRemoteRequired() && /tombstone/i.test(String(err?.message || ''))) {
-            return { success: false, persistedToRemote: false, remoteError: err?.message || 'Tombstone persistence failed' };
-          }
-          const remoteError = markRemoteDbFailure('supabase', err);
-          console.error('[DBMS] Supabase deleteRecord conditional RPC exception:', remoteError);
-          return { success: false, persistedToRemote: false, remoteError };
-        }
-      }
-
-      if (isStrictRemoteRequired()) {
-        return {
-          success: false,
-          persistedToRemote: false,
-          remoteError: supabaseLastError || 'Supabase database is disconnected.',
         };
-      }
 
-      mirrorToLocalFile((local) => {
-        if (local.records[date]) {
-          delete local.records[date];
+        if (isPostgresConnected && pgPool) {
+          try {
+            const rawPgRes = await pgQueryWithRetry(
+              'SELECT data FROM stock_records WHERE date = $1',
+              [date]
+            );
+            const existingRecord =
+              rawPgRes.rows.length > 0
+                ? typeof rawPgRes.rows[0].data === 'string'
+                  ? JSON.parse(rawPgRes.rows[0].data)
+                  : rawPgRes.rows[0].data
+                : null;
+            if (existingRecord !== null) {
+              const delRes = await pgQueryWithRetry(
+                `DELETE FROM stock_records
+                 WHERE date = $1 AND data IS NOT DISTINCT FROM $2::jsonb
+                 RETURNING date`,
+                [date, JSON.stringify(existingRecord)]
+              );
+              if ((delRes.rowCount || 0) !== 1) {
+                throw new ConcurrentWriteConflictError(
+                  `stock_records:${date}`,
+                  `Stock record "${date}" was concurrently modified or deleted before delete. Refresh and retry.`
+                );
+              }
+              for (const dRec of delPlan.cascadedRecords) {
+                const dKey = getBatteryRecordKey(dRec.branchId || parsedBranch, dRec.date);
+                const prevD = allRecords[dKey];
+                const updRes = await pgQueryWithRetry(
+                  `UPDATE stock_records
+                   SET data = $2::jsonb, updated_at = NOW()
+                   WHERE date = $1 AND data IS NOT DISTINCT FROM $3::jsonb
+                   RETURNING date`,
+                  [dKey, JSON.stringify(dRec), JSON.stringify(prevD)]
+                );
+                if ((updRes.rowCount || 0) !== 1) {
+                  throw new ConcurrentWriteConflictError(
+                    `stock_records:${dKey}`,
+                    `Cascaded record "${dKey}" changed concurrently before delete commit.`
+                  );
+                }
+              }
+            }
+            await persistTombstoneInsideTx();
+            lastVerifiedAt = new Date().toISOString();
+            supabaseLastError = '';
+            scheduleCloudSpaceBackup(`deleteRecord:${date}`);
+            return { success: true, persistedToRemote: true };
+          } catch (err: any) {
+            if (err instanceof StockInvariantError) throw err;
+            maybeRethrowPgConflictError(err, `stock_records:${date}`);
+            if (isStrictRemoteRequired() && /tombstone/i.test(String(err?.message || ''))) {
+              throw err;
+            }
+            const remoteError = markRemoteDbFailure('postgresql', err);
+            console.error('[DBMS] PG deleteRecord error:', remoteError);
+            if (pgTxStorage.getStore()) {
+              throw err;
+            }
+            return { success: false, persistedToRemote: false, remoteError };
+          }
         }
-      });
-      await persistTombstoneInsideTx();
-      scheduleCloudSpaceBackup(`deleteRecord:${date}`);
-      return { success: true, persistedToRemote: false };
-    });
+
+        if (isSupabaseReady && supabaseClient) {
+          try {
+            const existingRecord = exactRawRow || allRecords[date] || null;
+            if (existingRecord !== null) {
+              if (process.env.NODE_ENV !== 'production' && reconciliationTestAdapters.beforeRestWrite) {
+                await reconciliationTestAdapters.beforeRestWrite({
+                  table: 'stock_records',
+                  key: date,
+                  expectedExists: true,
+                });
+              }
+              await callSupabaseConditionalWriteRpc(
+                'rpc_conditional_delete_stock_record',
+                {
+                  p_date: date,
+                  p_expected_data: deepCloneJson(existingRecord),
+                },
+                `stock_records:${date}`
+              );
+              for (const dRec of delPlan.cascadedRecords) {
+                const dKey = getBatteryRecordKey(dRec.branchId || parsedBranch, dRec.date);
+                const prevD = allRecords[dKey];
+                await callSupabaseConditionalWriteRpc(
+                  'rpc_conditional_write_stock_record',
+                  {
+                    p_date: dKey,
+                    p_expected_exists: Boolean(prevD),
+                    p_expected_data: prevD ? deepCloneJson(prevD) : null,
+                    p_data: dRec,
+                  },
+                  `stock_records:${dKey}`
+                );
+              }
+            }
+            await persistTombstoneInsideTx();
+            lastVerifiedAt = new Date().toISOString();
+            supabaseLastError = '';
+            scheduleCloudSpaceBackup(`deleteRecord:${date}`);
+            return { success: true, persistedToRemote: true };
+          } catch (err: any) {
+            if (err instanceof StockInvariantError || err instanceof ConcurrentWriteConflictError) {
+              throw err;
+            }
+            if (isStrictRemoteRequired() && /tombstone/i.test(String(err?.message || ''))) {
+              return { success: false, persistedToRemote: false, remoteError: err?.message || 'Tombstone persistence failed' };
+            }
+            const remoteError = markRemoteDbFailure('supabase', err);
+            console.error('[DBMS] Supabase deleteRecord conditional RPC exception:', remoteError);
+            return { success: false, persistedToRemote: false, remoteError };
+          }
+        }
+
+        if (isStrictRemoteRequired()) {
+          return {
+            success: false,
+            persistedToRemote: false,
+            remoteError: supabaseLastError || 'Supabase database is disconnected.',
+          };
+        }
+
+        mirrorToLocalFile((local) => {
+          if (local.records[date]) {
+            delete local.records[date];
+          }
+          delPlan.cascadedRecords.forEach((dRec) => {
+            const dKey = getBatteryRecordKey(dRec.branchId || parsedBranch, dRec.date);
+            local.records[dKey] = dRec;
+          });
+        });
+        await persistTombstoneInsideTx();
+        scheduleCloudSpaceBackup(`deleteRecord:${date}`);
+        return { success: true, persistedToRemote: false };
+      }
+    );
   } catch (err: any) {
-    if (err instanceof ConcurrentWriteConflictError) {
+    if (err instanceof StockInvariantError || err instanceof ConcurrentWriteConflictError) {
       throw err;
     }
     return {
@@ -4010,10 +4774,14 @@ export async function getChargerLedger(date: string): Promise<DayRecord | null> 
 
 export async function saveChargerLedgerWithStatus(
   record: DayRecord,
-  actorLoginId?: string
-): Promise<SaveRecordResult> {
+  actorLoginId?: string,
+  options?: {
+    expectedLastModified?: string;
+    clientRequestId?: string;
+  }
+): Promise<SaveRecordResult & { updatedRecords?: DayRecord[] }> {
   if (!record || typeof record.date !== 'string' || !record.date.trim()) {
-    throw new Error('Valid record date is required');
+    throw new StockInvariantError('Valid record date is required');
   }
 
   const branchId =
@@ -4021,201 +4789,224 @@ export async function saveChargerLedgerWithStatus(
       ? record.branchId.trim()
       : DEFAULT_BRANCH_ID;
   const storageKey = getBatteryRecordKey(branchId, record.date);
+  const cleanReqId =
+    (options?.clientRequestId && String(options.clientRequestId).trim()) ||
+    (typeof (record as any).clientRequestId === 'string' ? (record as any).clientRequestId.trim() : '');
+  const expectedLastModified =
+    (options?.expectedLastModified && String(options.expectedLastModified).trim()) ||
+    (typeof (record as any).expectedLastModified === 'string'
+      ? (record as any).expectedLastModified.trim()
+      : '');
 
-  const lockResult: SaveRecordResult = await withDbKeyLock('meta:charger_ledgers', async () => {
-    await assertRemoteDbReadyIfConfigured();
+  const lockResult: SaveRecordResult & { updatedRecords?: DayRecord[] } = await withDbKeyLock(
+    'meta:charger_ledgers',
+    () =>
+      runWithServerIdempotency(
+        `charger_ledger:${storageKey}`,
+        cleanReqId || undefined,
+        { storageKey, date: record.date, branchId, stock: record.stock, inStock: record.inStock, outStock: record.outStock },
+        async () => {
+          await assertRemoteDbReadyIfConfigured();
 
-    const nowIso = new Date().toISOString();
-    const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
+          const nowIso = new Date().toISOString();
+          const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
 
-    const [allLedgers, columns] = await Promise.all([
-      getAllChargerLedgers(),
-      isStrictRemoteRequired()
-        ? getChargerColumns()
-        : getChargerColumns().catch(() => DEFAULT_CHARGER_COLUMNS),
-    ]);
-  const prevRecord = allLedgers[storageKey] || null;
+          const [allLedgers, columns] = await Promise.all([
+            getAllChargerLedgers(),
+            isStrictRemoteRequired()
+              ? getChargerColumns()
+              : getChargerColumns().catch(() => DEFAULT_CHARGER_COLUMNS),
+          ]);
+          const prevRecord = allLedgers[storageKey] || null;
+          assertExpectedLastModified(prevRecord, expectedLastModified, `charger_ledgers:${storageKey}`);
 
-  const prevTxIds = new Set((prevRecord?.transactions || []).map((t) => t.id));
-  const incomingTx = Array.isArray(record.transactions) ? record.transactions : [];
-  const stampedIncomingTx: StockTransactionEntry[] = incomingTx.map((tx) =>
-    prevTxIds.has(tx.id)
-      ? tx
-      : {
-          ...tx,
-          category: 'charger',
-          branchId: tx.branchId || branchId,
-          performedBy: cleanActor || tx.performedBy || 'system',
-        }
-  );
-  const mergedTx = mergeServerTransactions(prevRecord?.transactions || [], stampedIncomingTx);
-  const newlyAddedTx = stampedIncomingTx.filter((tx) => !prevTxIds.has(tx.id));
-
-  const trackedModels: Array<{ id: string; name: string }> = [
-    ...(columns.length > 0 ? columns : DEFAULT_CHARGER_COLUMNS).map((c) => ({ id: c.id, name: c.name })),
-    { id: 'repair', name: 'OLD CHARGER FOR REPAIR' },
-    { id: 'service', name: 'SERVICE CHARGER' },
-  ];
-
-  const hasNewTxFor = (modelId: string, isOut: boolean) =>
-    newlyAddedTx.some(
-      (t) =>
-        t.modelId === modelId &&
-        (isOut ? t.quantity < 0 || t.action === 'out' || t.action === 'repair_out' : t.quantity > 0)
-    );
-
-  const syntheticTx: StockTransactionEntry[] = [];
-  const effectiveActor = cleanActor || record.lastModifiedBy || prevRecord?.lastModifiedBy || '';
-
-  if (effectiveActor) {
-    trackedModels.forEach((m) => {
-      const prevIn = Number(prevRecord?.inStock?.[m.id] || 0);
-      const nextIn = Number(record.inStock?.[m.id] || 0);
-      const deltaIn = nextIn - prevIn;
-      const inCause =
-        (m.id === 'repair' ? record.repairInCause : record.inCause?.[m.id]) ||
-        record.totalInCause ||
-        '';
-
-      if (deltaIn !== 0 && !hasNewTxFor(m.id, false)) {
-        syntheticTx.push({
-          id: `tx_chg_srv_${Date.now()}_${m.id}_in_${Math.random().toString(36).slice(2, 6)}`,
-          timestamp: nowIso,
-          date: record.date,
-          branchId,
-          category: 'charger',
-          action: m.id === 'repair' ? 'repair_in' : m.id === 'service' ? 'service' : 'in',
-          modelId: m.id,
-          modelName: m.name,
-          quantity: deltaIn,
-          cause: inCause || undefined,
-          performedBy: effectiveActor,
-        });
-      } else if (deltaIn === 0 && nextIn > 0 && inCause) {
-        const latestIdx = [...mergedTx]
-          .reverse()
-          .findIndex(
-            (t) =>
-              t.category === 'charger' &&
-              t.modelId === m.id &&
-              t.quantity > 0 &&
-              t.performedBy === effectiveActor
+          const prevTxIds = new Set((prevRecord?.transactions || []).map((t) => t.id));
+          const incomingTx = Array.isArray(record.transactions) ? record.transactions : [];
+          const stampedIncomingTx: StockTransactionEntry[] = incomingTx.map((tx) =>
+            prevTxIds.has(tx.id)
+              ? tx
+              : {
+                  ...tx,
+                  category: 'charger',
+                  branchId: tx.branchId || branchId,
+                  performedBy: cleanActor || tx.performedBy || 'system',
+                }
           );
-        if (latestIdx !== -1) {
-          const actualIdx = mergedTx.length - 1 - latestIdx;
-          mergedTx[actualIdx] = { ...mergedTx[actualIdx], cause: inCause };
-        }
-      }
+          const mergedTx = mergeServerTransactions(prevRecord?.transactions || [], stampedIncomingTx);
+          const newlyAddedTx = stampedIncomingTx.filter((tx) => !prevTxIds.has(tx.id));
 
-      const prevOut = Number(prevRecord?.outStock?.[m.id] || 0);
-      const nextOut = Number(record.outStock?.[m.id] || 0);
-      const deltaOut = nextOut - prevOut;
-      const outCause =
-        (m.id === 'repair' ? record.repairOutCause : record.outCause?.[m.id]) ||
-        record.totalOutCause ||
-        '';
+          const trackedModels: Array<{ id: string; name: string }> = [
+            ...(columns.length > 0 ? columns : DEFAULT_CHARGER_COLUMNS).map((c) => ({ id: c.id, name: c.name })),
+            { id: 'repair', name: 'OLD CHARGER FOR REPAIR' },
+            { id: 'service', name: 'SERVICE CHARGER' },
+          ];
 
-      if (deltaOut !== 0 && !hasNewTxFor(m.id, true)) {
-        syntheticTx.push({
-          id: `tx_chg_srv_${Date.now()}_${m.id}_out_${Math.random().toString(36).slice(2, 6)}`,
-          timestamp: nowIso,
-          date: record.date,
-          branchId,
-          category: 'charger',
-          action: m.id === 'repair' ? 'repair_out' : m.id === 'service' ? 'service' : 'out',
-          modelId: m.id,
-          modelName: m.name,
-          quantity: deltaOut,
-          cause: outCause || undefined,
-          performedBy: effectiveActor,
-        });
-      } else if (deltaOut === 0 && nextOut !== 0 && outCause) {
-        const latestIdx = [...mergedTx]
-          .reverse()
-          .findIndex(
-            (t) =>
-              t.category === 'charger' &&
-              t.modelId === m.id &&
-              t.quantity < 0 &&
-              t.performedBy === effectiveActor
+          const hasNewTxFor = (modelId: string, isOut: boolean) =>
+            newlyAddedTx.some(
+              (t) =>
+                t.modelId === modelId &&
+                (isOut ? t.quantity < 0 || t.action === 'out' || t.action === 'repair_out' : t.quantity > 0)
+            );
+
+          const syntheticTx: StockTransactionEntry[] = [];
+          const effectiveActor = cleanActor || record.lastModifiedBy || prevRecord?.lastModifiedBy || '';
+
+          if (effectiveActor) {
+            trackedModels.forEach((m) => {
+              const prevIn = Number(prevRecord?.inStock?.[m.id] || 0);
+              const nextIn = Number(record.inStock?.[m.id] || 0);
+              const deltaIn = nextIn - prevIn;
+              const inCause =
+                (m.id === 'repair' ? record.repairInCause : record.inCause?.[m.id]) ||
+                record.totalInCause ||
+                '';
+
+              if (deltaIn !== 0 && !hasNewTxFor(m.id, false)) {
+                syntheticTx.push({
+                  id: `tx_chg_srv_${Date.now()}_${m.id}_in_${Math.random().toString(36).slice(2, 6)}`,
+                  timestamp: nowIso,
+                  date: record.date,
+                  branchId,
+                  category: 'charger',
+                  action: m.id === 'repair' ? 'repair_in' : m.id === 'service' ? 'service' : 'in',
+                  modelId: m.id,
+                  modelName: m.name,
+                  quantity: deltaIn,
+                  cause: inCause || undefined,
+                  performedBy: effectiveActor,
+                });
+              } else if (deltaIn === 0 && nextIn > 0 && inCause) {
+                const latestIdx = [...mergedTx]
+                  .reverse()
+                  .findIndex(
+                    (t) =>
+                      t.category === 'charger' &&
+                      t.modelId === m.id &&
+                      t.quantity > 0 &&
+                      t.performedBy === effectiveActor
+                  );
+                if (latestIdx !== -1) {
+                  const actualIdx = mergedTx.length - 1 - latestIdx;
+                  mergedTx[actualIdx] = { ...mergedTx[actualIdx], cause: inCause };
+                }
+              }
+
+              const prevOut = Number(prevRecord?.outStock?.[m.id] || 0);
+              const nextOut = Number(record.outStock?.[m.id] || 0);
+              const deltaOut = nextOut - prevOut;
+              const outCause =
+                (m.id === 'repair' ? record.repairOutCause : record.outCause?.[m.id]) ||
+                record.totalOutCause ||
+                '';
+
+              if (deltaOut !== 0 && !hasNewTxFor(m.id, true)) {
+                syntheticTx.push({
+                  id: `tx_chg_srv_${Date.now()}_${m.id}_out_${Math.random().toString(36).slice(2, 6)}`,
+                  timestamp: nowIso,
+                  date: record.date,
+                  branchId,
+                  category: 'charger',
+                  action: m.id === 'repair' ? 'repair_out' : m.id === 'service' ? 'service' : 'out',
+                  modelId: m.id,
+                  modelName: m.name,
+                  quantity: deltaOut,
+                  cause: outCause || undefined,
+                  performedBy: effectiveActor,
+                });
+              } else if (deltaOut === 0 && nextOut !== 0 && outCause) {
+                const latestIdx = [...mergedTx]
+                  .reverse()
+                  .findIndex(
+                    (t) =>
+                      t.category === 'charger' &&
+                      t.modelId === m.id &&
+                      t.quantity < 0 &&
+                      t.performedBy === effectiveActor
+                  );
+                if (latestIdx !== -1) {
+                  const actualIdx = mergedTx.length - 1 - latestIdx;
+                  mergedTx[actualIdx] = { ...mergedTx[actualIdx], cause: outCause };
+                }
+              }
+            });
+          }
+
+          const finalTransactions = mergeServerTransactions(mergedTx, syntheticTx).slice(-500);
+
+          const hasMovementOrRemarks =
+            finalTransactions.length > 0 ||
+            Object.values(record.inStock || {}).some((v) => Number(v || 0) !== 0) ||
+            Object.values(record.outStock || {}).some((v) => Number(v || 0) !== 0) ||
+            Object.values(record.inCause || {}).some((v) => typeof v === 'string' && v.trim() !== '') ||
+            Object.values(record.outCause || {}).some((v) => typeof v === 'string' && v.trim() !== '') ||
+            Boolean(record.totalInCause?.trim()) ||
+            Boolean(record.totalOutCause?.trim()) ||
+            Boolean(record.repairInCause?.trim()) ||
+            Boolean(record.repairOutCause?.trim()) ||
+            Boolean(record.hasManualOpeningOverride);
+          const preserveAuto = Boolean(record.isAutoGenerated && !hasMovementOrRemarks);
+
+          const updatedRecord: DayRecord = {
+            ...record,
+            branchId,
+            isAutoGenerated: preserveAuto,
+            lastModified: preserveAuto
+              ? record.lastModified || prevRecord?.lastModified || nowIso
+              : nowIso,
+            lastModifiedBy: cleanActor || record.lastModifiedBy || prevRecord?.lastModifiedBy,
+            transactions: finalTransactions,
+          };
+          delete (updatedRecord as any).expectedLastModified;
+          delete (updatedRecord as any).clientRequestId;
+
+          const effCols = columns.length > 0 ? columns : DEFAULT_CHARGER_COLUMNS;
+          const cascadePlan = simulateAndValidateBranchLedgerCascadeServer({
+            ledgersMap: allLedgers,
+            branchId,
+            editedRecord: updatedRecord,
+            prevRecord,
+            columns: effCols,
+            category: 'charger',
+            stampIso: nowIso,
+            includeLeadAcid: false,
+          });
+          const mergedLedgers = cascadePlan.nextLedgersMap;
+
+          const writeRes = await writeMetadataValue(
+            'charger_ledgers',
+            mergedLedgers,
+            `saveChargerLedger:${storageKey}`
           );
-        if (latestIdx !== -1) {
-          const actualIdx = mergedTx.length - 1 - latestIdx;
-          mergedTx[actualIdx] = { ...mergedTx[actualIdx], cause: outCause };
+
+          if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
+            mirrorToLocalFile((local) => {
+              local.chargerLedgers = mergedLedgers;
+              local.logs.unshift({
+                action: 'SAVE_CHARGER_LEDGER',
+                date: storageKey,
+                performedBy: updatedRecord.lastModifiedBy || 'system',
+                timestamp: updatedRecord.lastModified,
+              });
+              if (local.logs.length > 200) local.logs = local.logs.slice(0, 200);
+            });
+            await logAudit('SAVE_CHARGER_LEDGER', {
+              key: storageKey,
+              date: record.date,
+              branchId,
+              cascadedDays: cascadePlan.cascadedRecords.length,
+              performedBy: updatedRecord.lastModifiedBy || 'system',
+            });
+          }
+
+          return {
+            record: updatedRecord,
+            updatedRecords: [cascadePlan.updatedRecord, ...cascadePlan.cascadedRecords],
+            persistedToRemote: writeRes.persistedToRemote,
+            remoteError: writeRes.remoteError,
+          };
         }
-      }
-    });
-  }
-
-  const finalTransactions = mergeServerTransactions(mergedTx, syntheticTx).slice(-500);
-
-  const hasMovementOrRemarks =
-    finalTransactions.length > 0 ||
-    Object.values(record.inStock || {}).some((v) => Number(v || 0) !== 0) ||
-    Object.values(record.outStock || {}).some((v) => Number(v || 0) !== 0) ||
-    Object.values(record.inCause || {}).some((v) => typeof v === 'string' && v.trim() !== '') ||
-    Object.values(record.outCause || {}).some((v) => typeof v === 'string' && v.trim() !== '') ||
-    Boolean(record.totalInCause?.trim()) ||
-    Boolean(record.totalOutCause?.trim()) ||
-    Boolean(record.repairInCause?.trim()) ||
-    Boolean(record.repairOutCause?.trim()) ||
-    Boolean(record.hasManualOpeningOverride);
-  const preserveAuto = Boolean(record.isAutoGenerated && !hasMovementOrRemarks);
-
-  const updatedRecord: DayRecord = {
-    ...record,
-    branchId,
-    isAutoGenerated: preserveAuto,
-    lastModified: preserveAuto
-      ? record.lastModified || prevRecord?.lastModified || nowIso
-      : nowIso,
-    lastModifiedBy: cleanActor || record.lastModifiedBy || prevRecord?.lastModifiedBy,
-    transactions: finalTransactions,
-  };
-
-  assertLedgerOutwardNotNegativeServer(
-    prevRecord,
-    updatedRecord,
-    columns.length > 0 ? columns : DEFAULT_CHARGER_COLUMNS,
-    'charger'
+      )
   );
-
-  const mergedLedgers: Record<string, DayRecord> = {
-    ...allLedgers,
-    [storageKey]: updatedRecord,
-  };
-
-  const writeRes = await writeMetadataValue(
-    'charger_ledgers',
-    mergedLedgers,
-    `saveChargerLedger:${storageKey}`
-  );
-
-  if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      local.chargerLedgers = mergedLedgers;
-      local.logs.unshift({
-        action: 'SAVE_CHARGER_LEDGER',
-        date: storageKey,
-        performedBy: updatedRecord.lastModifiedBy || 'system',
-        timestamp: updatedRecord.lastModified,
-      });
-      if (local.logs.length > 200) local.logs = local.logs.slice(0, 200);
-    });
-    await logAudit('SAVE_CHARGER_LEDGER', {
-      key: storageKey,
-      date: record.date,
-      branchId,
-      performedBy: updatedRecord.lastModifiedBy || 'system',
-    });
-  }
-
-  return {
-    record: updatedRecord,
-    persistedToRemote: writeRes.persistedToRemote,
-    remoteError: writeRes.remoteError,
-  };
-  });
 
   if (!isStrictRemoteRequired() || lockResult.persistedToRemote) {
     const recRes = await reconcileZeroStockAndExcessSerialsServer({
@@ -4247,14 +5038,24 @@ export async function deleteChargerLedger(date: string): Promise<{
   };
   try {
     lockRes = await withDbKeyLock('meta:charger_ledgers', async () => {
-      const all = await getAllChargerLedgers();
-      const existed = Boolean(all[date]);
-      if (existed) {
-        delete all[date];
-      }
-      const writeRes = await writeMetadataValue('charger_ledgers', all, `deleteChargerLedger:${date}`);
+      const [all, columns] = await Promise.all([
+        getAllChargerLedgers(),
+        getChargerColumns().catch(() => DEFAULT_CHARGER_COLUMNS),
+      ]);
+      const delPlan = computeDeleteRecordCascadePlanServer({
+        ledgersMap: all,
+        deleteKey: date,
+        columns: columns.length > 0 ? columns : DEFAULT_CHARGER_COLUMNS,
+        category: 'charger',
+        stampIso: new Date().toISOString(),
+      });
+      const writeRes = await writeMetadataValue(
+        'charger_ledgers',
+        delPlan.nextLedgersMap,
+        `deleteChargerLedger:${date}`
+      );
       const success = isStrictRemoteRequired() ? writeRes.persistedToRemote : true;
-      if (success && existed) {
+      if (success && delPlan.existed) {
         try {
           await recordSyncTombstone('charger_record', date, parsedBranch, 'charger');
         } catch (err: any) {
@@ -4265,14 +5066,15 @@ export async function deleteChargerLedger(date: string): Promise<{
       }
       if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
         mirrorToLocalFile((local) => {
-          if (local.chargerLedgers && local.chargerLedgers[date]) {
-            delete local.chargerLedgers[date];
-          }
+          local.chargerLedgers = delPlan.nextLedgersMap;
         });
       }
       return { success, persistedToRemote: writeRes.persistedToRemote, remoteError: writeRes.remoteError };
     });
   } catch (err: any) {
+    if (err instanceof StockInvariantError || err instanceof ConcurrentWriteConflictError) {
+      throw err;
+    }
     return {
       success: false,
       persistedToRemote: false,
@@ -4844,10 +5646,14 @@ export async function getVehicleLedger(date: string): Promise<DayRecord | null> 
 
 export async function saveVehicleLedgerWithStatus(
   record: DayRecord,
-  actorLoginId?: string
-): Promise<SaveRecordResult> {
+  actorLoginId?: string,
+  options?: {
+    expectedLastModified?: string;
+    clientRequestId?: string;
+  }
+): Promise<SaveRecordResult & { updatedRecords?: DayRecord[] }> {
   if (!record || typeof record.date !== 'string' || !record.date.trim()) {
-    throw new Error('Valid record date is required');
+    throw new StockInvariantError('Valid record date is required');
   }
 
   const branchId =
@@ -4855,206 +5661,237 @@ export async function saveVehicleLedgerWithStatus(
       ? record.branchId.trim()
       : DEFAULT_BRANCH_ID;
   const storageKey = getBatteryRecordKey(branchId, record.date);
+  const cleanReqId =
+    (options?.clientRequestId && String(options.clientRequestId).trim()) ||
+    (typeof (record as any).clientRequestId === 'string' ? (record as any).clientRequestId.trim() : '');
+  const expectedLastModified =
+    (options?.expectedLastModified && String(options.expectedLastModified).trim()) ||
+    (typeof (record as any).expectedLastModified === 'string'
+      ? (record as any).expectedLastModified.trim()
+      : '');
 
-  const lockResult: SaveRecordResult = await withDbKeyLock('meta:vehicle_ledgers', async () => {
-    await assertRemoteDbReadyIfConfigured();
-
-    const nowIso = new Date().toISOString();
-    const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
-
-    const [allLedgers, columns] = await Promise.all([
-      getAllVehicleLedgers(),
-      isStrictRemoteRequired()
-        ? getVehicleColumns()
-        : getVehicleColumns().catch(() => DEFAULT_VEHICLE_COLUMNS),
-    ]);
-  const prevRecord = allLedgers[storageKey] || null;
-
-  const prevTxIds = new Set((prevRecord?.transactions || []).map((t) => t.id));
-  const incomingTx = Array.isArray(record.transactions) ? record.transactions : [];
-  const stampedIncomingTx: StockTransactionEntry[] = incomingTx.map((tx) =>
-    prevTxIds.has(tx.id)
-      ? tx
-      : {
-          ...tx,
-          category: 'vehicle',
-          branchId: tx.branchId || branchId,
-          performedBy: cleanActor || tx.performedBy || 'system',
-        }
-  );
-  const mergedTx = mergeServerTransactions(prevRecord?.transactions || [], stampedIncomingTx);
-  const newlyAddedTx = stampedIncomingTx.filter((tx) => !prevTxIds.has(tx.id));
-
-  const trackedModels: Array<{ id: string; name: string }> = [
-    ...(columns.length > 0 ? columns : DEFAULT_VEHICLE_COLUMNS).map((c) => ({ id: c.id, name: c.name })),
-    { id: 'repair', name: 'OLD VEHICLE FOR REPAIR' },
-    { id: 'service', name: 'SERVICE VEHICLE' },
-  ];
-
-  const hasNewTxFor = (modelId: string, isOut: boolean) =>
-    newlyAddedTx.some(
-      (t) =>
-        t.modelId === modelId &&
-        (isOut ? t.quantity < 0 || t.action === 'out' || t.action === 'repair_out' : t.quantity > 0)
-    );
-
-  const syntheticTx: StockTransactionEntry[] = [];
-  const effectiveActor = cleanActor || record.lastModifiedBy || prevRecord?.lastModifiedBy || '';
-
-  if (effectiveActor) {
-    trackedModels.forEach((m) => {
-      const prevIn = Number(prevRecord?.inStock?.[m.id] || 0);
-      const nextIn = Number(record.inStock?.[m.id] || 0);
-      const deltaIn = nextIn - prevIn;
-      const inCause =
-        (m.id === 'repair' ? record.repairInCause : record.inCause?.[m.id]) ||
-        record.totalInCause ||
-        '';
-
-      if (deltaIn !== 0 && !hasNewTxFor(m.id, false)) {
-        syntheticTx.push({
-          id: `tx_veh_srv_${Date.now()}_${m.id}_in_${Math.random().toString(36).slice(2, 6)}`,
-          timestamp: nowIso,
+  const lockResult: SaveRecordResult & { updatedRecords?: DayRecord[] } = await withDbKeyLock(
+    'meta:vehicle_ledgers',
+    () =>
+      runWithServerIdempotency(
+        `vehicle_ledger:${storageKey}`,
+        cleanReqId || undefined,
+        {
+          storageKey,
           date: record.date,
           branchId,
-          category: 'vehicle',
-          action: m.id === 'repair' ? 'repair_in' : m.id === 'service' ? 'service' : 'in',
-          modelId: m.id,
-          modelName: m.name,
-          quantity: deltaIn,
-          cause: inCause || undefined,
-          performedBy: effectiveActor,
-        });
-      } else if (deltaIn === 0 && nextIn > 0 && inCause) {
-        const latestIdx = [...mergedTx]
-          .reverse()
-          .findIndex(
-            (t) =>
-              t.category === 'vehicle' &&
-              t.modelId === m.id &&
-              t.quantity > 0 &&
-              t.performedBy === effectiveActor
+          stock: record.stock,
+          inStock: record.inStock,
+          outStock: record.outStock,
+          colourLedger: record.colourLedger,
+        },
+        async () => {
+          await assertRemoteDbReadyIfConfigured();
+
+          const nowIso = new Date().toISOString();
+          const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
+
+          const [allLedgers, columns] = await Promise.all([
+            getAllVehicleLedgers(),
+            isStrictRemoteRequired()
+              ? getVehicleColumns()
+              : getVehicleColumns().catch(() => DEFAULT_VEHICLE_COLUMNS),
+          ]);
+          const prevRecord = allLedgers[storageKey] || null;
+          assertExpectedLastModified(prevRecord, expectedLastModified, `vehicle_ledgers:${storageKey}`);
+
+          const prevTxIds = new Set((prevRecord?.transactions || []).map((t) => t.id));
+          const incomingTx = Array.isArray(record.transactions) ? record.transactions : [];
+          const stampedIncomingTx: StockTransactionEntry[] = incomingTx.map((tx) =>
+            prevTxIds.has(tx.id)
+              ? tx
+              : {
+                  ...tx,
+                  category: 'vehicle',
+                  branchId: tx.branchId || branchId,
+                  performedBy: cleanActor || tx.performedBy || 'system',
+                }
           );
-        if (latestIdx !== -1) {
-          const actualIdx = mergedTx.length - 1 - latestIdx;
-          mergedTx[actualIdx] = { ...mergedTx[actualIdx], cause: inCause };
-        }
-      }
+          const mergedTx = mergeServerTransactions(prevRecord?.transactions || [], stampedIncomingTx);
+          const newlyAddedTx = stampedIncomingTx.filter((tx) => !prevTxIds.has(tx.id));
 
-      const prevOut = Number(prevRecord?.outStock?.[m.id] || 0);
-      const nextOut = Number(record.outStock?.[m.id] || 0);
-      const deltaOut = nextOut - prevOut;
-      const outCause =
-        (m.id === 'repair' ? record.repairOutCause : record.outCause?.[m.id]) ||
-        record.totalOutCause ||
-        '';
+          const trackedModels: Array<{ id: string; name: string }> = [
+            ...(columns.length > 0 ? columns : DEFAULT_VEHICLE_COLUMNS).map((c) => ({ id: c.id, name: c.name })),
+            { id: 'repair', name: 'OLD VEHICLE FOR REPAIR' },
+            { id: 'service', name: 'SERVICE VEHICLE' },
+          ];
 
-      if (deltaOut !== 0 && !hasNewTxFor(m.id, true)) {
-        syntheticTx.push({
-          id: `tx_veh_srv_${Date.now()}_${m.id}_out_${Math.random().toString(36).slice(2, 6)}`,
-          timestamp: nowIso,
-          date: record.date,
-          branchId,
-          category: 'vehicle',
-          action: m.id === 'repair' ? 'repair_out' : m.id === 'service' ? 'service' : 'out',
-          modelId: m.id,
-          modelName: m.name,
-          quantity: deltaOut,
-          cause: outCause || undefined,
-          performedBy: effectiveActor,
-        });
-      } else if (deltaOut === 0 && nextOut !== 0 && outCause) {
-        const latestIdx = [...mergedTx]
-          .reverse()
-          .findIndex(
-            (t) =>
-              t.category === 'vehicle' &&
-              t.modelId === m.id &&
-              t.quantity < 0 &&
-              t.performedBy === effectiveActor
+          const hasNewTxFor = (modelId: string, isOut: boolean) =>
+            newlyAddedTx.some(
+              (t) =>
+                t.modelId === modelId &&
+                (isOut ? t.quantity < 0 || t.action === 'out' || t.action === 'repair_out' : t.quantity > 0)
+            );
+
+          const syntheticTx: StockTransactionEntry[] = [];
+          const effectiveActor = cleanActor || record.lastModifiedBy || prevRecord?.lastModifiedBy || '';
+
+          if (effectiveActor) {
+            trackedModels.forEach((m) => {
+              const prevIn = Number(prevRecord?.inStock?.[m.id] || 0);
+              const nextIn = Number(record.inStock?.[m.id] || 0);
+              const deltaIn = nextIn - prevIn;
+              const inCause =
+                (m.id === 'repair' ? record.repairInCause : record.inCause?.[m.id]) ||
+                record.totalInCause ||
+                '';
+
+              if (deltaIn !== 0 && !hasNewTxFor(m.id, false)) {
+                syntheticTx.push({
+                  id: `tx_veh_srv_${Date.now()}_${m.id}_in_${Math.random().toString(36).slice(2, 6)}`,
+                  timestamp: nowIso,
+                  date: record.date,
+                  branchId,
+                  category: 'vehicle',
+                  action: m.id === 'repair' ? 'repair_in' : m.id === 'service' ? 'service' : 'in',
+                  modelId: m.id,
+                  modelName: m.name,
+                  quantity: deltaIn,
+                  cause: inCause || undefined,
+                  performedBy: effectiveActor,
+                });
+              } else if (deltaIn === 0 && nextIn > 0 && inCause) {
+                const latestIdx = [...mergedTx]
+                  .reverse()
+                  .findIndex(
+                    (t) =>
+                      t.category === 'vehicle' &&
+                      t.modelId === m.id &&
+                      t.quantity > 0 &&
+                      t.performedBy === effectiveActor
+                  );
+                if (latestIdx !== -1) {
+                  const actualIdx = mergedTx.length - 1 - latestIdx;
+                  mergedTx[actualIdx] = { ...mergedTx[actualIdx], cause: inCause };
+                }
+              }
+
+              const prevOut = Number(prevRecord?.outStock?.[m.id] || 0);
+              const nextOut = Number(record.outStock?.[m.id] || 0);
+              const deltaOut = nextOut - prevOut;
+              const outCause =
+                (m.id === 'repair' ? record.repairOutCause : record.outCause?.[m.id]) ||
+                record.totalOutCause ||
+                '';
+
+              if (deltaOut !== 0 && !hasNewTxFor(m.id, true)) {
+                syntheticTx.push({
+                  id: `tx_veh_srv_${Date.now()}_${m.id}_out_${Math.random().toString(36).slice(2, 6)}`,
+                  timestamp: nowIso,
+                  date: record.date,
+                  branchId,
+                  category: 'vehicle',
+                  action: m.id === 'repair' ? 'repair_out' : m.id === 'service' ? 'service' : 'out',
+                  modelId: m.id,
+                  modelName: m.name,
+                  quantity: deltaOut,
+                  cause: outCause || undefined,
+                  performedBy: effectiveActor,
+                });
+              } else if (deltaOut === 0 && nextOut !== 0 && outCause) {
+                const latestIdx = [...mergedTx]
+                  .reverse()
+                  .findIndex(
+                    (t) =>
+                      t.category === 'vehicle' &&
+                      t.modelId === m.id &&
+                      t.quantity < 0 &&
+                      t.performedBy === effectiveActor
+                  );
+                if (latestIdx !== -1) {
+                  const actualIdx = mergedTx.length - 1 - latestIdx;
+                  mergedTx[actualIdx] = { ...mergedTx[actualIdx], cause: outCause };
+                }
+              }
+            });
+          }
+
+          const finalTransactions = mergeServerTransactions(mergedTx, syntheticTx).slice(-500);
+
+          const hasColourMovements = Object.values(record.colourLedger || {}).some((colourMap) =>
+            Object.values(colourMap || {}).some((c) => Number(c?.in || 0) !== 0 || Number(c?.out || 0) !== 0)
           );
-        if (latestIdx !== -1) {
-          const actualIdx = mergedTx.length - 1 - latestIdx;
-          mergedTx[actualIdx] = { ...mergedTx[actualIdx], cause: outCause };
+
+          const hasMovementOrRemarks =
+            finalTransactions.length > 0 ||
+            hasColourMovements ||
+            Object.values(record.inStock || {}).some((v) => Number(v || 0) !== 0) ||
+            Object.values(record.outStock || {}).some((v) => Number(v || 0) !== 0) ||
+            Object.values(record.inCause || {}).some((v) => typeof v === 'string' && v.trim() !== '') ||
+            Object.values(record.outCause || {}).some((v) => typeof v === 'string' && v.trim() !== '') ||
+            Boolean(record.totalInCause?.trim()) ||
+            Boolean(record.totalOutCause?.trim()) ||
+            Boolean(record.repairInCause?.trim()) ||
+            Boolean(record.repairOutCause?.trim()) ||
+            Boolean(record.hasManualOpeningOverride);
+          const preserveAuto = Boolean(record.isAutoGenerated && !hasMovementOrRemarks);
+
+          const updatedRecord: DayRecord = {
+            ...record,
+            branchId,
+            isAutoGenerated: preserveAuto,
+            lastModified: preserveAuto
+              ? record.lastModified || prevRecord?.lastModified || nowIso
+              : nowIso,
+            lastModifiedBy: cleanActor || record.lastModifiedBy || prevRecord?.lastModifiedBy,
+            transactions: finalTransactions,
+          };
+          delete (updatedRecord as any).expectedLastModified;
+          delete (updatedRecord as any).clientRequestId;
+
+          const effCols = columns.length > 0 ? columns : DEFAULT_VEHICLE_COLUMNS;
+          const cascadePlan = simulateAndValidateBranchLedgerCascadeServer({
+            ledgersMap: allLedgers,
+            branchId,
+            editedRecord: updatedRecord,
+            prevRecord,
+            columns: effCols,
+            category: 'vehicle',
+            stampIso: nowIso,
+            includeLeadAcid: false,
+          });
+          const mergedLedgers = cascadePlan.nextLedgersMap;
+
+          const writeRes = await writeMetadataValue(
+            'vehicle_ledgers',
+            mergedLedgers,
+            `saveVehicleLedger:${storageKey}`
+          );
+
+          if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
+            mirrorToLocalFile((local) => {
+              local.vehicleLedgers = mergedLedgers;
+              local.logs.unshift({
+                action: 'SAVE_VEHICLE_LEDGER',
+                date: storageKey,
+                performedBy: updatedRecord.lastModifiedBy || 'system',
+                timestamp: updatedRecord.lastModified,
+              });
+              if (local.logs.length > 200) local.logs = local.logs.slice(0, 200);
+            });
+            await logAudit('SAVE_VEHICLE_LEDGER', {
+              key: storageKey,
+              date: record.date,
+              branchId,
+              cascadedDays: cascadePlan.cascadedRecords.length,
+              performedBy: updatedRecord.lastModifiedBy || 'system',
+            });
+          }
+
+          return {
+            record: updatedRecord,
+            updatedRecords: [cascadePlan.updatedRecord, ...cascadePlan.cascadedRecords],
+            persistedToRemote: writeRes.persistedToRemote,
+            remoteError: writeRes.remoteError,
+          };
         }
-      }
-    });
-  }
-
-  const finalTransactions = mergeServerTransactions(mergedTx, syntheticTx).slice(-500);
-
-  const hasColourMovements = Object.values(record.colourLedger || {}).some((colourMap) =>
-    Object.values(colourMap || {}).some((c) => Number(c?.in || 0) !== 0 || Number(c?.out || 0) !== 0)
+      )
   );
-
-  const hasMovementOrRemarks =
-    finalTransactions.length > 0 ||
-    hasColourMovements ||
-    Object.values(record.inStock || {}).some((v) => Number(v || 0) !== 0) ||
-    Object.values(record.outStock || {}).some((v) => Number(v || 0) !== 0) ||
-    Object.values(record.inCause || {}).some((v) => typeof v === 'string' && v.trim() !== '') ||
-    Object.values(record.outCause || {}).some((v) => typeof v === 'string' && v.trim() !== '') ||
-    Boolean(record.totalInCause?.trim()) ||
-    Boolean(record.totalOutCause?.trim()) ||
-    Boolean(record.repairInCause?.trim()) ||
-    Boolean(record.repairOutCause?.trim()) ||
-    Boolean(record.hasManualOpeningOverride);
-  const preserveAuto = Boolean(record.isAutoGenerated && !hasMovementOrRemarks);
-
-  const updatedRecord: DayRecord = {
-    ...record,
-    branchId,
-    isAutoGenerated: preserveAuto,
-    lastModified: preserveAuto
-      ? record.lastModified || prevRecord?.lastModified || nowIso
-      : nowIso,
-    lastModifiedBy: cleanActor || record.lastModifiedBy || prevRecord?.lastModifiedBy,
-    transactions: finalTransactions,
-  };
-
-  assertLedgerOutwardNotNegativeServer(
-    prevRecord,
-    updatedRecord,
-    columns.length > 0 ? columns : DEFAULT_VEHICLE_COLUMNS,
-    'vehicle'
-  );
-
-  const mergedLedgers: Record<string, DayRecord> = {
-    ...allLedgers,
-    [storageKey]: updatedRecord,
-  };
-
-  const writeRes = await writeMetadataValue(
-    'vehicle_ledgers',
-    mergedLedgers,
-    `saveVehicleLedger:${storageKey}`
-  );
-
-  if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      local.vehicleLedgers = mergedLedgers;
-      local.logs.unshift({
-        action: 'SAVE_VEHICLE_LEDGER',
-        date: storageKey,
-        performedBy: updatedRecord.lastModifiedBy || 'system',
-        timestamp: updatedRecord.lastModified,
-      });
-      if (local.logs.length > 200) local.logs = local.logs.slice(0, 200);
-    });
-    await logAudit('SAVE_VEHICLE_LEDGER', {
-      key: storageKey,
-      date: record.date,
-      branchId,
-      performedBy: updatedRecord.lastModifiedBy || 'system',
-    });
-  }
-
-  return {
-    record: updatedRecord,
-    persistedToRemote: writeRes.persistedToRemote,
-    remoteError: writeRes.remoteError,
-  };
-  });
 
   if (!isStrictRemoteRequired() || lockResult.persistedToRemote) {
     const recRes = await reconcileZeroStockAndExcessSerialsServer({
@@ -5086,14 +5923,24 @@ export async function deleteVehicleLedger(date: string): Promise<{
   };
   try {
     lockRes = await withDbKeyLock('meta:vehicle_ledgers', async () => {
-      const all = await getAllVehicleLedgers();
-      const existed = Boolean(all[date]);
-      if (existed) {
-        delete all[date];
-      }
-      const writeRes = await writeMetadataValue('vehicle_ledgers', all, `deleteVehicleLedger:${date}`);
+      const [all, columns] = await Promise.all([
+        getAllVehicleLedgers(),
+        getVehicleColumns().catch(() => DEFAULT_VEHICLE_COLUMNS),
+      ]);
+      const delPlan = computeDeleteRecordCascadePlanServer({
+        ledgersMap: all,
+        deleteKey: date,
+        columns: columns.length > 0 ? columns : DEFAULT_VEHICLE_COLUMNS,
+        category: 'vehicle',
+        stampIso: new Date().toISOString(),
+      });
+      const writeRes = await writeMetadataValue(
+        'vehicle_ledgers',
+        delPlan.nextLedgersMap,
+        `deleteVehicleLedger:${date}`
+      );
       const success = isStrictRemoteRequired() ? writeRes.persistedToRemote : true;
-      if (success && existed) {
+      if (success && delPlan.existed) {
         try {
           await recordSyncTombstone('vehicle_record', date, parsedBranch, 'vehicle');
         } catch (err: any) {
@@ -5104,14 +5951,15 @@ export async function deleteVehicleLedger(date: string): Promise<{
       }
       if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
         mirrorToLocalFile((local) => {
-          if (local.vehicleLedgers && local.vehicleLedgers[date]) {
-            delete local.vehicleLedgers[date];
-          }
+          local.vehicleLedgers = delPlan.nextLedgersMap;
         });
       }
       return { success, persistedToRemote: writeRes.persistedToRemote, remoteError: writeRes.remoteError };
     });
   } catch (err: any) {
+    if (err instanceof StockInvariantError || err instanceof ConcurrentWriteConflictError) {
+      throw err;
+    }
     return {
       success: false,
       persistedToRemote: false,
@@ -5278,6 +6126,9 @@ async function deductUsedVehicleComponentsForVehicleItemsServer(
   const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : 'system';
 
   let didDeduct = false;
+  let earliestChsDate: string | null = null;
+  let earliestMtrDate: string | null = null;
+  let earliestCtlDate: string | null = null;
 
   for (const item of activeVehicleItems) {
     const vehCol = resolveMatchingColumnForFactory(effVehCols, item.modelId, item.modelName);
@@ -5301,10 +6152,10 @@ async function deductUsedVehicleComponentsForVehicleItemsServer(
       cols: BatteryColumn[],
       targetCol: { id: string; name: string },
       updatedList: BatterySerialItem[]
-    ) => {
-      if (!compSerialNo || compSerialNo.length < 3) return;
+    ): boolean => {
+      if (!compSerialNo || compSerialNo.length < 3) return false;
       const prevSerial = serialsMap[compSerialNo];
-      if (!prevSerial || prevSerial.status === 'dispatched') return;
+      if (!prevSerial || prevSerial.status === 'dispatched') return false;
 
       didDeduct = true;
       const rec = getOrSeedFactoryLedgerForDate(ledgersMap, date, cols, nowIso);
@@ -5371,18 +6222,51 @@ async function deductUsedVehicleComponentsForVehicleItemsServer(
       };
       serialsMap[compSerialNo] = nextSerial;
       updatedList.push(nextSerial);
+      return true;
     };
 
-    deductSingleComp('chassis', tokens.chassis, nextChsLedgers, nextChsSerials, effChsCols, chsCol, updatedChsSerialsList);
-    deductSingleComp('motor', tokens.motor, nextMtrLedgers, nextMtrSerials, effMtrCols, mtrCol, updatedMtrSerialsList);
-    deductSingleComp('controller', tokens.controller, nextCtlLedgers, nextCtlSerials, effCtlCols, ctlCol, updatedCtlSerialsList);
+    if (deductSingleComp('chassis', tokens.chassis, nextChsLedgers, nextChsSerials, effChsCols, chsCol, updatedChsSerialsList)) {
+      if (!earliestChsDate || toIsoDateServer(date) < toIsoDateServer(earliestChsDate)) earliestChsDate = date;
+    }
+    if (deductSingleComp('motor', tokens.motor, nextMtrLedgers, nextMtrSerials, effMtrCols, mtrCol, updatedMtrSerialsList)) {
+      if (!earliestMtrDate || toIsoDateServer(date) < toIsoDateServer(earliestMtrDate)) earliestMtrDate = date;
+    }
+    if (deductSingleComp('controller', tokens.controller, nextCtlLedgers, nextCtlSerials, effCtlCols, ctlCol, updatedCtlSerialsList)) {
+      if (!earliestCtlDate || toIsoDateServer(date) < toIsoDateServer(earliestCtlDate)) earliestCtlDate = date;
+    }
   }
 
   if (!didDeduct) return { didDeduct: false };
 
-  const chassisCascaded = cascadeFactoryLedgerForward(nextChsLedgers, todayIST, effChsCols, false);
-  const motorCascaded = cascadeFactoryLedgerForward(nextMtrLedgers, todayIST, effMtrCols, false);
-  const controllerCascaded = cascadeFactoryLedgerForward(nextCtlLedgers, todayIST, effCtlCols, false);
+  const chassisCascaded = cascadeFactoryLedgerForward(nextChsLedgers, earliestChsDate || todayIST, effChsCols, false);
+  const motorCascaded = cascadeFactoryLedgerForward(nextMtrLedgers, earliestMtrDate || todayIST, effMtrCols, false);
+  const controllerCascaded = cascadeFactoryLedgerForward(nextCtlLedgers, earliestCtlDate || todayIST, effCtlCols, false);
+
+  const validateCompLedgerChanges = (
+    cat: FactoryComponentCategoryId,
+    origMap: Record<string, DayRecord>,
+    nextMap: Record<string, DayRecord>,
+    cascadedList: DayRecord[],
+    cols: BatteryColumn[]
+  ) => {
+    const validatedKeys = new Set<string>();
+    for (const [k, rec] of Object.entries(nextMap)) {
+      if (rec !== origMap[k]) {
+        validateDayRecordInvariantServer(origMap[k] || null, rec, cols, cat);
+        validatedKeys.add(k);
+      }
+    }
+    for (const rec of cascadedList) {
+      const k = getBatteryRecordKey(rec.branchId || FACTORY_BRANCH_ID, rec.date);
+      if (!validatedKeys.has(k)) {
+        validateDayRecordInvariantServer(origMap[k] || null, rec, cols, cat);
+      }
+    }
+  };
+
+  validateCompLedgerChanges('chassis', chassisLedgers, nextChsLedgers, chassisCascaded, effChsCols);
+  validateCompLedgerChanges('motor', motorLedgers, nextMtrLedgers, motorCascaded, effMtrCols);
+  validateCompLedgerChanges('controller', controllerLedgers, nextCtlLedgers, controllerCascaded, effCtlCols);
 
   return {
     chassisLedgers: nextChsLedgers,
@@ -5783,173 +6667,200 @@ export async function getComponentLedger(
 export async function saveComponentLedgerWithStatus(
   category: FactoryComponentCategoryId,
   record: DayRecord,
-  actorLoginId?: string
-): Promise<SaveRecordResult> {
+  actorLoginId?: string,
+  options?: {
+    expectedLastModified?: string;
+    clientRequestId?: string;
+  }
+): Promise<SaveRecordResult & { updatedRecords?: DayRecord[] }> {
   if (!record || typeof record.date !== 'string' || !record.date.trim()) {
-    throw new Error('Valid record date is required');
+    throw new StockInvariantError('Valid record date is required');
   }
   const cfg = COMPONENT_META_KEYS[category];
   const branchId = FACTORY_BRANCH_ID;
   const storageKey = getBatteryRecordKey(branchId, record.date);
+  const cleanReqId =
+    (options?.clientRequestId && String(options.clientRequestId).trim()) ||
+    (typeof (record as any).clientRequestId === 'string' ? (record as any).clientRequestId.trim() : '');
+  const expectedLastModified =
+    (options?.expectedLastModified && String(options.expectedLastModified).trim()) ||
+    (typeof (record as any).expectedLastModified === 'string'
+      ? (record as any).expectedLastModified.trim()
+      : '');
 
-  const lockResult: SaveRecordResult = await withDbKeyLock(`meta:${cfg.ledgersKey}`, async () => {
-    await assertRemoteDbReadyIfConfigured();
+  const lockResult: SaveRecordResult & { updatedRecords?: DayRecord[] } = await withDbKeyLock(
+    `meta:${cfg.ledgersKey}`,
+    () =>
+      runWithServerIdempotency(
+        `${category}_ledger:${storageKey}`,
+        cleanReqId || undefined,
+        { storageKey, date: record.date, branchId, stock: record.stock, inStock: record.inStock, outStock: record.outStock },
+        async () => {
+          await assertRemoteDbReadyIfConfigured();
 
-    const nowIso = new Date().toISOString();
-    const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
+          const nowIso = new Date().toISOString();
+          const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
 
-    const [allLedgers, columns] = await Promise.all([
-      getAllComponentLedgers(category),
-      isStrictRemoteRequired()
-        ? getComponentColumns(category)
-        : getComponentColumns(category).catch(() => cfg.defaultColumns),
-    ]);
-  const prevRecord = allLedgers[storageKey] || null;
+          const [allLedgers, columns] = await Promise.all([
+            getAllComponentLedgers(category),
+            isStrictRemoteRequired()
+              ? getComponentColumns(category)
+              : getComponentColumns(category).catch(() => cfg.defaultColumns),
+          ]);
+          const prevRecord = allLedgers[storageKey] || null;
+          assertExpectedLastModified(prevRecord, expectedLastModified, `${cfg.ledgersKey}:${storageKey}`);
 
-  const prevTxIds = new Set((prevRecord?.transactions || []).map((t) => t.id));
-  const incomingTx = Array.isArray(record.transactions) ? record.transactions : [];
-  const stampedIncomingTx: StockTransactionEntry[] = incomingTx.map((tx) =>
-    prevTxIds.has(tx.id)
-      ? tx
-      : {
-          ...tx,
-          category,
-          branchId,
-          performedBy: cleanActor || tx.performedBy || 'system',
+          const prevTxIds = new Set((prevRecord?.transactions || []).map((t) => t.id));
+          const incomingTx = Array.isArray(record.transactions) ? record.transactions : [];
+          const stampedIncomingTx: StockTransactionEntry[] = incomingTx.map((tx) =>
+            prevTxIds.has(tx.id)
+              ? tx
+              : {
+                  ...tx,
+                  category,
+                  branchId,
+                  performedBy: cleanActor || tx.performedBy || 'system',
+                }
+          );
+          const mergedTx = mergeServerTransactions(prevRecord?.transactions || [], stampedIncomingTx);
+          const newlyAddedTx = stampedIncomingTx.filter((tx) => !prevTxIds.has(tx.id));
+
+          const trackedModels: Array<{ id: string; name: string }> = [
+            ...(columns.length > 0 ? columns : cfg.defaultColumns).map((c) => ({ id: c.id, name: c.name })),
+            { id: 'repair', name: getSpecialModelLabel('repair', category) },
+            { id: 'service', name: getSpecialModelLabel('service', category, 'short') },
+          ];
+
+          const hasNewTxFor = (modelId: string, isOut: boolean) =>
+            newlyAddedTx.some(
+              (t) =>
+                t.modelId === modelId &&
+                (isOut ? t.quantity < 0 || t.action === 'out' || t.action === 'repair_out' : t.quantity > 0)
+            );
+
+          const syntheticTx: StockTransactionEntry[] = [];
+          const effectiveActor = cleanActor || record.lastModifiedBy || prevRecord?.lastModifiedBy || '';
+
+          if (effectiveActor) {
+            trackedModels.forEach((m) => {
+              const prevIn = Number(prevRecord?.inStock?.[m.id] || 0);
+              const nextIn = Number(record.inStock?.[m.id] || 0);
+              const deltaIn = nextIn - prevIn;
+              const inCause =
+                (m.id === 'repair' ? record.repairInCause : record.inCause?.[m.id]) ||
+                record.totalInCause ||
+                '';
+
+              if (deltaIn !== 0 && !hasNewTxFor(m.id, false)) {
+                syntheticTx.push({
+                  id: `tx_${category}_srv_${Date.now()}_${m.id}_in_${Math.random().toString(36).slice(2, 6)}`,
+                  timestamp: nowIso,
+                  date: record.date,
+                  branchId,
+                  category,
+                  action: m.id === 'repair' ? 'repair_in' : m.id === 'service' ? 'service' : 'in',
+                  modelId: m.id,
+                  modelName: m.name,
+                  quantity: deltaIn,
+                  cause: inCause || undefined,
+                  performedBy: effectiveActor,
+                });
+              }
+
+              const prevOut = Number(prevRecord?.outStock?.[m.id] || 0);
+              const nextOut = Number(record.outStock?.[m.id] || 0);
+              const deltaOut = nextOut - prevOut;
+              const outCause =
+                (m.id === 'repair' ? record.repairOutCause : record.outCause?.[m.id]) ||
+                record.totalOutCause ||
+                '';
+
+              if (deltaOut !== 0 && !hasNewTxFor(m.id, true)) {
+                syntheticTx.push({
+                  id: `tx_${category}_srv_${Date.now()}_${m.id}_out_${Math.random().toString(36).slice(2, 6)}`,
+                  timestamp: nowIso,
+                  date: record.date,
+                  branchId,
+                  category,
+                  action: m.id === 'repair' ? 'repair_out' : m.id === 'service' ? 'service' : 'out',
+                  modelId: m.id,
+                  modelName: m.name,
+                  quantity: deltaOut,
+                  cause: outCause || undefined,
+                  performedBy: effectiveActor,
+                });
+              }
+            });
+          }
+
+          const finalTransactions = mergeServerTransactions(mergedTx, syntheticTx).slice(-500);
+          const hasMovementOrRemarks =
+            finalTransactions.length > 0 ||
+            Object.values(record.inStock || {}).some((v) => Number(v || 0) !== 0) ||
+            Object.values(record.outStock || {}).some((v) => Number(v || 0) !== 0) ||
+            Object.values(record.inCause || {}).some((v) => typeof v === 'string' && v.trim() !== '') ||
+            Object.values(record.outCause || {}).some((v) => typeof v === 'string' && v.trim() !== '') ||
+            Boolean(record.totalInCause?.trim()) ||
+            Boolean(record.totalOutCause?.trim()) ||
+            Boolean(record.repairInCause?.trim()) ||
+            Boolean(record.repairOutCause?.trim()) ||
+            Boolean(record.hasManualOpeningOverride);
+          const preserveAuto = Boolean(record.isAutoGenerated && !hasMovementOrRemarks);
+
+          const updatedRecord: DayRecord = {
+            ...record,
+            branchId,
+            isAutoGenerated: preserveAuto,
+            lastModified: preserveAuto
+              ? record.lastModified || prevRecord?.lastModified || nowIso
+              : nowIso,
+            lastModifiedBy: cleanActor || record.lastModifiedBy || prevRecord?.lastModifiedBy,
+            transactions: finalTransactions,
+          };
+          delete (updatedRecord as any).expectedLastModified;
+          delete (updatedRecord as any).clientRequestId;
+
+          const effCols = columns.length > 0 ? columns : cfg.defaultColumns;
+          const cascadePlan = simulateAndValidateBranchLedgerCascadeServer({
+            ledgersMap: allLedgers,
+            branchId,
+            editedRecord: updatedRecord,
+            prevRecord,
+            columns: effCols,
+            category,
+            stampIso: nowIso,
+            includeLeadAcid: false,
+          });
+          const mergedLedgers = cascadePlan.nextLedgersMap;
+
+          const writeRes = await writeMetadataValue(
+            cfg.ledgersKey,
+            mergedLedgers,
+            `saveComponentLedger:${category}:${storageKey}`
+          );
+
+          if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
+            mirrorToLocalFile((local) => {
+              local[cfg.localLedgersField] = mergedLedgers;
+            });
+            await logAudit(`SAVE_${category.toUpperCase()}_LEDGER`, {
+              key: storageKey,
+              date: record.date,
+              branchId,
+              cascadedDays: cascadePlan.cascadedRecords.length,
+              performedBy: updatedRecord.lastModifiedBy || 'system',
+            });
+          }
+
+          return {
+            record: updatedRecord,
+            updatedRecords: [cascadePlan.updatedRecord, ...cascadePlan.cascadedRecords],
+            persistedToRemote: writeRes.persistedToRemote,
+            remoteError: writeRes.remoteError,
+          };
         }
+      )
   );
-  const mergedTx = mergeServerTransactions(prevRecord?.transactions || [], stampedIncomingTx);
-  const newlyAddedTx = stampedIncomingTx.filter((tx) => !prevTxIds.has(tx.id));
-
-  const trackedModels: Array<{ id: string; name: string }> = [
-    ...(columns.length > 0 ? columns : cfg.defaultColumns).map((c) => ({ id: c.id, name: c.name })),
-    { id: 'repair', name: getSpecialModelLabel('repair', category) },
-    { id: 'service', name: getSpecialModelLabel('service', category, 'short') },
-  ];
-
-  const hasNewTxFor = (modelId: string, isOut: boolean) =>
-    newlyAddedTx.some(
-      (t) =>
-        t.modelId === modelId &&
-        (isOut ? t.quantity < 0 || t.action === 'out' || t.action === 'repair_out' : t.quantity > 0)
-    );
-
-  const syntheticTx: StockTransactionEntry[] = [];
-  const effectiveActor = cleanActor || record.lastModifiedBy || prevRecord?.lastModifiedBy || '';
-
-  if (effectiveActor) {
-    trackedModels.forEach((m) => {
-      const prevIn = Number(prevRecord?.inStock?.[m.id] || 0);
-      const nextIn = Number(record.inStock?.[m.id] || 0);
-      const deltaIn = nextIn - prevIn;
-      const inCause =
-        (m.id === 'repair' ? record.repairInCause : record.inCause?.[m.id]) ||
-        record.totalInCause ||
-        '';
-
-      if (deltaIn !== 0 && !hasNewTxFor(m.id, false)) {
-        syntheticTx.push({
-          id: `tx_${category}_srv_${Date.now()}_${m.id}_in_${Math.random().toString(36).slice(2, 6)}`,
-          timestamp: nowIso,
-          date: record.date,
-          branchId,
-          category,
-          action: m.id === 'repair' ? 'repair_in' : m.id === 'service' ? 'service' : 'in',
-          modelId: m.id,
-          modelName: m.name,
-          quantity: deltaIn,
-          cause: inCause || undefined,
-          performedBy: effectiveActor,
-        });
-      }
-
-      const prevOut = Number(prevRecord?.outStock?.[m.id] || 0);
-      const nextOut = Number(record.outStock?.[m.id] || 0);
-      const deltaOut = nextOut - prevOut;
-      const outCause =
-        (m.id === 'repair' ? record.repairOutCause : record.outCause?.[m.id]) ||
-        record.totalOutCause ||
-        '';
-
-      if (deltaOut !== 0 && !hasNewTxFor(m.id, true)) {
-        syntheticTx.push({
-          id: `tx_${category}_srv_${Date.now()}_${m.id}_out_${Math.random().toString(36).slice(2, 6)}`,
-          timestamp: nowIso,
-          date: record.date,
-          branchId,
-          category,
-          action: m.id === 'repair' ? 'repair_out' : m.id === 'service' ? 'service' : 'out',
-          modelId: m.id,
-          modelName: m.name,
-          quantity: deltaOut,
-          cause: outCause || undefined,
-          performedBy: effectiveActor,
-        });
-      }
-    });
-  }
-
-  const finalTransactions = mergeServerTransactions(mergedTx, syntheticTx).slice(-500);
-  const hasMovementOrRemarks =
-    finalTransactions.length > 0 ||
-    Object.values(record.inStock || {}).some((v) => Number(v || 0) !== 0) ||
-    Object.values(record.outStock || {}).some((v) => Number(v || 0) !== 0) ||
-    Object.values(record.inCause || {}).some((v) => typeof v === 'string' && v.trim() !== '') ||
-    Object.values(record.outCause || {}).some((v) => typeof v === 'string' && v.trim() !== '') ||
-    Boolean(record.totalInCause?.trim()) ||
-    Boolean(record.totalOutCause?.trim()) ||
-    Boolean(record.repairInCause?.trim()) ||
-    Boolean(record.repairOutCause?.trim()) ||
-    Boolean(record.hasManualOpeningOverride);
-  const preserveAuto = Boolean(record.isAutoGenerated && !hasMovementOrRemarks);
-
-  const updatedRecord: DayRecord = {
-    ...record,
-    branchId,
-    isAutoGenerated: preserveAuto,
-    lastModified: preserveAuto
-      ? record.lastModified || prevRecord?.lastModified || nowIso
-      : nowIso,
-    lastModifiedBy: cleanActor || record.lastModifiedBy || prevRecord?.lastModifiedBy,
-    transactions: finalTransactions,
-  };
-
-  assertLedgerOutwardNotNegativeServer(
-    prevRecord,
-    updatedRecord,
-    columns.length > 0 ? columns : cfg.defaultColumns,
-    category
-  );
-
-  const mergedLedgers: Record<string, DayRecord> = {
-    ...allLedgers,
-    [storageKey]: updatedRecord,
-  };
-
-  const writeRes = await writeMetadataValue(
-    cfg.ledgersKey,
-    mergedLedgers,
-    `saveComponentLedger:${category}:${storageKey}`
-  );
-
-  if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
-    mirrorToLocalFile((local) => {
-      local[cfg.localLedgersField] = mergedLedgers;
-    });
-    await logAudit(`SAVE_${category.toUpperCase()}_LEDGER`, {
-      key: storageKey,
-      date: record.date,
-      branchId,
-      performedBy: updatedRecord.lastModifiedBy || 'system',
-    });
-  }
-
-  return {
-    record: updatedRecord,
-    persistedToRemote: writeRes.persistedToRemote,
-    remoteError: writeRes.remoteError,
-  };
-  });
 
   if (!isStrictRemoteRequired() || lockResult.persistedToRemote) {
     const recRes = await reconcileZeroStockAndExcessSerialsServer({
@@ -5984,18 +6895,24 @@ export async function deleteComponentLedger(
   };
   try {
     lockRes = await withDbKeyLock(`meta:${cfg.ledgersKey}`, async () => {
-      const all = await getAllComponentLedgers(category);
-      const existed = Boolean(all[dateKey]);
-      if (existed) {
-        delete all[dateKey];
-      }
+      const [all, columns] = await Promise.all([
+        getAllComponentLedgers(category),
+        getComponentColumns(category).catch(() => cfg.defaultColumns),
+      ]);
+      const delPlan = computeDeleteRecordCascadePlanServer({
+        ledgersMap: all,
+        deleteKey: dateKey,
+        columns: columns.length > 0 ? columns : cfg.defaultColumns,
+        category,
+        stampIso: new Date().toISOString(),
+      });
       const writeRes = await writeMetadataValue(
         cfg.ledgersKey,
-        all,
+        delPlan.nextLedgersMap,
         `deleteComponentLedger:${category}:${dateKey}`
       );
       const success = isStrictRemoteRequired() ? writeRes.persistedToRemote : true;
-      if (success && existed) {
+      if (success && delPlan.existed) {
         try {
           await recordSyncTombstone(
             `${category}_record` as SyncTombstoneEntry['entityType'],
@@ -6011,13 +6928,15 @@ export async function deleteComponentLedger(
       }
       if (!isStrictRemoteRequired() || writeRes.persistedToRemote) {
         mirrorToLocalFile((local) => {
-          const map = local[cfg.localLedgersField];
-          if (map && map[dateKey]) delete map[dateKey];
+          local[cfg.localLedgersField] = delPlan.nextLedgersMap;
         });
       }
       return { success, persistedToRemote: writeRes.persistedToRemote, remoteError: writeRes.remoteError };
     });
   } catch (err: any) {
+    if (err instanceof StockInvariantError || err instanceof ConcurrentWriteConflictError) {
+      throw err;
+    }
     return {
       success: false,
       persistedToRemote: false,
@@ -6811,9 +7730,28 @@ export async function executeVehicleManufacturing(
 
     for (const unit of normalizedUnits) {
       const vehCol = resolveMatchingColumnForFactory(effVehCols, unit.modelId, unit.modelName);
-      const chsCol = resolveMatchingColumnForFactory(effChsCols, vehCol.id, vehCol.name);
-      const mtrCol = resolveMatchingColumnForFactory(effMtrCols, vehCol.id, vehCol.name);
-      const ctlCol = resolveMatchingColumnForFactory(effCtlCols, vehCol.id, vehCol.name);
+      const resolveCompColFromSerialOrVeh = (
+        cols: BatteryColumn[],
+        existingSerial?: BatterySerialItem
+      ) => {
+        if (existingSerial?.modelId) {
+          const sId = String(existingSerial.modelId).trim();
+          const sName = String(existingSerial.modelName || sId).trim();
+          const exactCompCol = cols.find(
+            (c) =>
+              c.id === sId ||
+              c.id.toLowerCase() === sId.toLowerCase() ||
+              c.name.toLowerCase() === sName.toLowerCase()
+          );
+          if (exactCompCol) {
+            return { id: exactCompCol.id, name: exactCompCol.name };
+          }
+        }
+        return resolveMatchingColumnForFactory(cols, vehCol.id, vehCol.name);
+      };
+      const chsCol = resolveCompColFromSerialOrVeh(effChsCols, nextChassisSerials[unit.chassisNo]);
+      const mtrCol = resolveCompColFromSerialOrVeh(effMtrCols, nextMotorSerials[unit.motorNo]);
+      const ctlCol = resolveCompColFromSerialOrVeh(effCtlCols, nextControllerSerials[unit.controllerNo]);
 
       const normalizeLot = (val?: string | null) => {
         const clean = String(val || '')
@@ -7027,6 +7965,45 @@ export async function executeVehicleManufacturing(
     const chassisCascadedRecords = cascadeFactoryLedgerForward(nextChassisLedgers, date, effChsCols, false);
     const motorCascadedRecords = cascadeFactoryLedgerForward(nextMotorLedgers, date, effMtrCols, false);
     const controllerCascadedRecords = cascadeFactoryLedgerForward(nextControllerLedgers, date, effCtlCols, false);
+
+    // Enforce universal non-negative stock invariant across vehicle & all 3 component factory ledgers
+    const mfgLedgerKey = getBatteryRecordKey(FACTORY_BRANCH_ID, date);
+    if (lastVehicleRec) {
+      validateDayRecordInvariantServer(vehicleLedgers[mfgLedgerKey] || null, lastVehicleRec, effVehCols, 'vehicle');
+    }
+    vehicleCascadedRecords.forEach((rec) => {
+      const k = getBatteryRecordKey(FACTORY_BRANCH_ID, rec.date);
+      validateDayRecordInvariantServer(vehicleLedgers[k] || null, rec, effVehCols, 'vehicle', {
+        cascadeSourceDate: date,
+      });
+    });
+    if (lastChassisRec) {
+      validateDayRecordInvariantServer(chassisLedgers[mfgLedgerKey] || null, lastChassisRec, effChsCols, 'chassis');
+    }
+    chassisCascadedRecords.forEach((rec) => {
+      const k = getBatteryRecordKey(FACTORY_BRANCH_ID, rec.date);
+      validateDayRecordInvariantServer(chassisLedgers[k] || null, rec, effChsCols, 'chassis', {
+        cascadeSourceDate: date,
+      });
+    });
+    if (lastMotorRec) {
+      validateDayRecordInvariantServer(motorLedgers[mfgLedgerKey] || null, lastMotorRec, effMtrCols, 'motor');
+    }
+    motorCascadedRecords.forEach((rec) => {
+      const k = getBatteryRecordKey(FACTORY_BRANCH_ID, rec.date);
+      validateDayRecordInvariantServer(motorLedgers[k] || null, rec, effMtrCols, 'motor', {
+        cascadeSourceDate: date,
+      });
+    });
+    if (lastControllerRec) {
+      validateDayRecordInvariantServer(controllerLedgers[mfgLedgerKey] || null, lastControllerRec, effCtlCols, 'controller');
+    }
+    controllerCascadedRecords.forEach((rec) => {
+      const k = getBatteryRecordKey(FACTORY_BRANCH_ID, rec.date);
+      validateDayRecordInvariantServer(controllerLedgers[k] || null, rec, effCtlCols, 'controller', {
+        cascadeSourceDate: date,
+      });
+    });
 
     const firstMfg = createdMfgRecords[0];
     const batchTag =
@@ -7397,7 +8374,7 @@ export async function syncManufacturedVehiclesToFactoryStockServer(options?: {
             otherBranchesTouched.set(oldBranchId, oldRecDate);
             const curAvail = Number(closingByBranch.get(oldBranchId)?.[oldColId] || 0);
             if (closingByBranch.get(oldBranchId)) {
-              closingByBranch.get(oldBranchId)![oldColId] = Math.max(0, curAvail - 1);
+              closingByBranch.get(oldBranchId)![oldColId] = curAvail - 1;
             }
           }
         }
@@ -7563,6 +8540,10 @@ export async function syncManufacturedVehiclesToFactoryStockServer(options?: {
       cascaded.forEach((r) => {
         touchedRecordMap.set(getBatteryRecordKey(bId, r.date), r);
       });
+    });
+
+    touchedRecordMap.forEach((rec, recKey) => {
+      validateDayRecordInvariantServer(vehicleLedgers[recKey] || null, rec, effVehCols, 'vehicle');
     });
 
     // Clean any unreceived pending vehicle transfer entries referencing transferred serials
@@ -8212,6 +9193,32 @@ export async function saveChargerRecord(
   if (typeof branchId !== 'string' || !branchId.trim() || typeof date !== 'string' || !date.trim()) {
     throw new Error('Valid branchId and date are required');
   }
+  if (record && typeof record === 'object') {
+    for (const [modelId, row] of Object.entries(record)) {
+      if (!row || typeof row !== 'object') continue;
+      const r = row as Record<string, any>;
+      if (r.opening !== undefined || r.stock !== undefined) {
+        parseStrictStockInteger(r.opening ?? r.stock, `charger_records.${branchId}.${date}.${modelId}.opening`);
+      }
+      if (r.inward !== undefined || r.in !== undefined) {
+        parseStrictStockInteger(r.inward ?? r.in, `charger_records.${branchId}.${date}.${modelId}.inward`);
+      }
+      if (r.outward !== undefined || r.out !== undefined) {
+        parseStrictStockInteger(r.outward ?? r.out, `charger_records.${branchId}.${date}.${modelId}.outward`, { allowNegative: true });
+      }
+      const openV = Number(r.opening ?? r.stock ?? 0);
+      const inV = Number(r.inward ?? r.in ?? 0);
+      const outAbs = Math.abs(Number(r.outward ?? r.out ?? 0));
+      const closingV = r.closing !== undefined
+        ? parseStrictStockInteger(r.closing, `charger_records.${branchId}.${date}.${modelId}.closing`)
+        : openV + inV - outAbs;
+      if (closingV < 0) {
+        throw new StockInvariantError(
+          `Strict stock rule: charger record "${modelId}" closing stock cannot be negative (${closingV}) on ${date}.`
+        );
+      }
+    }
+  }
 
   return withDbKeyLock('meta:charger_records', async () => {
     const compositeKey = `${branchId}::${date}`;
@@ -8298,6 +9305,32 @@ export async function saveVehicleRecord(
 }> {
   if (typeof branchId !== 'string' || !branchId.trim() || typeof date !== 'string' || !date.trim()) {
     throw new Error('Valid branchId and date are required');
+  }
+  if (record && typeof record === 'object') {
+    for (const [modelId, row] of Object.entries(record)) {
+      if (!row || typeof row !== 'object') continue;
+      const r = row as Record<string, any>;
+      if (r.opening !== undefined || r.stock !== undefined) {
+        parseStrictStockInteger(r.opening ?? r.stock, `vehicle_records.${branchId}.${date}.${modelId}.opening`);
+      }
+      if (r.inward !== undefined || r.in !== undefined) {
+        parseStrictStockInteger(r.inward ?? r.in, `vehicle_records.${branchId}.${date}.${modelId}.inward`);
+      }
+      if (r.outward !== undefined || r.out !== undefined) {
+        parseStrictStockInteger(r.outward ?? r.out, `vehicle_records.${branchId}.${date}.${modelId}.outward`, { allowNegative: true });
+      }
+      const openV = Number(r.opening ?? r.stock ?? 0);
+      const inV = Number(r.inward ?? r.in ?? 0);
+      const outAbs = Math.abs(Number(r.outward ?? r.out ?? 0));
+      const closingV = r.closing !== undefined
+        ? parseStrictStockInteger(r.closing, `vehicle_records.${branchId}.${date}.${modelId}.closing`)
+        : openV + inV - outAbs;
+      if (closingV < 0) {
+        throw new StockInvariantError(
+          `Strict stock rule: vehicle record "${modelId}" closing stock cannot be negative (${closingV}) on ${date}.`
+        );
+      }
+    }
   }
 
   return withDbKeyLock('meta:vehicle_records', async () => {
@@ -8922,6 +9955,38 @@ function validateRestoreSnapshot(rawSnapshot: any): {
         checkSerialNo: isSerialMap,
       });
       presentMeta.set(spec.metaKey, { spec, value: validatedMap });
+    }
+  }
+
+  // Enforce non-negative ledger invariant across restored ledgers of all categories
+  const validateRestoredLedgerMap = (
+    ledgerMap: Record<string, DayRecord> | undefined,
+    cat: StockCategoryId,
+    cols: BatteryColumn[]
+  ) => {
+    if (!ledgerMap || typeof ledgerMap !== 'object') return;
+    for (const rec of Object.values(ledgerMap)) {
+      if (!rec || typeof rec !== 'object') continue;
+      validateDayRecordInvariantServer(null, rec, cols, cat, { disallowLegacyNegative: false });
+    }
+  };
+  validateRestoredLedgerMap(
+    records,
+    'battery',
+    Array.isArray(presentMeta.get('columns')?.value) ? presentMeta.get('columns')!.value : []
+  );
+  const ledgerCatKeys: Array<{ metaKey: string; colsKey: string; cat: StockCategoryId }> = [
+    { metaKey: 'charger_ledgers', colsKey: 'charger_columns', cat: 'charger' },
+    { metaKey: 'vehicle_ledgers', colsKey: 'vehicle_columns', cat: 'vehicle' },
+    { metaKey: 'chassis_ledgers', colsKey: 'chassis_columns', cat: 'chassis' },
+    { metaKey: 'motor_ledgers', colsKey: 'motor_columns', cat: 'motor' },
+    { metaKey: 'controller_ledgers', colsKey: 'controller_columns', cat: 'controller' },
+  ];
+  for (const { metaKey, colsKey, cat } of ledgerCatKeys) {
+    const entry = presentMeta.get(metaKey);
+    if (entry?.value) {
+      const cols = Array.isArray(presentMeta.get(colsKey)?.value) ? presentMeta.get(colsKey)!.value : [];
+      validateRestoredLedgerMap(entry.value, cat, cols);
     }
   }
 
@@ -12083,7 +13148,11 @@ function resolveCategoryColumnKeyServer(
     return 'service';
   }
 
-  return cleanId || columns[0]?.id || 'repair';
+  if (cleanId) return cleanId;
+  if (columns[0]?.id) return columns[0].id;
+  throw new StockInvariantError(
+    `Strict stock rule: cannot resolve inventory column key (modelId="${cleanId}", modelName="${cleanName}", action="${String(action || '')}"). Refusing silent fallback to repair stock.`
+  );
 }
 
 function cascadeBranchLedgerForwardServer(
@@ -12329,7 +13398,7 @@ async function reverseBranchLedgerDeltaServer(input: {
 
   const lockKeys =
     category === 'battery'
-      ? ['battery_ledgers:admin_undo']
+      ? [`battery_ledgers:branch:${branchId}`, 'battery_ledgers:admin_undo']
       : category === 'charger'
       ? ['atomic:charger_box_store', 'meta:charger_ledgers']
       : category === 'vehicle'
@@ -12425,7 +13494,7 @@ async function reverseBranchLedgerDeltaServer(input: {
       if (reverseDirection === 'in') {
         const curIn = Number(nextInStock[colKey] || 0);
         if (curIn > 0) didReverseDelta = true;
-        const updatedIn = Math.max(0, curIn - qty);
+        const updatedIn = curIn - qty;
         nextInStock[colKey] = updatedIn;
         if (updatedIn === 0) {
           if (colKey === 'repair') nextRepairInCause = '';
@@ -12440,7 +13509,7 @@ async function reverseBranchLedgerDeltaServer(input: {
             const cell = nextColourLedger[colKey][matchedKey] || { opening: 0, in: 0, out: 0 };
             nextColourLedger[colKey][matchedKey] = {
               opening: Number(cell.opening || 0),
-              in: Math.max(0, Number(cell.in || 0) - qty),
+              in: Number(cell.in || 0) - qty,
               out: Number(cell.out || 0),
             };
           }
@@ -12524,21 +13593,18 @@ async function reverseBranchLedgerDeltaServer(input: {
       lastModifiedBy: 'admin',
     };
 
-    const nextMap: Record<string, DayRecord> = {
-      ...ledgersMap,
-      [storageKey]: updatedRecord,
-    };
-
-    const cascaded = cascadeBranchLedgerForwardServer(
-      nextMap,
+    const simUndo = simulateAndValidateBranchLedgerCascadeServer({
+      ledgersMap,
       branchId,
-      date,
+      editedRecord: updatedRecord,
+      prevRecord: existing,
       columns,
-      category === 'vehicle',
-      nowIso,
-      category === 'battery'
-    );
-    const updatedRecords = [updatedRecord, ...cascaded];
+      category,
+      stampIso: nowIso,
+      includeLeadAcid: category === 'battery',
+    });
+    const nextMap = simUndo.nextLedgersMap;
+    const updatedRecords = [simUndo.updatedRecord, ...simUndo.cascadedRecords];
 
     if (category === 'battery') {
       const writePayload = updatedRecords.map((rec) => ({
@@ -12657,16 +13723,16 @@ async function applyBranchLedgerDeltaServer(input: {
     return { updatedRecords: [], persistedToRemote: isRemoteDbConfigured() };
   }
 
-  const lockKey =
+  const lockKeys =
     category === 'battery'
-      ? 'battery_ledgers:admin_undo'
+      ? [`battery_ledgers:branch:${branchId}`, 'battery_ledgers:admin_undo']
       : category === 'charger'
-      ? 'meta:charger_ledgers'
+      ? ['meta:charger_ledgers']
       : category === 'vehicle'
-      ? 'meta:vehicle_ledgers'
-      : `meta:${COMPONENT_META_KEYS[isFactoryComponentCategory(category) ? category : 'chassis'].ledgersKey}`;
+      ? ['meta:vehicle_ledgers']
+      : [`meta:${COMPONENT_META_KEYS[isFactoryComponentCategory(category) ? category : 'chassis'].ledgersKey}`];
 
-  return withDbKeyLock(lockKey, async () => {
+  return withOrderedDbKeyLocks(lockKeys, async () => {
     const { ledgersMap, columns } = await getCategoryLedgersAndColumnsServer(category);
     const storageKey = getBatteryRecordKey(branchId, date);
     const nowIso = new Date().toISOString();
@@ -12879,21 +13945,18 @@ async function applyBranchLedgerDeltaServer(input: {
       lastModifiedBy: input.performedBy || 'admin',
     };
 
-    const nextMap: Record<string, DayRecord> = {
-      ...ledgersMap,
-      [storageKey]: updatedRecord,
-    };
-
-    const cascaded = cascadeBranchLedgerForwardServer(
-      nextMap,
+    const simApply = simulateAndValidateBranchLedgerCascadeServer({
+      ledgersMap,
       branchId,
-      date,
+      editedRecord: updatedRecord,
+      prevRecord: ledgersMap[storageKey] || null,
       columns,
-      category === 'vehicle',
-      nowIso,
-      category === 'battery'
-    );
-    const updatedRecords = [updatedRecord, ...cascaded];
+      category,
+      stampIso: nowIso,
+      includeLeadAcid: category === 'battery',
+    });
+    const nextMap = simApply.nextLedgersMap;
+    const updatedRecords = [simApply.updatedRecord, ...simApply.cascadedRecords];
 
     if (category === 'battery') {
       const writePayload = updatedRecords.map((rec) => ({
@@ -15722,11 +16785,10 @@ export async function adminDeleteBranchTransferWithUndo(
         }
 
         // Reverse source branch outward ledger delta on the transfer date without removing audit history
-        const nextLedgers = { ...store.chargerLedgers };
         const ledgerDate = target.date || getIndianTodayDateServer();
         const ledgerKey = getBatteryRecordKey(target.fromBranchId, ledgerDate);
         const baseLedger = buildOrCarryForwardChargerLedger(
-          nextLedgers,
+          store.chargerLedgers,
           target.fromBranchId,
           ledgerDate,
           store.chargerColumns
@@ -15761,7 +16823,16 @@ export async function adminDeleteBranchTransferWithUndo(
             },
           ].slice(-500),
         };
-        nextLedgers[ledgerKey] = updatedLedger;
+        const simBoxUndo = simulateAndValidateBranchLedgerCascadeServer({
+          ledgersMap: store.chargerLedgers,
+          branchId: target.fromBranchId,
+          editedRecord: updatedLedger,
+          prevRecord: store.chargerLedgers[ledgerKey] || null,
+          columns: store.chargerColumns,
+          category: 'charger',
+          stampIso: nowIso,
+        });
+        const nextLedgers = simBoxUndo.nextLedgersMap;
 
         const candidateBox: ChargerBox = {
           ...box,
@@ -27423,7 +28494,7 @@ function planFullDiscrepancyCleanupAndUndo(
         appliedOnDate = true;
       } else if (appliedOnDate && iso > targetIso) {
         rec.stock = { ...(rec.stock || {}) };
-        rec.stock[colId] = Math.max(0, Number(rec.stock[colId] || 0) + deltaAmount);
+        rec.stock[colId] = Number(rec.stock[colId] || 0) + deltaAmount;
         rec.lastModified = nowIso;
         changedLedgerKeysByCategory[cat].add(k);
       }
@@ -30310,16 +31381,17 @@ function buildOrCarryForwardChargerLedger(
   const inCause: Record<string, string> = {};
   const outStock: Record<string, number> = {};
   const outCause: Record<string, string> = {};
+  const colIds = Array.from(new Set([...cols.map((c) => c.id), 'repair', 'service']));
   const prev = branchEntries.length > 0 ? branchEntries[branchEntries.length - 1] : null;
-  cols.forEach((c) => {
+  colIds.forEach((colId) => {
     const closing = prev
-      ? Number(prev.stock?.[c.id] || 0) + Number(prev.inStock?.[c.id] || 0) + Number(prev.outStock?.[c.id] || 0)
+      ? Number(prev.stock?.[colId] || 0) + Number(prev.inStock?.[colId] || 0) + Number(prev.outStock?.[colId] || 0)
       : 0;
-    stock[c.id] = Math.max(0, closing);
-    inStock[c.id] = 0;
-    inCause[c.id] = '';
-    outStock[c.id] = 0;
-    outCause[c.id] = '';
+    stock[colId] = closing;
+    inStock[colId] = 0;
+    inCause[colId] = '';
+    outStock[colId] = 0;
+    outCause[colId] = '';
   });
   return {
     date: targetDate,
@@ -31602,7 +32674,16 @@ export async function outwardChargerBox(
         },
       ].slice(-500),
     };
-    const nextLedgers = { ...store.chargerLedgers, [ledgerKey]: updatedLedger };
+    const simOutward = simulateAndValidateBranchLedgerCascadeServer({
+      ledgersMap: store.chargerLedgers,
+      branchId: sourceBranchId,
+      editedRecord: updatedLedger,
+      prevRecord: store.chargerLedgers[ledgerKey] || null,
+      columns: store.chargerColumns,
+      category: 'charger',
+      stampIso: now,
+    });
+    const nextLedgers = simOutward.nextLedgersMap;
 
     let createdTransfer: BranchTransfer | undefined;
     let nextTransfers = store.branchTransfers;
@@ -31754,6 +32835,114 @@ export async function outwardChargerBox(
     ...out.value,
     persistedToRemote: out.persistedToRemote,
     remoteError: out.remoteError,
+  };
+}
+
+export interface NegativeStockDiagnosticFinding {
+  category: StockCategoryId;
+  branchId: string;
+  date: string;
+  recordKey: string;
+  columnId: string;
+  columnLabel: string;
+  opening: number;
+  inStock: number;
+  outStock: number;
+  closing: number;
+  negativeFields: Array<'opening' | 'inStock' | 'outStock_positive' | 'closing'>;
+  lastModified?: string;
+  lastModifiedBy?: string;
+  hasManualOpeningOverride?: boolean;
+  transactions: StockTransactionEntry[];
+}
+
+export interface NegativeStockDiagnosticReport {
+  generatedAt: string;
+  readOnly: true;
+  totalNegativeEntries: number;
+  byCategory: Record<StockCategoryId, number>;
+  byBranch: Record<string, number>;
+  findings: NegativeStockDiagnosticFinding[];
+}
+
+export async function scanNegativeStockDiagnosticsServer(): Promise<NegativeStockDiagnosticReport> {
+  const categories: StockCategoryId[] = ['battery', 'charger', 'vehicle', 'chassis', 'motor', 'controller'];
+  const findings: NegativeStockDiagnosticFinding[] = [];
+  const byCategory: Record<StockCategoryId, number> = {
+    battery: 0,
+    charger: 0,
+    vehicle: 0,
+    chassis: 0,
+    motor: 0,
+    controller: 0,
+  };
+  const byBranch: Record<string, number> = {};
+
+  const loaded = await Promise.all(categories.map((cat) => getCategoryLedgersAndColumnsServer(cat)));
+
+  categories.forEach((category, idx) => {
+    const { ledgersMap, columns } = loaded[idx];
+    const sortedEntries = Object.entries(ledgersMap || {}).sort(([, a], [, b]) =>
+      toIsoDateServer(a?.date || '').localeCompare(toIsoDateServer(b?.date || ''))
+    );
+
+    for (const [recKey, rec] of sortedEntries) {
+      if (!rec || !rec.date) continue;
+      const branchId = (rec.branchId || parseBatteryRecordKey(recKey).branchId || DEFAULT_BRANCH_ID).trim();
+      const colIds = new Set<string>([
+        ...columns.map((c) => c.id),
+        'repair',
+        'service',
+        ...(category === 'battery' ? [LEAD_ACID_BATTERY_COL_ID] : []),
+        ...Object.keys(rec.stock || {}),
+        ...Object.keys(rec.inStock || {}),
+        ...Object.keys(rec.outStock || {}),
+      ]);
+
+      for (const colId of colIds) {
+        if (!colId) continue;
+        const opening = Number(rec.stock?.[colId] || 0);
+        const inStock = Number(rec.inStock?.[colId] || 0);
+        const outStock = Number(rec.outStock?.[colId] || 0);
+        const closing = opening + inStock + outStock;
+        const negativeFields: NegativeStockDiagnosticFinding['negativeFields'] = [];
+        if (opening < 0) negativeFields.push('opening');
+        if (inStock < 0) negativeFields.push('inStock');
+        if (outStock > 0) negativeFields.push('outStock_positive');
+        if (closing < 0) negativeFields.push('closing');
+
+        if (negativeFields.length > 0) {
+          byCategory[category] += 1;
+          byBranch[branchId] = (byBranch[branchId] || 0) + 1;
+          findings.push({
+            category,
+            branchId,
+            date: rec.date,
+            recordKey: recKey,
+            columnId: colId,
+            columnLabel: resolveColumnLabelForInvariant(colId, columns, category),
+            opening,
+            inStock,
+            outStock,
+            closing,
+            negativeFields,
+            lastModified: rec.lastModified,
+            lastModifiedBy: rec.lastModifiedBy,
+            hasManualOpeningOverride: Boolean(rec.hasManualOpeningOverride),
+            transactions: Array.isArray(rec.transactions) ? [...rec.transactions] : [],
+          });
+        }
+      }
+    }
+  });
+
+  return {
+    generatedAt: new Date().toISOString(),
+    readOnly: true,
+    totalNegativeEntries: findings.length,
+    byCategory,
+    byBranch,
+    findings,
   };
 }
 

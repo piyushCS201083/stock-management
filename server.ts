@@ -142,6 +142,7 @@ import {
   createAndInwardChargerBox,
   bulkInwardChargerExcel,
   outwardChargerBox,
+  scanNegativeStockDiagnosticsServer,
   closeDbPool,
 } from './server/db.ts';
 import {
@@ -2098,6 +2099,63 @@ app.get('/api/admin/backup-schedule', requireAdmin, async (_req, res) => {
   }
 });
 
+app.get('/api/admin/diagnostics/negative-stock', requireAdmin, async (_req, res) => {
+  try {
+    const report = await scanNegativeStockDiagnosticsServer();
+    res.json({ success: true, ...report, ...getDbResponseMeta() });
+  } catch (err: any) {
+    res.status(500).json({ success: false, ...getDbResponseMeta(), error: err?.message || 'Diagnostic scan failed' });
+  }
+});
+
+function extractWriteRequestOptions(req: express.Request): {
+  clientRequestId?: string;
+  expectedLastModified?: string;
+} {
+  const headerReqId =
+    typeof req.headers['x-idempotency-key'] === 'string'
+      ? req.headers['x-idempotency-key'].trim()
+      : '';
+  const bodyReqId =
+    typeof req.body?.clientRequestId === 'string' ? req.body.clientRequestId.trim() : '';
+  const headerExpectedLm =
+    typeof req.headers['x-expected-last-modified'] === 'string'
+      ? req.headers['x-expected-last-modified'].trim()
+      : '';
+  const bodyExpectedLm =
+    typeof req.body?.expectedLastModified === 'string'
+      ? req.body.expectedLastModified.trim()
+      : '';
+  return {
+    ...(headerReqId || bodyReqId ? { clientRequestId: headerReqId || bodyReqId } : {}),
+    ...(headerExpectedLm || bodyExpectedLm
+      ? { expectedLastModified: headerExpectedLm || bodyExpectedLm }
+      : {}),
+  };
+}
+
+function sendRouteError(res: express.Response, err: any, defaultStatus = 500) {
+  const status =
+    err?.statusCode === 409
+      ? 409
+      : err?.statusCode === 503
+      ? 503
+      : err?.statusCode === 400
+      ? 400
+      : err?.statusCode === 403
+      ? 403
+      : err?.statusCode === 404
+      ? 404
+      : defaultStatus;
+  return res.status(status).json({
+    success: false,
+    ...getDbResponseMeta(),
+    error: err?.message || 'Operation failed',
+    ...(err?.code ? { code: err.code } : {}),
+    ...(err?.details ? { details: err.details } : {}),
+  });
+}
+
 // Stock Records CRUD (Branch-Scoped & Category-Scoped, supports ?since=&page=&limit=&branchId=&search=)
 app.get('/api/records', requireBranchAccess, requireBranchCategory('battery'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
@@ -2181,7 +2239,8 @@ app.post('/api/records', requireBranchAccess, requireBranchCategory('battery'), 
     if (!isBranchAllowed(req.branchAccess, targetBranch)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
-    const result = await saveRecordWithStatus(record, req.branchAccess?.loginId);
+    const writeOpts = extractWriteRequestOptions(req);
+    const result = await saveRecordWithStatus(record, req.branchAccess?.loginId, writeOpts);
     const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
@@ -2193,20 +2252,27 @@ app.post('/api/records', requireBranchAccess, requireBranchCategory('battery'), 
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
     }
-    broadcastRealtime('RECORD_UPDATED', result.record, [targetBranch]);
+    const updatedList =
+      Array.isArray((result as any).updatedRecords) && (result as any).updatedRecords.length > 0
+        ? (result as any).updatedRecords
+        : [result.record];
+    updatedList.forEach((rec: any) => {
+      broadcastRealtime('RECORD_UPDATED', rec, [rec?.branchId || targetBranch]);
+    });
     (result.reconciledDeletedSerials || []).forEach((sn) => {
       broadcastRealtime('SERIAL_DELETED', { serialNo: sn }, [targetBranch]);
     });
     res.json({
       success: true,
       data: result.record,
+      updatedRecords: updatedList,
       reconciledDeletedSerials: result.reconciledDeletedSerials,
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    return sendRouteError(res, err, 500);
   }
 });
 
@@ -2240,7 +2306,7 @@ app.delete('/api/records/:date', requireBranchAccess, requireBranchCategory('bat
       remoteError: delRes.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    return sendRouteError(res, err, 500);
   }
 });
 
@@ -2804,7 +2870,8 @@ app.post('/api/charger-records', requireBranchAccess, requireBranchCategory('cha
     if (!isBranchAllowed(req.branchAccess, targetBranch)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
-    const result = await saveChargerLedgerWithStatus(record, req.branchAccess?.loginId);
+    const writeOpts = extractWriteRequestOptions(req);
+    const result = await saveChargerLedgerWithStatus(record, req.branchAccess?.loginId, writeOpts);
     const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
@@ -2816,20 +2883,27 @@ app.post('/api/charger-records', requireBranchAccess, requireBranchCategory('cha
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
     }
-    broadcastRealtime('CHARGER_RECORD_UPDATED', result.record, [targetBranch]);
+    const updatedList =
+      Array.isArray((result as any).updatedRecords) && (result as any).updatedRecords.length > 0
+        ? (result as any).updatedRecords
+        : [result.record];
+    updatedList.forEach((rec: any) => {
+      broadcastRealtime('CHARGER_RECORD_UPDATED', rec, [rec?.branchId || targetBranch]);
+    });
     (result.reconciledDeletedSerials || []).forEach((sn) => {
       broadcastRealtime('CHARGER_SERIAL_DELETED', { serialNo: sn }, [targetBranch]);
     });
     res.json({
       success: true,
       data: result.record,
+      updatedRecords: updatedList,
       reconciledDeletedSerials: result.reconciledDeletedSerials,
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    return sendRouteError(res, err, 500);
   }
 });
 
@@ -2863,7 +2937,7 @@ app.delete('/api/charger-records/:date', requireBranchAccess, requireBranchCateg
       remoteError: delRes.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    return sendRouteError(res, err, 500);
   }
 });
 
@@ -3427,7 +3501,8 @@ app.post('/api/vehicle-records', requireBranchAccess, requireBranchCategory('veh
     if (!isBranchAllowed(req.branchAccess, targetBranch)) {
       return res.status(403).json({ success: false, error: 'Access denied for this branch' });
     }
-    const result = await saveVehicleLedgerWithStatus(record, req.branchAccess?.loginId);
+    const writeOpts = extractWriteRequestOptions(req);
+    const result = await saveVehicleLedgerWithStatus(record, req.branchAccess?.loginId, writeOpts);
     const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
     if (remoteRequired && !result.persistedToRemote) {
@@ -3439,20 +3514,27 @@ app.post('/api/vehicle-records', requireBranchAccess, requireBranchCategory('veh
         error: result.remoteError || 'Remote database write failed; queued for retry',
       });
     }
-    broadcastRealtime('VEHICLE_RECORD_UPDATED', result.record, [targetBranch]);
+    const updatedList =
+      Array.isArray((result as any).updatedRecords) && (result as any).updatedRecords.length > 0
+        ? (result as any).updatedRecords
+        : [result.record];
+    updatedList.forEach((rec: any) => {
+      broadcastRealtime('VEHICLE_RECORD_UPDATED', rec, [rec?.branchId || targetBranch]);
+    });
     (result.reconciledDeletedSerials || []).forEach((sn) => {
       broadcastRealtime('VEHICLE_SERIAL_DELETED', { serialNo: sn }, [targetBranch]);
     });
     res.json({
       success: true,
       data: result.record,
+      updatedRecords: updatedList,
       reconciledDeletedSerials: result.reconciledDeletedSerials,
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    return sendRouteError(res, err, 500);
   }
 });
 
@@ -3486,7 +3568,7 @@ app.delete('/api/vehicle-records/:date', requireBranchAccess, requireBranchCateg
       remoteError: delRes.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    return sendRouteError(res, err, 500);
   }
 });
 
@@ -3769,7 +3851,7 @@ app.post('/api/chargers', requireBranchAccess, requireBranchCategory('charger'),
       remoteError: saved.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    return sendRouteError(res, err, 500);
   }
 });
 
@@ -3820,7 +3902,7 @@ app.post('/api/vehicles', requireBranchAccess, requireBranchCategory('vehicle'),
       remoteError: saved.remoteError,
     });
   } catch (err: any) {
-    res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+    return sendRouteError(res, err, 500);
   }
 });
 
@@ -3902,10 +3984,12 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           return res.status(400).json({ success: false, error: 'Date is required' });
         }
         const normalizedRecord = { ...record, branchId: FACTORY_BRANCH_ID };
+        const writeOpts = extractWriteRequestOptions(req);
         const result = await saveComponentLedgerWithStatus(
           componentCategory,
           normalizedRecord,
-          req.branchAccess?.loginId
+          req.branchAccess?.loginId,
+          writeOpts
         );
         const dbMeta = getDbResponseMeta();
         const remoteRequired = isStrictRemoteRequired();
@@ -3918,20 +4002,27 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
             error: result.remoteError || 'Remote database write failed; queued for retry',
           });
         }
-        broadcastRealtime(`${upperPrefix}_RECORD_UPDATED`, result.record, [FACTORY_BRANCH_ID]);
+        const updatedList =
+          Array.isArray((result as any).updatedRecords) && (result as any).updatedRecords.length > 0
+            ? (result as any).updatedRecords
+            : [result.record];
+        updatedList.forEach((rec: any) => {
+          broadcastRealtime(`${upperPrefix}_RECORD_UPDATED`, rec, [FACTORY_BRANCH_ID]);
+        });
         (result.reconciledDeletedSerials || []).forEach((sn) => {
           broadcastRealtime(`${upperPrefix}_SERIAL_DELETED`, { serialNo: sn }, [FACTORY_BRANCH_ID]);
         });
         res.json({
           success: true,
           data: result.record,
+          updatedRecords: updatedList,
           reconciledDeletedSerials: result.reconciledDeletedSerials,
           ...dbMeta,
           persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
           remoteError: result.remoteError,
         });
       } catch (err: any) {
-        res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : err?.statusCode === 400 ? 400 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+        return sendRouteError(res, err, 500);
       }
     }
   );
@@ -3969,7 +4060,7 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
           remoteError: delRes.remoteError,
         });
       } catch (err: any) {
-        res.status(err?.statusCode === 409 ? 409 : err?.statusCode === 503 ? 503 : 500).json({ success: false, ...getDbResponseMeta(), error: err.message });
+        return sendRouteError(res, err, 500);
       }
     }
   );
