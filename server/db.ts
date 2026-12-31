@@ -25,6 +25,7 @@ import type {
   DuplicateMovementCandidate,
   DuplicateMovementDetails,
   ManufacturingRecord,
+  MissingSerialDetails,
   ReconciliationActionability,
   ReconciliationCorrectionAction,
   ReconciliationCorrectionAuditRecord,
@@ -21101,7 +21102,7 @@ export async function generateReconciliationReport(
           : item.discrepancyType === 'negative_stock'
           ? 'Automatic correction is unavailable for negative closing stock. Inspect inward/outward ledger entries manually.'
           : item.discrepancyType === 'missing_serial'
-          ? 'Automatic correction is unavailable for missing serial master records. Verify and enter the physical serial number manually.'
+          ? 'Automatic correction is unavailable for missing serial master records. Review details below to enter/register the physical serial number or remove the stale reference.'
           : item.discrepancyType === 'stock_quantity_mismatch'
           ? 'Automatic correction is unavailable for ambiguous stock quantity mismatches. Confirm which units match physical inventory.'
           : 'Automatic correction is unavailable for this discrepancy. Manual admin investigation is required.')
@@ -22054,12 +22055,13 @@ export async function generateReconciliationReport(
       for (const sn of serialTokens) {
         const master = lookup.get(sn);
         if (!master) {
+          const itemModelName = item.modelName || resolveModelLabel(item.modelId, cols, cat);
           pushItem({
             discrepancyType: 'missing_serial',
             severity: item.received ? 'warning' : 'critical',
             category: cat,
             modelId: item.modelId,
-            modelName: item.modelName || resolveModelLabel(item.modelId, cols, cat),
+            modelName: itemModelName,
             serialNo: sn,
             currentLocation: item.received ? trf.toBranchId : trf.fromBranchId,
             expectedLocation: trf.toBranchId,
@@ -22068,6 +22070,19 @@ export async function generateReconciliationReport(
             description: `Transfer "${trf.id}" references serial "${sn}" which is missing from ${cat} serial master records.`,
             relatedTransactionRef: trf.id,
             eventDate: trf.date || null,
+            missingSerialDetails: {
+              sourceType: 'branch_transfer',
+              refId: trf.id,
+              refLabel: `Transfer ${trf.id}`,
+              missingSerialNo: sn,
+              branchId: item.received ? trf.toBranchId : trf.fromBranchId,
+              modelId: item.modelId,
+              modelName: itemModelName,
+              eventDate: trf.date || null,
+              fromBranchId: trf.fromBranchId,
+              toBranchId: trf.toBranchId,
+              transferReceived: Boolean(item.received),
+            },
           });
           continue;
         }
@@ -22207,12 +22222,13 @@ export async function generateReconciliationReport(
         if (!sn) return;
         const master = chgLookup.get(sn);
         if (!master) {
+          const boxModelName = box.modelName || resolveModelLabel(box.modelId, chgCols, 'charger');
           pushItem({
             discrepancyType: 'missing_serial',
             severity: 'warning',
             category: 'charger',
             modelId: box.modelId,
-            modelName: box.modelName || resolveModelLabel(box.modelId, chgCols, 'charger'),
+            modelName: boxModelName,
             serialNo: sn,
             currentLocation: box.branchId,
             expectedLocation: box.branchId,
@@ -22221,6 +22237,17 @@ export async function generateReconciliationReport(
             description: `Charger box "${box.boxCode}" lists serial "${sn}", which is missing from charger serial master records.`,
             relatedTransactionRef: box.id,
             eventDate: box.inwardDate || null,
+            missingSerialDetails: {
+              sourceType: 'charger_box',
+              refId: box.id,
+              refLabel: `Charger Box ${box.boxCode} (${box.id})`,
+              missingSerialNo: sn,
+              branchId: box.branchId,
+              modelId: box.modelId,
+              modelName: boxModelName,
+              eventDate: box.inwardDate || null,
+              boxCode: box.boxCode,
+            },
           });
         } else if (master.boxId && master.boxId !== box.id) {
           pushItem({
@@ -22266,6 +22293,21 @@ export async function generateReconciliationReport(
           description: `Manufacturing log "${mfg.id}" created vehicle "${vsn}", which is missing from vehicle serial master records.`,
           relatedTransactionRef: mfg.id,
           eventDate: mfg.date || null,
+          missingSerialDetails: {
+            sourceType: 'manufacturing_log',
+            refId: mfg.id,
+            refLabel: `Manufacturing Log ${mfg.id}`,
+            missingSerialNo: vsn,
+            branchId: mfg.branchId || FACTORY_BRANCH_ID,
+            modelId: mfg.modelId,
+            modelName: mfg.modelName || mfg.modelId,
+            eventDate: mfg.date || null,
+            colour: mfg.colour,
+            chassisNo: mfg.chassisNo,
+            motorNo: mfg.motorNo,
+            controllerNo: mfg.controllerNo,
+            performedBy: mfg.performedBy,
+          },
         });
       }
     });
@@ -23581,6 +23623,838 @@ export async function resolveDuplicateMovementDiscrepancy(options: {
       category,
       removedTxId: matchedCandidate.txId,
       mode,
+      persistedToRemote,
+    };
+  });
+}
+
+export async function resolveMissingSerialDiscrepancy(options: {
+  reportId: string;
+  discrepancyId: string;
+  expectedSnapshotVersion?: string;
+  resolutionMode: 'remove_reference' | 'register_serial';
+  manualSerialNo?: string;
+  confirmedByAdmin: boolean;
+  adminUserId: string;
+  reason?: string;
+}): Promise<{
+  correctionAudit: ReconciliationCorrectionAuditRecord;
+  reportId: string;
+  discrepancyId: string;
+  category: StockCategoryId;
+  resolutionMode: 'remove_reference' | 'register_serial';
+  serialNo: string;
+  persistedToRemote: boolean;
+}> {
+  if (!options.adminUserId || !options.adminUserId.trim()) {
+    throw new ReconciliationValidationError('Authenticated admin user ID is required.');
+  }
+  if (options.confirmedByAdmin !== true) {
+    throw new ReconciliationValidationError(
+      'Explicit admin confirmation (confirmedByAdmin: true) is required to resolve missing serial discrepancies.'
+    );
+  }
+  const reportId = String(options.reportId || '').trim();
+  const discrepancyId = String(options.discrepancyId || '').trim();
+  const expectedSnapshotVersion = options.expectedSnapshotVersion
+    ? String(options.expectedSnapshotVersion).trim()
+    : undefined;
+  const resolutionMode = options.resolutionMode;
+
+  if (!reportId || !discrepancyId) {
+    throw new ReconciliationValidationError('reportId and discrepancyId are required.');
+  }
+  if (resolutionMode !== 'remove_reference' && resolutionMode !== 'register_serial') {
+    throw new ReconciliationValidationError(
+      'resolutionMode must be either "remove_reference" or "register_serial".'
+    );
+  }
+
+  const cachedReport = getCachedReconciliationReport(reportId);
+  if (!cachedReport) {
+    throw new ReconciliationStaleReportError(
+      `Reconciliation report "${reportId}" was not found or has expired. Refresh the report before retrying.`
+    );
+  }
+  if (expectedSnapshotVersion && cachedReport.snapshotVersion !== expectedSnapshotVersion) {
+    throw new ReconciliationStaleReportError(
+      'Reconciliation snapshot version does not match the report. Refresh the report before retrying.'
+    );
+  }
+
+  const targetItem = cachedReport.itemsById.get(discrepancyId);
+  if (!targetItem) {
+    throw new ReconciliationValidationError(
+      `Discrepancy "${discrepancyId}" does not exist in reconciliation report "${reportId}".`
+    );
+  }
+  if (targetItem.discrepancyType !== 'missing_serial' || !targetItem.missingSerialDetails) {
+    throw new ReconciliationValidationError(
+      `Discrepancy "${discrepancyId}" does not reference an individual manufacturing log, charger box, or transfer.`
+    );
+  }
+
+  const details = targetItem.missingSerialDetails;
+  const origNormSerial = String(details.missingSerialNo || '').trim().toUpperCase();
+  const finalSerialNo =
+    resolutionMode === 'register_serial'
+      ? String(options.manualSerialNo ?? details.missingSerialNo ?? '')
+          .trim()
+          .toUpperCase()
+      : origNormSerial;
+
+  if (resolutionMode === 'register_serial' && !finalSerialNo) {
+    throw new ReconciliationValidationError(
+      'Please enter a valid physical serial number before registering the missing master record.'
+    );
+  }
+  if (resolutionMode === 'register_serial' && isSyntheticSerialToken(finalSerialNo)) {
+    throw new ReconciliationValidationError(
+      `"${finalSerialNo}" looks like a synthetic/placeholder token. Enter the actual physical serial number.`
+    );
+  }
+
+  const category = targetItem.category;
+  const catLocks = getCategoryLockKeysForReconciliation(category);
+  const refMetaKey =
+    details.sourceType === 'manufacturing_log'
+      ? 'manufacturing_logs'
+      : details.sourceType === 'charger_box'
+      ? 'charger_boxes'
+      : 'branch_transfers';
+  const refLockKey =
+    details.sourceType === 'charger_box' ? 'atomic:charger_box_store' : `meta:${refMetaKey}`;
+
+  const lockKeys = Array.from(
+    new Set([
+      refLockKey,
+      ...(details.sourceType === 'charger_box' ? ['meta:charger_boxes'] : []),
+      ...(resolutionMode === 'register_serial' || details.sourceType === 'charger_box'
+        ? [catLocks.serialLockKey]
+        : []),
+    ])
+  );
+
+  const correctedAt = new Date().toISOString();
+  const eventDateStr =
+    details.eventDate && /^\d{2}-\d{2}-\d{4}$/.test(details.eventDate.trim())
+      ? details.eventDate.trim()
+      : getIndianTodayDateServer();
+  const correctionId = `corr_miss_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const adminReason =
+    options.reason?.trim() ||
+    (resolutionMode === 'remove_reference'
+      ? `Manual admin removal of stale missing-serial reference "${origNormSerial}" from ${details.refLabel}.`
+      : `Manual admin registration of missing physical serial "${finalSerialNo}" linked to ${details.refLabel}.`);
+
+  return withOrderedDbKeyLocks(lockKeys, async () => {
+    await assertRemoteDbReadyIfConfigured();
+
+    const alreadyApplied = await checkDuplicateCorrectionAuditExists(reportId, discrepancyId);
+    if (alreadyApplied) {
+      throw new ReconciliationConflictError(
+        `Discrepancy "${discrepancyId}" from report "${reportId}" has already been resolved.`
+      );
+    }
+
+    const buildAudit = (
+      originalValues: Record<string, any>,
+      correctedValues: Record<string, any>
+    ): ReconciliationCorrectionAuditRecord => ({
+      correctionId,
+      reportId,
+      discrepancyId,
+      category,
+      modelId: details.modelId,
+      modelName: details.modelName,
+      serialNo: finalSerialNo || origNormSerial,
+      action:
+        resolutionMode === 'remove_reference'
+          ? 'remove_missing_serial_reference'
+          : 'register_missing_serial_master',
+      originalValues,
+      correctedValues,
+      adminUserId: options.adminUserId.trim(),
+      approvedAt: correctedAt,
+      correctedAt,
+      reason: adminReason,
+      relatedTransactionRef: details.refId,
+      snapshotVersion: cachedReport.snapshotVersion,
+    });
+
+    const buildNewMasterSerial = (
+      mfgLog?: ManufacturingRecord,
+      box?: ChargerBox
+    ): BatterySerialItem => {
+      const targetBranch =
+        (details.sourceType === 'manufacturing_log'
+          ? mfgLog?.branchId || details.branchId || FACTORY_BRANCH_ID
+          : details.sourceType === 'charger_box'
+          ? box?.branchId || details.branchId
+          : details.branchId) || DEFAULT_BRANCH_ID;
+      const evtCause =
+        details.sourceType === 'manufacturing_log'
+          ? 'manufactured'
+          : details.sourceType === 'branch_transfer' && details.transferReceived
+          ? 'transfer_in'
+          : 'inward';
+      return {
+        serialNo: finalSerialNo,
+        modelId: (mfgLog?.modelId || box?.modelId || details.modelId).trim(),
+        modelName: (mfgLog?.modelName || box?.modelName || details.modelName).trim(),
+        branchId: targetBranch,
+        status: 'in_stock',
+        inwardDate: eventDateStr,
+        inwardCause: evtCause,
+        inwardBy: options.adminUserId.trim(),
+        lastUpdatedBy: options.adminUserId.trim(),
+        lastModified: correctedAt,
+        updatedAt: correctedAt,
+        ...(details.sourceType === 'charger_box' && (box?.id || details.refId)
+          ? { boxId: box?.id || details.refId, boxCode: box?.boxCode || details.boxCode }
+          : {}),
+        ...(category === 'vehicle'
+          ? {
+              batchNo: mfgLog?.colour || details.colour,
+              chassisNo: mfgLog?.chassisNo || details.chassisNo || finalSerialNo,
+              motorNo: mfgLog?.motorNo || details.motorNo,
+              controllerNo: mfgLog?.controllerNo || details.controllerNo,
+            }
+          : {}),
+        history: [
+          {
+            id: `evt_recon_miss_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            timestamp: correctedAt,
+            date: eventDateStr,
+            type: 'in',
+            cause: evtCause,
+            branchId: targetBranch,
+            performedBy: options.adminUserId.trim(),
+            notes: `Manually registered via reconciliation from ${details.refLabel}`,
+          },
+        ],
+      };
+    };
+
+    const computeMfgMutation = (
+      origLogs: Record<string, ManufacturingRecord>
+    ): {
+      nextLogs: Record<string, ManufacturingRecord>;
+      origEntry: ManufacturingRecord;
+      updatedEntry: ManufacturingRecord | null;
+      changed: boolean;
+    } => {
+      const origEntry = origLogs[details.refId];
+      if (!origEntry) {
+        throw new ReconciliationStaleReportError(
+          `Manufacturing log "${details.refId}" no longer exists. Refresh the report.`
+        );
+      }
+      if (String(origEntry.vehicleSerialNo || '').trim().toUpperCase() !== origNormSerial) {
+        throw new ReconciliationStaleReportError(
+          `Manufacturing log "${details.refId}" was modified since report "${reportId}". Refresh the report.`
+        );
+      }
+      const nextLogs = { ...origLogs };
+      if (resolutionMode === 'remove_reference') {
+        delete nextLogs[details.refId];
+        return {
+          nextLogs,
+          origEntry: deepCloneJson(origEntry),
+          updatedEntry: null,
+          changed: true,
+        };
+      }
+      if (finalSerialNo !== origNormSerial) {
+        const updatedEntry: ManufacturingRecord = {
+          ...origEntry,
+          vehicleSerialNo: finalSerialNo,
+        };
+        nextLogs[details.refId] = updatedEntry;
+        return {
+          nextLogs,
+          origEntry: deepCloneJson(origEntry),
+          updatedEntry,
+          changed: true,
+        };
+      }
+      return {
+        nextLogs,
+        origEntry: deepCloneJson(origEntry),
+        updatedEntry: origEntry,
+        changed: false,
+      };
+    };
+
+    const computeBoxMutation = (
+      origBoxes: Record<string, ChargerBox>,
+      serialsMap: Record<string, BatterySerialItem>
+    ): {
+      nextBoxes: Record<string, ChargerBox>;
+      origBox: ChargerBox;
+      changed: boolean;
+      boxRemoved: boolean;
+    } => {
+      const box = origBoxes[details.refId];
+      if (!box) {
+        throw new ReconciliationStaleReportError(
+          `Charger box "${details.refId}" no longer exists. Refresh the report.`
+        );
+      }
+      const hasToken = (box.serialNos || []).some(
+        (s) => String(s || '').trim().toUpperCase() === origNormSerial
+      );
+      if (!hasToken) {
+        throw new ReconciliationStaleReportError(
+          `Charger box "${box.boxCode}" no longer lists serial "${origNormSerial}". Refresh the report.`
+        );
+      }
+      if (resolutionMode === 'remove_reference') {
+        const detached = detachSerialsFromChargerBoxesMap(
+          origBoxes,
+          [origNormSerial],
+          serialsMap,
+          correctedAt
+        );
+        return {
+          nextBoxes: detached.nextBoxes,
+          origBox: deepCloneJson(box),
+          changed: detached.changed,
+          boxRemoved: !detached.nextBoxes[details.refId],
+        };
+      }
+      if (finalSerialNo !== origNormSerial) {
+        const nextSerialNos = Array.from(
+          new Set(
+            (box.serialNos || []).map((s) =>
+              String(s || '').trim().toUpperCase() === origNormSerial ? finalSerialNo : s
+            )
+          )
+        );
+        const nextBoxes: Record<string, ChargerBox> = {
+          ...origBoxes,
+          [details.refId]: {
+            ...box,
+            serialNos: nextSerialNos,
+            updatedAt: correctedAt,
+          },
+        };
+        return {
+          nextBoxes,
+          origBox: deepCloneJson(box),
+          changed: true,
+          boxRemoved: false,
+        };
+      }
+      return {
+        nextBoxes: origBoxes,
+        origBox: deepCloneJson(box),
+        changed: false,
+        boxRemoved: false,
+      };
+    };
+
+    const computeTransferMutation = (
+      origTransfers: BranchTransfer[]
+    ): {
+      nextTransfers: BranchTransfer[];
+      origTransfer: BranchTransfer;
+      changed: boolean;
+    } => {
+      const trfIdx = origTransfers.findIndex((t) => t && t.id === details.refId);
+      if (trfIdx < 0) {
+        throw new ReconciliationStaleReportError(
+          `Transfer "${details.refId}" no longer exists. Refresh the report.`
+        );
+      }
+      const origTransfer = origTransfers[trfIdx];
+      let matched = false;
+      const nextItems = (origTransfer.items || []).map((it) => {
+        if (!it) return it;
+        const origSns = Array.isArray(it.serialNos) ? it.serialNos : [];
+        const origDets = Array.isArray(it.serialDetails) ? it.serialDetails : [];
+        const hasInSns = origSns.some((s) => String(s || '').trim().toUpperCase() === origNormSerial);
+        const hasInDets = origDets.some(
+          (d) => String(d?.serialNo || '').trim().toUpperCase() === origNormSerial
+        );
+        if (!hasInSns && !hasInDets) return it;
+        matched = true;
+        if (resolutionMode === 'remove_reference') {
+          return {
+            ...it,
+            serialNos: origSns.filter(
+              (s) => String(s || '').trim().toUpperCase() !== origNormSerial
+            ),
+            serialDetails: origDets.filter(
+              (d) => String(d?.serialNo || '').trim().toUpperCase() !== origNormSerial
+            ),
+          };
+        }
+        if (finalSerialNo !== origNormSerial) {
+          return {
+            ...it,
+            serialNos: Array.from(
+              new Set(
+                origSns.map((s) =>
+                  String(s || '').trim().toUpperCase() === origNormSerial ? finalSerialNo : s
+                )
+              )
+            ),
+            serialDetails: origDets.map((d) =>
+              String(d?.serialNo || '').trim().toUpperCase() === origNormSerial
+                ? { ...d, serialNo: finalSerialNo }
+                : d
+            ),
+          };
+        }
+        return it;
+      });
+      if (!matched) {
+        throw new ReconciliationStaleReportError(
+          `Transfer "${details.refId}" no longer references serial "${origNormSerial}". Refresh the report.`
+        );
+      }
+      const nextTransfers = origTransfers.slice();
+      if (resolutionMode === 'remove_reference' || finalSerialNo !== origNormSerial) {
+        nextTransfers[trfIdx] = { ...origTransfer, items: nextItems };
+        return {
+          nextTransfers,
+          origTransfer: deepCloneJson(origTransfer),
+          changed: true,
+        };
+      }
+      return {
+        nextTransfers: origTransfers,
+        origTransfer: deepCloneJson(origTransfer),
+        changed: false,
+      };
+    };
+
+    const assertMasterSerialDoesNotExist = (serialsMap: Record<string, BatterySerialItem>) => {
+      const existing = Object.entries(serialsMap).find(
+        ([k, v]) =>
+          v &&
+          (String(k || '').trim().toUpperCase() === finalSerialNo ||
+            String(v.serialNo || '').trim().toUpperCase() === finalSerialNo)
+      );
+      if (existing) {
+        throw new ReconciliationConflictError(
+          `Serial "${finalSerialNo}" already exists in ${category} master records (${existing[1].status} at ${existing[1].branchId}). Choose "Remove Stale Reference" or enter the correct missing physical serial.`
+        );
+      }
+    };
+
+    let correctionAudit!: ReconciliationCorrectionAuditRecord;
+    let persistedToRemote = false;
+
+    // PATH A: PostgreSQL direct transaction
+    if (isPostgresConnected && pgPool) {
+      const activeCtx = pgTxStorage.getStore();
+      if (activeCtx) {
+        await ensurePgSharedMaintenanceLock(activeCtx.client, activeCtx, details.refId);
+      }
+
+      const readPgMeta = async <T>(key: string, fallback: T): Promise<{ exists: boolean; data: T }> => {
+        const res = await pgQueryWithRetry(
+          `SELECT data FROM battery_metadata WHERE key = $1 FOR UPDATE`,
+          [key]
+        );
+        if (res.rows.length === 0) return { exists: false, data: fallback };
+        return { exists: true, data: deepCloneJson(res.rows[0].data) as T };
+      };
+
+      const writePgMeta = async (
+        key: string,
+        expectedExists: boolean,
+        expectedData: any,
+        nextData: any
+      ) => {
+        if (!expectedExists) {
+          await pgQueryWithRetry(
+            `INSERT INTO battery_metadata (key, data, updated_at) VALUES ($1, $2::jsonb, $3)`,
+            [key, JSON.stringify(nextData), correctedAt]
+          );
+          return;
+        }
+        const upd = await pgQueryWithRetry(
+          `UPDATE battery_metadata SET data = $2::jsonb, updated_at = $3 WHERE key = $1 AND data IS NOT DISTINCT FROM $4::jsonb`,
+          [key, JSON.stringify(nextData), correctedAt, JSON.stringify(expectedData)]
+        );
+        if ((upd.rowCount || 0) < 1) {
+          throw new ConcurrentWriteConflictError(
+            key,
+            `Metadata "${key}" was modified concurrently. Refresh and retry.`
+          );
+        }
+      };
+
+      const refMeta =
+        details.sourceType === 'branch_transfer'
+          ? await readPgMeta<BranchTransfer[]>(refMetaKey, [])
+          : await readPgMeta<Record<string, any>>(refMetaKey, {});
+
+      let pgSerialsMap: Record<string, BatterySerialItem> = {};
+      let pgSerialsMetaExpected: { exists: boolean; data: any } | null = null;
+      if (resolutionMode === 'register_serial' || details.sourceType === 'charger_box') {
+        if (category === 'battery') {
+          const allBat = await pgQueryWithRetry(
+            `SELECT serial_no, data FROM battery_serials FOR UPDATE`,
+            []
+          );
+          for (const row of allBat.rows) {
+            if (row?.serial_no && row?.data) {
+              pgSerialsMap[String(row.serial_no)] = deepCloneJson(row.data);
+            }
+          }
+        } else {
+          pgSerialsMetaExpected = await readPgMeta<Record<string, BatterySerialItem>>(
+            catLocks.serialMetaKey!,
+            {}
+          );
+          pgSerialsMap = deepCloneJson(pgSerialsMetaExpected.data || {});
+        }
+      }
+
+      if (resolutionMode === 'register_serial') {
+        assertMasterSerialDoesNotExist(pgSerialsMap);
+      }
+
+      let origAuditVal: Record<string, any> = {};
+      let corrAuditVal: Record<string, any> = {};
+      let createdSerialItem: BatterySerialItem | null = null;
+
+      if (details.sourceType === 'manufacturing_log') {
+        const mut = computeMfgMutation(refMeta.data as Record<string, ManufacturingRecord>);
+        if (mut.changed) {
+          await writePgMeta(refMetaKey, refMeta.exists, refMeta.data, mut.nextLogs);
+        }
+        if (resolutionMode === 'register_serial') {
+          createdSerialItem = buildNewMasterSerial(mut.origEntry, undefined);
+        }
+        origAuditVal = { refType: 'manufacturing_log', manufacturingLog: mut.origEntry };
+        corrAuditVal = {
+          mode: resolutionMode,
+          serialNo: finalSerialNo,
+          logRemoved: resolutionMode === 'remove_reference',
+          logUpdatedSerial: finalSerialNo !== origNormSerial,
+        };
+      } else if (details.sourceType === 'charger_box') {
+        const origBoxes = refMeta.data as Record<string, ChargerBox>;
+        const mut = computeBoxMutation(origBoxes, pgSerialsMap);
+        if (mut.changed) {
+          await writePgMeta(refMetaKey, refMeta.exists, refMeta.data, mut.nextBoxes);
+        }
+        if (resolutionMode === 'register_serial') {
+          createdSerialItem = buildNewMasterSerial(undefined, mut.origBox);
+        }
+        origAuditVal = { refType: 'charger_box', chargerBox: mut.origBox, missingSerialNo: origNormSerial };
+        corrAuditVal = {
+          mode: resolutionMode,
+          serialNo: finalSerialNo,
+          boxRemoved: mut.boxRemoved,
+          boxUpdated: mut.changed,
+        };
+      } else {
+        const mut = computeTransferMutation(refMeta.data as BranchTransfer[]);
+        if (mut.changed) {
+          await writePgMeta(refMetaKey, refMeta.exists, refMeta.data, mut.nextTransfers);
+        }
+        if (resolutionMode === 'register_serial') {
+          createdSerialItem = buildNewMasterSerial(undefined, undefined);
+        }
+        origAuditVal = { refType: 'branch_transfer', transferId: details.refId, missingSerialNo: origNormSerial };
+        corrAuditVal = { mode: resolutionMode, serialNo: finalSerialNo, transferUpdated: mut.changed };
+      }
+
+      if (resolutionMode === 'register_serial' && createdSerialItem) {
+        if (category === 'battery') {
+          await pgQueryWithRetry(
+            `INSERT INTO battery_serials (serial_no, data, updated_at) VALUES ($1, $2::jsonb, $3)`,
+            [finalSerialNo, JSON.stringify(createdSerialItem), correctedAt]
+          );
+        } else {
+          const nextSerialsMap = { ...pgSerialsMap, [finalSerialNo]: createdSerialItem };
+          await writePgMeta(
+            catLocks.serialMetaKey!,
+            pgSerialsMetaExpected!.exists,
+            pgSerialsMetaExpected!.data,
+            nextSerialsMap
+          );
+        }
+      }
+
+      correctionAudit = buildAudit(origAuditVal, corrAuditVal);
+      await insertRemoteReconciliationAuditStrict(correctionAudit);
+      persistedToRemote = true;
+      lastVerifiedAt = new Date().toISOString();
+    } else if (isSupabaseReady && supabaseClient) {
+      // PATH B: Supabase REST atomic RPC
+      const sb = supabaseClient;
+      if (typeof (sb as any).rpc !== 'function') {
+        throw new ReconciliationAuditError(
+          'Atomic Supabase reconciliation RPC is unavailable on this client.'
+        );
+      }
+
+      const refEntry = await readSupabaseMetadataEntryStrict(refMetaKey);
+      let sbSerialsMap: Record<string, BatterySerialItem> = {};
+      let sbSerialsEntry: { exists: boolean; data: any } | null = null;
+      if (resolutionMode === 'register_serial' || details.sourceType === 'charger_box') {
+        if (category === 'battery') {
+          const batRows = await fetchAllSupabaseRows<{ serial_no: string; data: any }>(
+            'battery_serials',
+            'serial_no, data'
+          );
+          for (const r of batRows) {
+            if (r?.serial_no && r?.data) {
+              sbSerialsMap[String(r.serial_no)] = deepCloneJson(r.data);
+            }
+          }
+        } else {
+          sbSerialsEntry = await readSupabaseMetadataEntryStrict(catLocks.serialMetaKey!);
+          sbSerialsMap =
+            sbSerialsEntry.exists && sbSerialsEntry.data && typeof sbSerialsEntry.data === 'object'
+              ? deepCloneJson(sbSerialsEntry.data)
+              : {};
+        }
+      }
+
+      if (resolutionMode === 'register_serial') {
+        assertMasterSerialDoesNotExist(sbSerialsMap);
+      }
+
+      const metadataUpserts: SupabaseBulkRpcPayload['metadataUpserts'] = [];
+      let origAuditVal: Record<string, any> = {};
+      let corrAuditVal: Record<string, any> = {};
+      let createdSerialItem: BatterySerialItem | null = null;
+
+      if (details.sourceType === 'manufacturing_log') {
+        const origLogs = (refEntry.exists && refEntry.data && typeof refEntry.data === 'object'
+          ? deepCloneJson(refEntry.data)
+          : {}) as Record<string, ManufacturingRecord>;
+        const mut = computeMfgMutation(origLogs);
+        if (mut.changed) {
+          metadataUpserts.push({
+            key: refMetaKey,
+            expectedExists: refEntry.exists,
+            expectedData: refEntry.exists ? refEntry.data : null,
+            data: mut.nextLogs,
+          });
+        }
+        if (resolutionMode === 'register_serial') {
+          createdSerialItem = buildNewMasterSerial(mut.origEntry, undefined);
+        }
+        origAuditVal = { refType: 'manufacturing_log', manufacturingLog: mut.origEntry };
+        corrAuditVal = {
+          mode: resolutionMode,
+          serialNo: finalSerialNo,
+          logRemoved: resolutionMode === 'remove_reference',
+          logUpdatedSerial: finalSerialNo !== origNormSerial,
+        };
+      } else if (details.sourceType === 'charger_box') {
+        const origBoxes = (refEntry.exists && refEntry.data && typeof refEntry.data === 'object'
+          ? deepCloneJson(refEntry.data)
+          : {}) as Record<string, ChargerBox>;
+        const mut = computeBoxMutation(origBoxes, sbSerialsMap);
+        if (mut.changed) {
+          metadataUpserts.push({
+            key: refMetaKey,
+            expectedExists: refEntry.exists,
+            expectedData: refEntry.exists ? refEntry.data : null,
+            data: mut.nextBoxes,
+          });
+        }
+        if (resolutionMode === 'register_serial') {
+          createdSerialItem = buildNewMasterSerial(undefined, mut.origBox);
+        }
+        origAuditVal = { refType: 'charger_box', chargerBox: mut.origBox, missingSerialNo: origNormSerial };
+        corrAuditVal = {
+          mode: resolutionMode,
+          serialNo: finalSerialNo,
+          boxRemoved: mut.boxRemoved,
+          boxUpdated: mut.changed,
+        };
+      } else {
+        const origTransfers = (refEntry.exists && Array.isArray(refEntry.data)
+          ? deepCloneJson(refEntry.data)
+          : []) as BranchTransfer[];
+        const mut = computeTransferMutation(origTransfers);
+        if (mut.changed) {
+          metadataUpserts.push({
+            key: refMetaKey,
+            expectedExists: refEntry.exists,
+            expectedData: refEntry.exists ? refEntry.data : null,
+            data: mut.nextTransfers,
+          });
+        }
+        if (resolutionMode === 'register_serial') {
+          createdSerialItem = buildNewMasterSerial(undefined, undefined);
+        }
+        origAuditVal = { refType: 'branch_transfer', transferId: details.refId, missingSerialNo: origNormSerial };
+        corrAuditVal = { mode: resolutionMode, serialNo: finalSerialNo, transferUpdated: mut.changed };
+      }
+
+      let insertedBatterySerialNo: string | null = null;
+      if (resolutionMode === 'register_serial' && createdSerialItem) {
+        if (category === 'battery') {
+          await callSupabaseConditionalWriteRpc(
+            'rpc_conditional_write_battery_serial',
+            {
+              p_serial_no: finalSerialNo,
+              p_expected_exists: false,
+              p_expected_data: null,
+              p_data: createdSerialItem,
+            },
+            `battery_serials:${finalSerialNo}`
+          );
+          insertedBatterySerialNo = finalSerialNo;
+        } else {
+          const nextSerialsMap = { ...sbSerialsMap, [finalSerialNo]: createdSerialItem };
+          metadataUpserts.push({
+            key: catLocks.serialMetaKey!,
+            expectedExists: sbSerialsEntry!.exists,
+            expectedData: sbSerialsEntry!.exists ? sbSerialsEntry!.data : null,
+            data: nextSerialsMap,
+          });
+        }
+      }
+
+      correctionAudit = buildAudit(origAuditVal, corrAuditVal);
+      const rpcPayload: SupabaseBulkRpcPayload = {
+        lockKeys,
+        batterySerialUpdates: [],
+        batterySerialDeletes: [],
+        stockRecordUpserts: [],
+        metadataUpserts,
+        auditRecord: correctionAudit,
+        tombstones: [],
+      };
+      const { error: rpcErr } = await (sb as any).rpc('rpc_apply_reconciliation_bulk', {
+        p_payload: rpcPayload,
+      });
+      if (rpcErr) {
+        if (insertedBatterySerialNo && createdSerialItem) {
+          await callSupabaseConditionalWriteRpc(
+            'rpc_conditional_delete_battery_serial',
+            { p_serial_no: insertedBatterySerialNo, p_expected_data: createdSerialItem },
+            `battery_serials:${insertedBatterySerialNo}`
+          ).catch(() => {});
+        }
+        const code = String(rpcErr.code || '');
+        const msg = String(rpcErr.message || '');
+        if (code === '23505') {
+          throw new ReconciliationConflictError(
+            `Discrepancy "${discrepancyId}" from report "${reportId}" has already been resolved.`
+          );
+        }
+        if (code === '40001' || /concurrent|modified concurrently/i.test(msg)) {
+          throw new ConcurrentWriteConflictError(
+            details.refId,
+            'Record was modified concurrently. Refresh the report and try again.'
+          );
+        }
+        throw new ReconciliationAuditError(
+          sanitizeDbErrorMessage(rpcErr) || 'Failed to resolve missing serial discrepancy.'
+        );
+      }
+      persistedToRemote = true;
+      lastVerifiedAt = new Date().toISOString();
+    } else {
+      // PATH C: Local JSON file atomic update
+      const localState = readLocalFileStrictForReconciliation();
+      const serialsMap = {
+        ...((localState[catLocks.localSerialsField] as Record<string, BatterySerialItem>) || {}),
+      };
+      if (resolutionMode === 'register_serial') {
+        assertMasterSerialDoesNotExist(serialsMap);
+      }
+
+      let origAuditVal: Record<string, any> = {};
+      let corrAuditVal: Record<string, any> = {};
+      let createdSerialItem: BatterySerialItem | null = null;
+
+      if (details.sourceType === 'manufacturing_log') {
+        const origLogs = {
+          ...((localState.manufacturingLogs as Record<string, ManufacturingRecord>) || {}),
+        };
+        const mut = computeMfgMutation(origLogs);
+        if (mut.changed) {
+          localState.manufacturingLogs = mut.nextLogs;
+        }
+        if (resolutionMode === 'register_serial') {
+          createdSerialItem = buildNewMasterSerial(mut.origEntry, undefined);
+        }
+        origAuditVal = { refType: 'manufacturing_log', manufacturingLog: mut.origEntry };
+        corrAuditVal = {
+          mode: resolutionMode,
+          serialNo: finalSerialNo,
+          logRemoved: resolutionMode === 'remove_reference',
+          logUpdatedSerial: finalSerialNo !== origNormSerial,
+        };
+      } else if (details.sourceType === 'charger_box') {
+        const origBoxes = {
+          ...((localState.chargerBoxes as Record<string, ChargerBox>) || {}),
+        };
+        const mut = computeBoxMutation(origBoxes, serialsMap);
+        if (mut.changed) {
+          localState.chargerBoxes = mut.nextBoxes;
+        }
+        if (resolutionMode === 'register_serial') {
+          createdSerialItem = buildNewMasterSerial(undefined, mut.origBox);
+        }
+        origAuditVal = { refType: 'charger_box', chargerBox: mut.origBox, missingSerialNo: origNormSerial };
+        corrAuditVal = {
+          mode: resolutionMode,
+          serialNo: finalSerialNo,
+          boxRemoved: mut.boxRemoved,
+          boxUpdated: mut.changed,
+        };
+      } else {
+        const origTransfers = Array.isArray(localState.branchTransfers)
+          ? deepCloneJson(localState.branchTransfers)
+          : [];
+        const mut = computeTransferMutation(origTransfers);
+        if (mut.changed) {
+          localState.branchTransfers = mut.nextTransfers;
+        }
+        if (resolutionMode === 'register_serial') {
+          createdSerialItem = buildNewMasterSerial(undefined, undefined);
+        }
+        origAuditVal = { refType: 'branch_transfer', transferId: details.refId, missingSerialNo: origNormSerial };
+        corrAuditVal = { mode: resolutionMode, serialNo: finalSerialNo, transferUpdated: mut.changed };
+      }
+
+      if (resolutionMode === 'register_serial' && createdSerialItem) {
+        serialsMap[finalSerialNo] = createdSerialItem;
+        localState[catLocks.localSerialsField] = serialsMap;
+      }
+
+      const existingAudits = Array.isArray(localState.reconciliationCorrectionAudits)
+        ? localState.reconciliationCorrectionAudits
+        : [];
+      if (
+        existingAudits.some(
+          (a: ReconciliationCorrectionAuditRecord) =>
+            a && a.reportId === reportId && a.discrepancyId === discrepancyId
+        )
+      ) {
+        throw new ReconciliationConflictError(
+          `Discrepancy "${discrepancyId}" from report "${reportId}" has already been resolved.`
+        );
+      }
+
+      correctionAudit = buildAudit(origAuditVal, corrAuditVal);
+      localState.reconciliationCorrectionAudits = [correctionAudit, ...existingAudits];
+      writeJsonFileAtomically(getActiveDataFile(), JSON.stringify(localState, null, 2));
+    }
+
+    return {
+      correctionAudit,
+      reportId,
+      discrepancyId,
+      category,
+      resolutionMode,
+      serialNo: finalSerialNo,
       persistedToRemote,
     };
   });

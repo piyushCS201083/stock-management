@@ -19,6 +19,7 @@ import {
   generateReconciliationReport,
   getReconciliationCorrectionAudits,
   resolveDuplicateMovementDiscrepancy,
+  resolveMissingSerialDiscrepancy,
 } from '../server/db.ts';
 import {
   DEFAULT_BATTERY_COLUMNS,
@@ -1587,6 +1588,174 @@ test('P0-6: Manual duplicate_movement removal resolves duplicate serial tx, mult
     const txList = localAfter.records['20-12-2026'].transactions;
     assert.equal(txList.length, 2);
     assert.deepEqual(txList[1].serialNos, ['BAT-KEEP-TX-2']);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('P0-6b: Manual missing_serial resolution removes orphaned manufacturing logs and registers missing physical serials safely', async () => {
+  const ctx = setupIsolatedLocalDb({
+    manufacturingLogs: {
+      mfg_1798186181856_gyh1d: {
+        id: 'mfg_1798186181856_gyh1d',
+        date: '31-12-2026',
+        timestamp: '2026-12-31T07:15:26.000Z',
+        branchId: 'vehicle_factory',
+        modelId: 'vepl_max',
+        modelName: 'VEPL MAX',
+        colour: 'Black',
+        vehicleSerialNo: 'VEH-ORPHAN-LOG-1',
+        chassisNo: 'CHS-ORPHAN-1',
+        motorNo: 'MTR-ORPHAN-1',
+        controllerNo: 'CTL-ORPHAN-1',
+        performedBy: 'factory',
+      },
+      mfg_restore_physical_2: {
+        id: 'mfg_restore_physical_2',
+        date: '31-12-2026',
+        timestamp: '2026-12-31T07:20:00.000Z',
+        branchId: 'vehicle_factory',
+        modelId: 'vepl_max',
+        modelName: 'VEPL MAX',
+        colour: 'White',
+        vehicleSerialNo: 'VEH-TYP0-2',
+        chassisNo: 'CHS-PHYS-2',
+        motorNo: 'MTR-PHYS-2',
+        controllerNo: 'CTL-PHYS-2',
+        performedBy: 'factory',
+      },
+    },
+    vehicleSerials: {
+      'VEH-EXISTING-9': makeSerial({
+        serialNo: 'VEH-EXISTING-9',
+        modelId: 'vepl_max',
+        modelName: 'VEPL MAX',
+        branchId: 'vehicle_factory',
+      }),
+    },
+    chargerBoxes: {
+      box_missing_1: {
+        id: 'box_missing_1',
+        boxCode: 'VOLMO-CH-BOX-009',
+        boxName: 'Box 9',
+        productType: 'charger',
+        modelId: '48v3ah',
+        modelName: '48V 3AH',
+        capacity: 30,
+        branchId: 'chandravadni_naka',
+        status: 'partial',
+        serialNos: ['CHG-MISSING-BOX-1'],
+        inwardDate: '31-12-2026',
+        createdAt: '2026-12-31T00:00:00.000Z',
+        updatedAt: '2026-12-31T00:00:00.000Z',
+      },
+    },
+  });
+
+  try {
+    const report = await generateReconciliationReport({ categories: ['vehicle', 'charger'] });
+    const mfgOrphan = report.discrepancies.find(
+      (d) =>
+        d.discrepancyType === 'missing_serial' &&
+        d.missingSerialDetails?.refId === 'mfg_1798186181856_gyh1d'
+    );
+    const mfgRestore = report.discrepancies.find(
+      (d) =>
+        d.discrepancyType === 'missing_serial' &&
+        d.missingSerialDetails?.refId === 'mfg_restore_physical_2'
+    );
+    const boxMissing = report.discrepancies.find(
+      (d) =>
+        d.discrepancyType === 'missing_serial' &&
+        d.missingSerialDetails?.refId === 'box_missing_1'
+    );
+    assert.ok(mfgOrphan?.missingSerialDetails);
+    assert.ok(mfgRestore?.missingSerialDetails);
+    assert.ok(boxMissing?.missingSerialDetails);
+
+    // 1. Removing orphaned manufacturing log deletes only that stale log and persists audit
+    const r1 = await resolveMissingSerialDiscrepancy({
+      reportId: report.reportId!,
+      discrepancyId: mfgOrphan.id,
+      expectedSnapshotVersion: report.snapshotVersion,
+      resolutionMode: 'remove_reference',
+      confirmedByAdmin: true,
+      adminUserId: 'admin_1',
+      reason: 'Deleted obsolete vehicle manufacturing log',
+    });
+    assert.equal(r1.resolutionMode, 'remove_reference');
+    assert.equal(r1.correctionAudit.action, 'remove_missing_serial_reference');
+
+    // Duplicate replay for same report discrepancy must reject with 409
+    await assert.rejects(
+      () =>
+        resolveMissingSerialDiscrepancy({
+          reportId: report.reportId!,
+          discrepancyId: mfgOrphan.id,
+          expectedSnapshotVersion: report.snapshotVersion,
+          resolutionMode: 'remove_reference',
+          confirmedByAdmin: true,
+          adminUserId: 'admin_1',
+        }),
+      (err: any) => err instanceof ReconciliationConflictError && err.statusCode === 409
+    );
+
+    // 2. Reject registering a serial that already exists in master records (409)
+    await assert.rejects(
+      () =>
+        resolveMissingSerialDiscrepancy({
+          reportId: report.reportId!,
+          discrepancyId: mfgRestore.id,
+          expectedSnapshotVersion: report.snapshotVersion,
+          resolutionMode: 'register_serial',
+          manualSerialNo: 'VEH-EXISTING-9',
+          confirmedByAdmin: true,
+          adminUserId: 'admin_1',
+        }),
+      (err: any) => err instanceof ReconciliationConflictError && err.statusCode === 409
+    );
+
+    // 3. Registering physical serial (with typo fix) creates vehicle master with mfg metadata & updates log
+    const r2 = await resolveMissingSerialDiscrepancy({
+      reportId: report.reportId!,
+      discrepancyId: mfgRestore.id,
+      expectedSnapshotVersion: report.snapshotVersion,
+      resolutionMode: 'register_serial',
+      manualSerialNo: 'VEH-PHYS-2',
+      confirmedByAdmin: true,
+      adminUserId: 'admin_1',
+      reason: 'Verified and registered physical vehicle serial',
+    });
+    assert.equal(r2.resolutionMode, 'register_serial');
+    assert.equal(r2.serialNo, 'VEH-PHYS-2');
+    assert.equal(r2.correctionAudit.action, 'register_missing_serial_master');
+
+    // 4. Removing missing charger serial from box detaches it and removes empty box cleanly
+    const r3 = await resolveMissingSerialDiscrepancy({
+      reportId: report.reportId!,
+      discrepancyId: boxMissing.id,
+      expectedSnapshotVersion: report.snapshotVersion,
+      resolutionMode: 'remove_reference',
+      confirmedByAdmin: true,
+      adminUserId: 'admin_1',
+    });
+    assert.equal(r3.resolutionMode, 'remove_reference');
+
+    const localAfter = ctx.readDb();
+    assert.equal(localAfter.manufacturingLogs.mfg_1798186181856_gyh1d, undefined);
+    assert.equal(localAfter.manufacturingLogs.mfg_restore_physical_2.vehicleSerialNo, 'VEH-PHYS-2');
+    assert.equal(localAfter.vehicleSerials['VEH-PHYS-2'].chassisNo, 'CHS-PHYS-2');
+    assert.equal(localAfter.vehicleSerials['VEH-PHYS-2'].batchNo, 'White');
+    assert.equal(localAfter.chargerBoxes.box_missing_1, undefined);
+
+    // 5. Re-scanning reports ZERO remaining missing_serial discrepancies for those refs
+    const afterReport = await generateReconciliationReport({ categories: ['vehicle', 'charger'] });
+    assert.equal(
+      afterReport.discrepancies.filter(
+        (d) => d.discrepancyType === 'missing_serial' && d.missingSerialDetails
+      ).length,
+      0
+    );
   } finally {
     ctx.cleanup();
   }

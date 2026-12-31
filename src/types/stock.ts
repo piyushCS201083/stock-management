@@ -988,7 +988,9 @@ export interface ReconciliationCorrectionAuditRecord {
   action:
     | ReconciliationCorrectionAction
     | 'bulk_excess_serial_cleanup'
-    | 'remove_duplicate_movement';
+    | 'remove_duplicate_movement'
+    | 'remove_missing_serial_reference'
+    | 'register_missing_serial_master';
   originalValues: Record<string, any>;
   correctedValues: Record<string, any>;
   adminUserId: string;
@@ -1021,6 +1023,26 @@ export interface DuplicateMovementDetails {
   kind: 'duplicate_serial_movement' | 'duplicate_tx_id' | 'duplicate_serial_event';
   serialNo: string | null;
   candidates: DuplicateMovementCandidate[];
+}
+
+export interface MissingSerialDetails {
+  sourceType: 'manufacturing_log' | 'charger_box' | 'branch_transfer';
+  refId: string;
+  refLabel: string;
+  missingSerialNo: string;
+  branchId: string;
+  modelId: string;
+  modelName: string;
+  eventDate: string | null;
+  colour?: string;
+  chassisNo?: string;
+  motorNo?: string;
+  controllerNo?: string;
+  performedBy?: string;
+  boxCode?: string;
+  fromBranchId?: string;
+  toBranchId?: string;
+  transferReceived?: boolean;
 }
 
 export interface ReconciliationReportFilter {
@@ -1059,6 +1081,7 @@ export interface ReconciliationReportItem {
   proposedCorrection?: ReconciliationProposedCorrection;
   investigationReason?: string;
   duplicateMovementDetails?: DuplicateMovementDetails;
+  missingSerialDetails?: MissingSerialDetails;
 }
 
 export interface ReconciliationSlotSummary {

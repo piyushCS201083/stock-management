@@ -33,6 +33,7 @@ import {
   apiFetchReconciliationAudits,
   apiFetchReconciliationReport,
   apiResolveDuplicateMovement,
+  apiResolveMissingSerial,
 } from '../services/api';
 
 interface ReconciliationReportPanelProps {
@@ -146,6 +147,11 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
   const [submittingIds, setSubmittingIds] = useState<Record<string, boolean>>({});
   const [dupSelectedIdx, setDupSelectedIdx] = useState<Record<string, number>>({});
   const [dupConfirmOpenId, setDupConfirmOpenId] = useState<string | null>(null);
+  const [missingSerialInputs, setMissingSerialInputs] = useState<Record<string, string>>({});
+  const [missingConfirmAction, setMissingConfirmAction] = useState<{
+    id: string;
+    mode: 'remove_reference' | 'register_serial';
+  } | null>(null);
 
   // Bulk confirmed reconciliation action state
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -201,6 +207,8 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
     setItemAuditIds({});
     setDupSelectedIdx({});
     setDupConfirmOpenId(null);
+    setMissingSerialInputs({});
+    setMissingConfirmAction(null);
     setExpandedId(null);
   }, [
     adminToken,
@@ -429,6 +437,92 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
         ? `Removed duplicate history event ${target.txId}`
         : `Removed duplicate transaction ${target.txId}`;
     const msg = `${modeMsg} (Audit: ${auditId}). Refreshing report...`;
+    setApplyBanner({ message: msg, auditId });
+    onShowToast(msg);
+    onDataReload();
+    await loadReport();
+    if (viewMode === 'audits') {
+      await loadAudits();
+    }
+  };
+
+  const handleResolveMissingSerial = async (
+    item: ReconciliationReportItem,
+    resolutionMode: 'remove_reference' | 'register_serial'
+  ) => {
+    const details = item.missingSerialDetails;
+    if (!report?.reportId || !details) {
+      setItemErrors((prev) => ({
+        ...prev,
+        [item.id]: 'Missing reference details. Refresh the report first.',
+      }));
+      return;
+    }
+    const typedSerial = (
+      missingSerialInputs[item.id] ?? details.missingSerialNo ?? ''
+    )
+      .trim()
+      .toUpperCase();
+    if (resolutionMode === 'register_serial' && !typedSerial) {
+      setItemErrors((prev) => ({
+        ...prev,
+        [item.id]: 'Please enter the physical serial number before registering.',
+      }));
+      return;
+    }
+    if (submittingIds[item.id] || staleReportDetected) return;
+
+    setSubmittingIds((prev) => ({ ...prev, [item.id]: true }));
+    setItemErrors((prev) => {
+      const next = { ...prev };
+      delete next[item.id];
+      return next;
+    });
+
+    const res = await apiResolveMissingSerial(adminToken, {
+      reportId: report.reportId,
+      discrepancyId: item.id,
+      expectedSnapshotVersion: report.snapshotVersion,
+      resolutionMode,
+      manualSerialNo: resolutionMode === 'register_serial' ? typedSerial : undefined,
+      confirmedByAdmin: true,
+      reason:
+        itemReasons[item.id]?.trim() ||
+        (resolutionMode === 'remove_reference'
+          ? `Removed stale missing-serial reference ${details.missingSerialNo} from ${details.refLabel}`
+          : `Manually registered missing physical serial ${typedSerial} from ${details.refLabel}`),
+    });
+
+    setSubmittingIds((prev) => ({ ...prev, [item.id]: false }));
+    setMissingConfirmAction(null);
+
+    if (res.unauthorized) {
+      onUnauthorized?.();
+      return;
+    }
+
+    if (!res.success || !res.correctionAudit) {
+      const nextState: ReconciliationCorrectionState = res.stale
+        ? 'stale_report'
+        : 'correction_failed';
+      setItemStates((prev) => ({ ...prev, [item.id]: nextState }));
+      setItemErrors((prev) => ({
+        ...prev,
+        [item.id]: res.error || 'Failed to resolve missing serial discrepancy',
+      }));
+      if (res.stale) {
+        setStaleReportDetected(true);
+      }
+      return;
+    }
+
+    const auditId = res.correctionAudit.correctionId;
+    setItemStates((prev) => ({ ...prev, [item.id]: 'successfully_corrected' }));
+    setItemAuditIds((prev) => ({ ...prev, [item.id]: auditId }));
+    const msg =
+      resolutionMode === 'remove_reference'
+        ? `Removed stale reference ${details.refId} (${details.missingSerialNo}) (Audit: ${auditId}). Refreshing report...`
+        : `Registered missing serial ${res.serialNo || typedSerial} (Audit: ${auditId}). Refreshing report...`;
     setApplyBanner({ message: msg, auditId });
     onShowToast(msg);
     onDataReload();
@@ -1080,9 +1174,11 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
                               <span>
                                 {isCorrectable
                                   ? 'Review'
-                                  : item.discrepancyType === 'duplicate_movement' &&
-                                      (item.duplicateMovementDetails?.candidates.length || 0) >= 2
-                                    ? 'Review / Remove'
+                                  : (item.discrepancyType === 'duplicate_movement' &&
+                                        (item.duplicateMovementDetails?.candidates.length || 0) >= 2) ||
+                                      (item.discrepancyType === 'missing_serial' &&
+                                        Boolean(item.missingSerialDetails))
+                                    ? 'Review / Fix'
                                     : 'Details'}
                               </span>
                               {isExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
@@ -1325,6 +1421,214 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
                                         </div>
                                       );
                                     })()}
+
+                                  {item.discrepancyType === 'missing_serial' &&
+                                    item.missingSerialDetails && (() => {
+                                      const md = item.missingSerialDetails;
+                                      const enteredSerial = (
+                                        missingSerialInputs[item.id] ?? md.missingSerialNo ?? ''
+                                      ).toUpperCase();
+                                      const confirmAction =
+                                        missingConfirmAction?.id === item.id
+                                          ? missingConfirmAction.mode
+                                          : null;
+                                      const removeLabel =
+                                        md.sourceType === 'manufacturing_log'
+                                          ? 'Remove Orphaned Mfg Log'
+                                          : md.sourceType === 'charger_box'
+                                          ? 'Remove From Charger Box'
+                                          : 'Remove From Transfer';
+
+                                      return (
+                                        <div className="bg-white border border-slate-200 rounded-lg p-3 space-y-3">
+                                          <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <div className="text-[11px] font-bold text-slate-800 uppercase tracking-wide">
+                                              Manual Missing-Serial Resolution ({md.refLabel})
+                                            </div>
+                                            <span className="text-[11px] text-slate-500">
+                                              Register the physical serial OR remove the stale reference
+                                            </span>
+                                          </div>
+
+                                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-[11px] bg-slate-50 border border-slate-200 rounded-lg p-2.5">
+                                            <div className="space-y-1">
+                                              <div>
+                                                <span className="text-slate-500">Source:</span>{' '}
+                                                <span className="font-semibold text-slate-800">{md.refLabel}</span>
+                                              </div>
+                                              <div>
+                                                <span className="text-slate-500">Expected Serial:</span>{' '}
+                                                <span className="font-mono font-semibold text-rose-700">{md.missingSerialNo}</span>
+                                              </div>
+                                              <div>
+                                                <span className="text-slate-500">Model:</span>{' '}
+                                                <span className="font-semibold text-slate-800">{md.modelName}</span>
+                                                {md.colour ? ` (${md.colour})` : ''}
+                                              </div>
+                                            </div>
+                                            <div className="space-y-1">
+                                              <div>
+                                                <span className="text-slate-500">Branch:</span>{' '}
+                                                <span className="font-semibold text-slate-800">{getBranchName(md.branchId)}</span>
+                                                {md.eventDate ? ` · Date: ${md.eventDate}` : ''}
+                                              </div>
+                                              {md.sourceType === 'manufacturing_log' && (
+                                                <div className="font-mono text-[10px] text-slate-600 break-all">
+                                                  Chassis: {md.chassisNo || '—'} · Motor: {md.motorNo || '—'} · Controller: {md.controllerNo || '—'}
+                                                </div>
+                                              )}
+                                              {md.sourceType === 'branch_transfer' && (
+                                                <div className="text-slate-600">
+                                                  Transfer: {getBranchName(md.fromBranchId)} → {getBranchName(md.toBranchId)} ({md.transferReceived ? 'Received' : 'Pending'})
+                                                </div>
+                                              )}
+                                              {md.sourceType === 'charger_box' && (
+                                                <div className="text-slate-600">
+                                                  Box Code: <span className="font-mono font-semibold">{md.boxCode}</span>
+                                                </div>
+                                              )}
+                                            </div>
+                                          </div>
+
+                                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                                            <div>
+                                              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                                                Physical Serial Number (to Register / Restore Master)
+                                              </label>
+                                              <input
+                                                type="text"
+                                                value={enteredSerial}
+                                                onChange={(e) => {
+                                                  setMissingSerialInputs((prev) => ({
+                                                    ...prev,
+                                                    [item.id]: e.target.value.toUpperCase(),
+                                                  }));
+                                                  setMissingConfirmAction(null);
+                                                }}
+                                                placeholder="Enter physical serial number..."
+                                                disabled={isBusy || state === 'successfully_corrected'}
+                                                className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-md focus:outline-none focus:border-slate-500"
+                                              />
+                                            </div>
+                                            <div>
+                                              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                                                Optional Admin Note / Reason
+                                              </label>
+                                              <input
+                                                type="text"
+                                                value={itemReasons[item.id] || ''}
+                                                onChange={(e) =>
+                                                  setItemReasons((prev) => ({
+                                                    ...prev,
+                                                    [item.id]: e.target.value,
+                                                  }))
+                                                }
+                                                placeholder="e.g., Old deleted vehicle log / verified physical unit..."
+                                                disabled={isBusy || state === 'successfully_corrected'}
+                                                className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-slate-500"
+                                              />
+                                            </div>
+                                          </div>
+
+                                          <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5">
+                                            <strong>Option 1 (Register):</strong> Creates master serial <span className="font-mono">{enteredSerial || '—'}</span> in active stock with this record&apos;s metadata.{' '}
+                                            <strong>Option 2 (Remove):</strong> Deletes only this stale reference from {md.refLabel} (safe when the physical serial was already intentionally deleted or replaced).
+                                          </div>
+
+                                          <div className="flex flex-wrap items-center justify-end gap-2">
+                                            {!confirmAction ? (
+                                              <>
+                                                <button
+                                                  type="button"
+                                                  onClick={() =>
+                                                    setMissingConfirmAction({
+                                                      id: item.id,
+                                                      mode: 'remove_reference',
+                                                    })
+                                                  }
+                                                  disabled={
+                                                    isBusy ||
+                                                    staleReportDetected ||
+                                                    state === 'successfully_corrected' ||
+                                                    state === 'stale_report'
+                                                  }
+                                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-700 text-white text-xs font-semibold hover:bg-rose-800 disabled:opacity-40 cursor-pointer"
+                                                >
+                                                  <Trash2 className="w-3.5 h-3.5" />
+                                                  <span>{removeLabel}</span>
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  onClick={() =>
+                                                    setMissingConfirmAction({
+                                                      id: item.id,
+                                                      mode: 'register_serial',
+                                                    })
+                                                  }
+                                                  disabled={
+                                                    isBusy ||
+                                                    staleReportDetected ||
+                                                    !enteredSerial.trim() ||
+                                                    state === 'successfully_corrected' ||
+                                                    state === 'stale_report'
+                                                  }
+                                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-700 text-white text-xs font-semibold hover:bg-emerald-800 disabled:opacity-40 cursor-pointer"
+                                                >
+                                                  <ShieldCheck className="w-3.5 h-3.5" />
+                                                  <span>Register Missing Serial</span>
+                                                </button>
+                                              </>
+                                            ) : (
+                                              <>
+                                                <span className="text-[11px] font-semibold text-slate-800 mr-1">
+                                                  {confirmAction === 'remove_reference'
+                                                    ? `${removeLabel} (${md.missingSerialNo})?`
+                                                    : `Register master serial "${enteredSerial}"?`}
+                                                </span>
+                                                <button
+                                                  type="button"
+                                                  onClick={() => setMissingConfirmAction(null)}
+                                                  disabled={isBusy}
+                                                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                                                >
+                                                  Cancel
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  onClick={() => handleResolveMissingSerial(item, confirmAction)}
+                                                  disabled={isBusy}
+                                                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-white text-xs font-semibold disabled:opacity-40 cursor-pointer ${
+                                                    confirmAction === 'remove_reference'
+                                                      ? 'bg-rose-700 hover:bg-rose-800'
+                                                      : 'bg-emerald-700 hover:bg-emerald-800'
+                                                  }`}
+                                                >
+                                                  {confirmAction === 'remove_reference' ? (
+                                                    <Trash2 className="w-3.5 h-3.5" />
+                                                  ) : (
+                                                    <ShieldCheck className="w-3.5 h-3.5" />
+                                                  )}
+                                                  <span>
+                                                    {isBusy
+                                                      ? 'Applying...'
+                                                      : confirmAction === 'remove_reference'
+                                                      ? 'Confirm Remove'
+                                                      : 'Confirm Register'}
+                                                  </span>
+                                                </button>
+                                              </>
+                                            )}
+                                          </div>
+                                        </div>
+                                      );
+                                    })()}
+
+                                  {item.discrepancyType === 'missing_serial' &&
+                                    !item.missingSerialDetails && (
+                                      <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-900">
+                                        Slot closing stock is higher than active serial count. Either inward/assign the missing physical serial number(s) for this model, or click <strong>Delete Serial-Less Stock</strong> in the toolbar above to align ledger stock with active serials.
+                                      </div>
+                                    )}
                                 </div>
                               )}
 

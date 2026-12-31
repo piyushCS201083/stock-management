@@ -120,6 +120,7 @@ import {
   applyReconciliationWithReport,
   approveAndApplyReconciliationCorrection,
   resolveDuplicateMovementDiscrepancy,
+  resolveMissingSerialDiscrepancy,
   getReconciliationCorrectionAudits,
   ReconciliationReadError,
   ReconciliationStaleReportError,
@@ -1526,6 +1527,50 @@ app.post(
       });
     } catch (err: any) {
       sendReconciliationError(res, err, 'Duplicate movement removal failed');
+    }
+  }
+);
+
+app.post(
+  '/api/admin/reconciliation/resolve-missing-serial',
+  requireAdmin,
+  async (req: express.Request & { admin?: AdminTokenClaims }, res) => {
+    try {
+      const outcome = await resolveMissingSerialDiscrepancy({
+        reportId: typeof req.body?.reportId === 'string' ? req.body.reportId.trim() : '',
+        discrepancyId:
+          typeof req.body?.discrepancyId === 'string' ? req.body.discrepancyId.trim() : '',
+        expectedSnapshotVersion:
+          typeof req.body?.expectedSnapshotVersion === 'string'
+            ? req.body.expectedSnapshotVersion.trim()
+            : undefined,
+        resolutionMode:
+          req.body?.resolutionMode === 'register_serial' ? 'register_serial' : 'remove_reference',
+        manualSerialNo:
+          typeof req.body?.manualSerialNo === 'string' ? req.body.manualSerialNo.trim() : undefined,
+        confirmedByAdmin: req.body?.confirmedByAdmin === true,
+        adminUserId: req.admin?.sub || 'admin',
+        reason: typeof req.body?.reason === 'string' ? req.body.reason.trim() : undefined,
+      });
+
+      broadcastRealtime('PERMANENT_SYNC_COMPLETE', {
+        correctionAuditId: outcome.correctionAudit.correctionId,
+      });
+
+      const dbMeta = getDbResponseMeta();
+      res.json({
+        success: true,
+        correctionAudit: outcome.correctionAudit,
+        reportId: outcome.reportId,
+        discrepancyId: outcome.discrepancyId,
+        category: outcome.category,
+        resolutionMode: outcome.resolutionMode,
+        serialNo: outcome.serialNo,
+        ...dbMeta,
+        persistedToRemote: outcome.persistedToRemote,
+      });
+    } catch (err: any) {
+      sendReconciliationError(res, err, 'Missing serial resolution failed');
     }
   }
 );

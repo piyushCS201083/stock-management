@@ -7217,6 +7217,65 @@ export async function apiResolveDuplicateMovement(
   }
 }
 
+export async function apiResolveMissingSerial(
+  adminToken: string,
+  payload: {
+    reportId: string;
+    discrepancyId: string;
+    expectedSnapshotVersion?: string;
+    resolutionMode: 'remove_reference' | 'register_serial';
+    manualSerialNo?: string;
+    confirmedByAdmin: boolean;
+    reason?: string;
+  }
+): Promise<{
+  success: boolean;
+  correctionAudit?: ReconciliationCorrectionAuditRecord;
+  resolutionMode?: 'remove_reference' | 'register_serial';
+  serialNo?: string;
+  httpStatus?: number;
+  stale?: boolean;
+  duplicate?: boolean;
+  unauthorized?: boolean;
+  error?: string;
+}> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/admin/reconciliation/resolve-missing-serial`, {
+      method: 'POST',
+      headers: buildAdminHeaders(adminToken, true),
+      body: JSON.stringify(payload),
+    });
+    const json = await safeParseJsonResponse(res);
+    if (res.status === 401) {
+      return {
+        success: false,
+        httpStatus: 401,
+        unauthorized: true,
+        error: json?.error || 'Session expired',
+      };
+    }
+    if (!res.ok || !json?.success) {
+      return {
+        success: false,
+        httpStatus: res.status,
+        stale: Boolean(json?.stale),
+        duplicate: Boolean(json?.duplicate),
+        error: json?.error || `HTTP ${res.status}`,
+      };
+    }
+    return {
+      success: true,
+      httpStatus: res.status,
+      correctionAudit: json.correctionAudit,
+      resolutionMode: json.resolutionMode,
+      serialNo: json.serialNo,
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Failed to resolve missing serial discrepancy' };
+  }
+}
+
 export async function apiFetchReconciliationAudits(
   adminToken: string,
   limit = 100
