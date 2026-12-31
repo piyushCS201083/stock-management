@@ -107,11 +107,14 @@ BEGIN
   -- 1. Acquire canonical sorted transaction-scoped advisory locks
   --    Matches sortDbLockKeysCanonical() + hashLockKeyToBigInt() in server/db.ts
   FOR v_lock_key IN
-    SELECT DISTINCT elem
-    FROM jsonb_array_elements_text(
-      COALESCE(p_payload->'lockKeys', '["reconciliation:bulk"]'::jsonb)
-    ) AS elem
-    WHERE elem IS NOT NULL AND btrim(elem) <> ''
+    SELECT elem
+    FROM (
+      SELECT DISTINCT elem
+      FROM jsonb_array_elements_text(
+        COALESCE(p_payload->'lockKeys', '["reconciliation:bulk"]'::jsonb)
+      ) AS elem
+      WHERE elem IS NOT NULL AND btrim(elem) <> ''
+    ) AS lock_keys
     ORDER BY
       CASE elem
         WHEN 'system:full_restore' THEN 0
