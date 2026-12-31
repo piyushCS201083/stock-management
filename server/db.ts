@@ -22,6 +22,8 @@ import type {
   ChargerBoxSummary,
   ChargerBoxTransaction,
   DayRecord,
+  DuplicateMovementCandidate,
+  DuplicateMovementDetails,
   ManufacturingRecord,
   ReconciliationActionability,
   ReconciliationCorrectionAction,
@@ -21087,7 +21089,7 @@ export async function generateReconciliationReport(
     const defaultInvestigationReason = !isCorrectable
       ? item.investigationReason ||
         (item.discrepancyType === 'duplicate_movement'
-          ? 'Automatic correction is unavailable for duplicate transaction/event IDs. Historical movement records must be reviewed manually.'
+          ? 'Automatic correction is unavailable for duplicate transaction/event IDs. Review the conflicting entries below and manually remove the duplicate entry.'
           : item.discrepancyType === 'inconsistent_transfer_state'
           ? 'Automatic correction is unavailable for inconsistent transfer states. Verify physical dispatch/receipt before adjusting transfer records.'
           : item.discrepancyType === 'duplicate_serial'
@@ -21187,7 +21189,10 @@ export async function generateReconciliationReport(
   const serialMapsByCategory = new Map<StockCategoryId, Record<string, BatterySerialItem>>();
   const serialUpperLookupByCategory = new Map<StockCategoryId, Map<string, BatterySerialItem>>();
   const columnsByCategory = new Map<StockCategoryId, BatteryColumn[]>();
-  const seenGlobalTxIds = new Map<string, { category: StockCategoryId; date: string; branchId: string }>();
+  const seenGlobalTxIds = new Map<
+    string,
+    { category: StockCategoryId; date: string; branchId: string; candidate: DuplicateMovementCandidate }
+  >();
 
   // ---------------------------------------------------------------------
   // 1. Per-Category Ledger vs Serial Master vs History checks
@@ -21227,7 +21232,10 @@ export async function generateReconciliationReport(
     }
 
     // 1A. Ledger checks
-    const seenSerialMovementsInLedger = new Map<string, { txId: string; date: string }>();
+    const seenSerialMovementsInLedger = new Map<
+      string,
+      { txId: string; date: string; candidate: DuplicateMovementCandidate }
+    >();
     for (const [recKey, rec] of ledgerEntries) {
       if (!rec || !rec.date) continue;
       const bId = (rec.branchId || parseBatteryRecordKey(recKey).branchId || DEFAULT_BRANCH_ID).trim();
@@ -21325,18 +21333,41 @@ export async function generateReconciliationReport(
 
       if (Array.isArray(rec.transactions)) {
         totalRecordsChecked += rec.transactions.length;
-        for (const tx of rec.transactions) {
+        for (let txIdx = 0; txIdx < rec.transactions.length; txIdx += 1) {
+          const tx = rec.transactions[txIdx];
           if (!tx) continue;
+          const resolvedModelName =
+            tx.modelName || resolveModelLabel(tx.modelId || '', columns, category);
+          const candidate: DuplicateMovementCandidate = {
+            ledgerKey: recKey,
+            txId: tx.id || '',
+            occurrenceIndex: txIdx,
+            date: tx.date || rec.date,
+            timestamp: tx.timestamp || undefined,
+            branchId: tx.branchId || bId,
+            action: tx.action || 'unknown',
+            quantity: Number(tx.quantity || 0),
+            modelId: tx.modelId || 'unknown',
+            modelName: resolvedModelName,
+            partner: tx.partner || undefined,
+            cause: tx.cause || undefined,
+            serialNos: Array.isArray(tx.serialNos)
+              ? tx.serialNos.map((s) => String(s || '').trim()).filter(Boolean)
+              : [],
+          };
+
           if (tx.id) {
             const prevTx = seenGlobalTxIds.get(tx.id);
             if (prevTx) {
+              const dupSerial =
+                Array.isArray(tx.serialNos) && tx.serialNos.length > 0 ? tx.serialNos[0] : null;
               pushItem({
                 discrepancyType: 'duplicate_movement',
                 severity: 'warning',
                 category,
                 modelId: tx.modelId || 'unknown',
-                modelName: tx.modelName || resolveModelLabel(tx.modelId || '', columns, category),
-                serialNo: Array.isArray(tx.serialNos) && tx.serialNos.length > 0 ? tx.serialNos[0] : null,
+                modelName: resolvedModelName,
+                serialNo: dupSerial,
                 currentLocation: tx.branchId || bId,
                 expectedLocation: prevTx.branchId,
                 currentStatus: tx.action || 'unknown',
@@ -21344,9 +21375,22 @@ export async function generateReconciliationReport(
                 description: `Duplicate transaction ID "${tx.id}" found in both ${prevTx.category}:${prevTx.branchId} (${prevTx.date}) and ${category}:${bId} (${rec.date}).`,
                 relatedTransactionRef: tx.id,
                 eventDate: tx.date || rec.date,
+                duplicateMovementDetails:
+                  prevTx.category === category
+                    ? {
+                        kind: 'duplicate_tx_id',
+                        serialNo: dupSerial,
+                        candidates: [prevTx.candidate, candidate],
+                      }
+                    : undefined,
               });
             } else {
-              seenGlobalTxIds.set(tx.id, { category, date: tx.date || rec.date, branchId: tx.branchId || bId });
+              seenGlobalTxIds.set(tx.id, {
+                category,
+                date: tx.date || rec.date,
+                branchId: tx.branchId || bId,
+                candidate,
+              });
             }
           }
 
@@ -21362,7 +21406,7 @@ export async function generateReconciliationReport(
                   severity: 'warning',
                   category,
                   modelId: tx.modelId || 'unknown',
-                  modelName: tx.modelName || resolveModelLabel(tx.modelId || '', columns, category),
+                  modelName: resolvedModelName,
                   serialNo: sn,
                   currentLocation: tx.branchId || bId,
                   expectedLocation: tx.branchId || bId,
@@ -21371,9 +21415,18 @@ export async function generateReconciliationReport(
                   description: `Serial "${sn}" recorded action "${tx.action}" multiple times on ${tx.date || rec.date} at branch "${bId}".`,
                   relatedTransactionRef: `${prevMove.txId}, ${tx.id}`,
                   eventDate: tx.date || rec.date,
+                  duplicateMovementDetails: {
+                    kind: 'duplicate_serial_movement',
+                    serialNo: sn,
+                    candidates: [prevMove.candidate, candidate],
+                  },
                 });
               } else {
-                seenSerialMovementsInLedger.set(moveSig, { txId: tx.id, date: tx.date || rec.date });
+                seenSerialMovementsInLedger.set(moveSig, {
+                  txId: tx.id,
+                  date: tx.date || rec.date,
+                  candidate,
+                });
               }
             }
           }
@@ -21519,12 +21572,34 @@ export async function generateReconciliationReport(
       }
 
       if (Array.isArray(item.history) && item.history.length > 0) {
-        const seenEvtIds = new Set<string>();
+        const seenEvtIds = new Map<string, { idx: number; evt: BatteryMovementEvent }>();
         let hasDuplicateEvtId = false;
-        for (const evt of item.history) {
+        for (let evtIdx = 0; evtIdx < item.history.length; evtIdx += 1) {
+          const evt = item.history[evtIdx];
           if (evt?.id) {
-            if (seenEvtIds.has(evt.id)) {
+            const prev = seenEvtIds.get(evt.id);
+            if (prev) {
               hasDuplicateEvtId = true;
+              const buildEvtCandidate = (
+                idx: number,
+                e: BatteryMovementEvent
+              ): DuplicateMovementCandidate => ({
+                ledgerKey: `serial_history:${key}`,
+                txId: e.id,
+                occurrenceIndex: idx,
+                date: e.date || '',
+                timestamp: e.timestamp || undefined,
+                branchId: e.branchId || effectiveBranch,
+                action: e.type || 'unknown',
+                quantity: 1,
+                modelId: colId,
+                modelName,
+                partner: e.partner || undefined,
+                cause: e.cause || undefined,
+                serialNos: [normSn],
+                isSerialHistory: true,
+                serialTargetKey: key,
+              });
               pushItem({
                 discrepancyType: 'duplicate_movement',
                 severity: 'warning',
@@ -21539,9 +21614,18 @@ export async function generateReconciliationReport(
                 description: `Serial "${normSn}" has duplicate movement event ID "${evt.id}" in history.`,
                 relatedTransactionRef: evt.id,
                 eventDate: evt.date || null,
+                duplicateMovementDetails: {
+                  kind: 'duplicate_serial_event',
+                  serialNo: normSn,
+                  candidates: [
+                    buildEvtCandidate(prev.idx, prev.evt),
+                    buildEvtCandidate(evtIdx, evt),
+                  ],
+                },
               });
+            } else {
+              seenEvtIds.set(evt.id, { idx: evtIdx, evt });
             }
-            seenEvtIds.add(evt.id);
           }
         }
 
@@ -22887,6 +22971,616 @@ export async function approveAndApplyReconciliationCorrection(options: {
       serialNo: correctionAudit.serialNo,
       updatedItem: nextItem,
       removedSerialNo,
+      persistedToRemote,
+    };
+  });
+}
+
+function getLocalLedgerFieldForCategory(
+  category: StockCategoryId
+):
+  | 'records'
+  | 'chargerLedgers'
+  | 'vehicleLedgers'
+  | 'chassisLedgers'
+  | 'motorLedgers'
+  | 'controllerLedgers' {
+  if (category === 'battery') return 'records';
+  if (category === 'charger') return 'chargerLedgers';
+  if (category === 'vehicle') return 'vehicleLedgers';
+  if (category === 'chassis') return 'chassisLedgers';
+  if (category === 'motor') return 'motorLedgers';
+  return 'controllerLedgers';
+}
+
+export async function resolveDuplicateMovementDiscrepancy(options: {
+  reportId: string;
+  discrepancyId: string;
+  expectedSnapshotVersion?: string;
+  removeTarget: {
+    ledgerKey: string;
+    txId: string;
+    occurrenceIndex: number;
+    serialNo?: string | null;
+    isSerialHistory?: boolean;
+    serialTargetKey?: string;
+  };
+  confirmedByAdmin: boolean;
+  adminUserId: string;
+  reason?: string;
+}): Promise<{
+  correctionAudit: ReconciliationCorrectionAuditRecord;
+  reportId: string;
+  discrepancyId: string;
+  category: StockCategoryId;
+  removedTxId: string;
+  mode: 'removed_transaction' | 'removed_serial_from_transaction' | 'removed_serial_history_event';
+  persistedToRemote: boolean;
+}> {
+  if (!options.adminUserId || !options.adminUserId.trim()) {
+    throw new ReconciliationValidationError('Authenticated admin user ID is required.');
+  }
+  if (options.confirmedByAdmin !== true) {
+    throw new ReconciliationValidationError(
+      'Explicit admin confirmation (confirmedByAdmin: true) is required to remove a duplicate movement entry.'
+    );
+  }
+  const reportId = String(options.reportId || '').trim();
+  const discrepancyId = String(options.discrepancyId || '').trim();
+  const expectedSnapshotVersion = options.expectedSnapshotVersion
+    ? String(options.expectedSnapshotVersion).trim()
+    : undefined;
+  const rt = options.removeTarget;
+
+  if (!reportId || !discrepancyId || !rt || !rt.ledgerKey || !rt.txId) {
+    throw new ReconciliationValidationError(
+      'reportId, discrepancyId, and removeTarget (ledgerKey, txId, occurrenceIndex) are required.'
+    );
+  }
+
+  const cachedReport = getCachedReconciliationReport(reportId);
+  if (!cachedReport) {
+    throw new ReconciliationStaleReportError(
+      `Reconciliation report "${reportId}" was not found or has expired. Refresh the report before retrying.`
+    );
+  }
+  if (expectedSnapshotVersion && cachedReport.snapshotVersion !== expectedSnapshotVersion) {
+    throw new ReconciliationStaleReportError(
+      'Reconciliation snapshot version does not match the report. Refresh the report before retrying.'
+    );
+  }
+
+  const targetItem = cachedReport.itemsById.get(discrepancyId);
+  if (!targetItem) {
+    throw new ReconciliationValidationError(
+      `Discrepancy "${discrepancyId}" does not exist in reconciliation report "${reportId}".`
+    );
+  }
+  if (targetItem.discrepancyType !== 'duplicate_movement' || !targetItem.duplicateMovementDetails) {
+    throw new ReconciliationValidationError(
+      `Discrepancy "${discrepancyId}" is not a manually resolvable duplicate movement entry.`
+    );
+  }
+
+  const details: DuplicateMovementDetails = targetItem.duplicateMovementDetails;
+  const matchedCandidate = details.candidates.find(
+    (c) =>
+      c.ledgerKey === rt.ledgerKey &&
+      c.txId === rt.txId &&
+      c.occurrenceIndex === Number(rt.occurrenceIndex) &&
+      Boolean(c.isSerialHistory) === Boolean(rt.isSerialHistory)
+  );
+  if (!matchedCandidate) {
+    throw new ReconciliationValidationError(
+      'Selected removal target does not match any candidate entry in this duplicate movement discrepancy.'
+    );
+  }
+
+  const category = targetItem.category;
+  const catLocks = getCategoryLockKeysForReconciliation(category);
+  const ledgerMetaKey = catLocks.ledgerLockKey.startsWith('meta:')
+    ? catLocks.ledgerLockKey.slice('meta:'.length)
+    : '';
+  const isSerialHistory = Boolean(matchedCandidate.isSerialHistory);
+  const lockKeys = isSerialHistory
+    ? [catLocks.serialLockKey]
+    : [catLocks.ledgerLockKey];
+
+  const correctedAt = new Date().toISOString();
+  const normTargetSerial = details.serialNo
+    ? String(details.serialNo).trim().toUpperCase()
+    : '';
+  const correctionId = `corr_dup_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const adminReason =
+    options.reason?.trim() ||
+    `Manual admin removal of duplicate movement entry (${matchedCandidate.txId}).`;
+
+  return withOrderedDbKeyLocks(lockKeys, async () => {
+    await assertRemoteDbReadyIfConfigured();
+
+    const alreadyApplied = await checkDuplicateCorrectionAuditExists(reportId, discrepancyId);
+    if (alreadyApplied) {
+      throw new ReconciliationConflictError(
+        `Discrepancy "${discrepancyId}" from report "${reportId}" has already been resolved.`
+      );
+    }
+
+    const computeLedgerMutation = (
+      origRec: DayRecord | undefined
+    ): {
+      nextRec: DayRecord;
+      removedTx: StockTransactionEntry;
+      mode: 'removed_transaction' | 'removed_serial_from_transaction';
+      origTxCount: number;
+    } => {
+      if (!origRec || !Array.isArray(origRec.transactions)) {
+        throw new ReconciliationStaleReportError(
+          `Ledger record "${matchedCandidate.ledgerKey}" no longer contains transactions. Refresh the report.`
+        );
+      }
+      const txs = origRec.transactions;
+      let idx = matchedCandidate.occurrenceIndex;
+      if (!txs[idx] || txs[idx].id !== matchedCandidate.txId) {
+        const matches = txs
+          .map((t, i) => ({ t, i }))
+          .filter(({ t }) => t && t.id === matchedCandidate.txId);
+        if (matches.length !== 1) {
+          throw new ReconciliationStaleReportError(
+            `Transaction "${matchedCandidate.txId}" changed since report "${reportId}" was generated. Refresh the report and retry.`
+          );
+        }
+        idx = matches[0].i;
+      }
+
+      const targetTx = txs[idx];
+      if (!targetTx) {
+        throw new ReconciliationStaleReportError(
+          `Transaction "${matchedCandidate.txId}" was not found. Refresh the report.`
+        );
+      }
+
+      const nextTransactions = [...txs];
+      let mode: 'removed_transaction' | 'removed_serial_from_transaction' = 'removed_transaction';
+      if (
+        details.kind === 'duplicate_serial_movement' &&
+        normTargetSerial &&
+        Array.isArray(targetTx.serialNos) &&
+        targetTx.serialNos.length > 1
+      ) {
+        const filteredSerials = targetTx.serialNos.filter(
+          (sn) => String(sn || '').trim().toUpperCase() !== normTargetSerial
+        );
+        if (filteredSerials.length === targetTx.serialNos.length) {
+          throw new ReconciliationStaleReportError(
+            `Serial "${normTargetSerial}" is no longer listed on transaction "${matchedCandidate.txId}". Refresh the report.`
+          );
+        }
+        if (filteredSerials.length > 0) {
+          mode = 'removed_serial_from_transaction';
+          nextTransactions[idx] = { ...targetTx, serialNos: filteredSerials };
+        } else {
+          nextTransactions.splice(idx, 1);
+        }
+      } else {
+        nextTransactions.splice(idx, 1);
+      }
+
+      return {
+        nextRec: {
+          ...origRec,
+          transactions: nextTransactions,
+          lastModified: correctedAt,
+        },
+        removedTx: deepCloneJson(targetTx),
+        mode,
+        origTxCount: txs.length,
+      };
+    };
+
+    const computeSerialHistoryMutation = (
+      origItem: BatterySerialItem | undefined
+    ): {
+      nextItem: BatterySerialItem;
+      removedEvt: BatteryMovementEvent;
+    } => {
+      if (!origItem || !Array.isArray(origItem.history)) {
+        throw new ReconciliationStaleReportError(
+          `Serial "${matchedCandidate.serialTargetKey}" no longer has movement history. Refresh the report.`
+        );
+      }
+      const hist = origItem.history;
+      const idx = matchedCandidate.occurrenceIndex;
+      const targetEvt = hist[idx];
+      if (!targetEvt || targetEvt.id !== matchedCandidate.txId) {
+        throw new ReconciliationStaleReportError(
+          `History event "${matchedCandidate.txId}" changed since the report was generated. Refresh the report.`
+        );
+      }
+      const copyCount = hist.filter((e) => e && e.id === matchedCandidate.txId).length;
+      if (copyCount < 2) {
+        throw new ReconciliationStaleReportError(
+          `Duplicate event "${matchedCandidate.txId}" is no longer duplicated. Refresh the report.`
+        );
+      }
+      const nextHistory = hist.slice();
+      nextHistory.splice(idx, 1);
+      return {
+        nextItem: {
+          ...origItem,
+          history: nextHistory,
+          lastModified: correctedAt,
+        },
+        removedEvt: deepCloneJson(targetEvt),
+      };
+    };
+
+    let mode:
+      | 'removed_transaction'
+      | 'removed_serial_from_transaction'
+      | 'removed_serial_history_event' = 'removed_transaction';
+    let correctionAudit!: ReconciliationCorrectionAuditRecord;
+    let persistedToRemote = false;
+
+    const buildAudit = (
+      originalValues: Record<string, any>,
+      correctedValues: Record<string, any>
+    ): ReconciliationCorrectionAuditRecord => ({
+      correctionId,
+      reportId,
+      discrepancyId,
+      category,
+      modelId: targetItem.modelId,
+      modelName: targetItem.modelName,
+      serialNo: details.serialNo || null,
+      action: 'remove_duplicate_movement',
+      originalValues,
+      correctedValues,
+      adminUserId: options.adminUserId.trim(),
+      approvedAt: correctedAt,
+      correctedAt,
+      reason: adminReason,
+      relatedTransactionRef: targetItem.relatedTransactionRef,
+      snapshotVersion: cachedReport.snapshotVersion,
+    });
+
+    // PATH A: PostgreSQL direct transaction
+    if (isPostgresConnected && pgPool) {
+      const activeCtx = pgTxStorage.getStore();
+      if (activeCtx) {
+        await ensurePgSharedMaintenanceLock(activeCtx.client, activeCtx, matchedCandidate.ledgerKey);
+      }
+
+      if (isSerialHistory) {
+        const sKey = matchedCandidate.serialTargetKey!;
+        if (category === 'battery') {
+          const r = await pgQueryWithRetry(
+            `SELECT data FROM battery_serials WHERE serial_no = $1 FOR UPDATE`,
+            [sKey]
+          );
+          const origItem = r.rows[0]?.data as BatterySerialItem | undefined;
+          const mut = computeSerialHistoryMutation(origItem);
+          const upd = await pgQueryWithRetry(
+            `UPDATE battery_serials SET data = $2::jsonb, updated_at = $3 WHERE serial_no = $1 AND data IS NOT DISTINCT FROM $4::jsonb`,
+            [sKey, JSON.stringify(mut.nextItem), correctedAt, JSON.stringify(origItem)]
+          );
+          if ((upd.rowCount || 0) < 1) {
+            throw new ConcurrentWriteConflictError(sKey, `Serial "${sKey}" was modified concurrently.`);
+          }
+          mode = 'removed_serial_history_event';
+          correctionAudit = buildAudit(
+            { serialKey: sKey, removedEvent: mut.removedEvt },
+            { serialKey: sKey, mode, remainingHistoryCount: mut.nextItem.history.length }
+          );
+        } else {
+          const r = await pgQueryWithRetry(
+            `SELECT data FROM battery_metadata WHERE key = $1 FOR UPDATE`,
+            [catLocks.serialMetaKey!]
+          );
+          const origMap = (r.rows[0]?.data || {}) as Record<string, BatterySerialItem>;
+          const mut = computeSerialHistoryMutation(origMap[sKey]);
+          const nextMap = { ...origMap, [sKey]: mut.nextItem };
+          const upd = await pgQueryWithRetry(
+            `UPDATE battery_metadata SET data = $2::jsonb, updated_at = $3 WHERE key = $1 AND data IS NOT DISTINCT FROM $4::jsonb`,
+            [catLocks.serialMetaKey!, JSON.stringify(nextMap), correctedAt, JSON.stringify(origMap)]
+          );
+          if ((upd.rowCount || 0) < 1) {
+            throw new ConcurrentWriteConflictError(
+              catLocks.serialMetaKey!,
+              `Metadata "${catLocks.serialMetaKey}" was modified concurrently.`
+            );
+          }
+          mode = 'removed_serial_history_event';
+          correctionAudit = buildAudit(
+            { serialKey: sKey, removedEvent: mut.removedEvt },
+            { serialKey: sKey, mode, remainingHistoryCount: mut.nextItem.history.length }
+          );
+        }
+      } else {
+        if (category === 'battery') {
+          const r = await pgQueryWithRetry(
+            `SELECT data FROM stock_records WHERE date = $1 FOR UPDATE`,
+            [matchedCandidate.ledgerKey]
+          );
+          const origRec = r.rows[0]?.data as DayRecord | undefined;
+          const mut = computeLedgerMutation(origRec);
+          const upd = await pgQueryWithRetry(
+            `UPDATE stock_records SET data = $2::jsonb, updated_at = $3 WHERE date = $1 AND data IS NOT DISTINCT FROM $4::jsonb`,
+            [
+              matchedCandidate.ledgerKey,
+              JSON.stringify(mut.nextRec),
+              correctedAt,
+              JSON.stringify(origRec),
+            ]
+          );
+          if ((upd.rowCount || 0) < 1) {
+            throw new ConcurrentWriteConflictError(
+              matchedCandidate.ledgerKey,
+              `Ledger record "${matchedCandidate.ledgerKey}" was modified concurrently.`
+            );
+          }
+          mode = mut.mode;
+          correctionAudit = buildAudit(
+            { ledgerKey: matchedCandidate.ledgerKey, removedTransaction: mut.removedTx },
+            {
+              ledgerKey: matchedCandidate.ledgerKey,
+              mode,
+              serialNo: details.serialNo || null,
+              originalTransactionCount: mut.origTxCount,
+              remainingTransactionCount: (mut.nextRec.transactions || []).length,
+            }
+          );
+        } else {
+          const r = await pgQueryWithRetry(
+            `SELECT data FROM battery_metadata WHERE key = $1 FOR UPDATE`,
+            [ledgerMetaKey]
+          );
+          const origMap = (r.rows[0]?.data || {}) as Record<string, DayRecord>;
+          const mut = computeLedgerMutation(origMap[matchedCandidate.ledgerKey]);
+          const nextMap = { ...origMap, [matchedCandidate.ledgerKey]: mut.nextRec };
+          const upd = await pgQueryWithRetry(
+            `UPDATE battery_metadata SET data = $2::jsonb, updated_at = $3 WHERE key = $1 AND data IS NOT DISTINCT FROM $4::jsonb`,
+            [ledgerMetaKey, JSON.stringify(nextMap), correctedAt, JSON.stringify(origMap)]
+          );
+          if ((upd.rowCount || 0) < 1) {
+            throw new ConcurrentWriteConflictError(
+              ledgerMetaKey,
+              `Ledger map "${ledgerMetaKey}" was modified concurrently.`
+            );
+          }
+          mode = mut.mode;
+          correctionAudit = buildAudit(
+            { ledgerKey: matchedCandidate.ledgerKey, removedTransaction: mut.removedTx },
+            {
+              ledgerKey: matchedCandidate.ledgerKey,
+              mode,
+              serialNo: details.serialNo || null,
+              originalTransactionCount: mut.origTxCount,
+              remainingTransactionCount: (mut.nextRec.transactions || []).length,
+            }
+          );
+        }
+      }
+
+      await insertRemoteReconciliationAuditStrict(correctionAudit);
+      persistedToRemote = true;
+      lastVerifiedAt = new Date().toISOString();
+    } else if (isSupabaseReady && supabaseClient) {
+      // PATH B: Supabase REST atomic RPC (reuses existing rpc_apply_reconciliation_bulk)
+      const sb = supabaseClient;
+      if (typeof (sb as any).rpc !== 'function') {
+        throw new ReconciliationAuditError(
+          'Atomic Supabase reconciliation RPC is unavailable on this client.'
+        );
+      }
+
+      const batterySerialUpdates: SupabaseBulkRpcPayload['batterySerialUpdates'] = [];
+      const stockRecordUpserts: SupabaseBulkRpcPayload['stockRecordUpserts'] = [];
+      const metadataUpserts: SupabaseBulkRpcPayload['metadataUpserts'] = [];
+      const rpcLockKeys = [...lockKeys];
+
+      if (isSerialHistory) {
+        const sKey = matchedCandidate.serialTargetKey!;
+        if (category === 'battery') {
+          const { data: row, error: fetchErr } = await sb
+            .from('battery_serials')
+            .select('serial_no, data')
+            .eq('serial_no', sKey)
+            .maybeSingle();
+          if (fetchErr) {
+            throw new ReconciliationReadError([
+              {
+                source: 'battery_serials',
+                reason: sanitizeDbErrorMessage(fetchErr) || 'Failed to read battery serial',
+              },
+            ]);
+          }
+          const origItem = row?.data as BatterySerialItem | undefined;
+          const mut = computeSerialHistoryMutation(origItem);
+          batterySerialUpdates.push({
+            serialNo: sKey,
+            expectedData: origItem,
+            data: mut.nextItem,
+          });
+          rpcLockKeys.push(`serial:${sKey}`);
+          mode = 'removed_serial_history_event';
+          correctionAudit = buildAudit(
+            { serialKey: sKey, removedEvent: mut.removedEvt },
+            { serialKey: sKey, mode, remainingHistoryCount: mut.nextItem.history.length }
+          );
+        } else {
+          const sEntry = await readSupabaseMetadataEntryStrict(catLocks.serialMetaKey!);
+          const origMap = (sEntry.exists && sEntry.data && typeof sEntry.data === 'object'
+            ? deepCloneJson(sEntry.data)
+            : {}) as Record<string, BatterySerialItem>;
+          const mut = computeSerialHistoryMutation(origMap[sKey]);
+          const nextMap = { ...origMap, [sKey]: mut.nextItem };
+          metadataUpserts.push({
+            key: catLocks.serialMetaKey!,
+            expectedExists: sEntry.exists,
+            expectedData: sEntry.exists ? sEntry.data : null,
+            data: nextMap,
+          });
+          mode = 'removed_serial_history_event';
+          correctionAudit = buildAudit(
+            { serialKey: sKey, removedEvent: mut.removedEvt },
+            { serialKey: sKey, mode, remainingHistoryCount: mut.nextItem.history.length }
+          );
+        }
+      } else {
+        if (category === 'battery') {
+          const { data: row, error: fetchErr } = await sb
+            .from('stock_records')
+            .select('date, data')
+            .eq('date', matchedCandidate.ledgerKey)
+            .maybeSingle();
+          if (fetchErr) {
+            throw new ReconciliationReadError([
+              {
+                source: 'stock_records',
+                reason: sanitizeDbErrorMessage(fetchErr) || 'Failed to read stock record',
+              },
+            ]);
+          }
+          const origRec = row?.data as DayRecord | undefined;
+          const mut = computeLedgerMutation(origRec);
+          stockRecordUpserts.push({
+            date: matchedCandidate.ledgerKey,
+            expectedExists: Boolean(row),
+            expectedData: row ? row.data : null,
+            data: mut.nextRec,
+          });
+          rpcLockKeys.push(`record:${matchedCandidate.ledgerKey}`);
+          mode = mut.mode;
+          correctionAudit = buildAudit(
+            { ledgerKey: matchedCandidate.ledgerKey, removedTransaction: mut.removedTx },
+            {
+              ledgerKey: matchedCandidate.ledgerKey,
+              mode,
+              serialNo: details.serialNo || null,
+              originalTransactionCount: mut.origTxCount,
+              remainingTransactionCount: (mut.nextRec.transactions || []).length,
+            }
+          );
+        } else {
+          const lEntry = await readSupabaseMetadataEntryStrict(ledgerMetaKey);
+          const origMap = (lEntry.exists && lEntry.data && typeof lEntry.data === 'object'
+            ? deepCloneJson(lEntry.data)
+            : {}) as Record<string, DayRecord>;
+          const mut = computeLedgerMutation(origMap[matchedCandidate.ledgerKey]);
+          const nextMap = { ...origMap, [matchedCandidate.ledgerKey]: mut.nextRec };
+          metadataUpserts.push({
+            key: ledgerMetaKey,
+            expectedExists: lEntry.exists,
+            expectedData: lEntry.exists ? lEntry.data : null,
+            data: nextMap,
+          });
+          mode = mut.mode;
+          correctionAudit = buildAudit(
+            { ledgerKey: matchedCandidate.ledgerKey, removedTransaction: mut.removedTx },
+            {
+              ledgerKey: matchedCandidate.ledgerKey,
+              mode,
+              serialNo: details.serialNo || null,
+              originalTransactionCount: mut.origTxCount,
+              remainingTransactionCount: (mut.nextRec.transactions || []).length,
+            }
+          );
+        }
+      }
+
+      const rpcPayload: SupabaseBulkRpcPayload = {
+        lockKeys: rpcLockKeys,
+        batterySerialUpdates,
+        batterySerialDeletes: [],
+        stockRecordUpserts,
+        metadataUpserts,
+        auditRecord: correctionAudit,
+        tombstones: [],
+      };
+      const { error: rpcErr } = await (sb as any).rpc('rpc_apply_reconciliation_bulk', {
+        p_payload: rpcPayload,
+      });
+      if (rpcErr) {
+        const code = String(rpcErr.code || '');
+        const msg = String(rpcErr.message || '');
+        if (code === '23505') {
+          throw new ReconciliationConflictError(
+            `Discrepancy "${discrepancyId}" from report "${reportId}" has already been resolved.`
+          );
+        }
+        if (code === '40001' || /concurrent|modified concurrently/i.test(msg)) {
+          throw new ConcurrentWriteConflictError(
+            matchedCandidate.ledgerKey,
+            'Record was modified concurrently. Refresh the report and try again.'
+          );
+        }
+        throw new ReconciliationAuditError(
+          sanitizeDbErrorMessage(rpcErr) || 'Failed to remove duplicate movement entry.'
+        );
+      }
+      persistedToRemote = true;
+      lastVerifiedAt = new Date().toISOString();
+    } else {
+      // PATH C: Local JSON file atomic update
+      const localState = readLocalFileStrictForReconciliation();
+      if (isSerialHistory) {
+        const sKey = matchedCandidate.serialTargetKey!;
+        const sMap = {
+          ...((localState[catLocks.localSerialsField] as Record<string, BatterySerialItem>) || {}),
+        };
+        const mut = computeSerialHistoryMutation(sMap[sKey]);
+        sMap[sKey] = mut.nextItem;
+        localState[catLocks.localSerialsField] = sMap;
+        mode = 'removed_serial_history_event';
+        correctionAudit = buildAudit(
+          { serialKey: sKey, removedEvent: mut.removedEvt },
+          { serialKey: sKey, mode, remainingHistoryCount: mut.nextItem.history.length }
+        );
+      } else {
+        const ledgerField = getLocalLedgerFieldForCategory(category);
+        const lMap = {
+          ...((localState[ledgerField] as Record<string, DayRecord>) || {}),
+        };
+        const mut = computeLedgerMutation(lMap[matchedCandidate.ledgerKey]);
+        lMap[matchedCandidate.ledgerKey] = mut.nextRec;
+        localState[ledgerField] = lMap;
+        mode = mut.mode;
+        correctionAudit = buildAudit(
+          { ledgerKey: matchedCandidate.ledgerKey, removedTransaction: mut.removedTx },
+          {
+            ledgerKey: matchedCandidate.ledgerKey,
+            mode,
+            serialNo: details.serialNo || null,
+            originalTransactionCount: mut.origTxCount,
+            remainingTransactionCount: (mut.nextRec.transactions || []).length,
+          }
+        );
+      }
+
+      const existingAudits = Array.isArray(localState.reconciliationCorrectionAudits)
+        ? localState.reconciliationCorrectionAudits
+        : [];
+      if (
+        existingAudits.some(
+          (a: ReconciliationCorrectionAuditRecord) =>
+            a && a.reportId === reportId && a.discrepancyId === discrepancyId
+        )
+      ) {
+        throw new ReconciliationConflictError(
+          `Discrepancy "${discrepancyId}" from report "${reportId}" has already been resolved.`
+        );
+      }
+      localState.reconciliationCorrectionAudits = [correctionAudit, ...existingAudits];
+      writeJsonFileAtomically(getActiveDataFile(), JSON.stringify(localState, null, 2));
+    }
+
+    return {
+      correctionAudit,
+      reportId,
+      discrepancyId,
+      category,
+      removedTxId: matchedCandidate.txId,
+      mode,
       persistedToRemote,
     };
   });

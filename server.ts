@@ -119,6 +119,7 @@ import {
   generateReconciliationReport,
   applyReconciliationWithReport,
   approveAndApplyReconciliationCorrection,
+  resolveDuplicateMovementDiscrepancy,
   getReconciliationCorrectionAudits,
   ReconciliationReadError,
   ReconciliationStaleReportError,
@@ -1471,6 +1472,60 @@ app.post(
       });
     } catch (err: any) {
       sendReconciliationError(res, err, 'Reconciliation correction failed');
+    }
+  }
+);
+
+app.post(
+  '/api/admin/reconciliation/resolve-duplicate-movement',
+  requireAdmin,
+  async (req: express.Request & { admin?: AdminTokenClaims }, res) => {
+    try {
+      const rawTarget = req.body?.removeTarget;
+      const outcome = await resolveDuplicateMovementDiscrepancy({
+        reportId: typeof req.body?.reportId === 'string' ? req.body.reportId.trim() : '',
+        discrepancyId:
+          typeof req.body?.discrepancyId === 'string' ? req.body.discrepancyId.trim() : '',
+        expectedSnapshotVersion:
+          typeof req.body?.expectedSnapshotVersion === 'string'
+            ? req.body.expectedSnapshotVersion.trim()
+            : undefined,
+        removeTarget: {
+          ledgerKey:
+            typeof rawTarget?.ledgerKey === 'string' ? rawTarget.ledgerKey.trim() : '',
+          txId: typeof rawTarget?.txId === 'string' ? rawTarget.txId.trim() : '',
+          occurrenceIndex: Number(rawTarget?.occurrenceIndex),
+          serialNo:
+            typeof rawTarget?.serialNo === 'string' ? rawTarget.serialNo.trim() : null,
+          isSerialHistory: Boolean(rawTarget?.isSerialHistory),
+          serialTargetKey:
+            typeof rawTarget?.serialTargetKey === 'string'
+              ? rawTarget.serialTargetKey.trim()
+              : undefined,
+        },
+        confirmedByAdmin: req.body?.confirmedByAdmin === true,
+        adminUserId: req.admin?.sub || 'admin',
+        reason: typeof req.body?.reason === 'string' ? req.body.reason.trim() : undefined,
+      });
+
+      broadcastRealtime('PERMANENT_SYNC_COMPLETE', {
+        correctionAuditId: outcome.correctionAudit.correctionId,
+      });
+
+      const dbMeta = getDbResponseMeta();
+      res.json({
+        success: true,
+        correctionAudit: outcome.correctionAudit,
+        reportId: outcome.reportId,
+        discrepancyId: outcome.discrepancyId,
+        category: outcome.category,
+        removedTxId: outcome.removedTxId,
+        mode: outcome.mode,
+        ...dbMeta,
+        persistedToRemote: outcome.persistedToRemote,
+      });
+    } catch (err: any) {
+      sendReconciliationError(res, err, 'Duplicate movement removal failed');
     }
   }
 );

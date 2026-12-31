@@ -985,7 +985,10 @@ export interface ReconciliationCorrectionAuditRecord {
   modelId: string;
   modelName: string;
   serialNo: string | null;
-  action: ReconciliationCorrectionAction | 'bulk_excess_serial_cleanup';
+  action:
+    | ReconciliationCorrectionAction
+    | 'bulk_excess_serial_cleanup'
+    | 'remove_duplicate_movement';
   originalValues: Record<string, any>;
   correctedValues: Record<string, any>;
   adminUserId: string;
@@ -994,6 +997,30 @@ export interface ReconciliationCorrectionAuditRecord {
   reason: string;
   relatedTransactionRef: string | null;
   snapshotVersion: string;
+}
+
+export interface DuplicateMovementCandidate {
+  ledgerKey: string;
+  txId: string;
+  occurrenceIndex: number;
+  date: string;
+  timestamp?: string;
+  branchId: string;
+  action: string;
+  quantity: number;
+  modelId: string;
+  modelName: string;
+  partner?: string;
+  cause?: string;
+  serialNos: string[];
+  isSerialHistory?: boolean;
+  serialTargetKey?: string;
+}
+
+export interface DuplicateMovementDetails {
+  kind: 'duplicate_serial_movement' | 'duplicate_tx_id' | 'duplicate_serial_event';
+  serialNo: string | null;
+  candidates: DuplicateMovementCandidate[];
 }
 
 export interface ReconciliationReportFilter {
@@ -1031,6 +1058,7 @@ export interface ReconciliationReportItem {
   recordVersion?: string;
   proposedCorrection?: ReconciliationProposedCorrection;
   investigationReason?: string;
+  duplicateMovementDetails?: DuplicateMovementDetails;
 }
 
 export interface ReconciliationSlotSummary {

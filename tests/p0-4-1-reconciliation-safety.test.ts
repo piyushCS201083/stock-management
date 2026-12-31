@@ -18,6 +18,7 @@ import {
   generateReconciliationDryRunReport,
   generateReconciliationReport,
   getReconciliationCorrectionAudits,
+  resolveDuplicateMovementDiscrepancy,
 } from '../server/db.ts';
 import {
   DEFAULT_BATTERY_COLUMNS,
@@ -1399,6 +1400,193 @@ test('P0-4.1 #17 [SIMULATED SUPABASE ADAPTER]: Audit failure (PGRST205 / insert 
     assert.equal(serialStore.get('BAT-SB-1').status, 'dispatched');
     assert.equal(auditStore.length, 1);
     assert.equal(auditLogsTouched, false);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('P0-6: Manual duplicate_movement removal resolves duplicate serial tx, multi-serial tx, and history event with strict audit & safety guards', async () => {
+  const ctx = setupIsolatedLocalDb({
+    records: {
+      '20-12-2026': {
+        date: '20-12-2026',
+        branchId: 'chandravadni_naka',
+        stock: { '60x36_flat': 0 },
+        inStock: { '60x36_flat': 2 },
+        outStock: { '60x36_flat': 0 },
+        inCause: { '60x36_flat': 'inward' },
+        outCause: {},
+        transactions: [
+          {
+            id: 'tx_1797491495609_60x36_flat_in_e8pi',
+            timestamp: '2026-12-20T09:00:00.000Z',
+            date: '20-12-2026',
+            branchId: 'chandravadni_naka',
+            category: 'battery',
+            action: 'in',
+            modelId: '60x36_flat',
+            modelName: '60×36 FLAT',
+            quantity: 1,
+            serialNos: ['BAT-DUP-TX-1'],
+          },
+          {
+            id: 'tx_1798110476865_60x36_flat_in_f0lv',
+            timestamp: '2026-12-20T10:00:00.000Z',
+            date: '20-12-2026',
+            branchId: 'chandravadni_naka',
+            category: 'battery',
+            action: 'in',
+            modelId: '60x36_flat',
+            modelName: '60×36 FLAT',
+            quantity: 2,
+            serialNos: ['BAT-DUP-TX-1', 'BAT-KEEP-TX-2'],
+          },
+        ],
+      },
+    },
+    serials: {
+      'BAT-DUP-TX-1': makeSerial({
+        serialNo: 'BAT-DUP-TX-1',
+        modelId: '60x36_flat',
+        modelName: '60×36 FLAT',
+        status: 'in_stock',
+        history: [
+          {
+            id: 'evt_dup_h1',
+            timestamp: '2026-12-20T09:00:00.000Z',
+            date: '20-12-2026',
+            type: 'in',
+            cause: 'inward',
+            branchId: 'chandravadni_naka',
+          },
+          {
+            id: 'evt_dup_h1',
+            timestamp: '2026-12-20T09:05:00.000Z',
+            date: '20-12-2026',
+            type: 'in',
+            cause: 'inward',
+            branchId: 'chandravadni_naka',
+          },
+        ],
+      }),
+      'BAT-KEEP-TX-2': makeSerial({
+        serialNo: 'BAT-KEEP-TX-2',
+        modelId: '60x36_flat',
+        modelName: '60×36 FLAT',
+        status: 'in_stock',
+      }),
+    },
+  });
+
+  try {
+    const report = await generateReconciliationReport({ categories: ['battery'] });
+    const dupSerialMove = report.discrepancies.find(
+      (d) =>
+        d.discrepancyType === 'duplicate_movement' &&
+        d.duplicateMovementDetails?.kind === 'duplicate_serial_movement'
+    );
+    const dupHistEvt = report.discrepancies.find(
+      (d) =>
+        d.discrepancyType === 'duplicate_movement' &&
+        d.duplicateMovementDetails?.kind === 'duplicate_serial_event'
+    );
+    assert.ok(dupSerialMove, 'Expected duplicate_serial_movement discrepancy with candidate metadata');
+    assert.ok(dupHistEvt, 'Expected duplicate_serial_event discrepancy with candidate metadata');
+    assert.equal(dupSerialMove.duplicateMovementDetails!.candidates.length, 2);
+    assert.equal(dupHistEvt.duplicateMovementDetails!.candidates.length, 2);
+
+    // Reject tampered txId
+    await assert.rejects(
+      () =>
+        resolveDuplicateMovementDiscrepancy({
+          reportId: report.reportId!,
+          discrepancyId: dupSerialMove.id,
+          expectedSnapshotVersion: report.snapshotVersion,
+          removeTarget: {
+            ledgerKey: '20-12-2026',
+            txId: 'tx_tampered_fake',
+            occurrenceIndex: 1,
+          },
+          confirmedByAdmin: true,
+          adminUserId: 'admin_1',
+        }),
+      (err: any) => err instanceof ReconciliationValidationError && err.statusCode === 422
+    );
+
+    // Multi-serial duplicate tx removes ONLY the duplicated serial reference and preserves the other serial
+    const cand2 = dupSerialMove.duplicateMovementDetails!.candidates[1];
+    const res1 = await resolveDuplicateMovementDiscrepancy({
+      reportId: report.reportId!,
+      discrepancyId: dupSerialMove.id,
+      expectedSnapshotVersion: report.snapshotVersion,
+      removeTarget: {
+        ledgerKey: cand2.ledgerKey,
+        txId: cand2.txId,
+        occurrenceIndex: cand2.occurrenceIndex,
+        serialNo: dupSerialMove.duplicateMovementDetails!.serialNo,
+      },
+      confirmedByAdmin: true,
+      adminUserId: 'admin_1',
+      reason: 'Remove duplicate serial ref from later tx',
+    });
+    assert.equal(res1.mode, 'removed_serial_from_transaction');
+    assert.equal(res1.correctionAudit.action, 'remove_duplicate_movement');
+
+    // Duplicate removal on same reportId+discrepancyId must fail with 409 Conflict
+    await assert.rejects(
+      () =>
+        resolveDuplicateMovementDiscrepancy({
+          reportId: report.reportId!,
+          discrepancyId: dupSerialMove.id,
+          expectedSnapshotVersion: report.snapshotVersion,
+          removeTarget: {
+            ledgerKey: cand2.ledgerKey,
+            txId: cand2.txId,
+            occurrenceIndex: cand2.occurrenceIndex,
+            serialNo: dupSerialMove.duplicateMovementDetails!.serialNo,
+          },
+          confirmedByAdmin: true,
+          adminUserId: 'admin_1',
+        }),
+      (err: any) => err instanceof ReconciliationConflictError && err.statusCode === 409
+    );
+
+    // Remove duplicate serial history event
+    const histCand2 = dupHistEvt.duplicateMovementDetails!.candidates[1];
+    const res2 = await resolveDuplicateMovementDiscrepancy({
+      reportId: report.reportId!,
+      discrepancyId: dupHistEvt.id,
+      expectedSnapshotVersion: report.snapshotVersion,
+      removeTarget: {
+        ledgerKey: histCand2.ledgerKey,
+        txId: histCand2.txId,
+        occurrenceIndex: histCand2.occurrenceIndex,
+        serialNo: dupHistEvt.duplicateMovementDetails!.serialNo,
+        isSerialHistory: true,
+        serialTargetKey: histCand2.serialTargetKey,
+      },
+      confirmedByAdmin: true,
+      adminUserId: 'admin_1',
+      reason: 'Remove duplicate history event',
+    });
+    assert.equal(res2.mode, 'removed_serial_history_event');
+
+    // Re-scan: zero duplicate_movement discrepancies remain, audits persisted, valid serial preserved
+    const afterReport = await generateReconciliationReport({ categories: ['battery'] });
+    const remainingDups = afterReport.discrepancies.filter(
+      (d) => d.discrepancyType === 'duplicate_movement'
+    );
+    assert.equal(remainingDups.length, 0);
+
+    const audits = await getReconciliationCorrectionAudits(10);
+    assert.equal(audits.length, 2);
+    assert.ok(audits.every((a) => a.action === 'remove_duplicate_movement'));
+
+    // Also verify partial removal preserved the other serial and transaction count
+    const localAfter = ctx.readDb();
+    const txList = localAfter.records['20-12-2026'].transactions;
+    assert.equal(txList.length, 2);
+    assert.deepEqual(txList[1].serialNos, ['BAT-KEEP-TX-2']);
   } finally {
     ctx.cleanup();
   }

@@ -32,6 +32,7 @@ import {
   apiApproveReconciliationCorrection,
   apiFetchReconciliationAudits,
   apiFetchReconciliationReport,
+  apiResolveDuplicateMovement,
 } from '../services/api';
 
 interface ReconciliationReportPanelProps {
@@ -143,6 +144,8 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
   const [itemAuditIds, setItemAuditIds] = useState<Record<string, string>>({});
   const [itemReasons, setItemReasons] = useState<Record<string, string>>({});
   const [submittingIds, setSubmittingIds] = useState<Record<string, boolean>>({});
+  const [dupSelectedIdx, setDupSelectedIdx] = useState<Record<string, number>>({});
+  const [dupConfirmOpenId, setDupConfirmOpenId] = useState<string | null>(null);
 
   // Bulk confirmed reconciliation action state
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -196,6 +199,8 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
     setItemStates({});
     setItemErrors({});
     setItemAuditIds({});
+    setDupSelectedIdx({});
+    setDupConfirmOpenId(null);
     setExpandedId(null);
   }, [
     adminToken,
@@ -341,6 +346,89 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
     setItemStates((prev) => ({ ...prev, [item.id]: 'successfully_corrected' }));
     setItemAuditIds((prev) => ({ ...prev, [item.id]: auditId }));
     const msg = `Corrected ${item.serialNo || item.modelName} (Audit: ${auditId}). Refreshing report...`;
+    setApplyBanner({ message: msg, auditId });
+    onShowToast(msg);
+    onDataReload();
+    await loadReport();
+    if (viewMode === 'audits') {
+      await loadAudits();
+    }
+  };
+
+  const handleRemoveDuplicateMovement = async (item: ReconciliationReportItem) => {
+    const details = item.duplicateMovementDetails;
+    if (!report?.reportId || !details || details.candidates.length < 2) {
+      setItemErrors((prev) => ({
+        ...prev,
+        [item.id]: 'Missing duplicate entry details. Refresh the report first.',
+      }));
+      return;
+    }
+    const chosenIdx =
+      dupSelectedIdx[item.id] !== undefined
+        ? dupSelectedIdx[item.id]
+        : details.candidates.length - 1;
+    const target = details.candidates[chosenIdx];
+    if (!target || submittingIds[item.id] || staleReportDetected) return;
+
+    setSubmittingIds((prev) => ({ ...prev, [item.id]: true }));
+    setItemErrors((prev) => {
+      const next = { ...prev };
+      delete next[item.id];
+      return next;
+    });
+
+    const res = await apiResolveDuplicateMovement(adminToken, {
+      reportId: report.reportId,
+      discrepancyId: item.id,
+      expectedSnapshotVersion: report.snapshotVersion,
+      removeTarget: {
+        ledgerKey: target.ledgerKey,
+        txId: target.txId,
+        occurrenceIndex: target.occurrenceIndex,
+        serialNo: details.serialNo,
+        isSerialHistory: target.isSerialHistory,
+        serialTargetKey: target.serialTargetKey,
+      },
+      confirmedByAdmin: true,
+      reason:
+        itemReasons[item.id]?.trim() ||
+        `Manual admin removal of duplicate entry (${target.txId})`,
+    });
+
+    setSubmittingIds((prev) => ({ ...prev, [item.id]: false }));
+    setDupConfirmOpenId(null);
+
+    if (res.unauthorized) {
+      onUnauthorized?.();
+      return;
+    }
+
+    if (!res.success || !res.correctionAudit) {
+      const nextState: ReconciliationCorrectionState = res.stale
+        ? 'stale_report'
+        : 'correction_failed';
+      setItemStates((prev) => ({ ...prev, [item.id]: nextState }));
+      setItemErrors((prev) => ({
+        ...prev,
+        [item.id]: res.error || 'Failed to remove duplicate movement entry',
+      }));
+      if (res.stale) {
+        setStaleReportDetected(true);
+      }
+      return;
+    }
+
+    const auditId = res.correctionAudit.correctionId;
+    setItemStates((prev) => ({ ...prev, [item.id]: 'successfully_corrected' }));
+    setItemAuditIds((prev) => ({ ...prev, [item.id]: auditId }));
+    const modeMsg =
+      res.mode === 'removed_serial_from_transaction'
+        ? `Removed serial ${details.serialNo} from duplicate transaction ${target.txId}`
+        : res.mode === 'removed_serial_history_event'
+        ? `Removed duplicate history event ${target.txId}`
+        : `Removed duplicate transaction ${target.txId}`;
+    const msg = `${modeMsg} (Audit: ${auditId}). Refreshing report...`;
     setApplyBanner({ message: msg, auditId });
     onShowToast(msg);
     onDataReload();
@@ -989,7 +1077,14 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
                               onClick={() => setExpandedId(isExpanded ? null : item.id)}
                               className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 bg-white text-slate-700 text-[11px] font-semibold hover:bg-slate-50 cursor-pointer"
                             >
-                              <span>{isCorrectable ? 'Review' : 'Details'}</span>
+                              <span>
+                                {isCorrectable
+                                  ? 'Review'
+                                  : item.discrepancyType === 'duplicate_movement' &&
+                                      (item.duplicateMovementDetails?.candidates.length || 0) >= 2
+                                    ? 'Review / Remove'
+                                    : 'Details'}
+                              </span>
                               {isExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
                             </button>
                           </td>
@@ -1062,14 +1157,174 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
                                   </div>
                                 </div>
                               ) : (
-                                <div className="bg-purple-50 border border-purple-200 rounded-lg p-3 text-purple-950 space-y-1">
-                                  <div className="font-bold text-[11px] uppercase tracking-wide">
-                                    Investigation Required — Automatic Correction Unavailable
+                                <div className="space-y-3">
+                                  <div className="bg-purple-50 border border-purple-200 rounded-lg p-3 text-purple-950 space-y-1">
+                                    <div className="font-bold text-[11px] uppercase tracking-wide">
+                                      Investigation Required — Automatic Correction Unavailable
+                                    </div>
+                                    <p className="text-xs text-purple-900">
+                                      {item.investigationReason ||
+                                        'This discrepancy involves ambiguous ownership, historical movement state, or conflicting records and must be investigated manually.'}
+                                    </p>
                                   </div>
-                                  <p className="text-xs text-purple-900">
-                                    {item.investigationReason ||
-                                      'This discrepancy involves ambiguous ownership, historical movement state, or conflicting records and must be investigated manually.'}
-                                  </p>
+
+                                  {item.discrepancyType === 'duplicate_movement' &&
+                                    item.duplicateMovementDetails &&
+                                    item.duplicateMovementDetails.candidates.length >= 2 && (() => {
+                                      const details = item.duplicateMovementDetails;
+                                      const selectedIdx =
+                                        dupSelectedIdx[item.id] !== undefined
+                                          ? dupSelectedIdx[item.id]
+                                          : details.candidates.length - 1;
+                                      const selectedCandidate = details.candidates[selectedIdx];
+                                      const isMultiSerialPartial =
+                                        details.kind === 'duplicate_serial_movement' &&
+                                        Boolean(details.serialNo) &&
+                                        selectedCandidate.serialNos.length > 1;
+                                      const isConfirming = dupConfirmOpenId === item.id;
+
+                                      return (
+                                        <div className="bg-white border border-slate-200 rounded-lg p-3 space-y-3">
+                                          <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <div className="text-[11px] font-bold text-slate-800 uppercase tracking-wide">
+                                              Manual Duplicate Removal — Select the Entry to Remove
+                                            </div>
+                                            <span className="text-[11px] text-slate-500">
+                                              Keeps the other entry untouched
+                                            </span>
+                                          </div>
+
+                                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                                            {details.candidates.map((cand, cIdx) => {
+                                              const isSelected = cIdx === selectedIdx;
+                                              return (
+                                                <button
+                                                  key={`${cand.ledgerKey}:${cand.txId}:${cand.occurrenceIndex}`}
+                                                  type="button"
+                                                  onClick={() => {
+                                                    setDupSelectedIdx((prev) => ({
+                                                      ...prev,
+                                                      [item.id]: cIdx,
+                                                    }));
+                                                    setDupConfirmOpenId(null);
+                                                  }}
+                                                  disabled={isBusy}
+                                                  className={`text-left rounded-lg border p-2.5 space-y-1 transition cursor-pointer ${
+                                                    isSelected
+                                                      ? 'border-rose-400 bg-rose-50/70 ring-1 ring-rose-300'
+                                                      : 'border-slate-200 bg-slate-50/50 hover:bg-slate-50'
+                                                  }`}
+                                                >
+                                                  <div className="flex items-center justify-between gap-2">
+                                                    <span className="text-[11px] font-bold text-slate-800">
+                                                      Entry {cIdx + 1}
+                                                      {cIdx === details.candidates.length - 1 ? ' (Later / Duplicate)' : ' (Original)'}
+                                                    </span>
+                                                    <span
+                                                      className={`text-[10px] font-bold px-1.5 py-0.5 rounded uppercase ${
+                                                        isSelected
+                                                          ? 'bg-rose-600 text-white'
+                                                          : 'bg-slate-200 text-slate-600'
+                                                      }`}
+                                                    >
+                                                      {isSelected ? 'Will Remove' : 'Will Keep'}
+                                                    </span>
+                                                  </div>
+                                                  <div className="font-mono text-[11px] text-slate-700 break-all">
+                                                    Tx: {cand.txId}
+                                                  </div>
+                                                  <div className="text-[11px] text-slate-600">
+                                                    Date: <span className="font-medium text-slate-800">{cand.date || '—'}</span>
+                                                    {cand.timestamp && (
+                                                      <span className="text-slate-500">
+                                                        {' '}({new Date(cand.timestamp).toLocaleString()})
+                                                      </span>
+                                                    )}
+                                                  </div>
+                                                  <div className="text-[11px] text-slate-600">
+                                                    Branch: <span className="font-medium text-slate-800">{getBranchName(cand.branchId)}</span> · Action: <span className="font-mono text-slate-800">{cand.action}</span> · Qty: <span className="font-medium text-slate-800">{cand.quantity}</span>
+                                                  </div>
+                                                  <div className="text-[11px] text-slate-600">
+                                                    Model: <span className="font-medium text-slate-800">{cand.modelName}</span>
+                                                    {(cand.partner || cand.cause) && (
+                                                      <> · {cand.partner || cand.cause}</>
+                                                    )}
+                                                  </div>
+                                                  <div className="text-[10px] text-slate-500 font-mono truncate" title={cand.serialNos.join(', ')}>
+                                                    Ledger: {cand.ledgerKey} · Serials ({cand.serialNos.length}): {cand.serialNos.slice(0, 5).join(', ')}{cand.serialNos.length > 5 ? '…' : ''}
+                                                  </div>
+                                                </button>
+                                              );
+                                            })}
+                                          </div>
+
+                                          <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5">
+                                            {isMultiSerialPartial
+                                              ? `This will remove only serial "${details.serialNo}" from "${selectedCandidate.txId}" (the other ${selectedCandidate.serialNos.length - 1} serial(s) stay intact).`
+                                              : selectedCandidate.isSerialHistory
+                                              ? `This will remove the duplicate history event "${selectedCandidate.txId}" from serial "${details.serialNo}".`
+                                              : `This will remove the duplicate transaction log entry "${selectedCandidate.txId}" from ledger "${selectedCandidate.ledgerKey}".`}{' '}
+                                            Active serial records and aggregate stock counts are not changed, and a permanent audit record is saved.
+                                          </div>
+
+                                          <input
+                                            type="text"
+                                            value={itemReasons[item.id] || ''}
+                                            onChange={(e) =>
+                                              setItemReasons((prev) => ({
+                                                ...prev,
+                                                [item.id]: e.target.value,
+                                              }))
+                                            }
+                                            placeholder="Optional admin note / reason for removing this duplicate..."
+                                            disabled={isBusy || state === 'successfully_corrected'}
+                                            className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-slate-500"
+                                          />
+
+                                          <div className="flex flex-wrap items-center justify-end gap-2">
+                                            {!isConfirming ? (
+                                              <button
+                                                type="button"
+                                                onClick={() => setDupConfirmOpenId(item.id)}
+                                                disabled={
+                                                  isBusy ||
+                                                  staleReportDetected ||
+                                                  state === 'successfully_corrected' ||
+                                                  state === 'stale_report'
+                                                }
+                                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-700 text-white text-xs font-semibold hover:bg-rose-800 disabled:opacity-40 cursor-pointer"
+                                              >
+                                                <Trash2 className="w-3.5 h-3.5" />
+                                                <span>Remove Duplicate Entry</span>
+                                              </button>
+                                            ) : (
+                                              <>
+                                                <span className="text-[11px] font-semibold text-rose-800 mr-1">
+                                                  Remove Entry {selectedIdx + 1} ({selectedCandidate.txId})?
+                                                </span>
+                                                <button
+                                                  type="button"
+                                                  onClick={() => setDupConfirmOpenId(null)}
+                                                  disabled={isBusy}
+                                                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                                                >
+                                                  Cancel
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  onClick={() => handleRemoveDuplicateMovement(item)}
+                                                  disabled={isBusy}
+                                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-700 text-white text-xs font-semibold hover:bg-rose-800 disabled:opacity-40 cursor-pointer"
+                                                >
+                                                  <Trash2 className="w-3.5 h-3.5" />
+                                                  <span>{isBusy ? 'Removing...' : 'Confirm Remove'}</span>
+                                                </button>
+                                              </>
+                                            )}
+                                          </div>
+                                        </div>
+                                      );
+                                    })()}
                                 </div>
                               )}
 

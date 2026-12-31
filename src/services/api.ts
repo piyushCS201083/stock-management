@@ -7152,6 +7152,71 @@ export async function apiApproveReconciliationCorrection(
   }
 }
 
+export async function apiResolveDuplicateMovement(
+  adminToken: string,
+  payload: {
+    reportId: string;
+    discrepancyId: string;
+    expectedSnapshotVersion?: string;
+    removeTarget: {
+      ledgerKey: string;
+      txId: string;
+      occurrenceIndex: number;
+      serialNo?: string | null;
+      isSerialHistory?: boolean;
+      serialTargetKey?: string;
+    };
+    confirmedByAdmin: boolean;
+    reason?: string;
+  }
+): Promise<{
+  success: boolean;
+  correctionAudit?: ReconciliationCorrectionAuditRecord;
+  removedTxId?: string;
+  mode?: 'removed_transaction' | 'removed_serial_from_transaction' | 'removed_serial_history_event';
+  httpStatus?: number;
+  stale?: boolean;
+  duplicate?: boolean;
+  unauthorized?: boolean;
+  error?: string;
+}> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/admin/reconciliation/resolve-duplicate-movement`, {
+      method: 'POST',
+      headers: buildAdminHeaders(adminToken, true),
+      body: JSON.stringify(payload),
+    });
+    const json = await safeParseJsonResponse(res);
+    if (res.status === 401) {
+      return {
+        success: false,
+        httpStatus: 401,
+        unauthorized: true,
+        error: json?.error || 'Session expired',
+      };
+    }
+    if (!res.ok || !json?.success) {
+      return {
+        success: false,
+        httpStatus: res.status,
+        stale: Boolean(json?.stale),
+        duplicate: Boolean(json?.duplicate),
+        error: json?.error || `HTTP ${res.status}`,
+      };
+    }
+    return {
+      success: true,
+      httpStatus: res.status,
+      correctionAudit: json.correctionAudit,
+      removedTxId: json.removedTxId,
+      mode: json.mode,
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Failed to remove duplicate movement entry' };
+  }
+}
+
 export async function apiFetchReconciliationAudits(
   adminToken: string,
   limit = 100
