@@ -3936,7 +3936,7 @@ export default function App() {
       const byBatch = searchableCols.find((c) => c.name.trim().toLowerCase() === bNo);
       if (byBatch) return byBatch.id;
     }
-    return mId || searchableCols[0]?.id || 'repair';
+    return mId || searchableCols[0]?.id || 'unassigned';
   };
 
   // Bulk save serials from AssignSerialModal

@@ -32845,6 +32845,7 @@ export interface NegativeStockDiagnosticFinding {
   recordKey: string;
   columnId: string;
   columnLabel: string;
+  colourName?: string;
   opening: number;
   inStock: number;
   outStock: number;
@@ -32856,6 +32857,41 @@ export interface NegativeStockDiagnosticFinding {
   transactions: StockTransactionEntry[];
 }
 
+export interface NegativeStockChainDaySummary {
+  date: string;
+  recordKey: string;
+  opening: number;
+  inStock: number;
+  outStock: number;
+  closing: number;
+  hasManualOpeningOverride: boolean;
+  cascadeBroken: boolean;
+  inCauseText?: string;
+  outCauseText?: string;
+  lastModified?: string;
+  lastModifiedBy?: string;
+  transactions: StockTransactionEntry[];
+}
+
+export interface NegativeStockChainDiagnostic {
+  category: StockCategoryId;
+  branchId: string;
+  columnId: string;
+  columnLabel: string;
+  likelyRootCause:
+    | 'broken_forward_cascade'
+    | 'negative_manual_opening'
+    | 'outward_exceeds_available'
+    | 'invalid_sign_movement'
+    | 'negative_historical_baseline';
+  duplicateTransactionIds: string[];
+  firstNegativeDate: string;
+  previousDay: NegativeStockChainDaySummary | null;
+  firstNegativeDay: NegativeStockChainDaySummary;
+  subsequentDays: NegativeStockChainDaySummary[];
+  latestDay: NegativeStockChainDaySummary;
+}
+
 export interface NegativeStockDiagnosticReport {
   generatedAt: string;
   readOnly: true;
@@ -32863,11 +32899,13 @@ export interface NegativeStockDiagnosticReport {
   byCategory: Record<StockCategoryId, number>;
   byBranch: Record<string, number>;
   findings: NegativeStockDiagnosticFinding[];
+  chains: NegativeStockChainDiagnostic[];
 }
 
 export async function scanNegativeStockDiagnosticsServer(): Promise<NegativeStockDiagnosticReport> {
   const categories: StockCategoryId[] = ['battery', 'charger', 'vehicle', 'chassis', 'motor', 'controller'];
   const findings: NegativeStockDiagnosticFinding[] = [];
+  const chains: NegativeStockChainDiagnostic[] = [];
   const byCategory: Record<StockCategoryId, number> = {
     battery: 0,
     charger: 0,
@@ -32886,9 +32924,16 @@ export async function scanNegativeStockDiagnosticsServer(): Promise<NegativeStoc
       toIsoDateServer(a?.date || '').localeCompare(toIsoDateServer(b?.date || ''))
     );
 
+    const branchChronologies = new Map<string, Array<{ recKey: string; rec: DayRecord }>>();
+    const negativeSlots = new Set<string>(); // `${branchId}::${colId}`
+
     for (const [recKey, rec] of sortedEntries) {
       if (!rec || !rec.date) continue;
       const branchId = (rec.branchId || parseBatteryRecordKey(recKey).branchId || DEFAULT_BRANCH_ID).trim();
+      const bList = branchChronologies.get(branchId) || [];
+      bList.push({ recKey, rec });
+      branchChronologies.set(branchId, bList);
+
       const colIds = new Set<string>([
         ...columns.map((c) => c.id),
         'repair',
@@ -32914,6 +32959,7 @@ export async function scanNegativeStockDiagnosticsServer(): Promise<NegativeStoc
         if (negativeFields.length > 0) {
           byCategory[category] += 1;
           byBranch[branchId] = (byBranch[branchId] || 0) + 1;
+          negativeSlots.add(`${branchId}\x00${colId}`);
           findings.push({
             category,
             branchId,
@@ -32933,6 +32979,136 @@ export async function scanNegativeStockDiagnosticsServer(): Promise<NegativeStoc
           });
         }
       }
+
+      if (rec.colourLedger && isPlainObject(rec.colourLedger)) {
+        for (const [mId, colourMap] of Object.entries(rec.colourLedger)) {
+          if (!isPlainObject(colourMap)) continue;
+          const baseLabel = resolveColumnLabelForInvariant(mId, columns, category);
+          for (const [colourName, cell] of Object.entries(colourMap)) {
+            if (!isPlainObject(cell)) continue;
+            const opening = Number((cell as any).opening || 0);
+            const inStock = Number((cell as any).in || 0);
+            const outStock = Number((cell as any).out || 0);
+            const closing = opening + inStock + outStock;
+            const negativeFields: NegativeStockDiagnosticFinding['negativeFields'] = [];
+            if (opening < 0) negativeFields.push('opening');
+            if (inStock < 0) negativeFields.push('inStock');
+            if (outStock > 0) negativeFields.push('outStock_positive');
+            if (closing < 0) negativeFields.push('closing');
+            if (negativeFields.length > 0) {
+              byCategory[category] += 1;
+              byBranch[branchId] = (byBranch[branchId] || 0) + 1;
+              findings.push({
+                category,
+                branchId,
+                date: rec.date,
+                recordKey: recKey,
+                columnId: `${mId}::colour:${colourName}`,
+                columnLabel: `${baseLabel} (${colourName})`,
+                colourName,
+                opening,
+                inStock,
+                outStock,
+                closing,
+                negativeFields,
+                lastModified: rec.lastModified,
+                lastModifiedBy: rec.lastModifiedBy,
+                hasManualOpeningOverride: Boolean(rec.hasManualOpeningOverride),
+                transactions: Array.isArray(rec.transactions) ? [...rec.transactions] : [],
+              });
+            }
+          }
+        }
+      }
+    }
+
+    for (const slotKey of negativeSlots) {
+      const [branchId, colId] = slotKey.split('\x00');
+      const bList = branchChronologies.get(branchId) || [];
+      if (bList.length === 0) continue;
+
+      const daySummaries: NegativeStockChainDaySummary[] = bList.map(({ recKey, rec }, idx) => {
+        const opening = Number(rec.stock?.[colId] || 0);
+        const inStock = Number(rec.inStock?.[colId] || 0);
+        const outStock = Number(rec.outStock?.[colId] || 0);
+        const closing = opening + inStock + outStock;
+        const prevRec = idx > 0 ? bList[idx - 1].rec : null;
+        const prevClosing = prevRec
+          ? Number(prevRec.stock?.[colId] || 0) +
+            Number(prevRec.inStock?.[colId] || 0) +
+            Number(prevRec.outStock?.[colId] || 0)
+          : opening;
+        const colTxs = (Array.isArray(rec.transactions) ? rec.transactions : []).filter((t) => {
+          if (!t) return false;
+          if (t.modelId === colId) return true;
+          if (colId === 'repair' && (t.action === 'repair_in' || t.action === 'repair_out')) return true;
+          if (colId === 'service' && t.action === 'service') return true;
+          return false;
+        });
+        return {
+          date: rec.date,
+          recordKey: recKey,
+          opening,
+          inStock,
+          outStock,
+          closing,
+          hasManualOpeningOverride: Boolean(rec.hasManualOpeningOverride),
+          cascadeBroken: idx > 0 && opening !== prevClosing,
+          inCauseText: colId === 'repair' ? rec.repairInCause || rec.inCause?.[colId] : rec.inCause?.[colId],
+          outCauseText: colId === 'repair' ? rec.repairOutCause || rec.outCause?.[colId] : rec.outCause?.[colId],
+          lastModified: rec.lastModified,
+          lastModifiedBy: rec.lastModifiedBy,
+          transactions: colTxs.map((t) => ({ ...t })),
+        };
+      });
+
+      const firstNegIdx = daySummaries.findIndex(
+        (d) => d.opening < 0 || d.inStock < 0 || d.outStock > 0 || d.closing < 0
+      );
+      if (firstNegIdx === -1) continue;
+
+      const previousDay = firstNegIdx > 0 ? daySummaries[firstNegIdx - 1] : null;
+      const firstNegativeDay = daySummaries[firstNegIdx];
+      const subsequentDays = daySummaries.slice(firstNegIdx + 1);
+      const latestDay = daySummaries[daySummaries.length - 1];
+
+      const seenTxSig = new Map<string, string>();
+      const duplicateTxIds: string[] = [];
+      for (const tx of firstNegativeDay.transactions) {
+        const sig = `${tx.action}|${tx.quantity}|${tx.partner || ''}|${tx.cause || ''}|${(tx.serialNos || []).join(',')}`;
+        if (seenTxSig.has(sig) && tx.id) {
+          duplicateTxIds.push(tx.id);
+        } else if (tx.id) {
+          seenTxSig.set(sig, tx.id);
+        }
+      }
+
+      let likelyRootCause: NegativeStockChainDiagnostic['likelyRootCause'] = 'outward_exceeds_available';
+      if (firstNegativeDay.inStock < 0 || firstNegativeDay.outStock > 0) {
+        likelyRootCause = 'invalid_sign_movement';
+      } else if (firstNegativeDay.opening < 0) {
+        if (firstNegativeDay.hasManualOpeningOverride) {
+          likelyRootCause = 'negative_manual_opening';
+        } else if (previousDay && firstNegativeDay.opening !== previousDay.closing) {
+          likelyRootCause = 'broken_forward_cascade';
+        } else {
+          likelyRootCause = 'negative_historical_baseline';
+        }
+      }
+
+      chains.push({
+        category,
+        branchId,
+        columnId: colId,
+        columnLabel: resolveColumnLabelForInvariant(colId, columns, category),
+        likelyRootCause,
+        duplicateTransactionIds: duplicateTxIds,
+        firstNegativeDate: firstNegativeDay.date,
+        previousDay,
+        firstNegativeDay,
+        subsequentDays,
+        latestDay,
+      });
     }
   });
 
@@ -32943,7 +33119,416 @@ export async function scanNegativeStockDiagnosticsServer(): Promise<NegativeStoc
     byCategory,
     byBranch,
     findings,
+    chains,
   };
+}
+
+export interface CorrectNegativeStockInput {
+  mode: 'reverse_transaction' | 'recalculate_cascade' | 'adjust_historical_baseline';
+  category: StockCategoryId;
+  branchId: string;
+  date: string;
+  columnId?: string;
+  txId?: string;
+  newOpening?: number;
+  clearManualOpeningOverrides?: boolean;
+  reason: string;
+  dryRun?: boolean;
+  confirmedByAdmin?: boolean;
+  actor?: string;
+}
+
+export async function correctNegativeStockHistoryServer(input: CorrectNegativeStockInput): Promise<{
+  dryRun: boolean;
+  applied: boolean;
+  mode: CorrectNegativeStockInput['mode'];
+  category: StockCategoryId;
+  branchId: string;
+  columnId: string;
+  fromDate: string;
+  updatedRecords: DayRecord[];
+  serialUpdates: BatterySerialItem[];
+  serialDeletions: string[];
+  beforeSummary: Array<{ date: string; opening: number; inStock: number; outStock: number; closing: number }>;
+  afterSummary: Array<{ date: string; opening: number; inStock: number; outStock: number; closing: number }>;
+  remainingNegativeEntriesForSlot: number;
+  auditId?: string;
+  persistedToRemote: boolean;
+  remoteError?: string;
+}> {
+  const category: StockCategoryId = VALID_ADMIN_STOCK_CATEGORIES.includes(input.category)
+    ? input.category
+    : 'battery';
+  const branchId = String(input.branchId || '').trim();
+  const date = String(input.date || '').trim();
+  const mode = input.mode;
+  const dryRun = Boolean(input.dryRun);
+  const cleanReason = String(input.reason || '').trim();
+  const cleanActor = String(input.actor || 'admin').trim() || 'admin';
+
+  if (!branchId || !date) {
+    throw new StockInvariantError('branchId and date are required for negative-stock correction.');
+  }
+  if (!dryRun && !input.confirmedByAdmin) {
+    throw new StockInvariantError(
+      'Administrator confirmation (confirmedByAdmin: true) is required to apply negative-stock corrections.'
+    );
+  }
+  if (!dryRun && cleanReason.length < 8) {
+    throw new StockInvariantError(
+      'A meaningful audit reason (at least 8 characters) is required to apply negative-stock corrections.'
+    );
+  }
+
+  const lockKeys =
+    category === 'battery'
+      ? [`battery_ledgers:branch:${branchId}`, 'battery_ledgers:admin_undo']
+      : category === 'charger'
+      ? ['atomic:charger_box_store', 'meta:charger_ledgers']
+      : category === 'vehicle'
+      ? ['meta:vehicle_ledgers']
+      : [`meta:${COMPONENT_META_KEYS[isFactoryComponentCategory(category) ? category : 'chassis'].ledgersKey}`];
+
+  return withOrderedDbKeyLocks(lockKeys, async () => {
+    const { ledgersMap, columns } = await getCategoryLedgersAndColumnsServer(category);
+    const branchEntries = Object.entries(ledgersMap || {})
+      .filter(([k, r]) => {
+        if (!r || !r.date) return false;
+        const bId = (r.branchId || parseBatteryRecordKey(k).branchId || DEFAULT_BRANCH_ID).trim();
+        return bId === branchId;
+      })
+      .map(([k, r]) => ({
+        key: k,
+        iso: toIsoDateServer(r.date),
+        rec: deepCloneJson(r) as DayRecord,
+      }))
+      .sort((a, b) => a.iso.localeCompare(b.iso));
+
+    const targetIso = toIsoDateServer(date);
+    const startIdx = branchEntries.findIndex((e) => e.rec.date === date || e.iso === targetIso);
+    if (startIdx === -1) {
+      throw new StockInvariantError(`No ${category} ledger found for branch "${branchId}" on ${date}.`);
+    }
+
+    const nowIso = new Date().toISOString();
+    let targetColId = String(input.columnId || '').trim();
+    const targetRec = branchEntries[startIdx].rec;
+    let matchedTx: StockTransactionEntry | undefined;
+
+    if (mode === 'reverse_transaction') {
+      const txId = String(input.txId || '').trim();
+      if (!txId) {
+        throw new StockInvariantError('txId is required for reverse_transaction mode.');
+      }
+      const txList = Array.isArray(targetRec.transactions) ? [...targetRec.transactions] : [];
+      const txIdx = txList.findIndex((t) => t && t.id === txId);
+      if (txIdx === -1) {
+        throw new StockInvariantError(`Transaction "${txId}" was not found on ${date} (${branchId}).`);
+      }
+      matchedTx = txList[txIdx];
+      targetColId = resolveCategoryColumnKeyServer(
+        columns,
+        matchedTx.modelId || targetColId,
+        matchedTx.modelName,
+        matchedTx.action,
+        targetRec
+      );
+    } else if (mode === 'adjust_historical_baseline') {
+      if (!targetColId) {
+        throw new StockInvariantError('columnId is required for adjust_historical_baseline mode.');
+      }
+      if (!Number.isInteger(input.newOpening) || Number(input.newOpening) < 0) {
+        throw new StockInvariantError('newOpening must be a non-negative whole integer.');
+      }
+    } else if (!targetColId) {
+      targetColId = 'repair';
+    }
+
+    const summarizeRange = (list: typeof branchEntries) =>
+      list.slice(Math.max(0, startIdx - 1)).map((e) => {
+        const opening = Number(e.rec.stock?.[targetColId] || 0);
+        const inStock = Number(e.rec.inStock?.[targetColId] || 0);
+        const outStock = Number(e.rec.outStock?.[targetColId] || 0);
+        return {
+          date: e.rec.date,
+          opening,
+          inStock,
+          outStock,
+          closing: opening + inStock + outStock,
+        };
+      });
+
+    const beforeSummary = summarizeRange(branchEntries);
+    const modifiedIndices = new Set<number>();
+
+    if (mode === 'reverse_transaction' && matchedTx) {
+      const txQty = Number(matchedTx.quantity || 0);
+      if (!Number.isInteger(txQty) || txQty === 0) {
+        throw new StockInvariantError(`Transaction "${matchedTx.id}" has invalid quantity ${matchedTx.quantity}.`);
+      }
+      const nextInStock = { ...(targetRec.inStock || {}) };
+      const nextOutStock = { ...(targetRec.outStock || {}) };
+      const nextInCause = { ...(targetRec.inCause || {}) };
+      const nextOutCause = { ...(targetRec.outCause || {}) };
+
+      if (txQty < 0) {
+        const curOut = Number(nextOutStock[targetColId] || 0);
+        const nextOut = curOut - txQty; // e.g., -4 - (-2) = -2
+        if (nextOut > 0) {
+          throw new StockInvariantError(
+            `Cannot reverse outward transaction ${matchedTx.id} (${txQty}): current outStock for "${targetColId}" is only ${curOut}.`
+          );
+        }
+        nextOutStock[targetColId] = nextOut;
+        if (nextOut === 0) {
+          if (targetColId === 'repair') targetRec.repairOutCause = '';
+          else delete nextOutCause[targetColId];
+        }
+      } else {
+        const curIn = Number(nextInStock[targetColId] || 0);
+        const nextIn = curIn - txQty;
+        if (nextIn < 0) {
+          throw new StockInvariantError(
+            `Cannot reverse inward transaction ${matchedTx.id} (+${txQty}): current inStock for "${targetColId}" is only ${curIn}.`
+          );
+        }
+        nextInStock[targetColId] = nextIn;
+        if (nextIn === 0) {
+          if (targetColId === 'repair') targetRec.repairInCause = '';
+          else delete nextInCause[targetColId];
+        }
+      }
+
+      targetRec.inStock = nextInStock;
+      targetRec.outStock = nextOutStock;
+      targetRec.inCause = nextInCause;
+      targetRec.outCause = nextOutCause;
+      targetRec.transactions = (targetRec.transactions || []).filter((t) => t && t.id !== matchedTx!.id);
+      targetRec.isAutoGenerated = false;
+      targetRec.lastModified = nowIso;
+      targetRec.lastModifiedBy = cleanActor;
+      modifiedIndices.add(startIdx);
+    } else if (mode === 'adjust_historical_baseline') {
+      const prevOpen = Number(targetRec.stock?.[targetColId] || 0);
+      if (prevOpen >= 0) {
+        throw new StockInvariantError(
+          `Baseline adjustment is only permitted when opening stock is negative (current opening for "${targetColId}" on ${date} is ${prevOpen}).`
+        );
+      }
+      targetRec.stock = { ...(targetRec.stock || {}), [targetColId]: Number(input.newOpening) };
+      targetRec.isAutoGenerated = false;
+      targetRec.lastModified = nowIso;
+      targetRec.lastModifiedBy = cleanActor;
+      modifiedIndices.add(startIdx);
+    }
+
+    // Forward-cascade all subsequent days chronologically for this branch
+    const allColIds = Array.from(
+      new Set([
+        ...columns.map((c) => c.id),
+        'repair',
+        'service',
+        ...(category === 'battery' ? [LEAD_ACID_BATTERY_COL_ID] : []),
+        targetColId,
+      ])
+    );
+
+    for (let i = startIdx + 1; i < branchEntries.length; i += 1) {
+      const prev = branchEntries[i - 1].rec;
+      const cur = branchEntries[i].rec;
+      if (cur.hasManualOpeningOverride && !input.clearManualOpeningOverrides) {
+        // Stop auto-cascade at explicit manual override unless admin opted to clear broken overrides
+        const curOpen = Number(cur.stock?.[targetColId] || 0);
+        if (curOpen >= 0) break;
+      }
+
+      let changed = false;
+      const nextOpening = { ...(cur.stock || {}) };
+      for (const colId of allColIds) {
+        const prevClosing =
+          Number(prev.stock?.[colId] || 0) +
+          Number(prev.inStock?.[colId] || 0) +
+          Number(prev.outStock?.[colId] || 0);
+        if (Number(nextOpening[colId] || 0) !== prevClosing) {
+          nextOpening[colId] = prevClosing;
+          changed = true;
+        }
+      }
+      if (cur.hasManualOpeningOverride && input.clearManualOpeningOverrides) {
+        cur.hasManualOpeningOverride = false;
+        changed = true;
+      }
+      if (changed) {
+        cur.stock = nextOpening;
+        cur.lastModified = nowIso;
+        cur.lastModifiedBy = cleanActor;
+        modifiedIndices.add(i);
+      }
+    }
+
+    // Validate every modified day strictly obeys non-worsening invariant
+    const updatedRecords: DayRecord[] = [];
+    for (const idx of Array.from(modifiedIndices).sort((a, b) => a - b)) {
+      const entry = branchEntries[idx];
+      const origRec = ledgersMap[entry.key] || null;
+      validateDayRecordInvariantServer(origRec, entry.rec, columns, category, {
+        disallowLegacyNegative: false,
+      });
+      updatedRecords.push(entry.rec);
+    }
+
+    const afterSummary = summarizeRange(branchEntries);
+    const remainingNegativeEntriesForSlot = afterSummary.filter(
+      (s) => s.opening < 0 || s.inStock < 0 || s.outStock > 0 || s.closing < 0
+    ).length;
+
+    if (dryRun) {
+      return {
+        dryRun: true,
+        applied: false,
+        mode,
+        category,
+        branchId,
+        columnId: targetColId,
+        fromDate: date,
+        updatedRecords,
+        serialUpdates: [],
+        serialDeletions: [],
+        beforeSummary,
+        afterSummary,
+        remainingNegativeEntriesForSlot,
+        persistedToRemote: false,
+      };
+    }
+
+    const nextMap: Record<string, DayRecord> = { ...ledgersMap };
+    for (const idx of modifiedIndices) {
+      const e = branchEntries[idx];
+      nextMap[e.key] = e.rec;
+    }
+
+    let persistedToRemote = !isRemoteDbConfigured();
+    let remoteError: string | undefined;
+
+    if (updatedRecords.length > 0) {
+      if (category === 'battery') {
+        const writePayload = Array.from(modifiedIndices)
+          .sort((a, b) => a - b)
+          .map((idx) => ({
+            key: branchEntries[idx].key,
+            record: branchEntries[idx].rec,
+          }));
+        const saveRes = await overwriteBatteryRecordsExact(
+          writePayload,
+          `adminNegCorrect:battery:${branchId}:${date}`
+        );
+        persistedToRemote = saveRes.persistedToRemote;
+        remoteError = saveRes.remoteError;
+      } else if (category === 'charger') {
+        const saveRes = await writeMetadataValue(
+          'charger_ledgers',
+          nextMap,
+          `adminNegCorrect:charger:${branchId}:${date}`
+        );
+        if (!isStrictRemoteRequired() || saveRes.persistedToRemote) {
+          mirrorToLocalFile((local) => {
+            local.chargerLedgers = nextMap;
+          });
+        }
+        persistedToRemote = saveRes.persistedToRemote;
+        remoteError = saveRes.remoteError;
+      } else if (category === 'vehicle') {
+        const saveRes = await writeMetadataValue(
+          'vehicle_ledgers',
+          nextMap,
+          `adminNegCorrect:vehicle:${branchId}:${date}`
+        );
+        if (!isStrictRemoteRequired() || saveRes.persistedToRemote) {
+          mirrorToLocalFile((local) => {
+            local.vehicleLedgers = nextMap;
+          });
+        }
+        persistedToRemote = saveRes.persistedToRemote;
+        remoteError = saveRes.remoteError;
+      } else {
+        const compCat: FactoryComponentCategoryId = isFactoryComponentCategory(category)
+          ? category
+          : 'chassis';
+        const cfg = COMPONENT_META_KEYS[compCat];
+        const saveRes = await writeMetadataValue(
+          cfg.ledgersKey,
+          nextMap,
+          `adminNegCorrect:${compCat}:${branchId}:${date}`
+        );
+        if (!isStrictRemoteRequired() || saveRes.persistedToRemote) {
+          mirrorToLocalFile((local) => {
+            local[cfg.localLedgersField] = nextMap;
+          });
+        }
+        persistedToRemote = saveRes.persistedToRemote;
+        remoteError = saveRes.remoteError;
+      }
+    }
+
+    const serialUpdates: BatterySerialItem[] = [];
+    const serialDeletions: string[] = [];
+    if (matchedTx && Array.isArray(matchedTx.serialNos) && matchedTx.serialNos.length > 0 && (!isStrictRemoteRequired() || persistedToRemote)) {
+      const matchTypes =
+        matchedTx.action === 'repair_in'
+          ? ['repair_in', 'in']
+          : matchedTx.action === 'repair_out'
+          ? ['repair_out', 'out']
+          : matchedTx.quantity < 0
+          ? ['out', 'repair_out', 'service']
+          : ['in', 'repair_in', 'service'];
+      for (const sn of matchedTx.serialNos) {
+        const sRes = await removeSerialMovementEventForUndo(category, sn, {
+          date: matchedTx.date || date,
+          branchId,
+          types: matchTypes,
+        });
+        if (sRes.deletedSerialNo) serialDeletions.push(sRes.deletedSerialNo);
+        else if (sRes.updatedItem) serialUpdates.push(sRes.updatedItem);
+      }
+    }
+
+    const auditId = `audit_neg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    if (!isStrictRemoteRequired() || persistedToRemote) {
+      await logAudit('ADMIN_NEGATIVE_STOCK_CORRECTED', {
+        auditId,
+        mode,
+        category,
+        branchId,
+        columnId: targetColId,
+        fromDate: date,
+        txId: input.txId || undefined,
+        reason: cleanReason,
+        beforeSummary,
+        afterSummary,
+        updatedDays: updatedRecords.length,
+        performedBy: cleanActor,
+      });
+    }
+
+    return {
+      dryRun: false,
+      applied: true,
+      mode,
+      category,
+      branchId,
+      columnId: targetColId,
+      fromDate: date,
+      updatedRecords,
+      serialUpdates,
+      serialDeletions,
+      beforeSummary,
+      afterSummary,
+      remainingNegativeEntriesForSlot,
+      auditId,
+      persistedToRemote,
+      remoteError,
+    };
+  });
 }
 
 // Non-production test adapter hook (strictly blocked when NODE_ENV === 'production')

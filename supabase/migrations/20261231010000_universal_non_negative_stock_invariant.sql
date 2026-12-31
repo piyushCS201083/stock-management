@@ -200,7 +200,12 @@ BEGIN
       v_old_closing := 0;
     END IF;
 
-    IF v_open < 0 AND NOT (v_has_old AND v_open = v_old_open) THEN
+    IF v_open < 0 AND NOT (
+      v_has_old
+      AND v_old_open < 0
+      AND v_open >= v_old_open
+      AND NOT COALESCE((p_new->>'hasManualOpeningOverride')::BOOLEAN, false)
+    ) THEN
       RAISE EXCEPTION 'Negative opening stock (%) is not allowed for column "%" in %',
         v_open, v_col_id, p_context
         USING ERRCODE = '22023', DETAIL = 'NEGATIVE_STOCK_INVARIANT_VIOLATION';
@@ -253,8 +258,21 @@ BEGIN
           v_old_c_out := public.fn_parse_strict_ledger_int(v_old_cell->'out', 'old.colourLedger.out', p_context);
           v_old_c_closing := v_old_c_open + v_old_c_in + v_old_c_out;
         ELSE
+          v_old_c_open := 0;
+          v_old_c_in := 0;
           v_old_c_out := 0;
           v_old_c_closing := 0;
+        END IF;
+
+        IF v_c_open < 0 AND NOT (
+          v_old_cell IS NOT NULL
+          AND jsonb_typeof(v_old_cell) = 'object'
+          AND v_old_c_open < 0
+          AND v_c_open >= v_old_c_open
+        ) THEN
+          RAISE EXCEPTION 'Negative colourLedger opening stock (%) for "%.%" in %',
+            v_c_open, v_model_id, v_colour_name, p_context
+            USING ERRCODE = '22023', DETAIL = 'NEGATIVE_STOCK_INVARIANT_VIOLATION';
         END IF;
 
         IF v_c_closing < 0 AND (
