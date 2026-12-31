@@ -76,30 +76,80 @@ export interface BranchSyncStatusPayload {
  */
 export function sanitizeDbErrorMessage(raw?: unknown): string | undefined {
   if (!raw) return undefined;
+  const code =
+    typeof raw === 'object' && raw !== null && typeof (raw as any).code === 'string'
+      ? (raw as any).code.trim().toUpperCase()
+      : '';
   const text = typeof raw === 'string' ? raw : raw instanceof Error ? raw.message : String(raw);
-  if (!text.trim()) return undefined;
+  const combined =
+    typeof raw === 'object' && raw !== null && !(raw instanceof Error)
+      ? `${String((raw as any).message || '')} ${String((raw as any).details || '')} ${String((raw as any).hint || '')}`.trim()
+      : text;
+  if (!combined.trim() && !code) return undefined;
 
   // Strip connection URLs before classifying so password tokens inside URLs
   // do not misclassify network/generic failures as authentication errors.
-  const scrubbed = text.replace(/postgres(?:ql)?:\/\/\S+/gi, '[db-url]');
+  const scrubbed = combined.replace(/postgres(?:ql)?:\/\/\S+/gi, '[db-url]');
 
   if (/enotfound|econnrefused|econnreset|network|fetch failed|unreachable|getaddrinfo/i.test(scrubbed)) {
     return 'Database connection unreachable';
   }
-  if (/timeout|timed out|etimedout|statement timeout/i.test(scrubbed)) {
+  if (code === '57014' || /timeout|timed out|etimedout|statement timeout/i.test(scrubbed)) {
     return 'Database connection timed out';
   }
-  if (/relation .* does not exist|schema|42p01|table .* not found/i.test(scrubbed)) {
+  if (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    /relation .* does not exist|schema|42p01|table .* not found|could not find the table/i.test(scrubbed)
+  ) {
     return 'Database schema setup required';
+  }
+  if (
+    code === '42883' ||
+    code === 'PGRST202' ||
+    /could not find the function|function .* does not exist/i.test(scrubbed)
+  ) {
+    return 'Database migration required (missing RPC function)';
+  }
+  if (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    /column .* does not exist|could not find the .* column/i.test(scrubbed)
+  ) {
+    return 'Database migration required (missing column)';
+  }
+  if (code === '42804') {
+    return 'Database function type mismatch (apply latest migration)';
+  }
+  if (code === '23514' || /violates check constraint/i.test(scrubbed)) {
+    return 'Database check constraint rejected the update';
+  }
+  if (code === '23505' || /duplicate key value violates unique constraint/i.test(scrubbed)) {
+    return 'Duplicate database record conflict';
+  }
+  if (code === '22P02' || code === '22001' || code === '23502') {
+    return 'Database rejected invalid or incomplete record data';
+  }
+  if (code === '40001' || code === '40P01' || code === '55P03') {
+    return 'Database write conflict or lock timeout — please retry';
+  }
+  if (code === '25006' || /read-only transaction/i.test(scrubbed)) {
+    return 'Database is currently read-only';
   }
   if (/tls|ssl|certificate|self[- ]signed|cert/i.test(scrubbed)) {
     return 'Database TLS verification failed';
   }
-  if (/auth|password|credential|permission denied|invalid api key|jwt|unauthorized|\b401\b|\b403\b/i.test(scrubbed)) {
+  if (
+    code === '42501' ||
+    /auth|password|credential|permission denied|invalid api key|jwt|unauthorized|\b401\b|\b403\b/i.test(scrubbed)
+  ) {
     return 'Database authentication or permission error';
   }
   if (/missing|not configured|unset/i.test(scrubbed)) {
     return 'Database configuration incomplete';
+  }
+  if (/^[0-9A-Z]{5}$/.test(code) || /^PGRST\d{3}$/.test(code)) {
+    return `Database error (${code})`;
   }
   return 'Database connection unavailable';
 }

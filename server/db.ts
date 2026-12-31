@@ -20816,6 +20816,10 @@ async function insertRemoteReconciliationAuditStrict(
           'Reconciliation correction audit table is missing. Apply migration 20261227000000_reconciliation_correction_audit.sql before applying corrections.'
         );
       }
+      console.error('[Reconciliation] PG audit insert error:', {
+        code,
+        message: String(err?.message || '').replace(/postgres(?:ql)?:\/\/\S+/gi, '[db-url]'),
+      });
       throw new ReconciliationAuditError(
         sanitizeDbErrorMessage(err) || 'Failed to persist reconciliation correction audit.'
       );
@@ -20853,6 +20857,10 @@ async function insertRemoteReconciliationAuditStrict(
           'Reconciliation correction audit table is missing. Apply migration 20261227000000_reconciliation_correction_audit.sql before applying corrections.'
         );
       }
+      console.error('[Reconciliation] Supabase audit insert error:', {
+        code,
+        message: String(error?.message || '').replace(/postgres(?:ql)?:\/\/\S+/gi, '[db-url]'),
+      });
       throw new ReconciliationAuditError(
         sanitizeDbErrorMessage(error) || 'Failed to persist reconciliation correction audit.'
       );
@@ -23843,6 +23851,10 @@ export async function applyReconciliationWithReport(options: {
             'Reconciliation correction audit table is missing. Apply migration 20261227000000_reconciliation_correction_audit.sql before applying corrections.'
           );
         }
+        console.error('[Reconciliation] PG audit table preflight error:', {
+          code,
+          message: String(err?.message || '').replace(/postgres(?:ql)?:\/\/\S+/gi, '[db-url]'),
+        });
         throw new ReconciliationAuditError(
           sanitizeDbErrorMessage(err) || 'Reconciliation audit table is unavailable.'
         );
@@ -23937,6 +23949,10 @@ export async function applyReconciliationWithReport(options: {
             'Reconciliation correction audit table is missing. Apply migration 20261227000000_reconciliation_correction_audit.sql before applying corrections.'
           );
         }
+        console.error('[Reconciliation] Supabase audit table preflight error:', {
+          code,
+          message: String(preflightErr?.message || '').replace(/postgres(?:ql)?:\/\/\S+/gi, '[db-url]'),
+        });
         throw new ReconciliationAuditError(
           sanitizeDbErrorMessage(preflightErr) || 'Reconciliation audit table is unavailable.'
         );
@@ -24042,6 +24058,11 @@ export async function applyReconciliationWithReport(options: {
             'Required reconciliation database table is missing. Ensure all Supabase migrations are applied before retrying.'
           );
         }
+        console.error('[Reconciliation] Supabase bulk RPC error:', {
+          code,
+          message: msg.replace(/postgres(?:ql)?:\/\/\S+/gi, '[db-url]'),
+          detail: detail.replace(/postgres(?:ql)?:\/\/\S+/gi, '[db-url]'),
+        });
         throw new ReconciliationAuditError(
           sanitizeDbErrorMessage(rpcErr) ||
             'Atomic bulk reconciliation transaction failed and was rolled back.'

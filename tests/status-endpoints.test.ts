@@ -360,6 +360,30 @@ test('P0-6-7: sanitizeDbErrorMessage and sanitizeAdminDbStatusPayload redact rea
     sanitizeDbErrorMessage('something weird with /app/applet/secret.json'),
     'Database connection unavailable'
   );
+  assert.equal(
+    sanitizeDbErrorMessage({ code: 'PGRST205', message: 'Could not find table in schema cache' }),
+    'Database schema setup required'
+  );
+  assert.equal(
+    sanitizeDbErrorMessage({ code: '42883', message: 'function does not exist' }),
+    'Database migration required (missing RPC function)'
+  );
+  assert.equal(
+    sanitizeDbErrorMessage({ code: '42703', message: 'column metadata does not exist' }),
+    'Database migration required (missing column)'
+  );
+  assert.equal(
+    sanitizeDbErrorMessage({ code: '23514', message: 'violates check constraint' }),
+    'Database check constraint rejected the update'
+  );
+  assert.equal(
+    sanitizeDbErrorMessage({ code: '40001', message: 'could not serialize access' }),
+    'Database write conflict or lock timeout — please retry'
+  );
+  assert.equal(
+    sanitizeDbErrorMessage({ code: 'XX999', message: 'internal detail /secret/path' }),
+    'Database error (XX999)'
+  );
   assert.equal(sanitizeDbErrorMessage(''), undefined);
 
   const sanitized = sanitizeAdminDbStatusPayload(createSensitiveRawDbStatus());

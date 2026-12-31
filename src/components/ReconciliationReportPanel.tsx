@@ -519,6 +519,13 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
               !report.reportId ||
               !report.snapshotVersion
             }
+            title={
+              !report
+                ? 'Load a reconciliation report first using Refresh'
+                : staleReportDetected
+                ? 'Report is stale — click Refresh first'
+                : 'Permanently delete stock quantities without valid serial numbers and synthetic placeholder serials'
+            }
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-700 text-white text-xs font-semibold hover:bg-rose-800 disabled:opacity-40 cursor-pointer"
           >
             <Trash2 className="w-3.5 h-3.5" />
