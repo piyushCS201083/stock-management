@@ -123,6 +123,10 @@ export const ChargerBoxOutwardModal: React.FC<ChargerBoxOutwardModalProps> = ({
       setErrorMsg('Please select a destination branch.');
       return;
     }
+    if (!partner.trim()) {
+      setErrorMsg('Customer / Dealer Name is mandatory for outward operations.');
+      return;
+    }
 
     setIsSubmitting(true);
     try {
@@ -131,7 +135,7 @@ export const ChargerBoxOutwardModal: React.FC<ChargerBoxOutwardModalProps> = ({
         mode,
         destinationBranchId: mode === 'transfer' ? destinationBranchId : undefined,
         purpose: mode === 'dispatch' ? purpose.trim() || 'Direct Outward' : undefined,
-        partner: partner.trim() || undefined,
+        partner: partner.trim(),
         referenceNo: referenceNo.trim() || undefined,
         date,
         remarks: remarks.trim() || undefined,
@@ -305,13 +309,13 @@ export const ChargerBoxOutwardModal: React.FC<ChargerBoxOutwardModalProps> = ({
 
                 <div>
                   <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    Carrier / Customer / Party
+                    Customer / Dealer Name <span className="text-rose-600">*</span>
                   </label>
                   <input
                     type="text"
                     value={partner}
                     onChange={(e) => setPartner(e.target.value)}
-                    placeholder="Driver, transporter, or party name"
+                    placeholder="Customer, dealer, driver, or transporter name"
                     className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-900"
                   />
                 </div>
