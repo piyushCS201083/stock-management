@@ -18,6 +18,7 @@ import {
   ReconciliationReport,
   ReconciliationReportFilter,
   ReconciliationSourceError,
+  ResolveAllDiscrepanciesSummary,
   StockCategoryId,
   TeamMember,
   getBatteryRecordKey,
@@ -7273,6 +7274,75 @@ export async function apiResolveMissingSerial(
     };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Failed to resolve missing serial discrepancy' };
+  }
+}
+
+export async function apiResolveAllDiscrepancies(
+  adminToken: string,
+  payload: {
+    confirmedByAdmin: boolean;
+    categories?: StockCategoryId[];
+    branchId?: string;
+    reportId?: string;
+    expectedSnapshotVersion?: string;
+    reason?: string;
+  }
+): Promise<{
+  success: boolean;
+  dryRun?: boolean;
+  requiresAdminConfirmation?: boolean;
+  correctionAuditId?: string;
+  summary?: ResolveAllDiscrepanciesSummary;
+  previewDetails?: Array<{ category: StockCategoryId; type: string; ref: string; detail: string }>;
+  report?: ReconciliationReport;
+  persistedToRemote?: boolean;
+  httpStatus?: number;
+  stale?: boolean;
+  duplicate?: boolean;
+  unauthorized?: boolean;
+  error?: string;
+}> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/admin/reconciliation/resolve-all`, {
+      method: 'POST',
+      headers: buildAdminHeaders(adminToken, true),
+      body: JSON.stringify(payload),
+    });
+    const json = await safeParseJsonResponse(res);
+    if (res.status === 401) {
+      return {
+        success: false,
+        httpStatus: 401,
+        unauthorized: true,
+        error: json?.error || 'Session expired',
+      };
+    }
+    if (!res.ok || !json?.success) {
+      return {
+        success: false,
+        httpStatus: res.status,
+        stale: Boolean(json?.stale) || res.status === 409,
+        duplicate: Boolean(json?.duplicate),
+        error: json?.error || `HTTP ${res.status}`,
+      };
+    }
+    return {
+      success: true,
+      httpStatus: res.status,
+      dryRun: Boolean(json.dryRun),
+      requiresAdminConfirmation: Boolean(json.requiresAdminConfirmation),
+      correctionAuditId: typeof json.correctionAuditId === 'string' ? json.correctionAuditId : undefined,
+      summary: json.summary,
+      previewDetails: Array.isArray(json.previewDetails) ? json.previewDetails : [],
+      report: json.report,
+      persistedToRemote: Boolean(json.persistedToRemote),
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Failed to undo causing transactions & resolve discrepancies',
+    };
   }
 }
 

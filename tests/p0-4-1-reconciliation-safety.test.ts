@@ -20,6 +20,7 @@ import {
   getReconciliationCorrectionAudits,
   resolveDuplicateMovementDiscrepancy,
   resolveMissingSerialDiscrepancy,
+  resolveAllDiscrepanciesAndUndo,
 } from '../server/db.ts';
 import {
   DEFAULT_BATTERY_COLUMNS,
@@ -1871,6 +1872,310 @@ test('P0-6c: Manual missing_serial resolution handles branch_transfer discrepanc
           d.missingSerialDetails?.sourceType === 'branch_transfer'
       ).length,
       0
+    );
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('P0-7: resolveAllDiscrepanciesAndUndo dry-run previews and atomically undoes causing transactions leaving 0 discrepancies with stale/replay protection', async () => {
+  const ctx = setupIsolatedLocalDb({
+    records: {
+      '30-12-2026': {
+        date: '30-12-2026',
+        branchId: 'chandravadni_naka',
+        stock: { '60x36_flat': 0, repair: 2 },
+        inStock: { '60x36_flat': 2, repair: 0 },
+        // Valid 1 unit in, plus a duplicate outward transaction of 2 units pushing closingQty from 1 down to -1!
+        outStock: { '60x36_flat': -2, repair: 0 },
+        inCause: { '60x36_flat': 'inward' },
+        outCause: { '60x36_flat': 'sale' },
+        transactions: [
+          {
+            id: 'tx_dup_in_keep',
+            timestamp: '2026-12-30T08:00:00.000Z',
+            date: '30-12-2026',
+            branchId: 'chandravadni_naka',
+            category: 'battery',
+            action: 'in',
+            modelId: '60x36_flat',
+            modelName: '60×36 FLAT',
+            quantity: 1,
+            serialNos: ['BAT-REAL-1'],
+          },
+          {
+            id: 'tx_dup_out_1',
+            timestamp: '2026-12-30T09:00:00.000Z',
+            date: '30-12-2026',
+            branchId: 'chandravadni_naka',
+            category: 'battery',
+            action: 'out',
+            modelId: '60x36_flat',
+            modelName: '60×36 FLAT',
+            quantity: 1,
+            serialNos: ['BAT-SOLD-1'],
+          },
+          {
+            id: 'tx_dup_out_2',
+            timestamp: '2026-12-30T09:05:00.000Z',
+            date: '30-12-2026',
+            branchId: 'chandravadni_naka',
+            category: 'battery',
+            action: 'out',
+            modelId: '60x36_flat',
+            modelName: '60×36 FLAT',
+            quantity: 1,
+            serialNos: ['BAT-SOLD-1'],
+          },
+        ],
+      },
+    },
+    serials: {
+      'BAT-REAL-1': makeSerial({
+        serialNo: 'BAT-REAL-1',
+        modelId: '60x36_flat',
+        modelName: '60×36 FLAT',
+        branchId: 'chandravadni_naka',
+        status: 'in_stock',
+        history: [
+          {
+            id: 'evt_keep_1',
+            timestamp: '2026-12-30T08:00:00.000Z',
+            date: '30-12-2026',
+            type: 'in',
+            cause: 'inward',
+            branchId: 'chandravadni_naka',
+          },
+          {
+            id: 'evt_keep_1',
+            timestamp: '2026-12-30T08:01:00.000Z',
+            date: '30-12-2026',
+            type: 'in',
+            cause: 'inward',
+            branchId: 'chandravadni_naka',
+          },
+        ],
+      }),
+      'BAT-SOLD-1': makeSerial({
+        serialNo: 'BAT-SOLD-1',
+        modelId: '60x36_flat',
+        modelName: '60×36 FLAT',
+        branchId: 'chandravadni_naka',
+        status: 'dispatched',
+        history: [
+          {
+            id: 'tx_dup_out_1',
+            timestamp: '2026-12-30T09:00:00.000Z',
+            date: '30-12-2026',
+            type: 'out',
+            cause: 'sale',
+            branchId: 'chandravadni_naka',
+          },
+        ],
+      }),
+      'AUTO-SYNTH-999': makeSerial({
+        serialNo: 'AUTO-SYNTH-999',
+        modelId: '60x36_flat',
+        modelName: '60×36 FLAT',
+        branchId: 'chandravadni_naka',
+        status: 'in_stock',
+      }),
+    },
+    vehicleLedgers: {
+      '30-12-2026__vehicle_factory': {
+        date: '30-12-2026',
+        branchId: 'vehicle_factory',
+        stock: { vepl_max: 1 },
+        inStock: { vepl_max: 0 },
+        outStock: { vepl_max: 0 },
+        inCause: {},
+        outCause: {},
+        colourLedger: {
+          vepl_max: {
+            Black: { opening: 3, in: 0, out: 0 },
+          },
+        },
+        transactions: [],
+      },
+    },
+    vehicleSerials: {
+      'VEH-GOOD-1': makeSerial({
+        serialNo: 'VEH-GOOD-1',
+        modelId: 'vepl_max',
+        modelName: 'VEPL MAX',
+        branchId: 'vehicle_factory',
+        status: 'in_stock',
+        chassisNo: 'CHS-GOOD-1',
+        batchNo: 'Black',
+      }),
+    },
+    manufacturingLogs: {
+      mfg_orphan_bad: {
+        id: 'mfg_orphan_bad',
+        date: '30-12-2026',
+        timestamp: '2026-12-30T10:00:00.000Z',
+        branchId: 'vehicle_factory',
+        modelId: 'vepl_max',
+        modelName: 'VEPL MAX',
+        colour: 'Black',
+        vehicleSerialNo: 'VEH-GHOST-LOG',
+        chassisNo: 'CHS-GHOST',
+        motorNo: 'MTR-GHOST',
+        controllerNo: 'CTL-GHOST',
+        performedBy: 'factory',
+      },
+    },
+    chargerBoxes: {
+      box_bad_1: {
+        id: 'box_bad_1',
+        boxCode: 'VOLMO-CH-BOX-077',
+        boxName: 'Box 77',
+        productType: 'charger',
+        modelId: '48v3ah',
+        modelName: '48V 3AH',
+        capacity: 30,
+        branchId: 'chandravadni_naka',
+        status: 'partial',
+        serialNos: ['CHG-GHOST-BOX'],
+        inwardDate: '30-12-2026',
+        createdAt: '2026-12-30T00:00:00.000Z',
+        updatedAt: '2026-12-30T00:00:00.000Z',
+      },
+    },
+    branchTransfers: [
+      {
+        id: 'xfr-broken-pending-1',
+        category: 'battery',
+        date: '30-12-2026',
+        fromBranchId: 'ghaziabad',
+        toBranchId: 'noida',
+        status: 'pending',
+        createdBy: 'Admin',
+        createdAt: 1797504000000,
+        updatedAt: 1797504000000,
+        items: [
+          {
+            modelId: '60x36_flat',
+            modelName: '60×36 FLAT',
+            qty: 1,
+            received: false,
+            serialNos: ['BAT-GHOST-PENDING'],
+            serialDetails: [{ serialNo: 'BAT-GHOST-PENDING' }],
+          },
+        ],
+      },
+      {
+        id: 'xfr-broken-received-2',
+        category: 'battery',
+        date: '30-12-2026',
+        fromBranchId: 'ghaziabad',
+        toBranchId: 'lucknow',
+        status: 'received',
+        createdBy: 'Admin',
+        createdAt: 1797504000100,
+        updatedAt: 1797504000200,
+        items: [
+          {
+            modelId: '60x36_flat',
+            modelName: '60×36 FLAT',
+            qty: 1,
+            received: true,
+            serialNos: ['BAT-GHOST-RCVD'],
+            serialDetails: [{ serialNo: 'BAT-GHOST-RCVD' }],
+          },
+        ],
+      },
+    ],
+  });
+
+  try {
+    // 1. Dry-run preview returns exact reversal/cleanup counts WITHOUT mutating DB
+    const beforeSnapshot = JSON.stringify(ctx.readDb());
+    const preview = await resolveAllDiscrepanciesAndUndo({
+      confirmedByAdmin: false,
+    });
+    assert.equal(preview.dryRun, true);
+    assert.equal(preview.requiresAdminConfirmation, true);
+    assert.equal(preview.persistedToRemote, false);
+    assert.ok(preview.report.summary.totalDiscrepancies > 0);
+    assert.ok(preview.summary.undoneDuplicateLedgerTxs >= 1);
+    assert.ok(preview.summary.removedDuplicateSerialEvents >= 1);
+    assert.ok(preview.summary.undoneBrokenTransfers >= 1);
+    assert.ok(preview.summary.cleanedTransferReferences >= 1);
+    assert.equal(preview.summary.removedOrphanMfgLogs, 1);
+    assert.equal(preview.summary.cleanedChargerBoxRefs, 1);
+    assert.equal(preview.summary.remainingDiscrepanciesAfterPlan, 0);
+    assert.equal(JSON.stringify(ctx.readDb()), beforeSnapshot, 'Dry-run must not mutate database');
+
+    // 2. Reject missing/stale snapshot
+    await assert.rejects(
+      () =>
+        resolveAllDiscrepanciesAndUndo({
+          confirmedByAdmin: true,
+          reportId: preview.report.reportId!,
+          expectedSnapshotVersion: 'wrong_snapshot',
+          adminUserId: 'admin_1',
+        }),
+      (err: any) => err instanceof ReconciliationStaleReportError
+    );
+
+    // 3. Confirmed execution atomically undoes causing transactions and resolves every discrepancy
+    const applied = await resolveAllDiscrepanciesAndUndo({
+      confirmedByAdmin: true,
+      reportId: preview.report.reportId!,
+      expectedSnapshotVersion: preview.report.snapshotVersion,
+      adminUserId: 'admin_1',
+      reason: 'Undo duplicate/broken transactions and clean all discrepancies',
+    });
+    assert.equal(applied.dryRun, false);
+    assert.ok(applied.correctionAuditId);
+    assert.equal(applied.report.summary.totalDiscrepancies, 0, 'Fresh post-cleanup report must have 0 discrepancies');
+
+    // Verify BAT-REAL-1 survived (duplicate out tx was undone BEFORE excess-serial pruning!)
+    const dbAfter = ctx.readDb();
+    assert.ok(dbAfter.serials['BAT-REAL-1'], 'Valid BAT-REAL-1 must survive after undoing duplicate outward tx');
+    assert.equal(dbAfter.serials['BAT-REAL-1'].history.length, 1, 'Duplicate history event removed');
+    assert.equal(dbAfter.serials['AUTO-SYNTH-999'], undefined, 'Synthetic serial deleted');
+    assert.equal(dbAfter.manufacturingLogs.mfg_orphan_bad, undefined, 'Orphan mfg log removed');
+    assert.equal(dbAfter.chargerBoxes.box_bad_1, undefined, 'Empty broken charger box removed');
+    assert.equal(
+      dbAfter.branchTransfers.find((t: any) => t.id === 'xfr-broken-pending-1'),
+      undefined,
+      'Broken pending transfer undone & deleted'
+    );
+    const cleanedRcvd = dbAfter.branchTransfers.find((t: any) => t.id === 'xfr-broken-received-2');
+    assert.deepEqual(cleanedRcvd.items[0].serialNos, []);
+    assert.equal(dbAfter.records['30-12-2026'].outStock['60x36_flat'], -1, 'Duplicate outward delta reversed');
+    assert.equal(dbAfter.records['30-12-2026'].stock.repair, 0, 'Serial-less repair stock removed');
+    assert.equal(
+      dbAfter.vehicleLedgers['30-12-2026__vehicle_factory'].colourLedger.vepl_max.Black.opening,
+      1,
+      'Vehicle colourLedger aligned to active stock'
+    );
+
+    // Tombstones created for removed synthetic serial & undone pending transfer
+    assert.ok(
+      dbAfter.syncTombstones.some((t: any) => t.entityType === 'serial' && t.entityKey === 'AUTO-SYNTH-999')
+    );
+    assert.ok(
+      dbAfter.syncTombstones.some((t: any) => t.entityType === 'transfer' && t.entityKey === 'xfr-broken-pending-1')
+    );
+
+    // Audit recorded
+    const audits = await getReconciliationCorrectionAudits(10);
+    assert.equal(audits.length, 1);
+    assert.equal(audits[0].action, 'resolve_all_discrepancies_and_undo');
+
+    // 4. Replay of same reportId must reject with 409 Conflict
+    await assert.rejects(
+      () =>
+        resolveAllDiscrepanciesAndUndo({
+          confirmedByAdmin: true,
+          reportId: preview.report.reportId!,
+          expectedSnapshotVersion: preview.report.snapshotVersion,
+          adminUserId: 'admin_1',
+        }),
+      (err: any) => err instanceof ReconciliationConflictError && err.statusCode === 409
     );
   } finally {
     ctx.cleanup();

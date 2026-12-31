@@ -24,6 +24,7 @@ import {
   ReconciliationReport,
   ReconciliationReportItem,
   ReconciliationSourceError,
+  ResolveAllDiscrepanciesSummary,
   StockCategoryId,
   getCategoryMeta,
 } from '../types/stock';
@@ -32,6 +33,7 @@ import {
   apiApproveReconciliationCorrection,
   apiFetchReconciliationAudits,
   apiFetchReconciliationReport,
+  apiResolveAllDiscrepancies,
   apiResolveDuplicateMovement,
   apiResolveMissingSerial,
 } from '../services/api';
@@ -157,6 +159,13 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [purgeConfirmOpen, setPurgeConfirmOpen] = useState(false);
   const [purgeConfirmText, setPurgeConfirmText] = useState('');
+  const [resolveAllOpen, setResolveAllOpen] = useState(false);
+  const [resolveAllLoading, setResolveAllLoading] = useState(false);
+  const [resolveAllConfirmText, setResolveAllConfirmText] = useState('');
+  const [resolveAllPreview, setResolveAllPreview] = useState<{
+    summary: ResolveAllDiscrepanciesSummary;
+    previewDetails: Array<{ category: StockCategoryId; type: string; ref: string; detail: string }>;
+  } | null>(null);
   const [applying, setApplying] = useState(false);
   const [applyBanner, setApplyBanner] = useState<{ message: string; auditId?: string } | null>(null);
 
@@ -209,6 +218,9 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
     setDupConfirmOpenId(null);
     setMissingSerialInputs({});
     setMissingConfirmAction(null);
+    setResolveAllOpen(false);
+    setResolveAllPreview(null);
+    setResolveAllConfirmText('');
     setExpandedId(null);
   }, [
     adminToken,
@@ -631,6 +643,101 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
     onDataReload();
   };
 
+  const handleOpenResolveAllPreview = async () => {
+    setConfirmOpen(false);
+    setPurgeConfirmOpen(false);
+    setPurgeConfirmText('');
+    setResolveAllConfirmText('');
+    setResolveAllOpen(true);
+    setResolveAllLoading(true);
+    setError(null);
+    setApplyBanner(null);
+
+    const categories = categoryFilter !== 'all' ? [categoryFilter as StockCategoryId] : undefined;
+    const res = await apiResolveAllDiscrepancies(adminToken, {
+      confirmedByAdmin: false,
+      categories,
+      branchId: branchFilter || undefined,
+    });
+    setResolveAllLoading(false);
+
+    if (res.unauthorized) {
+      setResolveAllOpen(false);
+      onUnauthorized?.();
+      return;
+    }
+    if (!res.success || !res.summary) {
+      setResolveAllOpen(false);
+      setError(res.error || 'Failed to preview discrepancy cleanup & transaction undo');
+      return;
+    }
+    if (res.report) {
+      setReport(res.report);
+      setStaleReportDetected(false);
+    }
+    setResolveAllPreview({
+      summary: res.summary,
+      previewDetails: res.previewDetails || [],
+    });
+  };
+
+  const handleExecuteResolveAll = async () => {
+    if (!report?.reportId || !report?.snapshotVersion) {
+      setError('A fresh reconciliation report with snapshot version is required before running full cleanup.');
+      setResolveAllOpen(false);
+      setResolveAllConfirmText('');
+      return;
+    }
+    if (resolveAllConfirmText.trim().toUpperCase() !== 'CLEAN ALL') {
+      return;
+    }
+
+    setApplying(true);
+    setError(null);
+    setApplyBanner(null);
+    const categories = categoryFilter !== 'all' ? [categoryFilter as StockCategoryId] : undefined;
+    const res = await apiResolveAllDiscrepancies(adminToken, {
+      confirmedByAdmin: true,
+      categories,
+      branchId: branchFilter || undefined,
+      reportId: report.reportId,
+      expectedSnapshotVersion: report.snapshotVersion,
+      reason: 'Admin-confirmed full discrepancy cleanup and causing-transaction undo',
+    });
+
+    setApplying(false);
+    setResolveAllOpen(false);
+    setResolveAllConfirmText('');
+    setResolveAllPreview(null);
+
+    if (res.unauthorized) {
+      onUnauthorized?.();
+      return;
+    }
+    if (!res.success || !res.report) {
+      if (res.stale) {
+        setStaleReportDetected(true);
+      }
+      setError(res.error || 'Full discrepancy cleanup failed');
+      return;
+    }
+
+    setReport(res.report);
+    setStaleReportDetected(false);
+    const actCount = res.summary?.totalActionsApplied ?? 0;
+    const remainingCount = res.report.summary?.totalDiscrepancies ?? 0;
+    const msg =
+      actCount > 0
+        ? `Undid causing transactions & applied ${actCount} cleanup action(s) (${res.summary?.undoneDuplicateLedgerTxs || 0} dup tx, ${res.summary?.undoneBrokenTransfers || 0} broken transfers, ${res.summary?.removedOrphanMfgLogs || 0} orphan mfg logs, ${res.summary?.purgedSerialLessUnits || 0} unbacked units). Remaining discrepancies: ${remainingCount}.`
+        : `Cleanup scan complete. Remaining discrepancies: ${remainingCount}.`;
+    setApplyBanner({ message: msg, auditId: res.correctionAuditId });
+    onShowToast(msg);
+    onDataReload();
+    if (viewMode === 'audits') {
+      await loadAudits();
+    }
+  };
+
   const summary = report?.summary;
   const secondaryCounts = useMemo(() => {
     if (!summary) return [];
@@ -735,6 +842,31 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
           >
             <ShieldAlert className="w-3.5 h-3.5" />
             <span>Reconcile Excess Serials</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleOpenResolveAllPreview}
+            disabled={
+              loading ||
+              applying ||
+              resolveAllLoading ||
+              !report ||
+              staleReportDetected ||
+              !report.reportId ||
+              !report.snapshotVersion ||
+              (summary?.totalDiscrepancies ?? 0) === 0
+            }
+            title={
+              !report
+                ? 'Load a reconciliation report first using Refresh'
+                : (summary?.totalDiscrepancies ?? 0) === 0
+                ? 'No discrepancies detected'
+                : 'Preview and undo transactions causing discrepancies and clean all remaining mismatches atomically'
+            }
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-700 text-white text-xs font-semibold hover:bg-indigo-800 disabled:opacity-40 cursor-pointer"
+          >
+            <RotateCcw className={`w-3.5 h-3.5 ${resolveAllLoading ? 'animate-spin' : ''}`} />
+            <span>{resolveAllLoading ? 'Scanning...' : 'Undo Tx & Clean All'}</span>
           </button>
         </div>
       </div>
@@ -845,6 +977,161 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Dry-run preview & confirmation bar for Undo Causing Tx & Clean All Discrepancies */}
+      {resolveAllOpen && (
+        <div className="bg-indigo-50 border border-indigo-300 rounded-lg p-4 space-y-3 text-xs">
+          <div className="flex items-start gap-2.5 text-indigo-950">
+            <RotateCcw className="w-4 h-4 text-indigo-700 shrink-0 mt-0.5" />
+            <div className="space-y-1 flex-1 min-w-0">
+              <div className="font-bold text-sm">
+                Undo Causing Transactions & Clean All Discrepancies (Dry-Run Preview)
+              </div>
+              <p className="text-indigo-900">
+                Atomically reverses discrepancy-causing duplicate ledger transactions, duplicate serial events, broken transfers, stale missing-serial references, orphan manufacturing logs, status/location drift, synthetic/excess serials, and serial-less ledger units
+                {categoryFilter !== 'all' ? ` in ${getCategoryMeta(categoryFilter as StockCategoryId).label}` : ' across all 6 categories'}
+                {branchFilter ? ` at ${getBranchName(branchFilter)}` : ''}. Every mutation is backed by an immutable audit entry and tombstones.
+              </p>
+            </div>
+          </div>
+
+          {resolveAllLoading ? (
+            <div className="bg-white border border-indigo-200 rounded p-3 text-indigo-900 flex items-center gap-2">
+              <RefreshCw className="w-4 h-4 animate-spin text-indigo-600" />
+              <span>Calculating exact dry-run reversal & cleanup plan...</span>
+            </div>
+          ) : resolveAllPreview ? (
+            <div className="space-y-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+                <div className="bg-white border border-indigo-200 rounded px-2.5 py-1.5">
+                  <div className="text-[10px] font-semibold text-indigo-700 uppercase">Dup Ledger Tx</div>
+                  <div className="text-sm font-bold text-slate-900 tabular-nums">
+                    {resolveAllPreview.summary.undoneDuplicateLedgerTxs}
+                  </div>
+                </div>
+                <div className="bg-white border border-indigo-200 rounded px-2.5 py-1.5">
+                  <div className="text-[10px] font-semibold text-indigo-700 uppercase">Dup Serial Events</div>
+                  <div className="text-sm font-bold text-slate-900 tabular-nums">
+                    {resolveAllPreview.summary.removedDuplicateSerialEvents}
+                  </div>
+                </div>
+                <div className="bg-white border border-indigo-200 rounded px-2.5 py-1.5">
+                  <div className="text-[10px] font-semibold text-indigo-700 uppercase">Broken Transfers</div>
+                  <div className="text-sm font-bold text-slate-900 tabular-nums">
+                    {resolveAllPreview.summary.undoneBrokenTransfers + resolveAllPreview.summary.cleanedTransferReferences}
+                  </div>
+                </div>
+                <div className="bg-white border border-indigo-200 rounded px-2.5 py-1.5">
+                  <div className="text-[10px] font-semibold text-indigo-700 uppercase">Orphan Mfg / Boxes</div>
+                  <div className="text-sm font-bold text-slate-900 tabular-nums">
+                    {resolveAllPreview.summary.removedOrphanMfgLogs +
+                      resolveAllPreview.summary.cleanedChargerBoxRefs +
+                      resolveAllPreview.summary.repairedChargerBoxes}
+                  </div>
+                </div>
+                <div className="bg-white border border-indigo-200 rounded px-2.5 py-1.5">
+                  <div className="text-[10px] font-semibold text-indigo-700 uppercase">Status / Loc Heals</div>
+                  <div className="text-sm font-bold text-slate-900 tabular-nums">
+                    {resolveAllPreview.summary.healedSerialStatuses +
+                      resolveAllPreview.summary.repairedSerialLocations +
+                      resolveAllPreview.summary.deduplicatedSerials}
+                  </div>
+                </div>
+                <div className="bg-white border border-indigo-200 rounded px-2.5 py-1.5">
+                  <div className="text-[10px] font-semibold text-indigo-700 uppercase">Excess / Synth Serials</div>
+                  <div className="text-sm font-bold text-slate-900 tabular-nums">
+                    {resolveAllPreview.summary.removedExcessOrSyntheticSerials}
+                  </div>
+                </div>
+                <div className="bg-white border border-indigo-200 rounded px-2.5 py-1.5">
+                  <div className="text-[10px] font-semibold text-indigo-700 uppercase">Serial-Less Units</div>
+                  <div className="text-sm font-bold text-slate-900 tabular-nums">
+                    {resolveAllPreview.summary.purgedSerialLessUnits} ({resolveAllPreview.summary.purgedSerialLessStockSlots} slots)
+                  </div>
+                </div>
+                <div className="bg-white border border-indigo-200 rounded px-2.5 py-1.5">
+                  <div className="text-[10px] font-semibold text-indigo-700 uppercase">Neg / Colour Fix</div>
+                  <div className="text-sm font-bold text-slate-900 tabular-nums">
+                    {resolveAllPreview.summary.repairedNegativeOrColourLedgers}
+                  </div>
+                </div>
+                <div className="bg-white border border-indigo-200 rounded px-2.5 py-1.5">
+                  <div className="text-[10px] font-semibold text-indigo-700 uppercase">Total Actions</div>
+                  <div className="text-sm font-bold text-indigo-900 tabular-nums">
+                    {resolveAllPreview.summary.totalActionsApplied}
+                  </div>
+                </div>
+                <div className="bg-emerald-50 border border-emerald-200 rounded px-2.5 py-1.5">
+                  <div className="text-[10px] font-semibold text-emerald-700 uppercase">Remaining After</div>
+                  <div className="text-sm font-bold text-emerald-900 tabular-nums">
+                    {resolveAllPreview.summary.remainingDiscrepanciesAfterPlan}
+                  </div>
+                </div>
+              </div>
+
+              {resolveAllPreview.previewDetails.length > 0 && (
+                <div className="bg-white border border-indigo-200 rounded p-2.5 max-h-40 overflow-y-auto space-y-1">
+                  <div className="text-[11px] font-semibold text-slate-700">
+                    Planned Undo & Cleanup Operations ({resolveAllPreview.previewDetails.length}):
+                  </div>
+                  {resolveAllPreview.previewDetails.slice(0, 40).map((d, idx) => (
+                    <div key={`${d.ref}-${idx}`} className="text-[11px] text-slate-700 flex items-start gap-2">
+                      <span className="font-mono text-indigo-700 shrink-0">[{d.category}]</span>
+                      <span className="font-mono text-slate-500 shrink-0">{d.ref}</span>
+                      <span className="truncate">{d.detail}</span>
+                    </div>
+                  ))}
+                  {resolveAllPreview.previewDetails.length > 40 && (
+                    <div className="text-[11px] text-slate-500 italic">
+                      ...and {resolveAllPreview.previewDetails.length - 40} more operation(s)
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-1">
+                <label className="flex items-center gap-2 text-indigo-950 font-semibold">
+                  <span>Type CLEAN ALL to confirm:</span>
+                  <input
+                    type="text"
+                    value={resolveAllConfirmText}
+                    onChange={(e) => setResolveAllConfirmText(e.target.value)}
+                    placeholder="CLEAN ALL"
+                    disabled={applying}
+                    className="px-2.5 py-1 rounded border border-indigo-300 bg-white text-slate-900 font-mono text-xs w-32 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </label>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setResolveAllOpen(false);
+                      setResolveAllConfirmText('');
+                      setResolveAllPreview(null);
+                    }}
+                    disabled={applying}
+                    className="px-3 py-1.5 rounded-lg border border-indigo-300 bg-white text-indigo-900 font-semibold hover:bg-indigo-100 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExecuteResolveAll}
+                    disabled={
+                      applying ||
+                      resolveAllPreview.summary.totalActionsApplied === 0 ||
+                      resolveAllConfirmText.trim().toUpperCase() !== 'CLEAN ALL'
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-indigo-700 text-white font-semibold hover:bg-indigo-800 disabled:opacity-50 cursor-pointer"
+                  >
+                    {applying ? 'Undoing & Cleaning...' : 'Undo Causing Tx & Clean All'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : null}
         </div>
       )}
 

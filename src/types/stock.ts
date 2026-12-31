@@ -990,7 +990,8 @@ export interface ReconciliationCorrectionAuditRecord {
     | 'bulk_excess_serial_cleanup'
     | 'remove_duplicate_movement'
     | 'remove_missing_serial_reference'
-    | 'register_missing_serial_master';
+    | 'register_missing_serial_master'
+    | 'resolve_all_discrepancies_and_undo';
   originalValues: Record<string, any>;
   correctedValues: Record<string, any>;
   adminUserId: string;
@@ -999,6 +1000,26 @@ export interface ReconciliationCorrectionAuditRecord {
   reason: string;
   relatedTransactionRef: string | null;
   snapshotVersion: string;
+}
+
+export interface ResolveAllDiscrepanciesSummary {
+  undoneDuplicateLedgerTxs: number;
+  removedDuplicateSerialEvents: number;
+  undoneBrokenTransfers: number;
+  cleanedTransferReferences: number;
+  removedOrphanMfgLogs: number;
+  cleanedChargerBoxRefs: number;
+  repairedChargerBoxes: number;
+  healedSerialStatuses: number;
+  repairedSerialLocations: number;
+  deduplicatedSerials: number;
+  removedExcessOrSyntheticSerials: number;
+  purgedSerialLessStockSlots: number;
+  purgedSerialLessUnits: number;
+  repairedNegativeOrColourLedgers: number;
+  totalActionsApplied: number;
+  remainingDiscrepanciesAfterPlan: number;
+  undoneTransactionRefs: string[];
 }
 
 export interface DuplicateMovementCandidate {

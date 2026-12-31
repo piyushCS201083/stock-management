@@ -121,6 +121,7 @@ import {
   approveAndApplyReconciliationCorrection,
   resolveDuplicateMovementDiscrepancy,
   resolveMissingSerialDiscrepancy,
+  resolveAllDiscrepanciesAndUndo,
   getReconciliationCorrectionAudits,
   ReconciliationReadError,
   ReconciliationStaleReportError,
@@ -1571,6 +1572,62 @@ app.post(
       });
     } catch (err: any) {
       sendReconciliationError(res, err, 'Missing serial resolution failed');
+    }
+  }
+);
+
+app.post(
+  '/api/admin/reconciliation/resolve-all',
+  requireAdmin,
+  async (req: express.Request & { admin?: AdminTokenClaims }, res) => {
+    try {
+      const {
+        confirmedByAdmin,
+        categories,
+        branchId,
+        reportId,
+        expectedSnapshotVersion,
+        approvedAt,
+        reason,
+      } = req.body || {};
+      const catList: StockCategoryId[] | undefined = Array.isArray(categories)
+        ? categories.filter((c): c is StockCategoryId => ALL_FACTORY_CATEGORIES.includes(c))
+        : undefined;
+
+      const outcome = await resolveAllDiscrepanciesAndUndo({
+        confirmedByAdmin: confirmedByAdmin === true,
+        categories: catList && catList.length > 0 ? catList : undefined,
+        branchId: typeof branchId === 'string' && branchId.trim() ? branchId.trim() : undefined,
+        reportId: typeof reportId === 'string' ? reportId.trim() : undefined,
+        expectedSnapshotVersion:
+          typeof expectedSnapshotVersion === 'string' ? expectedSnapshotVersion.trim() : undefined,
+        adminUserId: req.admin?.sub || 'admin',
+        approvedAt: typeof approvedAt === 'string' ? approvedAt : undefined,
+        reason: typeof reason === 'string' ? reason.trim() : undefined,
+      });
+
+      if (!outcome.dryRun) {
+        broadcastRealtime('PERMANENT_SYNC_COMPLETE', {
+          action: 'resolve_all_discrepancies_and_undo',
+          correctionAuditId: outcome.correctionAuditId,
+          totalActionsApplied: outcome.summary.totalActionsApplied,
+        });
+      }
+
+      const dbMeta = getDbResponseMeta();
+      res.json({
+        success: true,
+        dryRun: outcome.dryRun,
+        requiresAdminConfirmation: outcome.requiresAdminConfirmation,
+        correctionAuditId: outcome.correctionAuditId,
+        summary: outcome.summary,
+        previewDetails: outcome.previewDetails,
+        report: outcome.report,
+        ...dbMeta,
+        persistedToRemote: outcome.persistedToRemote,
+      });
+    } catch (err: any) {
+      sendReconciliationError(res, err, 'Full discrepancy cleanup and undo failed');
     }
   }
 );
