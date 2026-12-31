@@ -3604,6 +3604,15 @@ app.post('/api/vehicle-serials', requireBranchAccess, requireBranchCategory('veh
       });
     }
     broadcastRealtime('VEHICLE_SERIAL_UPDATED', result.item, [targetBranch]);
+    if (result.componentDeductions) {
+      const compBranches = Array.from(new Set([targetBranch, FACTORY_BRANCH_ID]));
+      result.componentDeductions.updatedChassisSerials?.forEach((cs: any) => broadcastRealtime('CHASSIS_SERIAL_UPDATED', cs, compBranches));
+      result.componentDeductions.updatedMotorSerials?.forEach((ms: any) => broadcastRealtime('MOTOR_SERIAL_UPDATED', ms, compBranches));
+      result.componentDeductions.updatedControllerSerials?.forEach((cts: any) => broadcastRealtime('CONTROLLER_SERIAL_UPDATED', cts, compBranches));
+      result.componentDeductions.chassisCascaded?.forEach((rec: any) => broadcastRealtime('CHASSIS_RECORD_UPDATED', rec, [FACTORY_BRANCH_ID]));
+      result.componentDeductions.motorCascaded?.forEach((rec: any) => broadcastRealtime('MOTOR_RECORD_UPDATED', rec, [FACTORY_BRANCH_ID]));
+      result.componentDeductions.controllerCascaded?.forEach((rec: any) => broadcastRealtime('CONTROLLER_RECORD_UPDATED', rec, [FACTORY_BRANCH_ID]));
+    }
     res.json({
       success: true,
       data: result.item,
@@ -3648,6 +3657,15 @@ app.post('/api/vehicle-serials/bulk', requireBranchAccess, requireBranchCategory
       });
     }
     broadcastRealtime('VEHICLE_SERIALS_BULK_UPDATED', result.items, Array.from(targetBranches));
+    if (result.componentDeductions) {
+      const compBranches = Array.from(new Set([...Array.from(targetBranches), FACTORY_BRANCH_ID]));
+      result.componentDeductions.updatedChassisSerials?.forEach((cs: any) => broadcastRealtime('CHASSIS_SERIAL_UPDATED', cs, compBranches));
+      result.componentDeductions.updatedMotorSerials?.forEach((ms: any) => broadcastRealtime('MOTOR_SERIAL_UPDATED', ms, compBranches));
+      result.componentDeductions.updatedControllerSerials?.forEach((cts: any) => broadcastRealtime('CONTROLLER_SERIAL_UPDATED', cts, compBranches));
+      result.componentDeductions.chassisCascaded?.forEach((rec: any) => broadcastRealtime('CHASSIS_RECORD_UPDATED', rec, [FACTORY_BRANCH_ID]));
+      result.componentDeductions.motorCascaded?.forEach((rec: any) => broadcastRealtime('MOTOR_RECORD_UPDATED', rec, [FACTORY_BRANCH_ID]));
+      result.componentDeductions.controllerCascaded?.forEach((rec: any) => broadcastRealtime('CONTROLLER_RECORD_UPDATED', rec, [FACTORY_BRANCH_ID]));
+    }
     res.json({
       success: true,
       data: result.items,

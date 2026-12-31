@@ -5211,45 +5211,273 @@ async function enrichVehicleItemsFromMfgLogs(
   });
 }
 
+async function deductUsedVehicleComponentsForVehicleItemsServer(
+  attributedItems: BatterySerialItem[],
+  actorLoginId?: string
+): Promise<{
+  chassisLedgers?: Record<string, DayRecord>;
+  chassisSerials?: Record<string, BatterySerialItem>;
+  chassisCascaded?: DayRecord[];
+  updatedChassisSerials?: BatterySerialItem[];
+  motorLedgers?: Record<string, DayRecord>;
+  motorSerials?: Record<string, BatterySerialItem>;
+  motorCascaded?: DayRecord[];
+  updatedMotorSerials?: BatterySerialItem[];
+  controllerLedgers?: Record<string, DayRecord>;
+  controllerSerials?: Record<string, BatterySerialItem>;
+  controllerCascaded?: DayRecord[];
+  updatedControllerSerials?: BatterySerialItem[];
+  didDeduct: boolean;
+}> {
+  const activeVehicleItems = attributedItems.filter((i) => i && i.status !== 'dispatched');
+  if (activeVehicleItems.length === 0) return { didDeduct: false };
+
+  const [
+    chassisColumns,
+    motorColumns,
+    controllerColumns,
+    vehicleColumns,
+    chassisLedgers,
+    motorLedgers,
+    controllerLedgers,
+    chassisSerials,
+    motorSerials,
+    controllerSerials,
+  ] = await Promise.all([
+    getComponentColumns('chassis').catch(() => DEFAULT_CHASSIS_COLUMNS),
+    getComponentColumns('motor').catch(() => DEFAULT_MOTOR_COLUMNS),
+    getComponentColumns('controller').catch(() => DEFAULT_CONTROLLER_COLUMNS),
+    getVehicleColumns().catch(() => DEFAULT_VEHICLE_COLUMNS),
+    getAllComponentLedgers('chassis'),
+    getAllComponentLedgers('motor'),
+    getAllComponentLedgers('controller'),
+    getAllComponentSerials('chassis'),
+    getAllComponentSerials('motor'),
+    getAllComponentSerials('controller'),
+  ]);
+
+  const effChsCols = chassisColumns.length > 0 ? chassisColumns : DEFAULT_CHASSIS_COLUMNS;
+  const effMtrCols = motorColumns.length > 0 ? motorColumns : DEFAULT_MOTOR_COLUMNS;
+  const effCtlCols = controllerColumns.length > 0 ? controllerColumns : DEFAULT_CONTROLLER_COLUMNS;
+  const effVehCols = vehicleColumns.length > 0 ? vehicleColumns : DEFAULT_VEHICLE_COLUMNS;
+
+  const nextChsLedgers = { ...chassisLedgers };
+  const nextChsSerials = { ...chassisSerials };
+  const nextMtrLedgers = { ...motorLedgers };
+  const nextMtrSerials = { ...motorSerials };
+  const nextCtlLedgers = { ...controllerLedgers };
+  const nextCtlSerials = { ...controllerSerials };
+
+  const updatedChsSerialsList: BatterySerialItem[] = [];
+  const updatedMtrSerialsList: BatterySerialItem[] = [];
+  const updatedCtlSerialsList: BatterySerialItem[] = [];
+
+  const nowIso = new Date().toISOString();
+  const todayIST = getIndianTodayDateServer();
+  const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : 'system';
+
+  let didDeduct = false;
+
+  for (const item of activeVehicleItems) {
+    const vehCol = resolveMatchingColumnForFactory(effVehCols, item.modelId, item.modelName);
+    const chsCol = resolveMatchingColumnForFactory(effChsCols, vehCol.id, vehCol.name);
+    const mtrCol = resolveMatchingColumnForFactory(effMtrCols, vehCol.id, vehCol.name);
+    const ctlCol = resolveMatchingColumnForFactory(effCtlCols, vehCol.id, vehCol.name);
+
+    const date = item.inwardDate && /^\d{2}-\d{2}-\d{4}$/.test(item.inwardDate) ? item.inwardDate : todayIST;
+
+    const tokens = {
+      chassis: (item.chassisNo || item.serialNo || '').trim().toUpperCase(),
+      motor: (item.motorNo || '').trim().toUpperCase(),
+      controller: (item.controllerNo || '').trim().toUpperCase(),
+    };
+
+    const deductSingleComp = (
+      cat: FactoryComponentCategoryId,
+      compSerialNo: string,
+      ledgersMap: Record<string, DayRecord>,
+      serialsMap: Record<string, BatterySerialItem>,
+      cols: BatteryColumn[],
+      targetCol: { id: string; name: string },
+      updatedList: BatterySerialItem[]
+    ) => {
+      if (!compSerialNo || compSerialNo.length < 3) return;
+      const prevSerial = serialsMap[compSerialNo];
+      if (!prevSerial || prevSerial.status === 'dispatched') return;
+
+      didDeduct = true;
+      const rec = getOrSeedFactoryLedgerForDate(ledgersMap, date, cols, nowIso);
+      rec.outStock[targetCol.id] = Number(rec.outStock[targetCol.id] || 0) - 1;
+      const resolvedLot = prevSerial.containerLotNo || item.containerLotNo;
+      const lotText = resolvedLot ? ` · Lot: ${resolvedLot}` : '';
+      const branchName = item.branchId || DEFAULT_BRANCH_ID;
+      const outRemark = `Fitted into vehicle ${item.serialNo} (${branchName}) · Chs: ${item.serialNo} [${compSerialNo}]${lotText}`;
+      rec.outCause[targetCol.id] = rec.outCause[targetCol.id]
+        ? `${rec.outCause[targetCol.id]}\n${outRemark}`
+        : outRemark;
+
+      const compTx: StockTransactionEntry = {
+        id: `tx_deduct_${cat}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: nowIso,
+        date,
+        branchId: FACTORY_BRANCH_ID,
+        category: cat,
+        action: 'out',
+        modelId: targetCol.id,
+        modelName: targetCol.name,
+        quantity: -1,
+        cause: outRemark,
+        partner: `Vehicle: ${item.serialNo} (${branchName})`,
+        serialNos: [compSerialNo],
+        chassisNo: item.chassisNo || item.serialNo,
+        motorNo: item.motorNo,
+        controllerNo: item.controllerNo,
+        colour: item.batchNo || vehCol.name,
+        ...(resolvedLot ? { containerLotNo: resolvedLot } : {}),
+        performedBy: cleanActor,
+      };
+      rec.transactions = [...(rec.transactions || []), compTx].slice(-500);
+      rec.lastModified = nowIso;
+      rec.lastModifiedBy = cleanActor;
+      rec.isAutoGenerated = false;
+      ledgersMap[getBatteryRecordKey(FACTORY_BRANCH_ID, date)] = rec;
+
+      const fitEvent: BatteryMovementEvent = {
+        id: `evt_fit_${cat}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: nowIso,
+        date,
+        type: 'out',
+        cause: outRemark,
+        partner: `Vehicle: ${item.serialNo} (${branchName})`,
+        vehicleOrLocation: `Vehicle: ${item.serialNo}`,
+        branchId: FACTORY_BRANCH_ID,
+        performedBy: cleanActor,
+      };
+
+      const nextSerial: BatterySerialItem = {
+        ...prevSerial,
+        branchId: FACTORY_BRANCH_ID,
+        status: 'dispatched',
+        outwardDate: date,
+        outwardPartner: `Vehicle: ${item.serialNo} (${branchName})`,
+        outwardCause: outRemark,
+        outwardBy: cleanActor,
+        lastUpdatedBy: cleanActor,
+        chassisNo: item.chassisNo || item.serialNo,
+        motorNo: item.motorNo,
+        controllerNo: item.controllerNo,
+        history: [...(prevSerial.history || []), fitEvent],
+      };
+      serialsMap[compSerialNo] = nextSerial;
+      updatedList.push(nextSerial);
+    };
+
+    deductSingleComp('chassis', tokens.chassis, nextChsLedgers, nextChsSerials, effChsCols, chsCol, updatedChsSerialsList);
+    deductSingleComp('motor', tokens.motor, nextMtrLedgers, nextMtrSerials, effMtrCols, mtrCol, updatedMtrSerialsList);
+    deductSingleComp('controller', tokens.controller, nextCtlLedgers, nextCtlSerials, effCtlCols, ctlCol, updatedCtlSerialsList);
+  }
+
+  if (!didDeduct) return { didDeduct: false };
+
+  const chassisCascaded = cascadeFactoryLedgerForward(nextChsLedgers, todayIST, effChsCols, false);
+  const motorCascaded = cascadeFactoryLedgerForward(nextMtrLedgers, todayIST, effMtrCols, false);
+  const controllerCascaded = cascadeFactoryLedgerForward(nextCtlLedgers, todayIST, effCtlCols, false);
+
+  return {
+    chassisLedgers: nextChsLedgers,
+    chassisSerials: nextChsSerials,
+    chassisCascaded,
+    updatedChassisSerials: updatedChsSerialsList,
+    motorLedgers: nextMtrLedgers,
+    motorSerials: nextMtrSerials,
+    motorCascaded,
+    updatedMotorSerials: updatedMtrSerialsList,
+    controllerLedgers: nextCtlLedgers,
+    controllerSerials: nextCtlSerials,
+    controllerCascaded,
+    updatedControllerSerials: updatedCtlSerialsList,
+    didDeduct: true,
+  };
+}
+
 export async function saveVehicleSerialWithStatus(
   item: BatterySerialItem,
   actorLoginId?: string,
   options?: { enforceStockCapacity?: boolean; rejectIfCurrentlyActive?: boolean }
-): Promise<{ item: BatterySerialItem; persistedToRemote: boolean; remoteError?: string }> {
+): Promise<{ item: BatterySerialItem; componentDeductions?: any; persistedToRemote: boolean; remoteError?: string }> {
   const normalizedSerial = assertStrictRealSerialItem(item, 'vehicle');
   const normalizedItem: BatterySerialItem = { ...item, serialNo: normalizedSerial };
 
-  return withDbKeyLock('meta:vehicle_serials', async () => {
-    const existingAll = await getAllVehicleSerials();
-    const prevItem = existingAll[normalizedSerial] || existingAll[item.serialNo];
-    const [enrichedItem] = await enrichVehicleItemsFromMfgLogs([
-      applySerialActorAttribution(normalizedItem, prevItem, actorLoginId),
-    ]);
-    const attributedItem = enrichedItem;
+  return withOrderedDbKeyLocks(
+    [
+      'meta:vehicle_serials',
+      'meta:chassis_ledgers',
+      'meta:chassis_serials',
+      'meta:motor_ledgers',
+      'meta:motor_serials',
+      'meta:controller_ledgers',
+      'meta:controller_serials',
+    ],
+    async () => {
+      const existingAll = await getAllVehicleSerials();
+      const prevItem = existingAll[normalizedSerial] || existingAll[item.serialNo];
+      const [enrichedItem] = await enrichVehicleItemsFromMfgLogs([
+        applySerialActorAttribution(normalizedItem, prevItem, actorLoginId),
+      ]);
+      const attributedItem = enrichedItem;
 
-    assertNoActiveSerialConflictServer('vehicle', [attributedItem], existingAll, options);
-    assertValidOutwardSerialsServer('vehicle', [attributedItem], existingAll);
-    if (options?.enforceStockCapacity && attributedItem.status !== 'dispatched') {
-      await assertSerialStockCapacityServer('vehicle', [attributedItem], existingAll);
+      assertNoActiveSerialConflictServer('vehicle', [attributedItem], existingAll, options);
+      assertValidOutwardSerialsServer('vehicle', [attributedItem], existingAll);
+      if (options?.enforceStockCapacity && attributedItem.status !== 'dispatched') {
+        await assertSerialStockCapacityServer('vehicle', [attributedItem], existingAll);
+      }
+
+      const merged = {
+        ...existingAll,
+        [attributedItem.serialNo]: attributedItem,
+      };
+
+      const deductRes = await deductUsedVehicleComponentsForVehicleItemsServer([attributedItem], actorLoginId);
+
+      const batchEntries: Array<{ key: string; value: any }> = [
+        { key: 'vehicle_serials', value: merged },
+      ];
+      if (deductRes.didDeduct) {
+        batchEntries.push(
+          { key: 'chassis_ledgers', value: deductRes.chassisLedgers },
+          { key: 'chassis_serials', value: deductRes.chassisSerials },
+          { key: 'motor_ledgers', value: deductRes.motorLedgers },
+          { key: 'motor_serials', value: deductRes.motorSerials },
+          { key: 'controller_ledgers', value: deductRes.controllerLedgers },
+          { key: 'controller_serials', value: deductRes.controllerSerials }
+        );
+      }
+
+      const batchRes = await writeMetadataBatch(
+        batchEntries,
+        `saveVehicleSerial:${attributedItem.serialNo}`
+      );
+      if (!isStrictRemoteRequired() || batchRes.persistedToRemote) {
+        mirrorToLocalFile((local) => {
+          local.vehicleSerials = merged;
+          if (deductRes.didDeduct) {
+            local.chassisLedgers = deductRes.chassisLedgers;
+            local.chassisSerials = deductRes.chassisSerials;
+            local.motorLedgers = deductRes.motorLedgers;
+            local.motorSerials = deductRes.motorSerials;
+            local.controllerLedgers = deductRes.controllerLedgers;
+            local.controllerSerials = deductRes.controllerSerials;
+          }
+        });
+      }
+      return {
+        item: attributedItem,
+        componentDeductions: deductRes.didDeduct ? deductRes : undefined,
+        persistedToRemote: batchRes.persistedToRemote,
+        remoteError: batchRes.remoteError,
+      };
     }
-
-    const merged = {
-      ...existingAll,
-      [attributedItem.serialNo]: attributedItem,
-    };
-
-    const res = await writeMetadataValue(
-      'vehicle_serials',
-      merged,
-      `saveVehicleSerial:${attributedItem.serialNo}`
-    );
-    if (!isStrictRemoteRequired() || res.persistedToRemote) {
-      mirrorToLocalFile((local) => {
-        local.vehicleSerials = merged;
-      });
-    }
-    return { item: attributedItem, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
-  });
+  );
 }
 
 export async function saveVehicleSerial(
@@ -5264,7 +5492,7 @@ export async function bulkSaveVehicleSerialsWithStatus(
   items: BatterySerialItem[],
   actorLoginId?: string,
   options?: { enforceStockCapacity?: boolean; rejectIfCurrentlyActive?: boolean }
-): Promise<{ items: BatterySerialItem[]; persistedToRemote: boolean; remoteError?: string }> {
+): Promise<{ items: BatterySerialItem[]; componentDeductions?: any; persistedToRemote: boolean; remoteError?: string }> {
   if (!Array.isArray(items)) {
     throw createSerialCapacityError('Strict rule: vehicle serial items payload must be an array.');
   }
@@ -5284,42 +5512,81 @@ export async function bulkSaveVehicleSerialsWithStatus(
     seenBatch.add(it.serialNo);
   }
 
-  return withDbKeyLock('meta:vehicle_serials', async () => {
-    const existingAll = await getAllVehicleSerials();
-    const attributedItems = await enrichVehicleItemsFromMfgLogs(
-      validItems.map((item) =>
-        applySerialActorAttribution(
-          item,
-          existingAll[item.serialNo] ||
-            Object.values(existingAll).find(
-              (v) => v?.serialNo?.trim().toUpperCase() === item.serialNo
-            ),
-          actorLoginId
+  return withOrderedDbKeyLocks(
+    [
+      'meta:vehicle_serials',
+      'meta:chassis_ledgers',
+      'meta:chassis_serials',
+      'meta:motor_ledgers',
+      'meta:motor_serials',
+      'meta:controller_ledgers',
+      'meta:controller_serials',
+    ],
+    async () => {
+      const existingAll = await getAllVehicleSerials();
+      const attributedItems = await enrichVehicleItemsFromMfgLogs(
+        validItems.map((item) =>
+          applySerialActorAttribution(
+            item,
+            existingAll[item.serialNo] ||
+              Object.values(existingAll).find(
+                (v) => v?.serialNo?.trim().toUpperCase() === item.serialNo
+              ),
+            actorLoginId
+          )
         )
-      )
-    );
-    assertNoActiveSerialConflictServer('vehicle', attributedItems, existingAll, options);
-    assertValidOutwardSerialsServer('vehicle', attributedItems, existingAll);
-    if (options?.enforceStockCapacity) {
-      await assertSerialStockCapacityServer('vehicle', attributedItems, existingAll);
-    }
-    const merged = { ...existingAll };
-    attributedItems.forEach((item) => {
-      merged[item.serialNo] = item;
-    });
-
-    const res = await writeMetadataValue(
-      'vehicle_serials',
-      merged,
-      `bulkSaveVehicleSerials:${attributedItems.length}`
-    );
-    if (!isStrictRemoteRequired() || res.persistedToRemote) {
-      mirrorToLocalFile((local) => {
-        local.vehicleSerials = merged;
+      );
+      assertNoActiveSerialConflictServer('vehicle', attributedItems, existingAll, options);
+      assertValidOutwardSerialsServer('vehicle', attributedItems, existingAll);
+      if (options?.enforceStockCapacity) {
+        await assertSerialStockCapacityServer('vehicle', attributedItems, existingAll);
+      }
+      const merged = { ...existingAll };
+      attributedItems.forEach((item) => {
+        merged[item.serialNo] = item;
       });
+
+      const deductRes = await deductUsedVehicleComponentsForVehicleItemsServer(attributedItems, actorLoginId);
+
+      const batchEntries: Array<{ key: string; value: any }> = [
+        { key: 'vehicle_serials', value: merged },
+      ];
+      if (deductRes.didDeduct) {
+        batchEntries.push(
+          { key: 'chassis_ledgers', value: deductRes.chassisLedgers },
+          { key: 'chassis_serials', value: deductRes.chassisSerials },
+          { key: 'motor_ledgers', value: deductRes.motorLedgers },
+          { key: 'motor_serials', value: deductRes.motorSerials },
+          { key: 'controller_ledgers', value: deductRes.controllerLedgers },
+          { key: 'controller_serials', value: deductRes.controllerSerials }
+        );
+      }
+
+      const batchRes = await writeMetadataBatch(
+        batchEntries,
+        `bulkSaveVehicleSerials:${attributedItems.length}`
+      );
+      if (!isStrictRemoteRequired() || batchRes.persistedToRemote) {
+        mirrorToLocalFile((local) => {
+          local.vehicleSerials = merged;
+          if (deductRes.didDeduct) {
+            local.chassisLedgers = deductRes.chassisLedgers;
+            local.chassisSerials = deductRes.chassisSerials;
+            local.motorLedgers = deductRes.motorLedgers;
+            local.motorSerials = deductRes.motorSerials;
+            local.controllerLedgers = deductRes.controllerLedgers;
+            local.controllerSerials = deductRes.controllerSerials;
+          }
+        });
+      }
+      return {
+        items: attributedItems,
+        componentDeductions: deductRes.didDeduct ? deductRes : undefined,
+        persistedToRemote: batchRes.persistedToRemote,
+        remoteError: batchRes.remoteError,
+      };
     }
-    return { items: attributedItems, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
-  });
+  );
 }
 
 export async function bulkSaveVehicleSerials(
