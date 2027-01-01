@@ -33496,6 +33496,7 @@ export interface CorrectNegativeStockInput {
   dryRun?: boolean;
   confirmedByAdmin?: boolean;
   actor?: string;
+  clientRequestId?: string;
 }
 
 export async function correctNegativeStockHistoryServer(input: CorrectNegativeStockInput): Promise<{
@@ -33549,7 +33550,8 @@ export async function correctNegativeStockHistoryServer(input: CorrectNegativeSt
       ? ['meta:vehicle_ledgers']
       : [`meta:${COMPONENT_META_KEYS[isFactoryComponentCategory(category) ? category : 'chassis'].ledgersKey}`];
 
-  return withOrderedDbKeyLocks(lockKeys, async () => {
+  const runCorrection = () =>
+    withOrderedDbKeyLocks(lockKeys, async () => {
     const { ledgersMap, columns } = await getCategoryLedgersAndColumnsServer(category);
     const branchEntries = Object.entries(ledgersMap || {})
       .filter(([k, r]) => {
@@ -33854,27 +33856,32 @@ export async function correctNegativeStockHistoryServer(input: CorrectNegativeSt
     }
 
     const didPersist = updatedRecords.length === 0 || !isRemoteDbConfigured() || persistedToRemote;
-    const auditId = `audit_neg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    if (didPersist) {
-      await logAudit('ADMIN_NEGATIVE_STOCK_CORRECTED', {
-        auditId,
-        mode,
-        category,
-        branchId,
-        columnId: targetColId,
-        fromDate: date,
-        txId: input.txId || undefined,
-        reason: cleanReason,
-        beforeSummary,
-        afterSummary,
-        updatedDays: updatedRecords.length,
-        performedBy: cleanActor,
-      });
+    if (!didPersist) {
+      throw new RemoteDbUnavailableError(
+        remoteError ||
+          'Correction could not be persisted to the remote database. No audit or idempotency record was written.'
+      );
     }
+    const auditId = `audit_neg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    await logAudit('ADMIN_NEGATIVE_STOCK_CORRECTED', {
+      auditId,
+      mode,
+      category,
+      branchId,
+      columnId: targetColId,
+      fromDate: date,
+      txId: input.txId || undefined,
+      clientRequestId: input.clientRequestId?.trim() || undefined,
+      reason: cleanReason,
+      beforeSummary,
+      afterSummary,
+      updatedDays: updatedRecords.length,
+      performedBy: cleanActor,
+    });
 
     return {
       dryRun: false,
-      applied: didPersist,
+      applied: true,
       mode,
       category,
       branchId,
@@ -33886,11 +33893,32 @@ export async function correctNegativeStockHistoryServer(input: CorrectNegativeSt
       beforeSummary,
       afterSummary,
       remainingNegativeEntriesForSlot,
-      auditId: didPersist ? auditId : undefined,
+      auditId,
       persistedToRemote,
       remoteError,
     };
   });
+
+  if (dryRun) {
+    return runCorrection();
+  }
+
+  return runWithServerIdempotency(
+    'admin_negative_stock_correct',
+    input.clientRequestId,
+    {
+      mode,
+      category,
+      branchId,
+      date: toIsoDateServer(date),
+      columnId: String(input.columnId || '').trim() || undefined,
+      txId: String(input.txId || '').trim() || undefined,
+      newOpening: input.newOpening,
+      clearManualOpeningOverrides: Boolean(input.clearManualOpeningOverrides),
+      reason: cleanReason,
+    },
+    runCorrection
+  );
 }
 
 // Non-production test adapter hook (strictly blocked when NODE_ENV === 'production')

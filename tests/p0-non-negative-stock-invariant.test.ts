@@ -1503,10 +1503,46 @@ test('INVARIANT #17: correctNegativeStockHistoryServer previews and applies audi
       dryRun: false,
       confirmedByAdmin: true,
       actor: 'admin',
+      clientRequestId: 'corr-repair-baseline-test-001',
     });
     assert.equal(applied.dryRun, false);
     assert.equal(applied.applied, true);
     assert.ok(applied.auditId);
+
+    // Idempotent retry with identical key + payload returns exact same auditId
+    const replayed = await correctNegativeStockHistoryServer({
+      mode: 'adjust_historical_baseline',
+      category: 'battery',
+      branchId: 'chandravadni_naka',
+      date: '2026-12-31',
+      columnId: 'repair',
+      newOpening: 0,
+      reason: 'Approved admin baseline correction for repair slot',
+      dryRun: false,
+      confirmedByAdmin: true,
+      actor: 'admin',
+      clientRequestId: 'corr-repair-baseline-test-001',
+    });
+    assert.equal(replayed.auditId, applied.auditId);
+    assert.equal(replayed.applied, true);
+
+    // Reusing same key with a different payload MUST reject with 409 conflict
+    await assert.rejects(
+      correctNegativeStockHistoryServer({
+        mode: 'adjust_historical_baseline',
+        category: 'battery',
+        branchId: 'chandravadni_naka',
+        date: '2026-12-31',
+        columnId: 'repair',
+        newOpening: 5,
+        reason: 'Approved admin baseline correction for repair slot',
+        dryRun: false,
+        confirmedByAdmin: true,
+        actor: 'admin',
+        clientRequestId: 'corr-repair-baseline-test-001',
+      }),
+      (err: any) => err?.statusCode === 409 || /different payload/i.test(err?.message || '')
+    );
 
     const afterRecords = await getAllRecords();
     assert.equal(afterRecords['31-12-2026'].stock.repair, 0);

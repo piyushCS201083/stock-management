@@ -7006,6 +7006,7 @@ export async function apiCorrectNegativeStock(
     reason: string;
     dryRun?: boolean;
     confirmedByAdmin?: boolean;
+    clientRequestId?: string;
   }
 ): Promise<{
   success: boolean;
@@ -7021,6 +7022,7 @@ export async function apiCorrectNegativeStock(
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${adminToken}`,
+        ...(payload.clientRequestId ? { 'x-idempotency-key': payload.clientRequestId } : {}),
       },
       body: JSON.stringify(payload),
     });

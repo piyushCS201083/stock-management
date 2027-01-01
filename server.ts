@@ -2148,6 +2148,7 @@ app.post('/api/admin/diagnostics/negative-stock/correct', requireAdmin, async (r
         ? Number(body.newOpening)
         : undefined;
 
+    const writeOpts = extractWriteRequestOptions(req);
     const result = await correctNegativeStockHistoryServer({
       mode: mode as 'reverse_transaction' | 'recalculate_cascade' | 'adjust_historical_baseline',
       category: category as StockCategoryId,
@@ -2161,6 +2162,7 @@ app.post('/api/admin/diagnostics/negative-stock/correct', requireAdmin, async (r
       dryRun,
       confirmedByAdmin,
       actor: req.admin?.sub || 'admin',
+      clientRequestId: writeOpts.clientRequestId,
     });
 
     if (!result.dryRun && !result.applied) {
