@@ -3837,6 +3837,41 @@ export default function App() {
 
   const totals = calculateRecordTotals(currentRecord, activeColumns);
 
+  const resolveSerialColId = (
+    item: BatterySerialItem,
+    cols: BatteryColumn[],
+    cat: StockCategoryId
+  ): string => {
+    const mId = String(item.modelId || '').trim();
+    if (mId === 'repair') return 'repair';
+    if (mId === 'service') return 'service';
+    if (
+      cat === 'battery' &&
+      (isLeadAcidBatteryColumn(mId) || isLeadAcidBatteryColumn(item.modelName || ''))
+    ) {
+      return LEAD_ACID_BATTERY_COL_ID;
+    }
+    const searchableCols =
+      cat === 'battery' ? cols.filter((c) => !isStandaloneBatteryColumn(c)) : cols;
+    const exact = searchableCols.find((c) => c.id === mId);
+    if (exact) return exact.id;
+    const lowerId = mId.toLowerCase();
+    const mName = String(item.modelName || '').trim().toLowerCase();
+    const caseMatch = searchableCols.find(
+      (c) =>
+        c.id.toLowerCase() === lowerId ||
+        (mName && c.name.trim().toLowerCase() === mName) ||
+        (lowerId && c.name.trim().toLowerCase() === lowerId)
+    );
+    if (caseMatch) return caseMatch.id;
+    if (cat !== 'vehicle' && item.batchNo) {
+      const bNo = String(item.batchNo).trim().toLowerCase();
+      const byBatch = searchableCols.find((c) => c.name.trim().toLowerCase() === bNo);
+      if (byBatch) return byBatch.id;
+    }
+    return mId || searchableCols[0]?.id || 'unassigned';
+  };
+
   // Total unassigned stock count across all models for current branch closing stock
   const unassignedCount = useMemo(() => {
     let unassigned = 0;
@@ -3906,41 +3941,6 @@ export default function App() {
     activeBranchId,
     isVehicleMode,
   ]);
-
-  const resolveSerialColId = (
-    item: BatterySerialItem,
-    cols: BatteryColumn[],
-    cat: StockCategoryId
-  ): string => {
-    const mId = String(item.modelId || '').trim();
-    if (mId === 'repair') return 'repair';
-    if (mId === 'service') return 'service';
-    if (
-      cat === 'battery' &&
-      (isLeadAcidBatteryColumn(mId) || isLeadAcidBatteryColumn(item.modelName || ''))
-    ) {
-      return LEAD_ACID_BATTERY_COL_ID;
-    }
-    const searchableCols =
-      cat === 'battery' ? cols.filter((c) => !isStandaloneBatteryColumn(c)) : cols;
-    const exact = searchableCols.find((c) => c.id === mId);
-    if (exact) return exact.id;
-    const lowerId = mId.toLowerCase();
-    const mName = String(item.modelName || '').trim().toLowerCase();
-    const caseMatch = searchableCols.find(
-      (c) =>
-        c.id.toLowerCase() === lowerId ||
-        (mName && c.name.trim().toLowerCase() === mName) ||
-        (lowerId && c.name.trim().toLowerCase() === lowerId)
-    );
-    if (caseMatch) return caseMatch.id;
-    if (cat !== 'vehicle' && item.batchNo) {
-      const bNo = String(item.batchNo).trim().toLowerCase();
-      const byBatch = searchableCols.find((c) => c.name.trim().toLowerCase() === bNo);
-      if (byBatch) return byBatch.id;
-    }
-    return mId || searchableCols[0]?.id || 'unassigned';
-  };
 
   // Bulk save serials from AssignSerialModal
   const handleBulkSaveSerials = async (
