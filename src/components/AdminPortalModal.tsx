@@ -2001,11 +2001,6 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                 <div className="text-slate-600 leading-snug">
                   {effectiveDbStatus?.engine || 'Checking...'}
                 </div>
-                {pendingSyncCount > 0 && (
-                  <div className="px-2 py-1 rounded bg-amber-50 border border-amber-200 text-amber-900 font-semibold text-[10px]">
-                    {pendingSyncCount} pending change(s) queued
-                  </div>
-                )}
                 <button
                   type="button"
                   onClick={handleTestAndRetryDb}
@@ -2099,18 +2094,13 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                           <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/80 border border-black/10">
                             Storage: {effectiveDbStatus?.storage || 'unknown'}
                           </span>
-                          {pendingSyncCount > 0 && (
-                            <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-200 text-amber-950">
-                              {pendingSyncCount} Pending Queue
-                            </span>
-                          )}
                         </div>
                         <p className="text-[11px] opacity-90">
                           {adminDbConnectionState === 'supabase_connected'
-                            ? 'All 5 branches and 6 registers are saving directly to remote Supabase PostgreSQL.'
+                            ? 'All 5 branches and 6 registers write directly to remote Supabase PostgreSQL with no pending queue.'
                             : adminDbConnectionState === 'local_mode'
-                            ? 'Running in Local Mode (JSON disk files). Not connected to remote Supabase PostgreSQL.'
-                            : adminDbErrorText || 'Remote Supabase database is unreachable. Saves remain safely queued.'}
+                            ? 'Running in Local Mode (not Supabase). Transactions are blocked from confirming until remote Supabase PostgreSQL is connected.'
+                            : adminDbErrorText || 'Remote Supabase database is unreachable. Transactions are blocked directly until Supabase reconnects (no pending queue).'}
                         </p>
                       </div>
                     </div>

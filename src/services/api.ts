@@ -416,8 +416,8 @@ function evaluateServerPersistence(resOk: boolean, json: any): {
     persistedToServer: success,
     persistedToRemote,
     isLocalMode,
-    // Never clear pending queue until Supabase explicitly confirms remote persistence
-    canClearPending: persistedToRemote,
+    // Direct-to-Supabase mode: never leave transactions stuck in a client pending queue
+    canClearPending: true,
     connectionState,
   };
 }
@@ -432,70 +432,82 @@ export type PendingMetadataKey =
   | 'team';
 
 const STORAGE_KEY_PENDING_META = 'battery_pending_meta_sync_v1';
+const STORAGE_KEY_PENDING_SYNC = 'battery_pending_sync_keys_v1';
+
+const ALL_LEGACY_PENDING_QUEUE_KEYS = [
+  'battery_pending_meta_sync_v1',
+  'battery_pending_sync_keys_v1',
+  'battery_pending_serial_sync_keys_v1',
+  'charger_pending_sync_keys_v1',
+  'charger_pending_serial_sync_keys_v1',
+  'vehicle_ledger_pending_sync_keys_v1',
+  'vehicle_pending_serial_sync_keys_v1',
+  'vehicle_pending_sync_keys_v1',
+  'chassis_pending_sync_keys_v1',
+  'chassis_pending_serial_sync_keys_v1',
+  'motor_pending_sync_keys_v1',
+  'motor_pending_serial_sync_keys_v1',
+  'controller_pending_sync_keys_v1',
+  'controller_pending_serial_sync_keys_v1',
+];
+
+export function clearAllPendingSyncQueues() {
+  try {
+    ALL_LEGACY_PENDING_QUEUE_KEYS.forEach((k) => localStorage.removeItem(k));
+  } catch {}
+}
+
+// Immediately purge any stale pending queues from earlier sessions
+clearAllPendingSyncQueues();
 
 export function getPendingMetadataSyncKeys(): PendingMetadataKey[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY_PENDING_META);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    }
+    localStorage.removeItem(STORAGE_KEY_PENDING_META);
   } catch {}
   return [];
 }
 
-function setPendingMetadataSyncKeys(keys: PendingMetadataKey[]) {
+function setPendingMetadataSyncKeys(_keys: PendingMetadataKey[]) {
   try {
-    localStorage.setItem(STORAGE_KEY_PENDING_META, JSON.stringify(Array.from(new Set(keys))));
+    localStorage.removeItem(STORAGE_KEY_PENDING_META);
   } catch {}
 }
 
-export function addPendingMetadataSyncKey(key: PendingMetadataKey) {
-  const current = getPendingMetadataSyncKeys();
-  if (!current.includes(key)) {
-    setPendingMetadataSyncKeys([...current, key]);
-  }
+export function addPendingMetadataSyncKey(_key: PendingMetadataKey) {
+  try {
+    localStorage.removeItem(STORAGE_KEY_PENDING_META);
+  } catch {}
 }
 
-export function removePendingMetadataSyncKey(key: PendingMetadataKey) {
-  const current = getPendingMetadataSyncKeys();
-  if (current.includes(key)) {
-    setPendingMetadataSyncKeys(current.filter((k) => k !== key));
-  }
+export function removePendingMetadataSyncKey(_key: PendingMetadataKey) {
+  try {
+    localStorage.removeItem(STORAGE_KEY_PENDING_META);
+  } catch {}
 }
-
-const STORAGE_KEY_PENDING_SYNC = 'battery_pending_sync_keys_v1';
 
 export function getPendingSyncKeys(): string[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY_PENDING_SYNC);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    }
+    localStorage.removeItem(STORAGE_KEY_PENDING_SYNC);
   } catch {}
   return [];
 }
 
-function setPendingSyncKeys(keys: string[]) {
+function setPendingSyncKeys(_keys: string[]) {
   try {
-    const unique = Array.from(new Set(keys));
-    localStorage.setItem(STORAGE_KEY_PENDING_SYNC, JSON.stringify(unique));
+    localStorage.removeItem(STORAGE_KEY_PENDING_SYNC);
   } catch {}
 }
 
-export function addPendingSyncKey(key: string) {
-  const current = getPendingSyncKeys();
-  if (!current.includes(key)) {
-    setPendingSyncKeys([...current, key]);
-  }
+export function addPendingSyncKey(_key: string) {
+  try {
+    localStorage.removeItem(STORAGE_KEY_PENDING_SYNC);
+  } catch {}
 }
 
-export function removePendingSyncKey(key: string) {
-  const current = getPendingSyncKeys();
-  if (current.includes(key)) {
-    setPendingSyncKeys(current.filter((k) => k !== key));
-  }
+export function removePendingSyncKey(_key: string) {
+  try {
+    localStorage.removeItem(STORAGE_KEY_PENDING_SYNC);
+  } catch {}
 }
 
 export interface FetchRecordsWithMetaResult {
@@ -685,12 +697,9 @@ export async function apiSaveRecordWithMeta(
     lastModified: cleanInput.lastModified || new Date().toISOString(),
   };
 
-  // Persist locally & queue immediately so no edit can vanish during network/DB interruption
+  // Direct-to-Supabase save: do NOT write unconfirmed data to localStorage or form a pending queue
   const local = loadLocalRecords();
   const prevEntry = local[key];
-  local[key] = recordWithBranch;
-  saveLocalRecords(local);
-  addPendingSyncKey(key);
 
   const base = getApiBaseUrl();
   try {
@@ -720,20 +729,22 @@ export async function apiSaveRecordWithMeta(
       if (canClearPending) {
         removePendingSyncKey(key);
       }
-      const refreshedLocal = loadLocalRecords();
+      if (persistedToRemote) {
+        const refreshedLocal = loadLocalRecords();
+        const updatedRecords: DayRecord[] = Array.isArray(json.updatedRecords)
+          ? json.updatedRecords
+          : [];
+        updatedRecords.forEach((uRec) => {
+          if (!uRec?.date) return;
+          const uKey = getBatteryRecordKey(uRec.branchId || recordWithBranch.branchId, uRec.date);
+          refreshedLocal[uKey] = uRec;
+        });
+        refreshedLocal[key] = json.data;
+        saveLocalRecords(refreshedLocal);
+      }
       const updatedRecords: DayRecord[] = Array.isArray(json.updatedRecords)
         ? json.updatedRecords
         : [];
-      updatedRecords.forEach((uRec) => {
-        if (!uRec?.date) return;
-        const uKey = getBatteryRecordKey(uRec.branchId || recordWithBranch.branchId, uRec.date);
-        refreshedLocal[uKey] = uRec;
-        if (canClearPending) {
-          removePendingSyncKey(uKey);
-        }
-      });
-      refreshedLocal[key] = json.data;
-      saveLocalRecords(refreshedLocal);
       return {
         record: json.data,
         persistedToServer: true,
@@ -773,7 +784,7 @@ export async function apiSaveRecordWithMeta(
       error: json?.error || json?.remoteError || `Database rejected save (HTTP ${res.status})`,
     };
   } catch (err: any) {
-    console.warn('[API] Cloud save deferred, record queued locally:', err);
+    console.warn('[API] Direct Supabase save failed (not queued):', err);
     return {
       record: recordWithBranch,
       persistedToServer: false,
@@ -874,8 +885,6 @@ export async function apiFetchColumns(): Promise<BatteryColumn[]> {
 export async function apiSaveColumnsWithMeta(
   columns: BatteryColumn[]
 ): Promise<SaveMetadataResult<BatteryColumn[]>> {
-  saveLocalColumns(columns);
-  addPendingMetadataSyncKey('battery_columns');
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/columns`, {
@@ -897,7 +906,9 @@ export async function apiSaveColumnsWithMeta(
         removePendingMetadataSyncKey('battery_columns');
       }
       const saved = json?.data || columns;
-      saveLocalColumns(saved);
+      if (persistedToRemote) {
+        saveLocalColumns(saved);
+      }
       return {
         data: saved,
         persistedToServer: true,
@@ -963,8 +974,6 @@ export async function apiFetchTeam(): Promise<TeamMember[]> {
 export async function apiSaveTeamWithMeta(
   team: TeamMember[]
 ): Promise<SaveMetadataResult<TeamMember[]>> {
-  saveLocalTeamMembers(team);
-  addPendingMetadataSyncKey('team');
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/team`, {
@@ -986,7 +995,9 @@ export async function apiSaveTeamWithMeta(
         removePendingMetadataSyncKey('team');
       }
       const saved = json?.data || team;
-      saveLocalTeamMembers(saved);
+      if (persistedToRemote) {
+        saveLocalTeamMembers(saved);
+      }
       return {
         data: saved,
         persistedToServer: true,
@@ -1139,36 +1150,27 @@ export function isSerialSuppressedByTombstone(
 
 export function getPendingSerialSyncKeys(): string[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY_PENDING_SERIAL_SYNC);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    }
+    localStorage.removeItem(STORAGE_KEY_PENDING_SERIAL_SYNC);
   } catch {}
   return [];
 }
 
-function setPendingSerialSyncKeys(keys: string[]) {
+function setPendingSerialSyncKeys(_keys: string[]) {
   try {
-    localStorage.setItem(STORAGE_KEY_PENDING_SERIAL_SYNC, JSON.stringify(Array.from(new Set(keys))));
+    localStorage.removeItem(STORAGE_KEY_PENDING_SERIAL_SYNC);
   } catch {}
 }
 
-export function addPendingSerialSyncKey(serialNo: string) {
-  const clean = serialNo.trim().toUpperCase();
-  if (!clean) return;
-  const current = getPendingSerialSyncKeys();
-  if (!current.includes(clean)) {
-    setPendingSerialSyncKeys([...current, clean]);
-  }
+export function addPendingSerialSyncKey(_serialNo: string) {
+  try {
+    localStorage.removeItem(STORAGE_KEY_PENDING_SERIAL_SYNC);
+  } catch {}
 }
 
-export function removePendingSerialSyncKey(serialNo: string) {
-  const clean = serialNo.trim().toUpperCase();
-  const current = getPendingSerialSyncKeys();
-  if (current.includes(clean)) {
-    setPendingSerialSyncKeys(current.filter((k) => k !== clean));
-  }
+export function removePendingSerialSyncKey(_serialNo: string) {
+  try {
+    localStorage.removeItem(STORAGE_KEY_PENDING_SERIAL_SYNC);
+  } catch {}
 }
 
 export function loadLocalSerials(): Record<string, BatterySerialItem> {
@@ -1258,9 +1260,6 @@ export async function apiSaveSerialWithMeta(item: BatterySerialItem): Promise<Sa
   };
   const local = loadLocalSerials();
   const prevEntry = local[normalized.serialNo];
-  local[normalized.serialNo] = normalized;
-  saveLocalSerials(local);
-  addPendingSerialSyncKey(normalized.serialNo);
 
   const base = getApiBaseUrl();
   try {
@@ -1283,9 +1282,11 @@ export async function apiSaveSerialWithMeta(item: BatterySerialItem): Promise<Sa
         removePendingSerialSyncKey(normalized.serialNo);
       }
       clearLocalSerialTombstone('battery', normalized.serialNo);
-      const refreshed = loadLocalSerials();
-      refreshed[normalized.serialNo] = json.data;
-      saveLocalSerials(refreshed);
+      if (persistedToRemote) {
+        const refreshed = loadLocalSerials();
+        refreshed[normalized.serialNo] = json.data;
+        saveLocalSerials(refreshed);
+      }
       return {
         item: json.data,
         persistedToServer: true,
@@ -1347,10 +1348,7 @@ export async function apiBulkSaveSerialsWithMeta(
   const prevSnapshot: Record<string, BatterySerialItem | undefined> = {};
   normalizedItems.forEach((item) => {
     prevSnapshot[item.serialNo] = local[item.serialNo];
-    local[item.serialNo] = item;
-    addPendingSerialSyncKey(item.serialNo);
   });
-  saveLocalSerials(local);
 
   const base = getApiBaseUrl();
   try {
@@ -1373,7 +1371,7 @@ export async function apiBulkSaveSerialsWithMeta(
         normalizedItems.forEach((it) => removePendingSerialSyncKey(it.serialNo));
       }
       normalizedItems.forEach((it) => clearLocalSerialTombstone('battery', it.serialNo));
-      if (Array.isArray(json.data)) {
+      if (persistedToRemote && Array.isArray(json.data)) {
         const refreshed = loadLocalSerials();
         json.data.forEach((savedItem: BatterySerialItem) => {
           if (savedItem?.serialNo) {
@@ -2775,33 +2773,27 @@ const STORAGE_KEY_PENDING_CHARGER_SYNC = 'charger_pending_sync_keys_v1';
 
 export function getPendingChargerSyncKeys(): string[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY_PENDING_CHARGER_SYNC);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    }
+    localStorage.removeItem(STORAGE_KEY_PENDING_CHARGER_SYNC);
   } catch {}
   return [];
 }
 
-function setPendingChargerSyncKeys(keys: string[]) {
+function setPendingChargerSyncKeys(_keys: string[]) {
   try {
-    localStorage.setItem(STORAGE_KEY_PENDING_CHARGER_SYNC, JSON.stringify(Array.from(new Set(keys))));
+    localStorage.removeItem(STORAGE_KEY_PENDING_CHARGER_SYNC);
   } catch {}
 }
 
-export function addPendingChargerSyncKey(key: string) {
-  const current = getPendingChargerSyncKeys();
-  if (!current.includes(key)) {
-    setPendingChargerSyncKeys([...current, key]);
-  }
+export function addPendingChargerSyncKey(_key: string) {
+  try {
+    localStorage.removeItem(STORAGE_KEY_PENDING_CHARGER_SYNC);
+  } catch {}
 }
 
-export function removePendingChargerSyncKey(key: string) {
-  const current = getPendingChargerSyncKeys();
-  if (current.includes(key)) {
-    setPendingChargerSyncKeys(current.filter((k) => k !== key));
-  }
+export function removePendingChargerSyncKey(_key: string) {
+  try {
+    localStorage.removeItem(STORAGE_KEY_PENDING_CHARGER_SYNC);
+  } catch {}
 }
 
 export async function apiFetchChargerLedgersWithMeta(
@@ -2922,9 +2914,6 @@ export async function apiSaveChargerLedgerWithMeta(
 
   const local = loadLocalChargerLedgers();
   const prevEntry = local[key];
-  local[key] = recordWithBranch;
-  saveLocalChargerLedgers(local);
-  addPendingChargerSyncKey(key);
 
   const base = getApiBaseUrl();
   try {
@@ -2954,20 +2943,19 @@ export async function apiSaveChargerLedgerWithMeta(
       if (canClearPending) {
         removePendingChargerSyncKey(key);
       }
-      const refreshedLocal = loadLocalChargerLedgers();
       const updatedRecords: DayRecord[] = Array.isArray(json.updatedRecords)
         ? json.updatedRecords
         : [];
-      updatedRecords.forEach((uRec) => {
-        if (!uRec?.date) return;
-        const uKey = getBatteryRecordKey(uRec.branchId || recordWithBranch.branchId, uRec.date);
-        refreshedLocal[uKey] = uRec;
-        if (canClearPending) {
-          removePendingChargerSyncKey(uKey);
-        }
-      });
-      refreshedLocal[key] = json.data;
-      saveLocalChargerLedgers(refreshedLocal);
+      if (persistedToRemote) {
+        const refreshedLocal = loadLocalChargerLedgers();
+        updatedRecords.forEach((uRec) => {
+          if (!uRec?.date) return;
+          const uKey = getBatteryRecordKey(uRec.branchId || recordWithBranch.branchId, uRec.date);
+          refreshedLocal[uKey] = uRec;
+        });
+        refreshedLocal[key] = json.data;
+        saveLocalChargerLedgers(refreshedLocal);
+      }
       return {
         record: json.data,
         persistedToServer: true,
@@ -3007,7 +2995,7 @@ export async function apiSaveChargerLedgerWithMeta(
       error: json?.error || json?.remoteError || `Database rejected save (HTTP ${res.status})`,
     };
   } catch (err: any) {
-    console.warn('[API] Cloud charger save deferred, record queued locally:', err);
+    console.warn('[API] Direct Supabase charger save failed (not queued):', err);
     return {
       record: recordWithBranch,
       persistedToServer: false,
@@ -3099,8 +3087,6 @@ export async function apiFetchChargerColumns(): Promise<BatteryColumn[]> {
 export async function apiSaveChargerColumnsWithMeta(
   columns: BatteryColumn[]
 ): Promise<SaveMetadataResult<BatteryColumn[]>> {
-  saveLocalChargerColumns(columns);
-  addPendingMetadataSyncKey('charger_columns');
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/charger-columns`, {
@@ -3122,7 +3108,9 @@ export async function apiSaveChargerColumnsWithMeta(
         removePendingMetadataSyncKey('charger_columns');
       }
       const saved = json?.data || columns;
-      saveLocalChargerColumns(saved);
+      if (persistedToRemote) {
+        saveLocalChargerColumns(saved);
+      }
       return {
         data: saved,
         persistedToServer: true,
@@ -3165,39 +3153,27 @@ const STORAGE_KEY_PENDING_CHARGER_SERIAL_SYNC = 'charger_pending_serial_sync_key
 
 export function getPendingChargerSerialSyncKeys(): string[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY_PENDING_CHARGER_SERIAL_SYNC);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    }
+    localStorage.removeItem(STORAGE_KEY_PENDING_CHARGER_SERIAL_SYNC);
   } catch {}
   return [];
 }
 
-function setPendingChargerSerialSyncKeys(keys: string[]) {
+function setPendingChargerSerialSyncKeys(_keys: string[]) {
   try {
-    localStorage.setItem(
-      STORAGE_KEY_PENDING_CHARGER_SERIAL_SYNC,
-      JSON.stringify(Array.from(new Set(keys)))
-    );
+    localStorage.removeItem(STORAGE_KEY_PENDING_CHARGER_SERIAL_SYNC);
   } catch {}
 }
 
-export function addPendingChargerSerialSyncKey(serialNo: string) {
-  const clean = serialNo.trim().toUpperCase();
-  if (!clean) return;
-  const current = getPendingChargerSerialSyncKeys();
-  if (!current.includes(clean)) {
-    setPendingChargerSerialSyncKeys([...current, clean]);
-  }
+export function addPendingChargerSerialSyncKey(_serialNo: string) {
+  try {
+    localStorage.removeItem(STORAGE_KEY_PENDING_CHARGER_SERIAL_SYNC);
+  } catch {}
 }
 
-export function removePendingChargerSerialSyncKey(serialNo: string) {
-  const clean = serialNo.trim().toUpperCase();
-  const current = getPendingChargerSerialSyncKeys();
-  if (current.includes(clean)) {
-    setPendingChargerSerialSyncKeys(current.filter((k) => k !== clean));
-  }
+export function removePendingChargerSerialSyncKey(_serialNo: string) {
+  try {
+    localStorage.removeItem(STORAGE_KEY_PENDING_CHARGER_SERIAL_SYNC);
+  } catch {}
 }
 
 export function loadLocalChargerSerials(): Record<string, BatterySerialItem> {
@@ -3288,9 +3264,6 @@ export async function apiSaveChargerSerialWithMeta(
   };
   const local = loadLocalChargerSerials();
   const prevEntry = local[normalized.serialNo];
-  local[normalized.serialNo] = normalized;
-  saveLocalChargerSerials(local);
-  addPendingChargerSerialSyncKey(normalized.serialNo);
 
   const base = getApiBaseUrl();
   try {
@@ -3313,9 +3286,11 @@ export async function apiSaveChargerSerialWithMeta(
         removePendingChargerSerialSyncKey(normalized.serialNo);
       }
       clearLocalSerialTombstone('charger', normalized.serialNo);
-      const refreshed = loadLocalChargerSerials();
-      refreshed[normalized.serialNo] = json.data;
-      saveLocalChargerSerials(refreshed);
+      if (persistedToRemote) {
+        const refreshed = loadLocalChargerSerials();
+        refreshed[normalized.serialNo] = json.data;
+        saveLocalChargerSerials(refreshed);
+      }
       return {
         item: json.data,
         persistedToServer: true,
@@ -3376,10 +3351,7 @@ export async function apiBulkSaveChargerSerialsWithMeta(
   const prevSnapshot: Record<string, BatterySerialItem | undefined> = {};
   normalizedItems.forEach((item) => {
     prevSnapshot[item.serialNo] = local[item.serialNo];
-    local[item.serialNo] = item;
-    addPendingChargerSerialSyncKey(item.serialNo);
   });
-  saveLocalChargerSerials(local);
 
   const base = getApiBaseUrl();
   try {
@@ -3402,7 +3374,7 @@ export async function apiBulkSaveChargerSerialsWithMeta(
         normalizedItems.forEach((it) => removePendingChargerSerialSyncKey(it.serialNo));
       }
       normalizedItems.forEach((it) => clearLocalSerialTombstone('charger', it.serialNo));
-      if (Array.isArray(json.data)) {
+      if (persistedToRemote && Array.isArray(json.data)) {
         const refreshed = loadLocalChargerSerials();
         json.data.forEach((savedItem: BatterySerialItem) => {
           if (savedItem?.serialNo) {
@@ -3576,36 +3548,27 @@ const STORAGE_KEY_PENDING_VEHICLE_LEDGER_SYNC = 'vehicle_ledger_pending_sync_key
 
 export function getPendingVehicleLedgerSyncKeys(): string[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY_PENDING_VEHICLE_LEDGER_SYNC);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    }
+    localStorage.removeItem(STORAGE_KEY_PENDING_VEHICLE_LEDGER_SYNC);
   } catch {}
   return [];
 }
 
-function setPendingVehicleLedgerSyncKeys(keys: string[]) {
+function setPendingVehicleLedgerSyncKeys(_keys: string[]) {
   try {
-    localStorage.setItem(
-      STORAGE_KEY_PENDING_VEHICLE_LEDGER_SYNC,
-      JSON.stringify(Array.from(new Set(keys)))
-    );
+    localStorage.removeItem(STORAGE_KEY_PENDING_VEHICLE_LEDGER_SYNC);
   } catch {}
 }
 
-export function addPendingVehicleLedgerSyncKey(key: string) {
-  const current = getPendingVehicleLedgerSyncKeys();
-  if (!current.includes(key)) {
-    setPendingVehicleLedgerSyncKeys([...current, key]);
-  }
+export function addPendingVehicleLedgerSyncKey(_key: string) {
+  try {
+    localStorage.removeItem(STORAGE_KEY_PENDING_VEHICLE_LEDGER_SYNC);
+  } catch {}
 }
 
-export function removePendingVehicleLedgerSyncKey(key: string) {
-  const current = getPendingVehicleLedgerSyncKeys();
-  if (current.includes(key)) {
-    setPendingVehicleLedgerSyncKeys(current.filter((k) => k !== key));
-  }
+export function removePendingVehicleLedgerSyncKey(_key: string) {
+  try {
+    localStorage.removeItem(STORAGE_KEY_PENDING_VEHICLE_LEDGER_SYNC);
+  } catch {}
 }
 
 export async function apiFetchVehicleLedgersWithMeta(
@@ -3736,9 +3699,6 @@ export async function apiSaveVehicleLedgerWithMeta(
 
   const local = loadLocalVehicleLedgers();
   const prevEntry = local[key];
-  local[key] = recordWithBranch;
-  saveLocalVehicleLedgers(local);
-  addPendingVehicleLedgerSyncKey(key);
 
   const base = getApiBaseUrl();
   try {
@@ -3768,20 +3728,19 @@ export async function apiSaveVehicleLedgerWithMeta(
       if (canClearPending) {
         removePendingVehicleLedgerSyncKey(key);
       }
-      const refreshedLocal = loadLocalVehicleLedgers();
       const updatedRecords: DayRecord[] = Array.isArray(json.updatedRecords)
         ? json.updatedRecords
         : [];
-      updatedRecords.forEach((uRec) => {
-        if (!uRec?.date) return;
-        const uKey = getBatteryRecordKey(uRec.branchId || recordWithBranch.branchId, uRec.date);
-        refreshedLocal[uKey] = uRec;
-        if (canClearPending) {
-          removePendingVehicleLedgerSyncKey(uKey);
-        }
-      });
-      refreshedLocal[key] = json.data;
-      saveLocalVehicleLedgers(refreshedLocal);
+      if (persistedToRemote) {
+        const refreshedLocal = loadLocalVehicleLedgers();
+        updatedRecords.forEach((uRec) => {
+          if (!uRec?.date) return;
+          const uKey = getBatteryRecordKey(uRec.branchId || recordWithBranch.branchId, uRec.date);
+          refreshedLocal[uKey] = uRec;
+        });
+        refreshedLocal[key] = json.data;
+        saveLocalVehicleLedgers(refreshedLocal);
+      }
       return {
         record: json.data,
         persistedToServer: true,
@@ -3821,7 +3780,7 @@ export async function apiSaveVehicleLedgerWithMeta(
       error: json?.error || json?.remoteError || `Database rejected save (HTTP ${res.status})`,
     };
   } catch (err: any) {
-    console.warn('[API] Cloud vehicle save deferred, record queued locally:', err);
+    console.warn('[API] Direct Supabase vehicle save failed (not queued):', err);
     return {
       record: recordWithBranch,
       persistedToServer: false,
@@ -3915,8 +3874,6 @@ export async function apiFetchVehicleColumns(): Promise<BatteryColumn[]> {
 export async function apiSaveVehicleColumnsWithMeta(
   columns: BatteryColumn[]
 ): Promise<SaveMetadataResult<BatteryColumn[]>> {
-  saveLocalVehicleColumns(columns);
-  addPendingMetadataSyncKey('vehicle_columns');
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/vehicle-columns`, {
@@ -3938,7 +3895,9 @@ export async function apiSaveVehicleColumnsWithMeta(
         removePendingMetadataSyncKey('vehicle_columns');
       }
       const saved = json?.data || columns;
-      saveLocalVehicleColumns(saved);
+      if (persistedToRemote) {
+        saveLocalVehicleColumns(saved);
+      }
       return {
         data: saved,
         persistedToServer: true,
@@ -3981,39 +3940,27 @@ const STORAGE_KEY_PENDING_VEHICLE_SERIAL_SYNC = 'vehicle_pending_serial_sync_key
 
 export function getPendingVehicleSerialSyncKeys(): string[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY_PENDING_VEHICLE_SERIAL_SYNC);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    }
+    localStorage.removeItem(STORAGE_KEY_PENDING_VEHICLE_SERIAL_SYNC);
   } catch {}
   return [];
 }
 
-function setPendingVehicleSerialSyncKeys(keys: string[]) {
+function setPendingVehicleSerialSyncKeys(_keys: string[]) {
   try {
-    localStorage.setItem(
-      STORAGE_KEY_PENDING_VEHICLE_SERIAL_SYNC,
-      JSON.stringify(Array.from(new Set(keys)))
-    );
+    localStorage.removeItem(STORAGE_KEY_PENDING_VEHICLE_SERIAL_SYNC);
   } catch {}
 }
 
-export function addPendingVehicleSerialSyncKey(serialNo: string) {
-  const clean = serialNo.trim().toUpperCase();
-  if (!clean) return;
-  const current = getPendingVehicleSerialSyncKeys();
-  if (!current.includes(clean)) {
-    setPendingVehicleSerialSyncKeys([...current, clean]);
-  }
+export function addPendingVehicleSerialSyncKey(_serialNo: string) {
+  try {
+    localStorage.removeItem(STORAGE_KEY_PENDING_VEHICLE_SERIAL_SYNC);
+  } catch {}
 }
 
-export function removePendingVehicleSerialSyncKey(serialNo: string) {
-  const clean = serialNo.trim().toUpperCase();
-  const current = getPendingVehicleSerialSyncKeys();
-  if (current.includes(clean)) {
-    setPendingVehicleSerialSyncKeys(current.filter((k) => k !== clean));
-  }
+export function removePendingVehicleSerialSyncKey(_serialNo: string) {
+  try {
+    localStorage.removeItem(STORAGE_KEY_PENDING_VEHICLE_SERIAL_SYNC);
+  } catch {}
 }
 
 export function loadLocalVehicleSerials(): Record<string, BatterySerialItem> {
@@ -4104,9 +4051,6 @@ export async function apiSaveVehicleSerialWithMeta(
   };
   const local = loadLocalVehicleSerials();
   const prevEntry = local[normalized.serialNo];
-  local[normalized.serialNo] = normalized;
-  saveLocalVehicleSerials(local);
-  addPendingVehicleSerialSyncKey(normalized.serialNo);
 
   const base = getApiBaseUrl();
   try {
@@ -4129,9 +4073,11 @@ export async function apiSaveVehicleSerialWithMeta(
         removePendingVehicleSerialSyncKey(normalized.serialNo);
       }
       clearLocalSerialTombstone('vehicle', normalized.serialNo);
-      const refreshed = loadLocalVehicleSerials();
-      refreshed[normalized.serialNo] = json.data;
-      saveLocalVehicleSerials(refreshed);
+      if (persistedToRemote) {
+        const refreshed = loadLocalVehicleSerials();
+        refreshed[normalized.serialNo] = json.data;
+        saveLocalVehicleSerials(refreshed);
+      }
       return {
         item: json.data,
         persistedToServer: true,
@@ -4192,10 +4138,7 @@ export async function apiBulkSaveVehicleSerialsWithMeta(
   const prevSnapshot: Record<string, BatterySerialItem | undefined> = {};
   normalizedItems.forEach((item) => {
     prevSnapshot[item.serialNo] = local[item.serialNo];
-    local[item.serialNo] = item;
-    addPendingVehicleSerialSyncKey(item.serialNo);
   });
-  saveLocalVehicleSerials(local);
 
   const base = getApiBaseUrl();
   try {
@@ -4218,7 +4161,7 @@ export async function apiBulkSaveVehicleSerialsWithMeta(
         normalizedItems.forEach((it) => removePendingVehicleSerialSyncKey(it.serialNo));
       }
       normalizedItems.forEach((it) => clearLocalSerialTombstone('vehicle', it.serialNo));
-      if (Array.isArray(json.data)) {
+      if (persistedToRemote && Array.isArray(json.data)) {
         const refreshed = loadLocalVehicleSerials();
         json.data.forEach((savedItem: BatterySerialItem) => {
           if (savedItem?.serialNo) {
@@ -4388,33 +4331,27 @@ const STORAGE_KEY_PENDING_VEHICLE_SYNC = 'vehicle_pending_sync_keys_v1';
 
 export function getPendingVehicleSyncKeys(): string[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY_PENDING_VEHICLE_SYNC);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    }
+    localStorage.removeItem(STORAGE_KEY_PENDING_VEHICLE_SYNC);
   } catch {}
   return [];
 }
 
-function setPendingVehicleSyncKeys(keys: string[]) {
+function setPendingVehicleSyncKeys(_keys: string[]) {
   try {
-    localStorage.setItem(STORAGE_KEY_PENDING_VEHICLE_SYNC, JSON.stringify(Array.from(new Set(keys))));
+    localStorage.removeItem(STORAGE_KEY_PENDING_VEHICLE_SYNC);
   } catch {}
 }
 
-export function addPendingVehicleSyncKey(key: string) {
-  const current = getPendingVehicleSyncKeys();
-  if (!current.includes(key)) {
-    setPendingVehicleSyncKeys([...current, key]);
-  }
+export function addPendingVehicleSyncKey(_key: string) {
+  try {
+    localStorage.removeItem(STORAGE_KEY_PENDING_VEHICLE_SYNC);
+  } catch {}
 }
 
-export function removePendingVehicleSyncKey(key: string) {
-  const current = getPendingVehicleSyncKeys();
-  if (current.includes(key)) {
-    setPendingVehicleSyncKeys(current.filter((k) => k !== key));
-  }
+export function removePendingVehicleSyncKey(_key: string) {
+  try {
+    localStorage.removeItem(STORAGE_KEY_PENDING_VEHICLE_SYNC);
+  } catch {}
 }
 
 export function loadLocalVehicles(): Record<string, any> {
@@ -4476,9 +4413,6 @@ export async function apiSaveVehicleRecord(
     items: record,
     updatedAt: new Date().toISOString(),
   };
-  local[compositeKey] = payload;
-  saveLocalVehicles(local);
-  addPendingVehicleSyncKey(compositeKey);
 
   const base = getApiBaseUrl();
   try {
@@ -4500,16 +4434,18 @@ export async function apiSaveVehicleRecord(
       if (canClearPending) {
         removePendingVehicleSyncKey(compositeKey);
       }
-      const refreshed = loadLocalVehicles();
-      refreshed[json.data.key || compositeKey] = {
-        branchId: json.data.branchId || branchId,
-        date: json.data.date || date,
-        items: json.data.record || record,
-        updatedBy: json.data.updatedBy,
-        transactions: json.data.transactions,
-        updatedAt: json.data.updatedAt || new Date().toISOString(),
-      };
-      saveLocalVehicles(refreshed);
+      if (persistedToRemote) {
+        const refreshed = loadLocalVehicles();
+        refreshed[json.data.key || compositeKey] = {
+          branchId: json.data.branchId || branchId,
+          date: json.data.date || date,
+          items: json.data.record || record,
+          updatedBy: json.data.updatedBy,
+          transactions: json.data.transactions,
+          updatedAt: json.data.updatedAt || new Date().toISOString(),
+        };
+        saveLocalVehicles(refreshed);
+      }
       return {
         ...json.data,
         persistedToServer: true,
@@ -4918,39 +4854,27 @@ const COMPONENT_API_CFG: Record<
 
 export function getPendingComponentLedgerSyncKeys(category: FactoryComponentCategory): string[] {
   try {
-    const raw = localStorage.getItem(COMPONENT_API_CFG[category].pendingLedgerKey);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    }
+    localStorage.removeItem(COMPONENT_API_CFG[category].pendingLedgerKey);
   } catch {}
   return [];
 }
 
-function setPendingComponentLedgerSyncKeys(category: FactoryComponentCategory, keys: string[]) {
+function setPendingComponentLedgerSyncKeys(category: FactoryComponentCategory, _keys: string[]) {
   try {
-    localStorage.setItem(
-      COMPONENT_API_CFG[category].pendingLedgerKey,
-      JSON.stringify(Array.from(new Set(keys)))
-    );
+    localStorage.removeItem(COMPONENT_API_CFG[category].pendingLedgerKey);
   } catch {}
 }
 
-function addPendingComponentLedgerSyncKey(category: FactoryComponentCategory, key: string) {
-  const current = getPendingComponentLedgerSyncKeys(category);
-  if (!current.includes(key)) {
-    setPendingComponentLedgerSyncKeys(category, [...current, key]);
-  }
+function addPendingComponentLedgerSyncKey(category: FactoryComponentCategory, _key: string) {
+  try {
+    localStorage.removeItem(COMPONENT_API_CFG[category].pendingLedgerKey);
+  } catch {}
 }
 
-function removePendingComponentLedgerSyncKey(category: FactoryComponentCategory, key: string) {
-  const current = getPendingComponentLedgerSyncKeys(category);
-  if (current.includes(key)) {
-    setPendingComponentLedgerSyncKeys(
-      category,
-      current.filter((k) => k !== key)
-    );
-  }
+function removePendingComponentLedgerSyncKey(category: FactoryComponentCategory, _key: string) {
+  try {
+    localStorage.removeItem(COMPONENT_API_CFG[category].pendingLedgerKey);
+  } catch {}
 }
 
 export async function apiFetchComponentLedgersWithMeta(
@@ -5085,9 +5009,6 @@ export async function apiSaveComponentLedgerWithMeta(
 
   const local = cfg.loadLedgers();
   const prevEntry = local[key];
-  local[key] = recordWithBranch;
-  cfg.saveLedgers(local);
-  addPendingComponentLedgerSyncKey(category, key);
 
   const base = getApiBaseUrl();
   try {
@@ -5117,20 +5038,19 @@ export async function apiSaveComponentLedgerWithMeta(
       if (canClearPending) {
         removePendingComponentLedgerSyncKey(category, key);
       }
-      const refreshedLocal = cfg.loadLedgers();
       const updatedRecords: DayRecord[] = Array.isArray(json.updatedRecords)
         ? json.updatedRecords
         : [];
-      updatedRecords.forEach((uRec) => {
-        if (!uRec?.date) return;
-        const uKey = getBatteryRecordKey(FACTORY_BRANCH_ID, uRec.date);
-        refreshedLocal[uKey] = uRec;
-        if (canClearPending) {
-          removePendingComponentLedgerSyncKey(category, uKey);
-        }
-      });
-      refreshedLocal[key] = json.data;
-      cfg.saveLedgers(refreshedLocal);
+      if (persistedToRemote) {
+        const refreshedLocal = cfg.loadLedgers();
+        updatedRecords.forEach((uRec) => {
+          if (!uRec?.date) return;
+          const uKey = getBatteryRecordKey(FACTORY_BRANCH_ID, uRec.date);
+          refreshedLocal[uKey] = uRec;
+        });
+        refreshedLocal[key] = json.data;
+        cfg.saveLedgers(refreshedLocal);
+      }
       return {
         record: json.data,
         persistedToServer: true,
@@ -5170,7 +5090,7 @@ export async function apiSaveComponentLedgerWithMeta(
       error: json?.error || json?.remoteError || `Database rejected save (HTTP ${res.status})`,
     };
   } catch (err: any) {
-    console.warn(`[API] Cloud ${category} save deferred, record queued locally:`, err);
+    console.warn(`[API] Direct Supabase ${category} save failed (not queued):`, err);
     return {
       record: recordWithBranch,
       persistedToServer: false,
@@ -5245,9 +5165,6 @@ export async function apiSaveComponentColumnsWithMeta(
   columns: BatteryColumn[]
 ): Promise<SaveMetadataResult<BatteryColumn[]>> {
   const cfg = COMPONENT_API_CFG[category];
-  const metaKey = `${category}_columns` as PendingMetadataKey;
-  cfg.saveColumns(columns);
-  addPendingMetadataSyncKey(metaKey);
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/${category}-columns`, {
@@ -5265,11 +5182,10 @@ export async function apiSaveComponentColumnsWithMeta(
       connectionState,
     } = evaluateServerPersistence(res.ok, json);
     if (persistedToServer) {
-      if (canClearPending) {
-        removePendingMetadataSyncKey(metaKey);
-      }
       const saved = json?.data || columns;
-      cfg.saveColumns(saved);
+      if (persistedToRemote) {
+        cfg.saveColumns(saved);
+      }
       return {
         data: saved,
         persistedToServer: true,
@@ -5312,42 +5228,27 @@ export async function apiSaveComponentColumns(
 
 export function getPendingComponentSerialSyncKeys(category: FactoryComponentCategory): string[] {
   try {
-    const raw = localStorage.getItem(COMPONENT_API_CFG[category].pendingSerialKey);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    }
+    localStorage.removeItem(COMPONENT_API_CFG[category].pendingSerialKey);
   } catch {}
   return [];
 }
 
-function setPendingComponentSerialSyncKeys(category: FactoryComponentCategory, keys: string[]) {
+function setPendingComponentSerialSyncKeys(category: FactoryComponentCategory, _keys: string[]) {
   try {
-    localStorage.setItem(
-      COMPONENT_API_CFG[category].pendingSerialKey,
-      JSON.stringify(Array.from(new Set(keys)))
-    );
+    localStorage.removeItem(COMPONENT_API_CFG[category].pendingSerialKey);
   } catch {}
 }
 
-function addPendingComponentSerialSyncKey(category: FactoryComponentCategory, serialNo: string) {
-  const clean = serialNo.trim().toUpperCase();
-  if (!clean) return;
-  const current = getPendingComponentSerialSyncKeys(category);
-  if (!current.includes(clean)) {
-    setPendingComponentSerialSyncKeys(category, [...current, clean]);
-  }
+function addPendingComponentSerialSyncKey(category: FactoryComponentCategory, _serialNo: string) {
+  try {
+    localStorage.removeItem(COMPONENT_API_CFG[category].pendingSerialKey);
+  } catch {}
 }
 
-export function removePendingComponentSerialSyncKey(category: FactoryComponentCategory, serialNo: string) {
-  const clean = serialNo.trim().toUpperCase();
-  const current = getPendingComponentSerialSyncKeys(category);
-  if (current.includes(clean)) {
-    setPendingComponentSerialSyncKeys(
-      category,
-      current.filter((k) => k !== clean)
-    );
-  }
+export function removePendingComponentSerialSyncKey(category: FactoryComponentCategory, _serialNo: string) {
+  try {
+    localStorage.removeItem(COMPONENT_API_CFG[category].pendingSerialKey);
+  } catch {}
 }
 
 export function loadLocalComponentSerials(
@@ -5444,9 +5345,6 @@ export async function apiSaveComponentSerialWithMeta(
   };
   const local = loadLocalComponentSerials(category);
   const prevEntry = local[normalized.serialNo];
-  local[normalized.serialNo] = normalized;
-  saveLocalComponentSerials(category, local);
-  addPendingComponentSerialSyncKey(category, normalized.serialNo);
 
   const base = getApiBaseUrl();
   try {
@@ -5469,9 +5367,11 @@ export async function apiSaveComponentSerialWithMeta(
         removePendingComponentSerialSyncKey(category, normalized.serialNo);
       }
       clearLocalSerialTombstone(category, normalized.serialNo);
-      const refreshed = loadLocalComponentSerials(category);
-      refreshed[normalized.serialNo] = json.data;
-      saveLocalComponentSerials(category, refreshed);
+      if (persistedToRemote) {
+        const refreshed = loadLocalComponentSerials(category);
+        refreshed[normalized.serialNo] = json.data;
+        saveLocalComponentSerials(category, refreshed);
+      }
       return {
         item: json.data,
         persistedToServer: true,
@@ -5537,10 +5437,7 @@ export async function apiBulkSaveComponentSerialsWithMeta(
   const prevSnapshot: Record<string, BatterySerialItem | undefined> = {};
   normalizedItems.forEach((item) => {
     prevSnapshot[item.serialNo] = local[item.serialNo];
-    local[item.serialNo] = item;
-    addPendingComponentSerialSyncKey(category, item.serialNo);
   });
-  saveLocalComponentSerials(category, local);
 
   const base = getApiBaseUrl();
   try {
@@ -5563,7 +5460,7 @@ export async function apiBulkSaveComponentSerialsWithMeta(
         normalizedItems.forEach((it) => removePendingComponentSerialSyncKey(category, it.serialNo));
       }
       normalizedItems.forEach((it) => clearLocalSerialTombstone(category, it.serialNo));
-      if (Array.isArray(json.data)) {
+      if (persistedToRemote && Array.isArray(json.data)) {
         const refreshed = loadLocalComponentSerials(category);
         json.data.forEach((savedItem: BatterySerialItem) => {
           if (savedItem?.serialNo) {

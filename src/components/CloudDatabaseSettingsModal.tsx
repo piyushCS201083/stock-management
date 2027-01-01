@@ -354,9 +354,9 @@ export const CloudDatabaseSettingsModal: React.FC<CloudDatabaseSettingsModalProp
               <div className="flex items-start gap-2 text-rose-900 bg-rose-50 border border-rose-200 rounded-lg p-2.5 text-[11px]">
                 <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
                 <div>
-                  <strong className="block">Supabase Disconnected — Writes Blocked / Queued Safely</strong>
+                  <strong className="block">Supabase Disconnected — Transactions Blocked (No Queue)</strong>
                   <span>
-                    Entries are NOT marked saved until Supabase confirms the write.{' '}
+                    Transactions are rejected immediately until Supabase confirms without conflict.{' '}
                     {remoteErrorText ? `Details: ${remoteErrorText}` : ''}
                   </span>
                 </div>

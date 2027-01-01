@@ -196,17 +196,14 @@ export const VehicleStockView: React.FC<VehicleStockViewProps> = ({
       } else {
         res = await apiSaveVehicleRecord(target.branchId, target.date, target.record);
       }
-      if (res && res.persistedToServer === false) {
-        showToast('⚠ Vehicle stock saved locally (DB retry queued)');
+      if (!res || res.persistedToServer === false || res.isLocalMode || res.persistedToRemote !== true) {
+        const msg = res?.error || 'Supabase did not confirm this transaction';
+        showToast(`❌ Vehicle stock NOT saved to Supabase: ${msg}`);
       } else {
-        showToast(
-          isCloudDbConnected
-            ? '✓ Vehicle stock saved directly to Supabase & live synced'
-            : '✓ Vehicle stock saved directly to Database & live synced'
-        );
+        showToast('✓ Vehicle stock saved directly to Supabase & live synced');
       }
-    } catch {
-      showToast('⚠ Vehicle stock saved locally (DB retry queued)');
+    } catch (err: any) {
+      showToast(`❌ Vehicle stock NOT saved to Supabase: ${err?.message || 'Network or DB conflict'}`);
     } finally {
       inFlightSaveRef.current = false;
     }

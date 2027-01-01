@@ -1080,6 +1080,13 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
         setFormError(result.error || 'Could not complete manufacturing entry.');
         return;
       }
+      if (result.isLocalMode || result.connectionState !== 'supabase_connected') {
+        const msg =
+          'Manufacturing transaction NOT saved to Supabase — Supabase database is not connected.';
+        setFormError(msg);
+        showToast?.(`❌ ${msg}`);
+        return;
+      }
 
       onManufactureSuccess(result.data);
       setQuantity(1);
@@ -1095,11 +1102,7 @@ export const VehicleManufacturingSection: React.FC<VehicleManufacturingSectionPr
           ? `1 ${payloadItems[0].modelName || selectedModel.name} (${payloadItems[0].colour}) — ID: ${payloadItems[0].chassisNo}`
           : `${count} vehicles (${allItemRows.map((r) => `${r.quantity}× ${r.modelName} ${r.colour}`).join(', ')})`;
 
-      showToast?.(
-        result.isLocalMode || result.connectionState !== 'supabase_connected'
-          ? `⚠ Manufactured ${summary} in Local Mode (Dev — NOT Supabase)`
-          : `✓ Manufactured ${summary} & saved to Supabase`
-      );
+      showToast?.(`✓ Manufactured ${summary} & saved to Supabase`);
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Manufacturing failed.');
     } finally {
