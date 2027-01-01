@@ -10,7 +10,7 @@ import {
   isLeadAcidBatteryColumn,
   isStandaloneBatteryColumn,
 } from '../types/stock';
-import { calculateRecordTotals } from '../utils/storage';
+import { calculateRecordTotals, resolveSerialColumnIdClient } from '../utils/storage';
 import { Edit3, Check, RotateCcw, Plus, Trash2, ArrowUpDown } from 'lucide-react';
 import { VehicleColourClosingTable } from './VehicleColourClosingTable';
 
@@ -509,9 +509,7 @@ export const ExcelGrid: React.FC<ExcelGridProps> = ({
                         (s) =>
                           (s.branchId || DEFAULT_BRANCH_ID) === activeBranchId &&
                           s.status === 'in_stock' &&
-                          (s.modelId === col.id ||
-                            s.modelName === col.name ||
-                            (!isVehicle && s.batchNo === col.name))
+                          resolveSerialColumnIdClient(s, columns, category) === col.id
                       ).length
                     : 0;
                   const isInteractive = !isCapturing && Boolean(onInspectModelSerials);

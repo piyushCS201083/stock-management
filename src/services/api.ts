@@ -2217,6 +2217,7 @@ export async function apiAdminUpdateMovement(
   renamedFromSerialNo?: string;
   reconciledDeletedSerials?: string[];
   updatedRecordsCount?: number;
+  transfersUpdated?: boolean;
   error?: string;
   unauthorized?: boolean;
 }> {

@@ -288,16 +288,9 @@ export const BatchStockOverview: React.FC<BatchStockOverviewProps> = ({
     );
     return allBatches.map((batch) => {
       // Find all valid serials belonging strictly to this model/pool at the active branch
-      const matchingSerials = branchSerials.filter((s) => {
-        if (s.status === 'dispatched') {
-          return (
-            s.modelId === batch.id ||
-            s.modelName === batch.name ||
-            (!isVehicle && s.batchNo === batch.name)
-          );
-        }
-        return resolveSerialColumnIdClient(s, columns, category) === batch.id;
-      });
+      const matchingSerials = branchSerials.filter(
+        (s) => resolveSerialColumnIdClient(s, columns, category) === batch.id
+      );
       const inStockSerials = matchingSerials.filter((s) =>
         batch.id === 'repair'
           ? s.status === 'in_repair' || s.status === 'in_stock'

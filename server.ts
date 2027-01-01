@@ -917,6 +917,25 @@ app.post('/api/admin/movements/update', requireAdmin, async (req, res) => {
     const prefix = getSerialEventPrefix(result.category);
     if (result.category === 'charger') {
       invalidateCacheTags(['charger_boxes']);
+      broadcastRealtime('CHARGER_BOXES_UPDATED', { reason: 'admin_movement_update' });
+    }
+    if (result.transfersUpdated) {
+      invalidateCacheTags(['transfers']);
+      const fullTransfers = await getBranchTransfers().catch(() => null);
+      if (Array.isArray(fullTransfers)) {
+        const affectedTransferBranches = Array.from(
+          new Set(
+            (result.updatedTransfers || [])
+              .flatMap((t) => [t.fromBranchId, t.toBranchId])
+              .filter(Boolean)
+          )
+        );
+        broadcastRealtime(
+          'TRANSFERS_UPDATED',
+          fullTransfers,
+          affectedTransferBranches.length > 0 ? affectedTransferBranches : undefined
+        );
+      }
     }
     const deletedSet = new Set(
       (result.reconciledDeletedSerials || []).map((sn) => String(sn || '').trim().toUpperCase()).filter(Boolean)
@@ -946,6 +965,7 @@ app.post('/api/admin/movements/update', requireAdmin, async (req, res) => {
       renamedFromSerialNo: result.renamedFromSerialNo,
       reconciledDeletedSerials: result.reconciledDeletedSerials,
       updatedRecordsCount: result.updatedRecords?.length || 0,
+      transfersUpdated: Boolean(result.transfersUpdated),
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
     });

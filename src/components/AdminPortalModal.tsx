@@ -1336,7 +1336,23 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     const validType = (['in', 'out', 'repair_in', 'repair_out', 'service'].includes(m.type)
       ? m.type
       : 'in') as 'in' | 'out' | 'repair_in' | 'repair_out' | 'service';
-    const initialBatch = m.batchNo || '';
+    const initialRawBatch = m.batchNo || '';
+    const normModelTok = (val?: string) =>
+      String(val || '')
+        .trim()
+        .toLowerCase()
+        .replace(/×/g, 'x')
+        .replace(/[^a-z0-9]/g, '');
+    const initialBatchMatchedOtherModel =
+      cat !== 'vehicle' &&
+      Boolean(initialRawBatch.trim()) &&
+      modelOptions.some(
+        (opt) =>
+          opt.id !== resolvedModelId &&
+          (normModelTok(opt.name) === normModelTok(initialRawBatch) ||
+            normModelTok(opt.id) === normModelTok(initialRawBatch))
+      );
+    const initialBatch = initialBatchMatchedOtherModel ? resolvedModelName : initialRawBatch;
     const modelColours =
       cat === 'vehicle' ? getVehicleColoursForModel(resolvedModelId, resolvedModelName) : [];
     const isListedColour =
@@ -1428,9 +1444,8 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
         broadcastLocalRealtimeEvent('CHARGER_BOXES_UPDATED', { reason: 'admin_movement_update' });
       }
       const displaySerial = cleanSerial;
-      const colourPart = movementDraft.batchNo.trim()
-        ? ` • ${movementDraft.batchNo.trim()}`
-        : '';
+      const finalBatchDisplay = (res.data?.batchNo ?? movementDraft.batchNo).trim();
+      const colourPart = finalBatchDisplay ? ` • ${finalBatchDisplay}` : '';
       const syncNote =
         res.updatedRecordsCount && res.updatedRecordsCount > 0
           ? ` (${res.updatedRecordsCount} ledger record${res.updatedRecordsCount === 1 ? '' : 's'} synced)`
@@ -1439,7 +1454,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
       setMovementEditError(null);
       setActionMessage({
         type: 'ok',
-        text: `Updated entry ${displaySerial} (${movementDraft.modelName}${colourPart})${syncNote}.`,
+        text: `Updated entry ${displaySerial} (${res.data?.modelName || movementDraft.modelName}${colourPart})${syncNote}.`,
       });
       onShowToast(`Movement updated (${displaySerial})`);
       await loadAnalyticsAndBackups(adminToken);
@@ -3724,11 +3739,37 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                                   );
                                   setUseCustomMovementColour(Boolean(keepBatch) && !inNext);
                                 }
-                                setMovementDraft((d) => ({
-                                  ...d,
-                                  modelId: nextId,
-                                  modelName: nextName,
-                                }));
+                                const normTok = (v?: string) =>
+                                  String(v || '')
+                                    .trim()
+                                    .toLowerCase()
+                                    .replace(/×/g, 'x')
+                                    .replace(/[^a-z0-9]/g, '');
+                                setMovementDraft((d) => {
+                                  let nextBatch = d.batchNo;
+                                  if (editCategory !== 'vehicle') {
+                                    const curBatchTrim = d.batchNo.trim();
+                                    const curNorm = normTok(curBatchTrim);
+                                    const matchesPrevModel =
+                                      !curBatchTrim ||
+                                      curNorm === normTok(d.modelName) ||
+                                      curNorm === normTok(d.modelId) ||
+                                      effectiveModelOptions.some(
+                                        (opt) =>
+                                          normTok(opt.name) === curNorm ||
+                                          normTok(opt.id) === curNorm
+                                      );
+                                    if (matchesPrevModel) {
+                                      nextBatch = nextName;
+                                    }
+                                  }
+                                  return {
+                                    ...d,
+                                    modelId: nextId,
+                                    modelName: nextName,
+                                    batchNo: nextBatch,
+                                  };
+                                });
                               }}
                               className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-1 focus:ring-slate-900 font-semibold"
                             >

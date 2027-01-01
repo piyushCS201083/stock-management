@@ -21,7 +21,7 @@ import {
   requiresContainerLot,
   normalizeContainerLotNo,
 } from '../types/stock';
-import { calculateRecordTotals } from '../utils/storage';
+import { calculateRecordTotals, resolveSerialColumnIdClient } from '../utils/storage';
 import {
   LeadAcidLotMatch,
   applyLotSelectionToSerialRaw,
@@ -1161,10 +1161,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       return `Already dispatched / out of stock${found.outwardDate ? ` (${found.outwardDate})` : ''}`;
     }
     const targetCol = resolveModel(selectedModelId);
+    const expectedColId = isLeadAcidBatteryColumn(selectedModelId)
+      ? LEAD_ACID_BATTERY_COL_ID
+      : selectedModelId;
     const matchesModel =
-      found.modelId === selectedModelId ||
-      (targetCol &&
-        (found.modelName === targetCol.name || (!isVehicle && found.batchNo === targetCol.name)));
+      resolveSerialColumnIdClient(found, columns, category) === expectedColId;
     if (!matchesModel) {
       return `Belongs to model ${found.modelName}, not ${targetCol?.name || selectedModelId}`;
     }
@@ -1208,13 +1209,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
           : s.status === 'in_stock';
       if (!statusOk) return false;
       if ((s.branchId || DEFAULT_BRANCH_ID) !== activeBranch.id) return false;
-      const modelOk =
-        s.modelId === outModelId ||
-        (isLeadAcidBatteryColumn(outModelId) &&
-          (isLeadAcidBatteryColumn(s.modelId) ||
-            isLeadAcidBatteryColumn(s.modelName || '') ||
-            (!isVehicle && isLeadAcidBatteryColumn(s.batchNo || '')))) ||
-        (outCol && (s.modelName === outCol.name || (!isVehicle && s.batchNo === outCol.name)));
+      const expectedOutColId = isLeadAcidBatteryColumn(outModelId)
+        ? LEAD_ACID_BATTERY_COL_ID
+        : outModelId;
+      const modelOk = resolveSerialColumnIdClient(s, columns, category) === expectedOutColId;
       if (!modelOk) return false;
       if (isVehicle && normSelectedColour) {
         return normalizeVehicleColourName(s.batchNo) === normSelectedColour;
@@ -1323,14 +1321,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             : s.status === 'in_stock';
         if (!statusOk) return false;
         if ((s.branchId || DEFAULT_BRANCH_ID) !== activeBranch.id) return false;
-        const modelOk =
-          s.modelId === extraItem?.modelId ||
-          (isLeadAcidBatteryColumn(extraItem?.modelId) &&
-            (isLeadAcidBatteryColumn(s.modelId) ||
-              isLeadAcidBatteryColumn(s.modelName || '') ||
-              (!isVehicle && isLeadAcidBatteryColumn(s.batchNo || '')))) ||
-          (extraCol &&
-            (s.modelName === extraCol.name || (!isVehicle && s.batchNo === extraCol.name)));
+        const expectedExtraColId = isLeadAcidBatteryColumn(extraItem?.modelId)
+          ? LEAD_ACID_BATTERY_COL_ID
+          : String(extraItem?.modelId || '');
+        const modelOk = resolveSerialColumnIdClient(s, columns, category) === expectedExtraColId;
         if (!modelOk) return false;
         if (isVehicle && normExtraColour) {
           return normalizeVehicleColourName(s.batchNo) === normExtraColour;
@@ -1520,11 +1514,10 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             : s.status === 'in_stock';
         if (!statusOk) return false;
         if ((s.branchId || DEFAULT_BRANCH_ID) !== activeBranch.id) return false;
-        return (
-          s.modelId === modelId ||
-          (matchingCol &&
-            (s.modelName === matchingCol.name || (!isVehicle && s.batchNo === matchingCol.name)))
-        );
+        const expectedBatchColId = isLeadAcidBatteryColumn(modelId)
+          ? LEAD_ACID_BATTERY_COL_ID
+          : modelId;
+        return resolveSerialColumnIdClient(s, columns, category) === expectedBatchColId;
       }).length;
 
       byModel[modelId] = { requested, availableClosing, inStockSerialCount };
@@ -1931,12 +1924,8 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
             ? s.status === 'in_stock' || s.status === 'service_standby'
             : s.status === 'in_stock') &&
           (s.branchId || DEFAULT_BRANCH_ID) === activeBranch.id &&
-          (s.modelId === modelId ||
-            (isLeadAcidBatteryColumn(modelId) &&
-              (isLeadAcidBatteryColumn(s.modelId) ||
-                isLeadAcidBatteryColumn(s.modelName || '') ||
-                (!isVehicle && isLeadAcidBatteryColumn(s.batchNo || '')))) ||
-            (col && (s.modelName === col.name || (!isVehicle && s.batchNo === col.name)))) &&
+          resolveSerialColumnIdClient(s, columns, category) ===
+            (isLeadAcidBatteryColumn(modelId) ? LEAD_ACID_BATTERY_COL_ID : modelId) &&
           (!normClr || normalizeVehicleColourName(s.batchNo) === normClr)
       )
       .sort((a, b) => a.serialNo.localeCompare(b.serialNo));
@@ -3734,11 +3723,12 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       ? Object.values(serials)
           .filter((s) => {
             if ((s.branchId || DEFAULT_BRANCH_ID) !== activeBranch.id) return false;
-            const modelMatches =
-              s.modelId === modelId ||
-              s.modelName === modelName ||
-              (!isVehicle && s.batchNo === modelName);
-            if (!modelMatches) return false;
+            const expectedAllocColId = isLeadAcidBatteryColumn(modelId)
+              ? LEAD_ACID_BATTERY_COL_ID
+              : modelId;
+            if (resolveSerialColumnIdClient(s, columns, category) !== expectedAllocColId) {
+              return false;
+            }
             if (isVehicle && normPref && normalizeVehicleColourName(s.batchNo) !== normPref) {
               return false;
             }

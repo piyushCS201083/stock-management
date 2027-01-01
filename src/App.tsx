@@ -3851,9 +3851,7 @@ export default function App() {
       if (stock > 0) {
         const matchingInStock = serialList.filter(
           (s) =>
-            (s.modelId === col.id ||
-              s.modelName === col.name ||
-              (!isVehicleMode && s.batchNo === col.name)) &&
+            resolveSerialColId(s, activeColumns, activeLedgerCategory) === col.id &&
             s.status === 'in_stock'
         ).length;
         unassigned += Math.max(0, stock - matchingInStock);
@@ -4567,10 +4565,7 @@ export default function App() {
             .filter((s) => {
               if (allocatedNow.has(s.serialNo)) return false;
               if ((s.branchId || DEFAULT_BRANCH_ID) !== targetBranch) return false;
-              const modelMatch = isVeh
-                ? s.modelId === col.id || s.modelName === col.name
-                : s.modelId === col.id || s.modelName === col.name || s.batchNo === col.name;
-              if (!modelMatch) return false;
+              if (resolveSerialColId(s, targetCols, targetCategory) !== col.id) return false;
               if (col.id === 'repair') return s.status === 'in_repair' || s.status === 'in_stock';
               if (col.id === 'service') return s.status === 'service_standby' || s.status === 'in_stock';
               return s.status === 'in_stock';
@@ -4806,10 +4801,23 @@ export default function App() {
           unserialedViolation = `Strict rule: Serial "${cleanSerial}" has status "${prevExisting.status}" and is not available for ${entry.modelName} dispatch.`;
           break;
         }
+        const resolvedPrevCol = resolveSerialColId(prevExisting, targetCols, targetCategory);
+        const resolvedEntryCol = resolveSerialColId(
+          {
+            serialNo: prevExisting.serialNo,
+            modelId: entry.modelId,
+            modelName: entry.modelName,
+            inwardDate: updated.date,
+            status: prevExisting.status,
+            history: [],
+          },
+          targetCols,
+          targetCategory
+        );
         const modelMatches =
+          resolvedPrevCol === resolvedEntryCol ||
           prevExisting.modelId === entry.modelId ||
-          prevExisting.modelName === entry.modelName ||
-          (!isVeh && prevExisting.batchNo === entry.modelName);
+          prevExisting.modelName === entry.modelName;
         if (!modelMatches) {
           unserialedViolation = `Strict rule: Serial "${cleanSerial}" belongs to ${prevExisting.modelName}, not ${entry.modelName}.`;
           break;
@@ -8507,13 +8515,6 @@ export default function App() {
         initialTab={assignModal.initialTab}
         existingSerials={Object.values(activeSerialsMap).filter((s) => {
           if ((s.branchId || DEFAULT_BRANCH_ID).trim() !== activeBranchId) return false;
-          if (s.status === 'dispatched') {
-            return (
-              s.modelId === assignModal.modelId ||
-              s.modelName === assignModal.modelName ||
-              (!isVehicleMode && s.batchNo === assignModal.modelName)
-            );
-          }
           return resolveSerialColId(s, activeColumns, activeLedgerCategory) === assignModal.modelId;
         })}
         allSerials={activeSerialsMap}

@@ -16162,6 +16162,324 @@ function findMovementIndex(
   return -1;
 }
 
+function normalizeModelLabelTokenServer(val?: string | null): string {
+  return String(val || '')
+    .trim()
+    .toLowerCase()
+    .replace(/×/g, 'x')
+    .replace(/[^a-z0-9]/g, '');
+}
+
+function resolveBatchNoSyncedForCategory(options: {
+  category: StockCategoryId;
+  columns: BatteryColumn[];
+  existing: BatterySerialItem;
+  nextModelId: string;
+  nextModelName: string;
+  resolvedNextColId: string;
+  requestedBatchNo?: string;
+  hasExplicitBatchUpdate: boolean;
+}): string | undefined {
+  const {
+    category,
+    columns,
+    existing,
+    nextModelId,
+    nextModelName,
+    resolvedNextColId,
+    requestedBatchNo,
+    hasExplicitBatchUpdate,
+  } = options;
+
+  const rawNext = hasExplicitBatchUpdate
+    ? requestedBatchNo?.trim() || undefined
+    : existing.batchNo?.trim() || undefined;
+
+  if (category === 'vehicle' || !rawNext) {
+    return rawNext;
+  }
+
+  const normBatch = normalizeModelLabelTokenServer(rawNext);
+  const normOldModelId = normalizeModelLabelTokenServer(existing.modelId);
+  const normOldModelName = normalizeModelLabelTokenServer(existing.modelName);
+  const normNextModelId = normalizeModelLabelTokenServer(nextModelId);
+  const normNextModelName = normalizeModelLabelTokenServer(nextModelName);
+
+  const batchMatchedCol = columns.find(
+    (c) =>
+      normalizeModelLabelTokenServer(c.name) === normBatch ||
+      normalizeModelLabelTokenServer(c.id) === normBatch
+  );
+  const batchSpecialColId =
+    normBatch === 'repair' || normBatch.includes('forrepair')
+      ? 'repair'
+      : normBatch === 'service' || normBatch.startsWith('service')
+      ? 'service'
+      : category === 'battery' && normBatch.includes('leadacid')
+      ? LEAD_ACID_BATTERY_COL_ID
+      : '';
+  const batchColId = batchMatchedCol?.id || batchSpecialColId;
+
+  const modelChanged =
+    normOldModelId !== normNextModelId || normOldModelName !== normNextModelName;
+  const batchMatchesOldModel =
+    (Boolean(normOldModelName) && normBatch === normOldModelName) ||
+    (Boolean(normOldModelId) && normBatch === normOldModelId);
+  const batchMatchesDifferentColumn = Boolean(batchColId) && batchColId !== resolvedNextColId;
+
+  if ((modelChanged && batchMatchesOldModel) || batchMatchesDifferentColumn) {
+    return nextModelName;
+  }
+
+  return rawNext;
+}
+
+function splitOrUpdateTransactionForSerial(options: {
+  tx: StockTransactionEntry;
+  oldSerialUpper: string;
+  newSerialUpper: string;
+  nextChassisNo?: string;
+  nextMotorNo?: string;
+  nextControllerNo?: string;
+  nextColour?: string;
+  updateModel?: { modelId: string; modelName: string };
+}): { updated: StockTransactionEntry; splitNew?: StockTransactionEntry } {
+  const {
+    tx,
+    oldSerialUpper,
+    newSerialUpper,
+    nextChassisNo,
+    nextMotorNo,
+    nextControllerNo,
+    nextColour,
+    updateModel,
+  } = options;
+  const sns = Array.isArray(tx.serialNos) ? tx.serialNos : [];
+  const matchIdx = sns.findIndex((s) => s.trim().toUpperCase() === oldSerialUpper);
+  const isSingleUnit = Math.abs(Number(tx.quantity) || 1) <= 1 && sns.length <= 1;
+
+  if (isSingleUnit || matchIdx < 0) {
+    return {
+      updated: {
+        ...tx,
+        ...(updateModel
+          ? { modelId: updateModel.modelId, modelName: updateModel.modelName }
+          : {}),
+        ...(nextColour !== undefined ? { colour: nextColour || undefined } : {}),
+        ...(sns.length > 0
+          ? {
+              serialNos: sns.map((s) =>
+                s.trim().toUpperCase() === oldSerialUpper ? newSerialUpper : s
+              ),
+            }
+          : {}),
+        ...(nextChassisNo !== undefined ? { chassisNo: nextChassisNo || undefined } : {}),
+        ...(nextMotorNo !== undefined ? { motorNo: nextMotorNo || undefined } : {}),
+        ...(nextControllerNo !== undefined
+          ? { controllerNo: nextControllerNo || undefined }
+          : {}),
+      },
+    };
+  }
+
+  // Multi-serial transaction and model/colour/specs changed -> split this serial into its own tx entry
+  const remainingSerials = sns.filter((_, idx) => idx !== matchIdx);
+  const curMag = Math.max(1, Math.abs(Number(tx.quantity) || sns.length));
+  const remMag = Math.max(1, curMag - 1);
+  const sign = Number(tx.quantity) < 0 ? -1 : 1;
+
+  const updated: StockTransactionEntry = {
+    ...tx,
+    quantity: sign * remMag,
+    serialNos: remainingSerials,
+  };
+  const splitNew: StockTransactionEntry = {
+    ...tx,
+    id: `${tx.id}_split_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    ...(updateModel
+      ? { modelId: updateModel.modelId, modelName: updateModel.modelName }
+      : {}),
+    ...(nextColour !== undefined ? { colour: nextColour || undefined } : {}),
+    quantity: sign,
+    serialNos: [newSerialUpper],
+    ...(nextChassisNo !== undefined ? { chassisNo: nextChassisNo || undefined } : {}),
+    ...(nextMotorNo !== undefined ? { motorNo: nextMotorNo || undefined } : {}),
+    ...(nextControllerNo !== undefined
+      ? { controllerNo: nextControllerNo || undefined }
+      : {}),
+  };
+  return { updated, splitNew };
+}
+
+function syncBranchTransfersForSerialEdit(options: {
+  transfers: BranchTransfer[];
+  category: StockCategoryId;
+  columns: BatteryColumn[];
+  oldSerialNo: string;
+  newSerialNo: string;
+  nextModelColKey: string;
+  nextModelName: string;
+  nextBatchNo?: string;
+  nextChassisNo?: string;
+  nextMotorNo?: string;
+  nextControllerNo?: string;
+}): {
+  changed: boolean;
+  nextTransfers: BranchTransfer[];
+  updatedTransfers: BranchTransfer[];
+} {
+  const {
+    transfers,
+    category,
+    columns,
+    oldSerialNo,
+    newSerialNo,
+    nextModelColKey,
+    nextModelName,
+    nextBatchNo,
+    nextChassisNo,
+    nextMotorNo,
+    nextControllerNo,
+  } = options;
+  const oldUpper = oldSerialNo.trim().toUpperCase();
+  const newUpper = newSerialNo.trim().toUpperCase();
+  const isRenamed = oldUpper !== newUpper;
+
+  let changed = false;
+  const updatedTransfers: BranchTransfer[] = [];
+
+  const nextTransfers = transfers.map((trf) => {
+    if (!trf || (trf.category || 'battery') !== category || !Array.isArray(trf.items)) {
+      return trf;
+    }
+
+    let trfChanged = false;
+    const nextItems: BranchTransferItem[] = [];
+
+    for (const item of trf.items) {
+      if (!item) {
+        nextItems.push(item);
+        continue;
+      }
+      const serialNos = Array.isArray(item.serialNos) ? item.serialNos : [];
+      const serialDetails = Array.isArray(item.serialDetails) ? item.serialDetails : [];
+      const snIdx = serialNos.findIndex((s) => String(s || '').trim().toUpperCase() === oldUpper);
+      const detIdx = serialDetails.findIndex(
+        (d) => String(d?.serialNo || '').trim().toUpperCase() === oldUpper
+      );
+
+      if (snIdx < 0 && detIdx < 0) {
+        nextItems.push(item);
+        continue;
+      }
+
+      const itemColKey = resolveCategoryColumnKeyServer(columns, item.modelId, item.modelName);
+      const nextDetail: BranchTransferSerialDetail = {
+        ...(detIdx >= 0 ? serialDetails[detIdx] : { serialNo: newUpper }),
+        serialNo: newUpper,
+        ...(category !== 'vehicle'
+          ? { batchNo: nextBatchNo || nextModelName }
+          : nextBatchNo !== undefined
+          ? { batchNo: nextBatchNo }
+          : {}),
+        ...(nextChassisNo !== undefined ? { chassisNo: nextChassisNo } : {}),
+        ...(nextMotorNo !== undefined ? { motorNo: nextMotorNo } : {}),
+        ...(nextControllerNo !== undefined ? { controllerNo: nextControllerNo } : {}),
+      };
+
+      const needsItemModelOrBatchSplit =
+        itemColKey !== nextModelColKey ||
+        normalizeModelLabelTokenServer(item.modelName) !==
+          normalizeModelLabelTokenServer(nextModelName) ||
+        (category === 'vehicle' &&
+          normalizeModelLabelTokenServer(item.batchNo) !==
+            normalizeModelLabelTokenServer(nextBatchNo)) ||
+        (category !== 'vehicle' &&
+          Boolean(item.batchNo) &&
+          normalizeModelLabelTokenServer(item.batchNo) !==
+            normalizeModelLabelTokenServer(nextBatchNo || nextModelName));
+
+      const totalSerialsInItem = Math.max(
+        serialNos.length,
+        serialDetails.length,
+        Number(item.quantity) || 1
+      );
+
+      if (needsItemModelOrBatchSplit && totalSerialsInItem > 1) {
+        trfChanged = true;
+        const remSerialNos = serialNos.filter(
+          (s) => String(s || '').trim().toUpperCase() !== oldUpper
+        );
+        const remDetails = serialDetails.filter(
+          (d) => String(d?.serialNo || '').trim().toUpperCase() !== oldUpper
+        );
+        nextItems.push({
+          ...item,
+          quantity: Math.max(1, (Number(item.quantity) || totalSerialsInItem) - 1),
+          ...(serialNos.length > 0 ? { serialNos: remSerialNos } : {}),
+          ...(serialDetails.length > 0 ? { serialDetails: remDetails } : {}),
+        });
+        nextItems.push({
+          id: `${item.id}_split_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          modelId: nextModelColKey,
+          modelName: nextModelName,
+          quantity: 1,
+          ...(nextBatchNo ? { batchNo: nextBatchNo } : {}),
+          serialNos: [newUpper],
+          serialDetails: [nextDetail],
+          ...(item.notes ? { notes: item.notes } : {}),
+          ...(item.received !== undefined ? { received: item.received } : {}),
+          ...(item.receivedAt ? { receivedAt: item.receivedAt } : {}),
+          ...(item.discarded !== undefined ? { discarded: item.discarded } : {}),
+          ...(item.discardedAt ? { discardedAt: item.discardedAt } : {}),
+          ...(item.discardedReason ? { discardedReason: item.discardedReason } : {}),
+        });
+      } else {
+        const nextSerialNos = isRenamed
+          ? serialNos.map((s) =>
+              String(s || '').trim().toUpperCase() === oldUpper ? newUpper : s
+            )
+          : serialNos;
+        const nextDetails =
+          serialDetails.length > 0
+            ? detIdx >= 0
+              ? serialDetails.map((d, i) => (i === detIdx ? nextDetail : d))
+              : [...serialDetails, nextDetail]
+            : undefined;
+
+        const updatedItem: BranchTransferItem = {
+          ...item,
+          ...(needsItemModelOrBatchSplit
+            ? {
+                modelId: nextModelColKey,
+                modelName: nextModelName,
+                ...(nextBatchNo !== undefined ? { batchNo: nextBatchNo } : {}),
+              }
+            : {}),
+          ...(serialNos.length > 0 ? { serialNos: nextSerialNos } : {}),
+          ...(nextDetails ? { serialDetails: nextDetails } : {}),
+        };
+
+        if (JSON.stringify(updatedItem) !== JSON.stringify(item)) {
+          trfChanged = true;
+        }
+        nextItems.push(updatedItem);
+      }
+    }
+
+    if (!trfChanged) return trf;
+    changed = true;
+    const nextTrf: BranchTransfer = {
+      ...trf,
+      items: nextItems,
+    };
+    updatedTransfers.push(nextTrf);
+    return nextTrf;
+  });
+
+  return { changed, nextTransfers, updatedTransfers };
+}
+
 export async function adminUpdateSerialMovement(input: {
   category?: StockCategoryId;
   serialNo: string;
@@ -16192,6 +16510,8 @@ export async function adminUpdateSerialMovement(input: {
   item: BatterySerialItem;
   renamedFromSerialNo?: string;
   updatedRecords: DayRecord[];
+  updatedTransfers?: BranchTransfer[];
+  transfersUpdated?: boolean;
   reconciledDeletedSerials?: string[];
   persistedToRemote: boolean;
   remoteError?: string;
@@ -16218,192 +16538,319 @@ export async function adminUpdateSerialMovement(input: {
     throw new Error('Invalid branch selected');
   }
 
-  const existing = await getSerialByCategory(category, serialNo);
-  if (!existing) {
+  // Preliminary lookup to discover all branches & serial keys that must be locked canonically
+  const preExisting = await getSerialByCategory(category, serialNo);
+  if (!preExisting) {
     throw new Error(`Serial "${serialNo}" not found in ${category}`);
   }
-  const history = Array.isArray(existing.history) ? [...existing.history] : [];
-  const idx = findMovementIndex(history, {
-    eventId: input.eventId,
-    timestamp: input.originalTimestamp,
-    type: input.originalType,
-    date: input.originalDate,
-  });
-  if (idx < 0) {
-    throw new Error('Matching movement entry was not found');
-  }
 
-  const oldSerialNo = existing.serialNo;
-  const requestedSerialNo =
-    typeof updates.serialNo === 'string' ? updates.serialNo.trim().toUpperCase() : oldSerialNo;
-  if (!requestedSerialNo) {
+  const preOldSerialUpper = preExisting.serialNo.trim().toUpperCase();
+  const preRequestedSerial =
+    typeof updates.serialNo === 'string' ? updates.serialNo.trim().toUpperCase() : preOldSerialUpper;
+  if (!preRequestedSerial) {
     throw new Error('Serial No. cannot be empty');
   }
-  const isRenamed = requestedSerialNo !== oldSerialNo;
-  if (isRenamed) {
-    const collision = await getSerialByCategory(category, requestedSerialNo);
-    if (collision && collision.serialNo.trim().toUpperCase() !== oldSerialNo.trim().toUpperCase()) {
-      throw new Error(`Serial "${requestedSerialNo}" already exists in ${category}`);
+
+  const preBranches = new Set<string>([
+    cleanBranchId,
+    preExisting.branchId || DEFAULT_BRANCH_ID,
+    ...(Array.isArray(preExisting.history)
+      ? preExisting.history.map((e) => e?.branchId || preExisting.branchId || DEFAULT_BRANCH_ID)
+      : []),
+  ]);
+
+  const outerLockKeys: string[] = ['meta:branch_transfers'];
+  if (category === 'battery') {
+    outerLockKeys.push(`serial:${preOldSerialUpper}`);
+    if (preRequestedSerial !== preOldSerialUpper) {
+      outerLockKeys.push(`serial:${preRequestedSerial}`);
     }
-    if (collision && collision.serialNo !== oldSerialNo) {
-      throw new Error(`Serial "${requestedSerialNo}" already exists in ${category}`);
-    }
+    outerLockKeys.push('battery_ledgers:admin_undo');
+    preBranches.forEach((b) => {
+      if (b && b.trim()) outerLockKeys.push(`battery_ledgers:branch:${b.trim()}`);
+    });
+  } else if (category === 'charger') {
+    outerLockKeys.push('atomic:charger_box_store', 'meta:charger_ledgers', 'meta:charger_serials');
+  } else if (category === 'vehicle') {
+    outerLockKeys.push('factory:manufacturing', 'meta:vehicle_ledgers', 'meta:vehicle_serials');
+  } else {
+    const compCat: FactoryComponentCategoryId = isFactoryComponentCategory(category)
+      ? category
+      : 'chassis';
+    const cfg = COMPONENT_META_KEYS[compCat];
+    outerLockKeys.push(`meta:${cfg.ledgersKey}`, `meta:${cfg.serialsKey}`);
   }
 
-  const { columns: categoryColumns } = await getCategoryLedgersAndColumnsServer(category);
-  let nextModelId = existing.modelId;
-  let nextModelName = existing.modelName;
-  const reqModelId = typeof updates.modelId === 'string' ? updates.modelId.trim() : '';
-  const reqModelName = typeof updates.modelName === 'string' ? updates.modelName.trim() : '';
+  const txResult = await withOrderedDbKeyLocks(outerLockKeys, async () => {
+    const existing = await getSerialByCategory(category, serialNo);
+    if (!existing) {
+      throw new Error(`Serial "${serialNo}" not found in ${category}`);
+    }
+    const oldHistory = Array.isArray(existing.history) ? [...existing.history] : [];
+    const newHistory = oldHistory.map((evt) => ({ ...evt }));
+    const idx = findMovementIndex(oldHistory, {
+      eventId: input.eventId,
+      timestamp: input.originalTimestamp,
+      type: input.originalType,
+      date: input.originalDate,
+    });
+    if (idx < 0) {
+      throw new Error('Matching movement entry was not found');
+    }
 
-  if (reqModelId || reqModelName) {
-    if (reqModelId.toLowerCase() === 'repair') {
-      nextModelId = 'repair';
-      nextModelName = reqModelName || 'OLD / REPAIR';
-    } else if (reqModelId.toLowerCase() === 'service') {
-      nextModelId = 'service';
-      nextModelName = reqModelName || 'SERVICE / OWN';
-    } else {
-      const matchedCol = categoryColumns.find(
-        (c) =>
-          (reqModelId && c.id.toLowerCase() === reqModelId.toLowerCase()) ||
-          (reqModelName && c.name.toLowerCase() === reqModelName.toLowerCase())
-      );
-      if (matchedCol) {
-        nextModelId = matchedCol.id;
-        nextModelName = reqModelName || matchedCol.name;
+    const oldSerialNo = existing.serialNo;
+    const oldSerialUpper = oldSerialNo.trim().toUpperCase();
+    const requestedSerialNo =
+      typeof updates.serialNo === 'string'
+        ? updates.serialNo.trim().toUpperCase()
+        : oldSerialUpper;
+    if (!requestedSerialNo) {
+      throw new Error('Serial No. cannot be empty');
+    }
+    const isRenamed = requestedSerialNo !== oldSerialUpper || requestedSerialNo !== oldSerialNo;
+    if (requestedSerialNo !== oldSerialUpper) {
+      const collision = await getSerialByCategory(category, requestedSerialNo);
+      if (
+        collision &&
+        collision.serialNo.trim().toUpperCase() !== oldSerialUpper
+      ) {
+        throw new Error(`Serial "${requestedSerialNo}" already exists in ${category}`);
+      }
+    }
+
+    const [{ ledgersMap, columns: categoryColumns }, rawTransfers] = await Promise.all([
+      getCategoryLedgersAndColumnsServer(category),
+      readRawBranchTransfers(),
+    ]);
+
+    let nextModelId = existing.modelId;
+    let nextModelName = existing.modelName;
+    const reqModelId = typeof updates.modelId === 'string' ? updates.modelId.trim() : '';
+    const reqModelName = typeof updates.modelName === 'string' ? updates.modelName.trim() : '';
+
+    if (reqModelId || reqModelName) {
+      if (reqModelId.toLowerCase() === 'repair') {
+        nextModelId = 'repair';
+        nextModelName = reqModelName || 'OLD / REPAIR';
+      } else if (reqModelId.toLowerCase() === 'service') {
+        nextModelId = 'service';
+        nextModelName = reqModelName || 'SERVICE / OWN';
+      } else if (
+        category === 'battery' &&
+        isLeadAcidBatteryColumn({ id: reqModelId, name: reqModelName })
+      ) {
+        nextModelId = LEAD_ACID_BATTERY_COL_ID;
+        nextModelName = reqModelName || getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, 'battery', 'short');
       } else {
-        nextModelId = reqModelId || existing.modelId;
-        nextModelName = reqModelName || reqModelId || existing.modelName;
+        const matchedCol =
+          categoryColumns.find(
+            (c) =>
+              (reqModelId && c.id.toLowerCase() === reqModelId.toLowerCase()) ||
+              (reqModelName && c.name.toLowerCase() === reqModelName.toLowerCase())
+          ) ||
+          categoryColumns.find(
+            (c) =>
+              (reqModelId &&
+                normalizeModelLabelTokenServer(c.id) === normalizeModelLabelTokenServer(reqModelId)) ||
+              (reqModelName &&
+                normalizeModelLabelTokenServer(c.name) ===
+                  normalizeModelLabelTokenServer(reqModelName))
+          );
+        if (matchedCol) {
+          nextModelId = matchedCol.id;
+          nextModelName = reqModelName || matchedCol.name;
+        } else {
+          nextModelId = reqModelId || existing.modelId;
+          nextModelName = reqModelName || reqModelId || existing.modelName;
+        }
       }
     }
-  }
 
-  const nextBatchNo =
-    updates.batchNo !== undefined
-      ? updates.batchNo.trim() || undefined
-      : existing.batchNo;
-  const nextChassisNo =
-    updates.chassisNo !== undefined
-      ? updates.chassisNo.trim().toUpperCase() || undefined
-      : existing.chassisNo;
-  const nextMotorNo =
-    updates.motorNo !== undefined
-      ? updates.motorNo.trim().toUpperCase() || undefined
-      : existing.motorNo;
-  const nextControllerNo =
-    updates.controllerNo !== undefined
-      ? updates.controllerNo.trim().toUpperCase() || undefined
-      : existing.controllerNo;
-  const nextCurrentHolder =
-    updates.currentHolderOrLocation !== undefined
-      ? updates.currentHolderOrLocation.trim() || undefined
-      : existing.currentHolderOrLocation;
+    const resolvedNextColKey = resolveCategoryColumnKeyServer(
+      categoryColumns,
+      nextModelId,
+      nextModelName,
+      updates.type
+    );
 
-  const targetEvt = history[idx];
-  const oldBranchId = targetEvt.branchId || existing.branchId || DEFAULT_BRANCH_ID;
-  const oldDate = targetEvt.date;
-  const oldType = targetEvt.type;
-  const oldModelId = existing.modelId;
-  const oldModelName = existing.modelName;
-  const oldBatchNo = existing.batchNo;
-  const oldChassisNo = existing.chassisNo;
-  const oldMotorNo = existing.motorNo;
-  const oldControllerNo = existing.controllerNo;
-  const oldTimestamp = targetEvt.timestamp;
-  const oldCause = targetEvt.cause;
-  const oldPartner = targetEvt.partner;
-  const oldVehicleOrLocation = targetEvt.vehicleOrLocation;
-  const oldPerformedBy = targetEvt.performedBy;
+    const nextBatchNo = resolveBatchNoSyncedForCategory({
+      category,
+      columns: categoryColumns,
+      existing,
+      nextModelId,
+      nextModelName,
+      resolvedNextColId: resolvedNextColKey,
+      requestedBatchNo: updates.batchNo,
+      hasExplicitBatchUpdate: updates.batchNo !== undefined,
+    });
 
-  const cleanPartner =
-    updates.partner !== undefined ? updates.partner.trim() || undefined : targetEvt.partner;
-  const cleanVehicleOrLocation =
-    updates.vehicleOrLocation !== undefined
-      ? updates.vehicleOrLocation.trim() || undefined
-      : targetEvt.vehicleOrLocation;
-  const cleanCause =
-    typeof updates.cause === 'string' ? updates.cause.trim() : targetEvt.cause || '';
-  const cleanNotes =
-    updates.notes !== undefined ? updates.notes.trim() || undefined : targetEvt.notes;
-  const cleanPerformedBy =
-    typeof updates.performedBy === 'string'
-      ? updates.performedBy.trim() || undefined
-      : targetEvt.performedBy;
+    const nextChassisNo =
+      updates.chassisNo !== undefined
+        ? updates.chassisNo.trim().toUpperCase() || undefined
+        : existing.chassisNo;
+    const nextMotorNo =
+      updates.motorNo !== undefined
+        ? updates.motorNo.trim().toUpperCase() || undefined
+        : existing.motorNo;
+    const nextControllerNo =
+      updates.controllerNo !== undefined
+        ? updates.controllerNo.trim().toUpperCase() || undefined
+        : existing.controllerNo;
+    const nextCurrentHolder =
+      updates.currentHolderOrLocation !== undefined
+        ? updates.currentHolderOrLocation.trim() || undefined
+        : existing.currentHolderOrLocation;
 
-  history[idx] = {
-    ...targetEvt,
-    id: targetEvt.id || `evt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    date: cleanDate,
-    type: updates.type,
-    branchId: cleanBranchId,
-    partner: cleanPartner,
-    vehicleOrLocation: cleanVehicleOrLocation,
-    cause: cleanCause,
-    notes: cleanNotes,
-    performedBy: cleanPerformedBy,
-  };
+    const targetEvt = oldHistory[idx];
+    const oldBranchId = targetEvt.branchId || existing.branchId || DEFAULT_BRANCH_ID;
+    const oldDate = targetEvt.date;
+    const oldType = targetEvt.type;
+    const oldModelId = existing.modelId;
+    const oldModelName = existing.modelName;
+    const oldBatchNo = existing.batchNo;
+    const oldChassisNo = existing.chassisNo;
+    const oldMotorNo = existing.motorNo;
+    const oldControllerNo = existing.controllerNo;
+    const oldPartner = targetEvt.partner;
+    const oldVehicleOrLocation = targetEvt.vehicleOrLocation;
+    const oldCause = targetEvt.cause;
+    const oldPerformedBy = targetEvt.performedBy;
 
-  const updatedBase: BatterySerialItem = {
-    ...existing,
-    serialNo: requestedSerialNo,
-    modelId: nextModelId,
-    modelName: nextModelName,
-    batchNo: nextBatchNo,
-    chassisNo: nextChassisNo,
-    motorNo: nextMotorNo,
-    controllerNo: nextControllerNo,
-    currentHolderOrLocation: nextCurrentHolder,
-  };
-  const recomputed = recomputeSerialFromHistory(updatedBase, history, 'admin');
-  const saveRes = await overwriteSerialExact(category, recomputed);
+    const cleanPartner =
+      updates.partner !== undefined ? updates.partner.trim() || undefined : targetEvt.partner;
+    const cleanVehicleOrLocation =
+      updates.vehicleOrLocation !== undefined
+        ? updates.vehicleOrLocation.trim() || undefined
+        : targetEvt.vehicleOrLocation;
+    const cleanCause =
+      typeof updates.cause === 'string' ? updates.cause.trim() : targetEvt.cause || '';
+    const cleanNotes =
+      updates.notes !== undefined ? updates.notes.trim() || undefined : targetEvt.notes;
+    const cleanPerformedBy =
+      typeof updates.performedBy === 'string'
+        ? updates.performedBy.trim() || undefined
+        : targetEvt.performedBy;
 
-  let deleteOldPersisted = true;
-  let deleteOldError: string | undefined;
-  if (isRenamed && (!isStrictRemoteRequired() || saveRes.persistedToRemote)) {
-    let delRes: { success: boolean; persistedToRemote: boolean; remoteError?: string };
-    if (category === 'battery') {
-      delRes = await deleteSerial(oldSerialNo);
-      if (!isStrictRemoteRequired() || delRes.persistedToRemote) {
-        mirrorToLocalFile((local) => {
-          if (local.serials && local.serials[oldSerialNo]) {
-            delete local.serials[oldSerialNo];
+    newHistory[idx] = {
+      ...targetEvt,
+      id: targetEvt.id || `evt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      date: cleanDate,
+      type: updates.type,
+      branchId: cleanBranchId,
+      partner: cleanPartner,
+      vehicleOrLocation: cleanVehicleOrLocation,
+      cause: cleanCause,
+      notes: cleanNotes,
+      performedBy: cleanPerformedBy,
+    };
+
+    const updatedBase: BatterySerialItem = {
+      ...existing,
+      serialNo: requestedSerialNo,
+      modelId: nextModelId,
+      modelName: nextModelName,
+      batchNo: nextBatchNo,
+      chassisNo: nextChassisNo,
+      motorNo: nextMotorNo,
+      controllerNo: nextControllerNo,
+      currentHolderOrLocation: nextCurrentHolder,
+    };
+    let recomputed = recomputeSerialFromHistory(updatedBase, newHistory, 'admin');
+
+    // Prepare charger box sync if category === 'charger'
+    const nowIso = new Date().toISOString();
+    let chargerBoxesChanged = false;
+    let nextChargerBoxes: Record<string, ChargerBox> | undefined;
+    let nextChargerBoxTx: ChargerBoxTransaction[] | undefined;
+
+    if (category === 'charger') {
+      const existingBoxes = await getChargerBoxes();
+      const targetModelColForBox = resolveCategoryColumnKeyServer(
+        categoryColumns,
+        nextModelId,
+        nextModelName
+      );
+      const boxesCopy: Record<string, ChargerBox> = deepCloneJson(existingBoxes || {});
+      let renamedInsideBox = false;
+      const detachSerials: string[] = [];
+
+      Object.entries(boxesCopy).forEach(([boxKey, box]) => {
+        if (!box || !Array.isArray(box.serialNos)) return;
+        const pos = box.serialNos.findIndex(
+          (s) => String(s || '').trim().toUpperCase() === oldSerialUpper
+        );
+        if (pos < 0) return;
+
+        const boxModelCol = resolveCategoryColumnKeyServer(
+          categoryColumns,
+          box.modelId,
+          box.modelName
+        );
+        if (boxModelCol !== targetModelColForBox) {
+          detachSerials.push(oldSerialUpper);
+        } else if (isRenamed) {
+          box.serialNos[pos] = requestedSerialNo;
+          box.updatedAt = nowIso;
+          boxesCopy[boxKey] = box;
+          renamedInsideBox = true;
+        }
+      });
+
+      if (renamedInsideBox) {
+        chargerBoxesChanged = true;
+        nextChargerBoxes = boxesCopy;
+      }
+
+      if (detachSerials.length > 0) {
+        const tempSerials = await getAllChargerSerials();
+        const serialsWithoutDetached = { ...tempSerials };
+        delete serialsWithoutDetached[oldSerialNo];
+        delete serialsWithoutDetached[oldSerialUpper];
+        serialsWithoutDetached[requestedSerialNo] = recomputed;
+        const detached = detachSerialsFromChargerBoxesMap(
+          nextChargerBoxes || existingBoxes || {},
+          detachSerials,
+          serialsWithoutDetached,
+          nowIso
+        );
+        if (detached.changed) {
+          chargerBoxesChanged = true;
+          nextChargerBoxes = detached.nextBoxes;
+          if (detached.removedBoxes.length > 0) {
+            const existingBoxTx = await getChargerBoxTransactions();
+            const removalTxs = detached.removedBoxes.map((b) =>
+              buildBoxRemovedTransaction(
+                b,
+                `Box ${b.boxCode} automatically removed from active inventory after admin moved final charger (${requestedSerialNo}) to ${nextModelName}.`,
+                nowIso,
+                'admin'
+              )
+            );
+            nextChargerBoxTx = [...removalTxs, ...existingBoxTx].slice(0, 1000);
           }
-        });
+        }
+        recomputed = {
+          ...recomputed,
+          boxId: undefined,
+          boxCode: undefined,
+        };
       }
-    } else if (category === 'charger') {
-      delRes = await deleteChargerSerial(oldSerialNo);
-    } else if (category === 'vehicle') {
-      delRes = await deleteVehicleSerial(oldSerialNo);
-    } else {
-      const compCat: FactoryComponentCategoryId = isFactoryComponentCategory(category)
-        ? category
-        : 'chassis';
-      delRes = await deleteComponentSerial(compCat, oldSerialNo);
     }
-    deleteOldPersisted = delRes.persistedToRemote;
-    deleteOldError = delRes.remoteError;
-  }
 
-  // Sync matching vehicle manufacturing logs if any vehicle/component serial metadata changed
-  let mfgPersisted = true;
-  let mfgError: string | undefined;
-  if (
-    category === 'vehicle' &&
-    (!isStrictRemoteRequired() || saveRes.persistedToRemote)
-  ) {
-    try {
+    // Prepare manufacturing_logs update if category === 'vehicle'
+    let mfgChanged = false;
+    let nextMfgLogs: Record<string, ManufacturingRecord> | undefined;
+    if (category === 'vehicle') {
       const mfgLogs = await getAllManufacturingLogs();
-      let mfgChanged = false;
-      const nextMfgLogs: Record<string, ManufacturingRecord> = { ...mfgLogs };
+      const draftMfg: Record<string, ManufacturingRecord> = { ...mfgLogs };
       Object.entries(mfgLogs).forEach(([id, log]) => {
         if (!log) return;
         const matchesVehicle =
-          log.vehicleSerialNo?.toUpperCase() === oldSerialNo.toUpperCase() ||
+          log.vehicleSerialNo?.toUpperCase() === oldSerialUpper ||
           (oldChassisNo && log.chassisNo?.toUpperCase() === oldChassisNo.toUpperCase());
         if (!matchesVehicle) return;
         mfgChanged = true;
-        nextMfgLogs[id] = {
+        draftMfg[id] = {
           ...log,
           modelId: nextModelId,
           modelName: nextModelName,
@@ -16416,136 +16863,988 @@ export async function adminUpdateSerialMovement(input: {
         };
       });
       if (mfgChanged) {
-        const mfgWrite = await writeMetadataValue(
-          'manufacturing_logs',
-          nextMfgLogs,
-          `adminEditMfg:${requestedSerialNo}`
+        nextMfgLogs = draftMfg;
+      }
+    }
+
+    // Prepare ALL in-memory ledger mutations & validations BEFORE persisting anything
+    const oldPrimaryColKey = resolveSerialModelColumnForCapacity(
+      existing,
+      categoryColumns,
+      category
+    );
+    const newPrimaryColKey = resolveSerialModelColumnForCapacity(
+      recomputed,
+      categoryColumns,
+      category
+    );
+    const oldEventBaseColKey = resolveCategoryColumnKeyServer(
+      categoryColumns,
+      oldModelId,
+      oldModelName
+    );
+    const newEventBaseColKey = resolveCategoryColumnKeyServer(
+      categoryColumns,
+      nextModelId,
+      nextModelName
+    );
+
+    const serialWideChanged =
+      isRenamed ||
+      oldPrimaryColKey !== newPrimaryColKey ||
+      oldEventBaseColKey !== newEventBaseColKey ||
+      normalizeModelLabelTokenServer(oldModelName) !==
+        normalizeModelLabelTokenServer(nextModelName) ||
+      (category === 'vehicle' &&
+        normalizeModelLabelTokenServer(oldBatchNo) !==
+          normalizeModelLabelTokenServer(nextBatchNo)) ||
+      (oldChassisNo || '') !== (nextChassisNo || '') ||
+      (oldMotorNo || '') !== (nextMotorNo || '') ||
+      (oldControllerNo || '') !== (nextControllerNo || '');
+
+    const targetEventChanged =
+      ledgerNeedsAnyFieldSync({
+        oldDate,
+        cleanDate,
+        oldType,
+        newType: updates.type,
+        oldBranchId,
+        cleanBranchId,
+        oldPartner,
+        cleanPartner,
+        oldVehicleOrLocation,
+        cleanVehicleOrLocation,
+        oldCause,
+        cleanCause,
+        oldPerformedBy,
+        cleanPerformedBy,
+      }) || serialWideChanged;
+
+    const workingLedgers: Record<string, DayRecord> = deepCloneJson(ledgersMap || {});
+    const touchedKeys = new Set<string>();
+    const affectedBranches = new Set<string>();
+    const reversedInfoByEventIdx = new Map<
+      number,
+      {
+        didReverseDelta: boolean;
+        removedTx?: StockTransactionEntry;
+        branchId: string;
+        direction: 'in' | 'out';
+      }
+    >();
+    const branchDidReverseAny = new Set<string>();
+
+    // Step 1: Reverse every affected historical event in memory
+    for (let i = 0; i < oldHistory.length; i++) {
+      const shouldSyncEvent = (i === idx && targetEventChanged) || (i !== idx && serialWideChanged);
+      if (!shouldSyncEvent) continue;
+
+      const beforeEvt = oldHistory[i];
+      const bId = (beforeEvt.branchId || existing.branchId || DEFAULT_BRANCH_ID).trim();
+      const bDate = String(beforeEvt.date || '').trim();
+      const evtDirHint: 'in' | 'out' | undefined =
+        beforeEvt.type === 'out' || beforeEvt.type === 'repair_out'
+          ? 'out'
+          : beforeEvt.type === 'in' || beforeEvt.type === 'repair_in'
+          ? 'in'
+          : undefined;
+
+      if (!bDate) {
+        reversedInfoByEventIdx.set(i, {
+          didReverseDelta: false,
+          branchId: bId,
+          direction: evtDirHint || 'in',
+        });
+        continue;
+      }
+
+      const storageKey = getBatteryRecordKey(bId, bDate);
+      const rec = workingLedgers[storageKey];
+      if (!rec) {
+        reversedInfoByEventIdx.set(i, {
+          didReverseDelta: false,
+          branchId: bId,
+          direction: evtDirHint || 'in',
+        });
+        continue;
+      }
+
+      const nextTransactions: StockTransactionEntry[] = Array.isArray(rec.transactions)
+        ? rec.transactions.map((t) => ({
+            ...t,
+            serialNos: Array.isArray(t.serialNos) ? [...t.serialNos] : undefined,
+          }))
+        : [];
+
+      let matchedTxIdx = nextTransactions.findIndex((t) => {
+        const hasSn = (t.serialNos || []).some(
+          (s) => s.trim().toUpperCase() === oldSerialUpper
         );
-        mfgPersisted = mfgWrite.persistedToRemote;
-        mfgError = mfgWrite.remoteError;
-        if (!isStrictRemoteRequired() || mfgWrite.persistedToRemote) {
+        if (!hasSn) return false;
+        if (evtDirHint === 'out' && t.quantity >= 0) return false;
+        if (evtDirHint === 'in' && t.quantity <= 0) return false;
+        return true;
+      });
+      if (matchedTxIdx < 0) {
+        matchedTxIdx = nextTransactions.findIndex((t) =>
+          (t.serialNos || []).some((s) => s.trim().toUpperCase() === oldSerialUpper)
+        );
+      }
+      if (matchedTxIdx < 0 && beforeEvt.timestamp) {
+        matchedTxIdx = nextTransactions.findIndex(
+          (t) =>
+            t.timestamp === beforeEvt.timestamp &&
+            (!oldModelId || t.modelId === oldModelId || t.modelId === oldEventBaseColKey)
+        );
+      }
+
+      const matchedTx = matchedTxIdx >= 0 ? nextTransactions[matchedTxIdx] : undefined;
+      // Resolve the column key actually stored in this DayRecord (preferring matchedTx if found,
+      // which also heals any previously split serial vs ledger records!)
+      const colKeyForReversal = matchedTx
+        ? resolveCategoryColumnKeyServer(
+            categoryColumns,
+            matchedTx.modelId || oldModelId,
+            matchedTx.modelName || oldModelName,
+            matchedTx.action || beforeEvt.type,
+            rec
+          )
+        : resolveCategoryColumnKeyServer(
+            categoryColumns,
+            oldModelId,
+            oldModelName,
+            beforeEvt.type,
+            rec
+          );
+
+      let reverseDirection: 'in' | 'out';
+      if (evtDirHint) {
+        reverseDirection = evtDirHint;
+      } else if (matchedTx) {
+        reverseDirection = matchedTx.quantity < 0 ? 'out' : 'in';
+      } else {
+        const hasOut = Number(rec.outStock?.[colKeyForReversal] || 0) < 0;
+        const hasIn = Number(rec.inStock?.[colKeyForReversal] || 0) > 0;
+        reverseDirection = hasOut && !hasIn ? 'out' : hasIn ? 'in' : 'out';
+      }
+
+      const nextInStock = { ...(rec.inStock || {}) };
+      const nextOutStock = { ...(rec.outStock || {}) };
+      const nextInCause = { ...(rec.inCause || {}) };
+      const nextOutCause = { ...(rec.outCause || {}) };
+      let nextRepairInCause = rec.repairInCause || '';
+      let nextRepairOutCause = rec.repairOutCause || '';
+      let nextTotalInCause = rec.totalInCause || '';
+      let nextTotalOutCause = rec.totalOutCause || '';
+      const nextColourLedger = rec.colourLedger
+        ? (JSON.parse(JSON.stringify(rec.colourLedger)) as DayRecord['colourLedger'])
+        : undefined;
+
+      let didReverseDelta = matchedTxIdx >= 0;
+      const revColour =
+        category === 'vehicle' ? matchedTx?.colour || oldBatchNo : undefined;
+
+      if (reverseDirection === 'in') {
+        const curIn = Number(nextInStock[colKeyForReversal] || 0);
+        if (curIn > 0) didReverseDelta = true;
+        if (didReverseDelta) {
+          const updatedIn = curIn - 1;
+          nextInStock[colKeyForReversal] = updatedIn;
+          if (updatedIn === 0) {
+            if (colKeyForReversal === 'repair') nextRepairInCause = '';
+            else delete nextInCause[colKeyForReversal];
+          }
+          if (category === 'vehicle' && revColour && nextColourLedger?.[colKeyForReversal]) {
+            const normColour = normalizeVehicleColourName(revColour);
+            const matchedKey = Object.keys(nextColourLedger[colKeyForReversal]).find(
+              (k) => normalizeVehicleColourName(k) === normColour
+            );
+            if (matchedKey) {
+              const cell = nextColourLedger[colKeyForReversal][matchedKey] || {
+                opening: 0,
+                in: 0,
+                out: 0,
+              };
+              nextColourLedger[colKeyForReversal][matchedKey] = {
+                opening: Number(cell.opening || 0),
+                in: Number(cell.in || 0) - 1,
+                out: Number(cell.out || 0),
+              };
+            }
+          }
+        }
+      } else {
+        const curOutAbs = Math.abs(Number(nextOutStock[colKeyForReversal] || 0));
+        if (curOutAbs > 0) didReverseDelta = true;
+        if (didReverseDelta) {
+          const nextAbs = Math.max(0, curOutAbs - 1);
+          nextOutStock[colKeyForReversal] = nextAbs === 0 ? 0 : -nextAbs;
+          if (nextAbs === 0) {
+            if (colKeyForReversal === 'repair') nextRepairOutCause = '';
+            else delete nextOutCause[colKeyForReversal];
+          }
+          if (category === 'vehicle' && revColour && nextColourLedger?.[colKeyForReversal]) {
+            const normColour = normalizeVehicleColourName(revColour);
+            const matchedKey = Object.keys(nextColourLedger[colKeyForReversal]).find(
+              (k) => normalizeVehicleColourName(k) === normColour
+            );
+            if (matchedKey) {
+              const cell = nextColourLedger[colKeyForReversal][matchedKey] || {
+                opening: 0,
+                in: 0,
+                out: 0,
+              };
+              const curColOutAbs = Math.abs(Number(cell.out || 0));
+              const nextColOutAbs = Math.max(0, curColOutAbs - 1);
+              nextColourLedger[colKeyForReversal][matchedKey] = {
+                opening: Number(cell.opening || 0),
+                in: Number(cell.in || 0),
+                out: nextColOutAbs === 0 ? 0 : -nextColOutAbs,
+              };
+            }
+          }
+        }
+      }
+
+      if (matchedTxIdx >= 0) {
+        const targetTx = nextTransactions[matchedTxIdx];
+        const remainingSerials = (targetTx.serialNos || []).filter(
+          (s) => s.trim().toUpperCase() !== oldSerialUpper
+        );
+        const curMag = Math.abs(Number(targetTx.quantity) || 1);
+        const nextMag = Math.max(0, curMag - 1);
+        if (nextMag <= 0) {
+          nextTransactions.splice(matchedTxIdx, 1);
+        } else {
+          nextTransactions[matchedTxIdx] = {
+            ...targetTx,
+            quantity: targetTx.quantity < 0 ? -nextMag : nextMag,
+            ...(targetTx.serialNos ? { serialNos: remainingSerials } : {}),
+          };
+        }
+      }
+
+      const totalInRemaining = Object.entries(nextInStock)
+        .filter(([k]) => k !== 'repair' && k !== 'service')
+        .reduce((sum, [, v]) => sum + Number(v || 0), 0);
+      if (totalInRemaining === 0) nextTotalInCause = '';
+
+      const totalOutRemaining = Object.entries(nextOutStock)
+        .filter(([k]) => k !== 'repair' && k !== 'service')
+        .reduce((sum, [, v]) => sum + Math.abs(Number(v || 0)), 0);
+      if (totalOutRemaining === 0) nextTotalOutCause = '';
+
+      if (didReverseDelta || matchedTxIdx >= 0) {
+        workingLedgers[storageKey] = {
+          ...rec,
+          branchId: bId,
+          inStock: nextInStock,
+          outStock: nextOutStock,
+          inCause: nextInCause,
+          outCause: nextOutCause,
+          repairInCause: nextRepairInCause,
+          repairOutCause: nextRepairOutCause,
+          totalInCause: nextTotalInCause,
+          totalOutCause: nextTotalOutCause,
+          ...(nextColourLedger ? { colourLedger: nextColourLedger } : {}),
+          transactions: nextTransactions,
+          isAutoGenerated: false,
+          lastModified: nowIso,
+          lastModifiedBy: 'admin',
+        };
+        touchedKeys.add(storageKey);
+        affectedBranches.add(bId);
+        if (didReverseDelta) branchDidReverseAny.add(bId);
+      }
+
+      reversedInfoByEventIdx.set(i, {
+        didReverseDelta,
+        removedTx: matchedTx,
+        branchId: bId,
+        direction: reverseDirection,
+      });
+    }
+
+    // Step 2: Re-apply every event whose reversal applied on its updated date/branch/model
+    for (let i = 0; i < newHistory.length; i++) {
+      const revInfo = reversedInfoByEventIdx.get(i);
+      if (!revInfo || !revInfo.didReverseDelta) continue;
+
+      const afterEvt = newHistory[i];
+      const targetBranch = (
+        afterEvt.branchId ||
+        recomputed.branchId ||
+        DEFAULT_BRANCH_ID
+      ).trim();
+      const targetDate = String(afterEvt.date || '').trim();
+      if (!targetDate) continue;
+
+      const storageKey = getBatteryRecordKey(targetBranch, targetDate);
+      const targetIso = toIsoDateServer(targetDate);
+      let rec = workingLedgers[storageKey];
+      if (!rec) {
+        const earlierEntries = Object.entries(workingLedgers)
+          .filter(([k, r]) => {
+            const bId = (r?.branchId || parseBatteryRecordKey(k).branchId || DEFAULT_BRANCH_ID).trim();
+            return bId === targetBranch && r?.date && toIsoDateServer(r.date) < targetIso;
+          })
+          .sort(([, a], [, b]) => toIsoDateServer(a.date).localeCompare(toIsoDateServer(b.date)));
+        const prev = earlierEntries[earlierEntries.length - 1]?.[1];
+        const openingStock: Record<string, number> = {};
+        [
+          ...categoryColumns.map((c) => c.id),
+          ...(category === 'battery' ? [LEAD_ACID_BATTERY_COL_ID] : []),
+          'repair',
+          'service',
+        ].forEach((colId) => {
+          openingStock[colId] = prev
+            ? Number(prev.stock?.[colId] || 0) +
+              Number(prev.inStock?.[colId] || 0) +
+              Number(prev.outStock?.[colId] || 0)
+            : 0;
+        });
+
+        let openingColourLedger: DayRecord['colourLedger'] | undefined;
+        if (category === 'vehicle' && prev?.colourLedger) {
+          openingColourLedger = {};
+          Object.entries(prev.colourLedger).forEach(([mId, cols]) => {
+            if (!cols) return;
+            openingColourLedger![mId] = {};
+            Object.entries(cols).forEach(([cKey, cell]) => {
+              const closing =
+                Number(cell?.opening || 0) + Number(cell?.in || 0) + Number(cell?.out || 0);
+              openingColourLedger![mId][cKey] = { opening: closing, in: 0, out: 0 };
+            });
+          });
+        }
+
+        rec = {
+          date: targetDate,
+          branchId: targetBranch,
+          stock: openingStock,
+          inStock: {},
+          outStock: {},
+          inCause: {},
+          outCause: {},
+          ...(openingColourLedger ? { colourLedger: openingColourLedger } : {}),
+          transactions: [],
+          isAutoGenerated: false,
+          lastModified: nowIso,
+          lastModifiedBy: afterEvt.performedBy || 'admin',
+        };
+      }
+
+      const colKeyToApply = resolveCategoryColumnKeyServer(
+        categoryColumns,
+        nextModelId,
+        nextModelName,
+        afterEvt.type,
+        rec
+      );
+
+      const applyDirection: 'in' | 'out' =
+        afterEvt.type === 'out' || afterEvt.type === 'repair_out'
+          ? 'out'
+          : afterEvt.type === 'in' || afterEvt.type === 'repair_in'
+          ? 'in'
+          : revInfo.removedTx && revInfo.removedTx.quantity < 0
+          ? 'out'
+          : revInfo.direction;
+
+      const nextInStock = { ...(rec.inStock || {}) };
+      const nextOutStock = { ...(rec.outStock || {}) };
+      const nextInCause = { ...(rec.inCause || {}) };
+      const nextOutCause = { ...(rec.outCause || {}) };
+      let nextRepairInCause = rec.repairInCause || '';
+      let nextRepairOutCause = rec.repairOutCause || '';
+      let nextColourLedger = rec.colourLedger
+        ? (JSON.parse(JSON.stringify(rec.colourLedger)) as DayRecord['colourLedger'])
+        : undefined;
+
+      const applyPartner = afterEvt.partner || afterEvt.vehicleOrLocation || undefined;
+      const applyCause = afterEvt.cause || undefined;
+      const applyColour = category === 'vehicle' ? nextBatchNo : undefined;
+
+      if (applyDirection === 'in') {
+        nextInStock[colKeyToApply] = Number(nextInStock[colKeyToApply] || 0) + 1;
+        if (applyCause) {
+          if (colKeyToApply === 'repair') {
+            nextRepairInCause = nextRepairInCause || applyCause;
+          } else if (!nextInCause[colKeyToApply]) {
+            nextInCause[colKeyToApply] = applyCause;
+          }
+        }
+        if (category === 'vehicle' && applyColour) {
+          if (!nextColourLedger) nextColourLedger = {};
+          if (!nextColourLedger[colKeyToApply]) nextColourLedger[colKeyToApply] = {};
+          const cleanClr = applyColour.trim();
+          const normClr = normalizeVehicleColourName(cleanClr);
+          const matchedKey =
+            Object.keys(nextColourLedger[colKeyToApply]).find(
+              (k) => normalizeVehicleColourName(k) === normClr
+            ) || cleanClr;
+          const cell = nextColourLedger[colKeyToApply][matchedKey] || {
+            opening: 0,
+            in: 0,
+            out: 0,
+          };
+          nextColourLedger[colKeyToApply][matchedKey] = {
+            opening: Number(cell.opening || 0),
+            in: Number(cell.in || 0) + 1,
+            out: Number(cell.out || 0),
+          };
+        }
+      } else {
+        const curOutAbs = Math.abs(Number(nextOutStock[colKeyToApply] || 0));
+        nextOutStock[colKeyToApply] = -(curOutAbs + 1);
+        if (applyCause) {
+          if (colKeyToApply === 'repair') {
+            nextRepairOutCause = nextRepairOutCause || applyCause;
+          } else if (!nextOutCause[colKeyToApply]) {
+            nextOutCause[colKeyToApply] = applyCause;
+          }
+        }
+        if (category === 'vehicle' && applyColour) {
+          if (!nextColourLedger) nextColourLedger = {};
+          if (!nextColourLedger[colKeyToApply]) nextColourLedger[colKeyToApply] = {};
+          const cleanClr = applyColour.trim();
+          const normClr = normalizeVehicleColourName(cleanClr);
+          const matchedKey =
+            Object.keys(nextColourLedger[colKeyToApply]).find(
+              (k) => normalizeVehicleColourName(k) === normClr
+            ) || cleanClr;
+          const cell = nextColourLedger[colKeyToApply][matchedKey] || {
+            opening: 0,
+            in: 0,
+            out: 0,
+          };
+          const curColOutAbs = Math.abs(Number(cell.out || 0));
+          nextColourLedger[colKeyToApply][matchedKey] = {
+            opening: Number(cell.opening || 0),
+            in: Number(cell.in || 0),
+            out: -(curColOutAbs + 1),
+          };
+        }
+      }
+
+      const resolvedModelNameForTx =
+        colKeyToApply === 'repair'
+          ? 'OLD / REPAIR'
+          : colKeyToApply === 'service'
+          ? 'SERVICE / OWN'
+          : category === 'battery' && isLeadAcidBatteryColumn(colKeyToApply)
+          ? getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, 'battery', 'short')
+          : nextModelName ||
+            categoryColumns.find((c) => c.id === colKeyToApply)?.name ||
+            colKeyToApply;
+
+      const txAction: StockTransactionEntry['action'] =
+        colKeyToApply === 'repair'
+          ? applyDirection === 'in'
+            ? 'repair_in'
+            : 'repair_out'
+          : afterEvt.type === 'service' || colKeyToApply === 'service'
+          ? 'service'
+          : applyDirection;
+
+      const nextTransactions: StockTransactionEntry[] = Array.isArray(rec.transactions)
+        ? [...rec.transactions]
+        : [];
+      nextTransactions.push({
+        id: `tx_admin_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        timestamp: afterEvt.timestamp || nowIso,
+        date: targetDate,
+        branchId: targetBranch,
+        category,
+        action: txAction,
+        modelId: colKeyToApply,
+        modelName: resolvedModelNameForTx,
+        ...(applyColour ? { colour: applyColour } : {}),
+        quantity: applyDirection === 'out' ? -1 : 1,
+        ...(applyPartner ? { partner: applyPartner } : {}),
+        ...(applyCause ? { cause: applyCause } : {}),
+        serialNos: [requestedSerialNo],
+        ...(nextChassisNo ? { chassisNo: nextChassisNo } : {}),
+        ...(nextMotorNo ? { motorNo: nextMotorNo } : {}),
+        ...(nextControllerNo ? { controllerNo: nextControllerNo } : {}),
+        performedBy: afterEvt.performedBy || 'admin',
+      });
+
+      workingLedgers[storageKey] = {
+        ...rec,
+        branchId: targetBranch,
+        inStock: nextInStock,
+        outStock: nextOutStock,
+        inCause: nextInCause,
+        outCause: nextOutCause,
+        repairInCause: nextRepairInCause,
+        repairOutCause: nextRepairOutCause,
+        ...(nextColourLedger ? { colourLedger: nextColourLedger } : {}),
+        transactions: nextTransactions,
+        isAutoGenerated: false,
+        lastModified: nowIso,
+        lastModifiedBy: afterEvt.performedBy || 'admin',
+      };
+      touchedKeys.add(storageKey);
+      affectedBranches.add(targetBranch);
+    }
+
+    // Step 3: Pre-ledger / opening-stock-backed fallback when a branch HAS ledger records,
+    // zero history events had a ledger delta on oldDate, and the serial's active model/colour changed.
+    const finalActiveBranch = (recomputed.branchId || DEFAULT_BRANCH_ID).trim();
+    if (
+      recomputed.status !== 'dispatched' &&
+      !branchDidReverseAny.has(finalActiveBranch) &&
+      (oldPrimaryColKey !== newPrimaryColKey ||
+        (category === 'vehicle' &&
+          normalizeModelLabelTokenServer(oldBatchNo) !==
+            normalizeModelLabelTokenServer(nextBatchNo)))
+    ) {
+      const branchRecs = Object.entries(workingLedgers)
+        .filter(([k, r]) => {
+          const bId = (r?.branchId || parseBatteryRecordKey(k).branchId || DEFAULT_BRANCH_ID).trim();
+          return bId === finalActiveBranch && Boolean(r?.date);
+        })
+        .sort(([, a], [, b]) => toIsoDateServer(a.date).localeCompare(toIsoDateServer(b.date)));
+
+      if (branchRecs.length > 0) {
+        const earliestEvtIso = oldHistory
+          .filter((e) => (e?.branchId || finalActiveBranch).trim() === finalActiveBranch && e?.date)
+          .map((e) => toIsoDateServer(e.date))
+          .sort()[0];
+        const anchorEntry =
+          (earliestEvtIso &&
+            branchRecs.find(
+              ([, r]) =>
+                toIsoDateServer(r.date) >= earliestEvtIso &&
+                Number(r.stock?.[oldPrimaryColKey] || 0) >= 1
+            )) ||
+          branchRecs.find(([, r]) => Number(r.stock?.[oldPrimaryColKey] || 0) >= 1);
+
+        if (anchorEntry) {
+          const [anchorKey, anchorRec] = anchorEntry;
+          const nextStock = { ...(anchorRec.stock || {}) };
+          if (oldPrimaryColKey !== newPrimaryColKey) {
+            nextStock[oldPrimaryColKey] = Number(nextStock[oldPrimaryColKey] || 0) - 1;
+            nextStock[newPrimaryColKey] = Number(nextStock[newPrimaryColKey] || 0) + 1;
+          }
+          let nextColourLedger = anchorRec.colourLedger
+            ? (JSON.parse(JSON.stringify(anchorRec.colourLedger)) as DayRecord['colourLedger'])
+            : undefined;
+          if (category === 'vehicle' && nextColourLedger) {
+            const oldClr = oldBatchNo?.trim();
+            const newClr = nextBatchNo?.trim();
+            if (oldClr && nextColourLedger[oldPrimaryColKey]) {
+              const oldClrKey = Object.keys(nextColourLedger[oldPrimaryColKey]).find(
+                (k) => normalizeVehicleColourName(k) === normalizeVehicleColourName(oldClr)
+              );
+              if (oldClrKey && Number(nextColourLedger[oldPrimaryColKey][oldClrKey]?.opening || 0) >= 1) {
+                const prevCell = nextColourLedger[oldPrimaryColKey][oldClrKey];
+                nextColourLedger[oldPrimaryColKey][oldClrKey] = {
+                  opening: Number(prevCell.opening || 0) - 1,
+                  in: Number(prevCell.in || 0),
+                  out: Number(prevCell.out || 0),
+                };
+                const targetClr = newClr || oldClrKey;
+                if (!nextColourLedger[newPrimaryColKey]) nextColourLedger[newPrimaryColKey] = {};
+                const newClrKey =
+                  Object.keys(nextColourLedger[newPrimaryColKey]).find(
+                    (k) => normalizeVehicleColourName(k) === normalizeVehicleColourName(targetClr)
+                  ) || targetClr;
+                const destCell = nextColourLedger[newPrimaryColKey][newClrKey] || {
+                  opening: 0,
+                  in: 0,
+                  out: 0,
+                };
+                nextColourLedger[newPrimaryColKey][newClrKey] = {
+                  opening: Number(destCell.opening || 0) + 1,
+                  in: Number(destCell.in || 0),
+                  out: Number(destCell.out || 0),
+                };
+              }
+            }
+          }
+          workingLedgers[anchorKey] = {
+            ...anchorRec,
+            branchId: finalActiveBranch,
+            stock: nextStock,
+            ...(nextColourLedger ? { colourLedger: nextColourLedger } : {}),
+            lastModified: nowIso,
+            lastModifiedBy: 'admin',
+          };
+          touchedKeys.add(anchorKey);
+          affectedBranches.add(finalActiveBranch);
+        }
+      }
+    }
+
+    // Step 4: Sweep any remaining DayRecord.transactions[] still carrying oldSerialNo (rename / specs)
+    if (serialWideChanged) {
+      Object.entries(workingLedgers).forEach(([k, rec]) => {
+        if (!rec || !Array.isArray(rec.transactions) || rec.transactions.length === 0) return;
+        let recTxChanged = false;
+        const nextTxs: StockTransactionEntry[] = [];
+        for (const tx of rec.transactions) {
+          if (
+            !tx ||
+            !(tx.serialNos || []).some((s) => s.trim().toUpperCase() === oldSerialUpper)
+          ) {
+            nextTxs.push(tx);
+            continue;
+          }
+          recTxChanged = true;
+          const resTx = splitOrUpdateTransactionForSerial({
+            tx,
+            oldSerialUpper,
+            newSerialUpper: requestedSerialNo,
+            nextChassisNo,
+            nextMotorNo,
+            nextControllerNo,
+            nextColour: category === 'vehicle' ? nextBatchNo : undefined,
+          });
+          nextTxs.push(resTx.updated);
+          if (resTx.splitNew) nextTxs.push(resTx.splitNew);
+        }
+        if (recTxChanged) {
+          const recBranch = (rec.branchId || parseBatteryRecordKey(k).branchId || DEFAULT_BRANCH_ID).trim();
+          workingLedgers[k] = {
+            ...rec,
+            branchId: recBranch,
+            transactions: nextTxs,
+            lastModified: nowIso,
+            lastModifiedBy: 'admin',
+          };
+          touchedKeys.add(k);
+          affectedBranches.add(recBranch);
+        }
+      });
+    }
+
+    // Step 5: Cascade forward ONCE per affected branch & validate invariants BEFORE any write
+    const recordsToPersistMap = new Map<string, DayRecord>();
+    for (const targetBranch of affectedBranches) {
+      const branchTouched = Array.from(touchedKeys)
+        .filter((k) => {
+          const r = workingLedgers[k];
+          const bId = (r?.branchId || parseBatteryRecordKey(k).branchId || DEFAULT_BRANCH_ID).trim();
+          return bId === targetBranch && Boolean(r?.date);
+        })
+        .sort((a, b) =>
+          toIsoDateServer(workingLedgers[a].date).localeCompare(
+            toIsoDateServer(workingLedgers[b].date)
+          )
+        );
+
+      if (branchTouched.length === 0) continue;
+      const earliestKey = branchTouched[0];
+      const earliestRec = workingLedgers[earliestKey];
+
+      validateDayRecordInvariantServer(
+        ledgersMap[earliestKey] || null,
+        earliestRec,
+        categoryColumns,
+        category,
+        { disallowLegacyNegative: false }
+      );
+      recordsToPersistMap.set(earliestKey, earliestRec);
+
+      const cascaded = cascadeBranchLedgerForwardServer(
+        workingLedgers,
+        targetBranch,
+        earliestRec.date,
+        categoryColumns,
+        category === 'vehicle',
+        nowIso,
+        category === 'battery'
+      );
+
+      for (const cRec of cascaded) {
+        const cKey = getBatteryRecordKey(cRec.branchId || targetBranch, cRec.date);
+        validateDayRecordInvariantServer(
+          ledgersMap[cKey] || null,
+          cRec,
+          categoryColumns,
+          category,
+          { disallowLegacyNegative: false, cascadeSourceDate: earliestRec.date }
+        );
+        recordsToPersistMap.set(cKey, cRec);
+      }
+
+      // Ensure any touchedKey after a manual opening override is also validated & persisted
+      for (const tk of branchTouched) {
+        if (!recordsToPersistMap.has(tk)) {
+          const tkRec = workingLedgers[tk];
+          validateDayRecordInvariantServer(
+            ledgersMap[tk] || null,
+            tkRec,
+            categoryColumns,
+            category,
+            { disallowLegacyNegative: false }
+          );
+          recordsToPersistMap.set(tk, tkRec);
+        }
+      }
+    }
+
+    // Step 6: Sync branch_transfers referencing oldSerialNo (including splitting multi-serial items)
+    const transferSync = syncBranchTransfersForSerialEdit({
+      transfers: rawTransfers,
+      category,
+      columns: categoryColumns,
+      oldSerialNo: oldSerialUpper,
+      newSerialNo: requestedSerialNo,
+      nextModelColKey: resolvedNextColKey,
+      nextModelName,
+      nextBatchNo,
+      nextChassisNo,
+      nextMotorNo,
+      nextControllerNo,
+    });
+
+    const updatedRecords = Array.from(recordsToPersistMap.values());
+    const hasLedgerUpdates = updatedRecords.length > 0;
+
+    // Step 7: Persist atomically (single SQL transaction in PG; single batch metadata write for non-battery categories)
+    let overallPersisted = true;
+    let overallError: string | undefined;
+    let persistedItem = recomputed;
+    let isPgRollbackError = false;
+
+    if (category === 'battery') {
+      const saveRes = await overwriteSerialExact('battery', recomputed);
+      persistedItem = saveRes.item;
+      overallPersisted = saveRes.persistedToRemote;
+      overallError = saveRes.remoteError;
+
+      const serialChangedKeys = requestedSerialNo !== oldSerialUpper;
+      let oldDeletedForRename = false;
+      if (serialChangedKeys && (!isStrictRemoteRequired() || saveRes.persistedToRemote)) {
+        const delRes = await deleteSerial(oldSerialNo, existing.branchId);
+        overallPersisted = overallPersisted && delRes.persistedToRemote;
+        overallError = overallError || delRes.remoteError;
+        oldDeletedForRename = !isStrictRemoteRequired() || delRes.persistedToRemote;
+        if (oldDeletedForRename) {
           mirrorToLocalFile((local) => {
-            local.manufacturingLogs = nextMfgLogs;
+            if (local.serials) {
+              delete local.serials[oldSerialNo];
+              delete local.serials[oldSerialUpper];
+            }
           });
         }
       }
-    } catch {}
-  }
 
-  const ledgerNeedsSync =
-    isRenamed ||
-    oldDate !== cleanDate ||
-    oldType !== updates.type ||
-    oldBranchId !== cleanBranchId ||
-    oldModelId !== nextModelId ||
-    oldModelName !== nextModelName ||
-    (category === 'vehicle' && (oldBatchNo || '') !== (nextBatchNo || '')) ||
-    (oldChassisNo || '') !== (nextChassisNo || '') ||
-    (oldMotorNo || '') !== (nextMotorNo || '') ||
-    (oldControllerNo || '') !== (nextControllerNo || '') ||
-    (oldPartner || '') !== (cleanPartner || '') ||
-    (oldVehicleOrLocation || '') !== (cleanVehicleOrLocation || '') ||
-    (oldCause || '') !== (cleanCause || '') ||
-    (oldPerformedBy || '') !== (cleanPerformedBy || '');
+      const writePayload = Array.from(recordsToPersistMap.entries()).map(([key, record]) => ({
+        key,
+        record,
+      }));
 
-  const updatedRecordMap = new Map<string, DayRecord>();
-  let ledgerPersisted = true;
-  let ledgerError: string | undefined;
+      const compensateBatterySerialIfRest = async () => {
+        if (isPostgresConnected && pgPool) return;
+        try {
+          await overwriteSerialExact('battery', existing);
+          if (serialChangedKeys && oldDeletedForRename) {
+            await deleteSerial(requestedSerialNo, recomputed.branchId).catch(() => undefined);
+          }
+        } catch {}
+      };
 
-  if (ledgerNeedsSync && (!isStrictRemoteRequired() || saveRes.persistedToRemote)) {
-    const revRes = await reverseBranchLedgerDeltaServer({
-      category,
-      branchId: oldBranchId,
-      date: oldDate,
-      action: oldType,
-      modelId: oldModelId,
-      modelName: oldModelName,
-      colour: category === 'vehicle' ? oldBatchNo : undefined,
-      quantity: 1,
-      serialNo: oldSerialNo,
-      timestamp: oldTimestamp,
-      cause: oldCause,
-    });
-    revRes.updatedRecords.forEach((rec) => {
-      updatedRecordMap.set(`${rec.branchId || oldBranchId}__${rec.date}`, rec);
-    });
-    if (revRes.updatedRecords.length > 0 && !revRes.persistedToRemote) {
-      ledgerPersisted = false;
-      ledgerError = revRes.remoteError;
-    }
+      if (writePayload.length > 0 && (!isStrictRemoteRequired() || saveRes.persistedToRemote)) {
+        try {
+          const recSave = await overwriteBatteryRecordsExact(
+            writePayload,
+            `adminEditBatch:battery:${requestedSerialNo}`
+          );
+          overallPersisted = overallPersisted && recSave.persistedToRemote;
+          overallError = overallError || recSave.remoteError;
+        } catch (err) {
+          await compensateBatterySerialIfRest();
+          throw err;
+        }
+      }
 
-    if (revRes.didReverseDelta) {
-      const newDirection: 'in' | 'out' =
-        updates.type === 'out' || updates.type === 'repair_out'
-          ? 'out'
-          : updates.type === 'in' || updates.type === 'repair_in'
-          ? 'in'
-          : revRes.removedTx && revRes.removedTx.quantity < 0
-          ? 'out'
-          : 'in';
+      if (transferSync.changed && (!isStrictRemoteRequired() || overallPersisted)) {
+        try {
+          const trfRes = await saveBranchTransfersList(transferSync.nextTransfers);
+          overallPersisted = overallPersisted && trfRes.persistedToRemote;
+          overallError = overallError || trfRes.remoteError;
+        } catch (err) {
+          await compensateBatterySerialIfRest();
+          throw err;
+        }
+      }
+    } else {
+      const snapStore = supabaseMetaReadSnapshots.getStore();
+      const serialMetaKey =
+        category === 'charger'
+          ? 'charger_serials'
+          : category === 'vehicle'
+          ? 'vehicle_serials'
+          : COMPONENT_META_KEYS[isFactoryComponentCategory(category) ? category : 'chassis']
+              .serialsKey;
+      const ledgerMetaKey =
+        category === 'charger'
+          ? 'charger_ledgers'
+          : category === 'vehicle'
+          ? 'vehicle_ledgers'
+          : COMPONENT_META_KEYS[isFactoryComponentCategory(category) ? category : 'chassis']
+              .ledgersKey;
 
-      const applyRes = await applyBranchLedgerDeltaServer({
-        category,
-        branchId: cleanBranchId,
-        date: cleanDate,
-        action: updates.type,
-        direction: newDirection,
-        modelId: nextModelId,
-        modelName: nextModelName,
-        colour: category === 'vehicle' ? nextBatchNo : undefined,
-        quantity: 1,
-        serialNo: requestedSerialNo,
-        chassisNo: nextChassisNo,
-        motorNo: nextMotorNo,
-        controllerNo: nextControllerNo,
-        partner: cleanPartner || cleanVehicleOrLocation || undefined,
-        cause: cleanCause || undefined,
-        performedBy: cleanPerformedBy || 'admin',
-        timestamp: history[idx].timestamp,
-      });
-      applyRes.updatedRecords.forEach((rec) => {
-        updatedRecordMap.set(`${rec.branchId || cleanBranchId}__${rec.date}`, rec);
-      });
-      if (applyRes.updatedRecords.length > 0 && !applyRes.persistedToRemote) {
-        ledgerPersisted = false;
-        ledgerError = ledgerError || applyRes.remoteError;
+      const curSerialsMap =
+        category === 'charger'
+          ? await getAllChargerSerials()
+          : category === 'vehicle'
+          ? await getAllVehicleSerials()
+          : await getAllComponentSerials(
+              isFactoryComponentCategory(category) ? category : 'chassis'
+            );
+
+      const nextSerialsMap: Record<string, BatterySerialItem> = { ...curSerialsMap };
+      if (isRenamed) {
+        Object.keys(nextSerialsMap).forEach((k) => {
+          if (k === oldSerialNo || k.trim().toUpperCase() === oldSerialUpper) {
+            delete nextSerialsMap[k];
+          }
+        });
+      }
+      nextSerialsMap[requestedSerialNo] = recomputed;
+
+      const batchUpdates: Array<{ key: string; value: any; expected?: SupabaseExpectedSnapshot }> = [
+        {
+          key: serialMetaKey,
+          value: nextSerialsMap,
+          expected: snapStore?.get(serialMetaKey),
+        },
+      ];
+      if (hasLedgerUpdates) {
+        batchUpdates.push({
+          key: ledgerMetaKey,
+          value: workingLedgers,
+          expected: snapStore?.get(ledgerMetaKey),
+        });
+      }
+      if (chargerBoxesChanged && nextChargerBoxes) {
+        batchUpdates.push({
+          key: 'charger_boxes',
+          value: nextChargerBoxes,
+          expected: snapStore?.get('charger_boxes'),
+        });
+        if (nextChargerBoxTx) {
+          batchUpdates.push({
+            key: 'charger_box_transactions',
+            value: nextChargerBoxTx,
+            expected: snapStore?.get('charger_box_transactions'),
+          });
+        }
+      }
+      if (mfgChanged && nextMfgLogs) {
+        batchUpdates.push({
+          key: 'manufacturing_logs',
+          value: nextMfgLogs,
+          expected: snapStore?.get('manufacturing_logs'),
+        });
+      }
+      if (transferSync.changed) {
+        batchUpdates.push({
+          key: 'branch_transfers',
+          value: transferSync.nextTransfers,
+          expected: snapStore?.get('branch_transfers'),
+        });
+      }
+
+      const batchRes = await writeMetadataBatch(
+        batchUpdates,
+        `adminMovementUpdate:${category}:${requestedSerialNo}`
+      );
+      overallPersisted = batchRes.persistedToRemote;
+      overallError = batchRes.remoteError;
+
+      if (isRenamed && requestedSerialNo !== oldSerialUpper && (!isStrictRemoteRequired() || overallPersisted)) {
+        const compCatForTomb: FactoryComponentCategoryId = isFactoryComponentCategory(category)
+          ? category
+          : 'chassis';
+        const tombEntity =
+          category === 'charger'
+            ? 'charger_serial'
+            : category === 'vehicle'
+            ? 'vehicle_serial'
+            : (`${compCatForTomb}_serial` as const);
+        await recordSyncTombstone(tombEntity, oldSerialUpper, existing.branchId, category).catch(
+          () => undefined
+        );
+      }
+
+      if (!isStrictRemoteRequired() || overallPersisted) {
+        mirrorToLocalFile((local) => {
+          if (category === 'charger') {
+            local.chargerSerials = nextSerialsMap;
+            if (hasLedgerUpdates) local.chargerLedgers = workingLedgers;
+            if (chargerBoxesChanged && nextChargerBoxes) local.chargerBoxes = nextChargerBoxes;
+            if (nextChargerBoxTx) local.chargerBoxTransactions = nextChargerBoxTx;
+          } else if (category === 'vehicle') {
+            local.vehicleSerials = nextSerialsMap;
+            if (hasLedgerUpdates) local.vehicleLedgers = workingLedgers;
+            if (mfgChanged && nextMfgLogs) local.manufacturingLogs = nextMfgLogs;
+          } else {
+            const compCat: FactoryComponentCategoryId = isFactoryComponentCategory(category)
+              ? category
+              : 'chassis';
+            const cfg = COMPONENT_META_KEYS[compCat];
+            local[cfg.localSerialsField] = nextSerialsMap;
+            if (hasLedgerUpdates) local[cfg.localLedgersField] = workingLedgers;
+          }
+          if (transferSync.changed) {
+            local.branchTransfers = transferSync.nextTransfers;
+          }
+        });
       }
     }
-  }
 
-  const updatedRecords = Array.from(updatedRecordMap.values());
-  const overallPersisted =
-    saveRes.persistedToRemote &&
-    (!isRenamed || deleteOldPersisted) &&
-    mfgPersisted &&
-    ledgerPersisted;
-  const overallError = saveRes.remoteError || deleteOldError || mfgError || ledgerError;
+    if (!isStrictRemoteRequired() || overallPersisted) {
+      await logAudit('ADMIN_MOVEMENT_UPDATED', {
+        category,
+        serialNo: requestedSerialNo,
+        ...(isRenamed ? { previousSerialNo: oldSerialNo } : {}),
+        modelId: nextModelId,
+        modelName: nextModelName,
+        ...(nextBatchNo ? { batchNo: nextBatchNo } : {}),
+        ...(nextChassisNo ? { chassisNo: nextChassisNo } : {}),
+        ...(nextMotorNo ? { motorNo: nextMotorNo } : {}),
+        ...(nextControllerNo ? { controllerNo: nextControllerNo } : {}),
+        eventId: newHistory[idx].id,
+        date: cleanDate,
+        type: updates.type,
+        branchId: cleanBranchId,
+        ledgerSyncedRecords: updatedRecords.length,
+        transfersSynced: transferSync.updatedTransfers.length,
+        performedBy: 'admin',
+      });
+    }
 
-  if (!isStrictRemoteRequired() || overallPersisted) {
-    await logAudit('ADMIN_MOVEMENT_UPDATED', {
+    const reconBranches = Array.from(
+      new Set(
+        [oldBranchId, cleanBranchId, ...Array.from(affectedBranches)]
+          .map((b) => String(b || '').trim())
+          .filter(Boolean)
+      )
+    );
+
+    return {
       category,
-      serialNo: requestedSerialNo,
-      ...(isRenamed ? { previousSerialNo: oldSerialNo } : {}),
-      modelId: nextModelId,
-      modelName: nextModelName,
-      ...(nextBatchNo ? { batchNo: nextBatchNo } : {}),
-      ...(nextChassisNo ? { chassisNo: nextChassisNo } : {}),
-      ...(nextMotorNo ? { motorNo: nextMotorNo } : {}),
-      ...(nextControllerNo ? { controllerNo: nextControllerNo } : {}),
-      eventId: history[idx].id,
-      date: cleanDate,
-      type: updates.type,
-      branchId: cleanBranchId,
-      ledgerSyncedRecords: updatedRecords.length,
-      performedBy: 'admin',
-    });
-  }
+      item: persistedItem,
+      oldSerialNo,
+      isRenamed: requestedSerialNo !== oldSerialUpper,
+      updatedRecords,
+      updatedTransfers: transferSync.changed ? transferSync.updatedTransfers : undefined,
+      transfersUpdated: transferSync.changed,
+      persistedToRemote: overallPersisted,
+      remoteError: overallError,
+      reconBranches,
+      isPgRollbackError,
+    };
+  });
 
-  const affectedBranches = Array.from(
-    new Set([oldBranchId, cleanBranchId].map((b) => String(b || '').trim()).filter(Boolean))
-  );
   const reconciledDeletedSerials: string[] = [];
-  for (const targetBranch of affectedBranches) {
+  for (const targetBranch of txResult.reconBranches) {
     const rec = await reconcileZeroStockAndExcessSerialsServer({
       categories: [category],
       branchId: targetBranch,
@@ -16559,14 +17858,43 @@ export async function adminUpdateSerialMovement(input: {
   }
 
   return {
-    category,
-    item: saveRes.item,
-    ...(isRenamed ? { renamedFromSerialNo: oldSerialNo } : {}),
-    updatedRecords,
+    category: txResult.category,
+    item: txResult.item,
+    ...(txResult.isRenamed ? { renamedFromSerialNo: txResult.oldSerialNo } : {}),
+    updatedRecords: txResult.updatedRecords,
+    ...(txResult.updatedTransfers ? { updatedTransfers: txResult.updatedTransfers } : {}),
+    transfersUpdated: txResult.transfersUpdated,
     reconciledDeletedSerials,
-    persistedToRemote: overallPersisted,
-    remoteError: overallError,
+    persistedToRemote: txResult.persistedToRemote,
+    remoteError: txResult.remoteError,
   };
+}
+
+function ledgerNeedsAnyFieldSync(f: {
+  oldDate: string;
+  cleanDate: string;
+  oldType: string;
+  newType: string;
+  oldBranchId: string;
+  cleanBranchId: string;
+  oldPartner?: string;
+  cleanPartner?: string;
+  oldVehicleOrLocation?: string;
+  cleanVehicleOrLocation?: string;
+  oldCause?: string;
+  cleanCause?: string;
+  oldPerformedBy?: string;
+  cleanPerformedBy?: string;
+}): boolean {
+  return (
+    f.oldDate !== f.cleanDate ||
+    f.oldType !== f.newType ||
+    f.oldBranchId !== f.cleanBranchId ||
+    (f.oldPartner || '') !== (f.cleanPartner || '') ||
+    (f.oldVehicleOrLocation || '') !== (f.cleanVehicleOrLocation || '') ||
+    (f.oldCause || '') !== (f.cleanCause || '') ||
+    (f.oldPerformedBy || '') !== (f.cleanPerformedBy || '')
+  );
 }
 
 export async function adminDeleteSerialMovement(input: {

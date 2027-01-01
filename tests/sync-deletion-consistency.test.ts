@@ -27,11 +27,12 @@ Object.defineProperty(globalThis, 'localStorage', {
   writable: true,
 });
 
-import type { BatterySerialItem, StockCategoryId } from '../src/types/stock.ts';
+import { DEFAULT_BATTERY_COLUMNS, type BatterySerialItem, type StockCategoryId } from '../src/types/stock.ts';
 import {
   clearAllLocalStockStorage,
   getSerialLatestTimestampMs,
   mergeSerialsByHistory,
+  resolveSerialColumnIdClient,
 } from '../src/utils/storage.ts';
 import {
   clearLocalSerialTombstone,
@@ -795,4 +796,310 @@ test('Test L: Local tombstones persist across reload, clear on recreate and rese
   assert.ok(getLocalSerialTombstones('charger')['CHG-RESET-01']);
   clearAllLocalStockStorage();
   assert.equal(getLocalSerialTombstones('charger')['CHG-RESET-01'], undefined);
+});
+
+test('Test M: Admin edit from 60x30_flat to 60x30_old syncs batchNo, multi-branch ledgers, transactions, and splits branch_transfers atomically', async () => {
+  const pool = setupMockPool();
+  try {
+    // Seed Morar Day 1 (+2 60x30_flat), Morar Day 2 (-2 transfer out), City Center Day 2 (+2 received), City Center Day 3 (cascaded)
+    const morarDay1 = {
+      date: '20-12-2026',
+      branchId: 'morar',
+      stock: { '60x30_flat': 0, '60x30_old': 0 },
+      inStock: { '60x30_flat': 2 },
+      outStock: {},
+      inCause: { '60x30_flat': 'Supplier Inward' },
+      outCause: {},
+      transactions: [
+        {
+          id: 'tx_in_1',
+          timestamp: '2026-12-20T09:00:00.000Z',
+          date: '20-12-2026',
+          branchId: 'morar',
+          category: 'battery',
+          action: 'in',
+          modelId: '60x30_flat',
+          modelName: '60×30 FLAT',
+          quantity: 2,
+          serialNos: ['BAT-6030-A', 'BAT-6030-B'],
+        },
+      ],
+      lastModified: '2026-12-20T09:00:00.000Z',
+    };
+    const morarDay2 = {
+      date: '21-12-2026',
+      branchId: 'morar',
+      stock: { '60x30_flat': 2, '60x30_old': 0 },
+      inStock: {},
+      outStock: { '60x30_flat': -2 },
+      inCause: {},
+      outCause: { '60x30_flat': 'Transfer to City Center' },
+      transactions: [
+        {
+          id: 'tx_trf_out',
+          timestamp: '2026-12-21T10:00:00.000Z',
+          date: '21-12-2026',
+          branchId: 'morar',
+          category: 'battery',
+          action: 'out',
+          modelId: '60x30_flat',
+          modelName: '60×30 FLAT',
+          quantity: -2,
+          serialNos: ['BAT-6030-A', 'BAT-6030-B'],
+        },
+      ],
+      lastModified: '2026-12-21T10:00:00.000Z',
+    };
+    const ccDay2 = {
+      date: '21-12-2026',
+      branchId: 'city_center',
+      stock: { '60x30_flat': 0, '60x30_old': 0 },
+      inStock: { '60x30_flat': 2 },
+      outStock: {},
+      inCause: { '60x30_flat': 'Transfer from Morar' },
+      outCause: {},
+      transactions: [
+        {
+          id: 'tx_trf_in',
+          timestamp: '2026-12-21T12:00:00.000Z',
+          date: '21-12-2026',
+          branchId: 'city_center',
+          category: 'battery',
+          action: 'in',
+          modelId: '60x30_flat',
+          modelName: '60×30 FLAT',
+          quantity: 2,
+          serialNos: ['BAT-6030-A', 'BAT-6030-B'],
+        },
+      ],
+      lastModified: '2026-12-21T12:00:00.000Z',
+    };
+    const ccDay3 = {
+      date: '22-12-2026',
+      branchId: 'city_center',
+      stock: { '60x30_flat': 2, '60x30_old': 0 },
+      inStock: {},
+      outStock: {},
+      inCause: {},
+      outCause: {},
+      transactions: [],
+      lastModified: '2026-12-22T08:00:00.000Z',
+    };
+
+    pool.stock_records.set('morar::20-12-2026', morarDay1);
+    pool.stock_records.set('morar::21-12-2026', morarDay2);
+    pool.stock_records.set('city_center::21-12-2026', ccDay2);
+    pool.stock_records.set('city_center::22-12-2026', ccDay3);
+
+    pool.battery_metadata.set('branch_transfers', [
+      {
+        id: 'trf_6030_1',
+        fromBranchId: 'morar',
+        fromBranchName: 'Morar',
+        toBranchId: 'city_center',
+        toBranchName: 'City Center',
+        date: '21-12-2026',
+        category: 'battery',
+        status: 'received',
+        createdAt: '2026-12-21T10:00:00.000Z',
+        items: [
+          {
+            id: 'trf_item_1',
+            modelId: '60x30_flat',
+            modelName: '60×30 FLAT',
+            batchNo: '60×30 FLAT',
+            quantity: 2,
+            serialNos: ['BAT-6030-A', 'BAT-6030-B'],
+            serialDetails: [
+              { serialNo: 'BAT-6030-A', batchNo: '60×30 FLAT' },
+              { serialNo: 'BAT-6030-B', batchNo: '60×30 FLAT' },
+            ],
+          },
+        ],
+      },
+    ]);
+
+    const serialA: BatterySerialItem = {
+      serialNo: 'BAT-6030-A',
+      modelId: '60x30_flat',
+      modelName: '60×30 FLAT',
+      batchNo: '60×30 FLAT',
+      branchId: 'city_center',
+      inwardDate: '20-12-2026',
+      status: 'in_stock',
+      history: [
+        {
+          id: 'evt_a_1',
+          timestamp: '2026-12-20T09:00:00.000Z',
+          date: '20-12-2026',
+          type: 'in',
+          branchId: 'morar',
+          cause: 'Supplier Inward',
+        },
+        {
+          id: 'evt_a_2',
+          timestamp: '2026-12-21T10:00:00.000Z',
+          date: '21-12-2026',
+          type: 'out',
+          branchId: 'morar',
+          cause: 'Transfer to City Center',
+        },
+        {
+          id: 'evt_a_3',
+          timestamp: '2026-12-21T12:00:00.000Z',
+          date: '21-12-2026',
+          type: 'in',
+          branchId: 'city_center',
+          cause: 'Transfer from Morar',
+        },
+      ],
+    };
+    const serialB: BatterySerialItem = {
+      ...serialA,
+      serialNo: 'BAT-6030-B',
+      history: serialA.history.map((h, i) => ({ ...h, id: `evt_b_${i}` })),
+    };
+
+    await saveSerialWithStatus(serialA, 'tester');
+    await saveSerialWithStatus(serialB, 'tester');
+
+    // Admin edits BAT-6030-A inward event to 60x30_old even with stale batchNo still sent as '60×30 FLAT'
+    const res = await adminUpdateSerialMovement({
+      category: 'battery',
+      serialNo: 'BAT-6030-A',
+      eventId: 'evt_a_1',
+      updates: {
+        serialNo: 'BAT-6030-A',
+        modelId: '60x30_old',
+        modelName: '60×30 OLD',
+        batchNo: '60×30 FLAT',
+        date: '20-12-2026',
+        type: 'in',
+        branchId: 'morar',
+        cause: 'Supplier Inward',
+      },
+    });
+
+    assert.equal(res.persistedToRemote, true);
+    assert.equal(res.item.modelId, '60x30_old');
+    assert.equal(res.item.modelName, '60×30 OLD');
+    assert.equal(res.item.batchNo, '60×30 OLD');
+    assert.equal(res.transfersUpdated, true);
+
+    // Check Morar Day 1 & Day 2 ledgers
+    const updatedMorarD1 = pool.stock_records.get('morar::20-12-2026');
+    const updatedMorarD2 = pool.stock_records.get('morar::21-12-2026');
+    assert.equal(updatedMorarD1.inStock['60x30_flat'], 1);
+    assert.equal(updatedMorarD1.inStock['60x30_old'], 1);
+    assert.equal(updatedMorarD2.stock['60x30_flat'], 1);
+    assert.equal(updatedMorarD2.stock['60x30_old'], 1);
+    assert.equal(updatedMorarD2.outStock['60x30_flat'], -1);
+    assert.equal(updatedMorarD2.outStock['60x30_old'], -1);
+
+    // Check City Center Day 2 & cascaded Day 3 ledgers
+    const updatedCcD2 = pool.stock_records.get('city_center::21-12-2026');
+    const updatedCcD3 = pool.stock_records.get('city_center::22-12-2026');
+    assert.equal(updatedCcD2.inStock['60x30_flat'], 1);
+    assert.equal(updatedCcD2.inStock['60x30_old'], 1);
+    assert.equal(updatedCcD3.stock['60x30_flat'], 1);
+    assert.equal(updatedCcD3.stock['60x30_old'], 1);
+
+    // No transaction at City Center Day 2 still puts BAT-6030-A under 60x30_flat
+    const ccFlatTx = updatedCcD2.transactions.find((t: any) => t.modelId === '60x30_flat');
+    const ccOldTx = updatedCcD2.transactions.find((t: any) => t.modelId === '60x30_old');
+    assert.deepEqual(ccFlatTx.serialNos, ['BAT-6030-B']);
+    assert.deepEqual(ccOldTx.serialNos, ['BAT-6030-A']);
+
+    // Check branch_transfers split cleanly
+    const updatedTransfers = pool.battery_metadata.get('branch_transfers');
+    assert.equal(updatedTransfers[0].items.length, 2);
+    const flatTrfItem = updatedTransfers[0].items.find((i: any) => i.modelId === '60x30_flat');
+    const oldTrfItem = updatedTransfers[0].items.find((i: any) => i.modelId === '60x30_old');
+    assert.equal(flatTrfItem.quantity, 1);
+    assert.deepEqual(flatTrfItem.serialNos, ['BAT-6030-B']);
+    assert.equal(oldTrfItem.quantity, 1);
+    assert.deepEqual(oldTrfItem.serialNos, ['BAT-6030-A']);
+    assert.equal(oldTrfItem.batchNo, '60×30 OLD');
+
+    // Client column resolver prioritizes modelId/modelName over any stale batchNo
+    const legacySplitItem: BatterySerialItem = {
+      ...res.item,
+      batchNo: '60×30 FLAT',
+    };
+    assert.equal(
+      resolveSerialColumnIdClient(legacySplitItem, DEFAULT_BATTERY_COLUMNS, 'battery'),
+      '60x30_old'
+    );
+  } finally {
+    resetAdapters();
+  }
+});
+
+test('Test N: Admin model change on opening-stock-backed serial updates opening & cascaded closing stock cleanly', async () => {
+  const pool = setupMockPool();
+  try {
+    pool.stock_records.set('morar::19-12-2026', {
+      date: '19-12-2026',
+      branchId: 'morar',
+      stock: { '60x30_flat': 2, '60x30_old': 0 },
+      inStock: {},
+      outStock: {},
+      transactions: [],
+    });
+    pool.stock_records.set('morar::20-12-2026', {
+      date: '20-12-2026',
+      branchId: 'morar',
+      stock: { '60x30_flat': 2, '60x30_old': 0 },
+      inStock: {},
+      outStock: {},
+      transactions: [],
+    });
+
+    const ser: BatterySerialItem = {
+      serialNo: 'BAT-OPEN-1',
+      modelId: '60x30_flat',
+      modelName: '60×30 FLAT',
+      batchNo: '60×30 FLAT',
+      branchId: 'morar',
+      inwardDate: '18-12-2026',
+      status: 'in_stock',
+      history: [
+        {
+          id: 'evt_open_1',
+          timestamp: '2026-12-18T08:00:00.000Z',
+          date: '18-12-2026',
+          type: 'in',
+          branchId: 'morar',
+          cause: 'Opening Stock',
+        },
+      ],
+    };
+    await saveSerialWithStatus(ser, 'tester');
+
+    const res = await adminUpdateSerialMovement({
+      category: 'battery',
+      serialNo: 'BAT-OPEN-1',
+      eventId: 'evt_open_1',
+      updates: {
+        serialNo: 'BAT-OPEN-1',
+        modelId: '60x30_old',
+        modelName: '60×30 OLD',
+        date: '18-12-2026',
+        type: 'in',
+        branchId: 'morar',
+      },
+    });
+
+    assert.equal(res.persistedToRemote, true);
+    assert.equal(res.item.modelId, '60x30_old');
+    assert.equal(res.item.batchNo, '60×30 OLD');
+    const day19 = pool.stock_records.get('morar::19-12-2026');
+    const day20 = pool.stock_records.get('morar::20-12-2026');
+    assert.equal(day19.stock['60x30_flat'], 1);
+    assert.equal(day19.stock['60x30_old'], 1);
+    assert.equal(day20.stock['60x30_flat'], 1);
+    assert.equal(day20.stock['60x30_old'], 1);
+  } finally {
+    resetAdapters();
+  }
 });

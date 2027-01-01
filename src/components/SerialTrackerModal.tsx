@@ -17,6 +17,7 @@ import {
   normalizeContainerLotNo,
 } from '../types/stock';
 import { getIndianTodayDate } from '../utils/date';
+import { resolveSerialColumnIdClient } from '../utils/storage';
 import {
   Search,
   Filter,
@@ -221,11 +222,18 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
   const availableBatches = useMemo(() => {
     const set = new Set<string>();
     serialList.forEach((s) => {
-      const b = isVehicle ? (s.batchNo || s.modelName) : (s.modelName || s.batchNo);
-      if (b) set.add(b);
+      if (isVehicle) {
+        const b = s.batchNo || s.modelName;
+        if (b) set.add(b);
+      } else {
+        const resolvedId = resolveSerialColumnIdClient(s, columns, category);
+        const colName = columns.find((c) => c.id === resolvedId)?.name;
+        const b = colName || s.modelName || s.batchNo;
+        if (b) set.add(b);
+      }
     });
     return Array.from(set);
-  }, [serialList, isVehicle]);
+  }, [serialList, isVehicle, columns, category]);
 
   // Filtered Serials
   const filteredSerials = useMemo(() => {
@@ -259,19 +267,24 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
       const matchModel = modelFilter === 'all' || item.modelId === modelFilter;
 
       // Batch (Battery Model) / Colour (Vehicle)
+      const resolvedColId = resolveSerialColumnIdClient(item, columns, category);
+      const resolvedColName = columns.find((c) => c.id === resolvedColId)?.name;
+      const effectiveNonVehicleModel = resolvedColName || item.modelName || item.batchNo;
       const groupKey =
         isVehicle && item.batchNo
           ? `${item.modelName} (${item.batchNo})`
-          : item.modelName || item.batchNo;
+          : effectiveNonVehicleModel;
       const matchBatch =
         batchFilter === 'all' ||
         (isVehicle
           ? item.batchNo === batchFilter || groupKey === batchFilter
-          : item.batchNo === batchFilter || item.modelName === batchFilter);
+          : effectiveNonVehicleModel === batchFilter ||
+            (item.batchNo === batchFilter &&
+              !columns.some((c) => c.name === item.batchNo && c.id !== resolvedColId)));
 
       return matchSearch && matchStatus && matchModel && matchBatch;
     });
-  }, [serialList, searchTerm, statusFilter, modelFilter, batchFilter, isVehicle]);
+  }, [serialList, searchTerm, statusFilter, modelFilter, batchFilter, isVehicle, columns, category]);
 
   // Batch-wise breakdown (Batch = Battery Model; Vehicles grouped by Model (Colour))
   const batchSummary = useMemo(() => {
@@ -303,27 +316,13 @@ export const SerialTrackerModal: React.FC<SerialTrackerModalProps> = ({
 
   const selectedModelActiveCount = useMemo(() => {
     const branch = activeBranchId || DEFAULT_BRANCH_ID;
-    const colName =
-      newModelId === 'repair'
-        ? getSpecialModelLabel('repair', category)
-        : newModelId === 'service'
-        ? getSpecialModelLabel('service', category, 'short')
-        : isBattery && isLeadAcidBatteryColumn(newModelId)
-        ? getSpecialModelLabel(LEAD_ACID_BATTERY_COL_ID, category, 'short')
-        : mainColumns.find((c) => c.id === newModelId)?.name ||
-          columns.find((c) => c.id === newModelId)?.name ||
-          newModelId;
     return serialList.filter((s) => {
       if (!s || s.status === 'dispatched') return false;
       const sBranch = s.branchId || DEFAULT_BRANCH_ID;
       if (sBranch !== branch) return false;
-      return (
-        s.modelId === newModelId ||
-        s.modelName === colName ||
-        (!isVehicle && s.batchNo === colName)
-      );
+      return resolveSerialColumnIdClient(s, columns, category) === newModelId;
     }).length;
-  }, [serialList, activeBranchId, newModelId, columns, category, isVehicle]);
+  }, [serialList, activeBranchId, newModelId, columns, category]);
 
   const handleCreateNewSerial = async (e: React.FormEvent) => {
     e.preventDefault();
