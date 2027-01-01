@@ -1250,12 +1250,69 @@ export function mergeSerialsByHistory(
       const localLen = localItem.history?.length || 0;
       const remoteLen = remoteItem.history?.length || 0;
 
+      const pickLatestBranchEvent = (
+        events: BatterySerialItem['history']
+      ): NonNullable<BatterySerialItem['history']>[number] | null => {
+        if (!Array.isArray(events) || events.length === 0) return null;
+        let best: NonNullable<BatterySerialItem['history']>[number] | null = null;
+        let bestMs = -Infinity;
+        let bestDateKey = '';
+        for (const ev of events) {
+          if (!ev || !ev.type || !ev.branchId) continue;
+          if (ev.type !== 'in' && ev.type !== 'out' && ev.type !== 'repair_in' && ev.type !== 'repair_out') {
+            continue;
+          }
+          const parsedDate = ev.date ? toISODateString(ev.date) : '';
+          const tsMs = ev.timestamp ? Date.parse(ev.timestamp) : NaN;
+          const effMs = Number.isFinite(tsMs) ? tsMs : 0;
+          if (
+            !best ||
+            effMs > bestMs ||
+            (effMs === bestMs && parsedDate > bestDateKey) ||
+            (effMs === bestMs && parsedDate === bestDateKey && (ev.type === 'in' || ev.type === 'repair_in'))
+          ) {
+            best = ev;
+            bestMs = effMs;
+            bestDateKey = parsedDate;
+          }
+        }
+        return best;
+      };
+
+      const rawWinner: BatterySerialItem =
+        localTs > remoteTs || (localTs === remoteTs && localLen > remoteLen)
+          ? { ...localItem, history: combinedHistory }
+          : { ...remoteItem, history: combinedHistory };
+
+      const latestEv = pickLatestBranchEvent(combinedHistory);
+      const isLatestInward =
+        latestEv && (latestEv.type === 'in' || latestEv.type === 'repair_in');
+      const correctedWinner: BatterySerialItem =
+        isLatestInward &&
+        latestEv.branchId &&
+        rawWinner.branchId &&
+        rawWinner.branchId !== latestEv.branchId
+          ? {
+              ...rawWinner,
+              branchId: latestEv.branchId,
+              status: 'in_stock',
+              inwardDate: latestEv.date || rawWinner.inwardDate,
+              inwardCause: latestEv.cause || rawWinner.inwardCause,
+              inwardPartner: latestEv.partner || rawWinner.inwardPartner,
+              outwardDate: undefined,
+              outwardCause: undefined,
+              outwardPartner: undefined,
+            }
+          : rawWinner;
+
       if (localTs > remoteTs || (localTs === remoteTs && localLen > remoteLen)) {
-        const winner: BatterySerialItem = { ...localItem, history: combinedHistory };
-        merged[key] = winner;
-        localNewerSerials.push(winner);
+        merged[key] = correctedWinner;
+        // Never push a stale local copy back to the server if its branch conflicted with the latest inward event
+        if (correctedWinner.branchId === localItem.branchId) {
+          localNewerSerials.push(correctedWinner);
+        }
       } else {
-        merged[key] = { ...remoteItem, history: combinedHistory };
+        merged[key] = correctedWinner;
       }
     }
   });

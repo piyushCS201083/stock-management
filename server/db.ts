@@ -14326,6 +14326,125 @@ function resolveSerialBranchIdServer(
   );
 }
 
+function getLatestMovementEventServer(
+  history: BatterySerialItem['history']
+): NonNullable<BatterySerialItem['history']>[number] | null {
+  if (!Array.isArray(history) || history.length === 0) return null;
+  let best: NonNullable<BatterySerialItem['history']>[number] | null = null;
+  let bestMs = -Infinity;
+  let bestDateKey = '';
+  for (const ev of history) {
+    if (!ev || !ev.type || !ev.branchId) continue;
+    if (
+      ev.type !== 'in' &&
+      ev.type !== 'out' &&
+      ev.type !== 'repair_in' &&
+      ev.type !== 'repair_out'
+    ) {
+      continue;
+    }
+    const isoDate = toIsoDateServer(ev.date || '');
+    const tsMs = ev.timestamp ? Date.parse(ev.timestamp) : NaN;
+    const effMs = Number.isFinite(tsMs) ? tsMs : 0;
+    if (
+      !best ||
+      effMs > bestMs ||
+      (effMs === bestMs && isoDate > bestDateKey) ||
+      (effMs === bestMs &&
+        isoDate === bestDateKey &&
+        (ev.type === 'in' || ev.type === 'repair_in'))
+    ) {
+      best = ev;
+      bestMs = effMs;
+      bestDateKey = isoDate;
+    }
+  }
+  return best;
+}
+
+function assertNoSerialBranchRegressionServer(
+  category: StockCategoryId,
+  item: BatterySerialItem,
+  prevItem: BatterySerialItem | undefined
+): void {
+  if (category === 'chassis' || category === 'motor' || category === 'controller') {
+    return;
+  }
+  const normSn = (item.serialNo || '').trim().toUpperCase();
+  if (!normSn) return;
+  const incomingBranch = resolveSerialBranchIdServer(item, category);
+  const getBranchLabel = (bId: string) =>
+    BRANCHES.find((b) => b.id === bId)?.name ||
+    BRANCHES.find((b) => b.id === bId)?.shortName ||
+    bId;
+
+  const incomingLatest = getLatestMovementEventServer(item.history);
+  // Block saving a serial under an old source branch when its own history proves an out -> in transfer to another branch
+  if (
+    incomingLatest &&
+    (incomingLatest.type === 'in' || incomingLatest.type === 'repair_in') &&
+    incomingLatest.branchId &&
+    incomingLatest.branchId !== incomingBranch
+  ) {
+    const incomingLatestMs = incomingLatest.timestamp ? Date.parse(incomingLatest.timestamp) : 0;
+    const hasOutFromIncomingBranch = (item.history || []).some(
+      (ev) =>
+        ev &&
+        (ev.type === 'out' || ev.type === 'repair_out') &&
+        ev.branchId === incomingBranch &&
+        (!ev.timestamp || !incomingLatestMs || Date.parse(ev.timestamp) <= incomingLatestMs)
+    );
+    if (hasOutFromIncomingBranch) {
+      const err = new Error(
+        `Conflict aborted: serial "${normSn}" was transferred out of ${getBranchLabel(
+          incomingBranch
+        )} and received at ${getBranchLabel(incomingLatest.branchId)} on ${
+          incomingLatest.date || 'unknown date'
+        } — it cannot be saved back under ${getBranchLabel(incomingBranch)}.`
+      ) as Error & { statusCode: number };
+      err.statusCode = 409;
+      throw err;
+    }
+  }
+
+  // Block overwriting an existing server serial back to an older branch after it was already received at destination
+  if (prevItem) {
+    const prevLatest = getLatestMovementEventServer(prevItem.history);
+    if (
+      prevLatest &&
+      (prevLatest.type === 'in' || prevLatest.type === 'repair_in') &&
+      prevLatest.branchId &&
+      prevLatest.branchId !== incomingBranch
+    ) {
+      const prevLatestMs = prevLatest.timestamp ? Date.parse(prevLatest.timestamp) : 0;
+      const incomingLatestMs = incomingLatest?.timestamp ? Date.parse(incomingLatest.timestamp) : 0;
+      const hasNewerOutgoingFromDest =
+        incomingLatest &&
+        incomingLatest.branchId === incomingBranch &&
+        (incomingLatest.type === 'in' || incomingLatest.type === 'repair_in') &&
+        incomingLatestMs > prevLatestMs &&
+        (item.history || []).some(
+          (ev) =>
+            ev &&
+            (ev.type === 'out' || ev.type === 'repair_out') &&
+            ev.branchId === prevLatest.branchId &&
+            Date.parse(ev.timestamp || '') >= prevLatestMs
+        );
+      if (!hasNewerOutgoingFromDest) {
+        const err = new Error(
+          `Conflict aborted: serial "${normSn}" is already at ${getBranchLabel(
+            prevLatest.branchId
+          )} (received ${prevLatest.date || 'unknown date'}) and cannot be reverted to ${getBranchLabel(
+            incomingBranch
+          )}.`
+        ) as Error & { statusCode: number };
+        err.statusCode = 409;
+        throw err;
+      }
+    }
+  }
+}
+
 function assertNoActiveSerialConflictServer(
   category: StockCategoryId,
   incomingItems: BatterySerialItem[],
@@ -14367,6 +14486,9 @@ function assertNoActiveSerialConflictServer(
         `Strict rule: placeholder/auto-generated serial "${normSn}" is not allowed in stock. Enter a real serial number.`
       );
     }
+    const prevAny = existingAll?.[normSn] || existingAll?.[item.serialNo];
+    assertNoSerialBranchRegressionServer(category, item, prevAny);
+
     const incomingBranch = resolveSerialBranchIdServer(item, category);
 
     const existingActive = activeBySerial.get(normSn);
