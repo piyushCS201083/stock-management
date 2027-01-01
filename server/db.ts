@@ -95,6 +95,7 @@ import {
   buildStockDatabaseExcelBuffer,
   buildSerialHistoryExcelBuffer,
 } from './excelBuilder.ts';
+import { buildFullDatabasePdfBuffer } from './pdfBuilder.ts';
 import {
   commitHashedCredentialsToGitHub,
   getGitHubSyncStatus,
@@ -9521,6 +9522,11 @@ export async function exportFullDatabaseExcelBuffer(): Promise<Buffer> {
 export async function exportFullSerialHistoryExcelBuffer(): Promise<Buffer> {
   const snapshot = await exportFullDatabaseSnapshot('serial_excel_export');
   return buildSerialHistoryExcelBuffer(snapshot.state);
+}
+
+export async function exportFullDatabasePdfBuffer(): Promise<Buffer> {
+  const snapshot = await exportFullDatabaseSnapshot('pdf_export');
+  return buildFullDatabasePdfBuffer(snapshot);
 }
 
 export async function triggerCloudSpaceBackupNow(

@@ -8,6 +8,7 @@ import {
   EyeOff,
   BarChart3,
   FileSpreadsheet,
+  FileText,
   Database,
   Cloud,
   RotateCcw,
@@ -539,7 +540,7 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
     onShowToast('Signed out of Admin session.');
   };
 
-  const handleServerDownload = async (kind: 'quantity' | 'serials' | 'snapshot') => {
+  const handleServerDownload = async (kind: 'quantity' | 'serials' | 'snapshot' | 'pdf') => {
     if (!adminToken) return;
     setDownloadingKey(kind);
     setActionMessage(null);
@@ -2824,23 +2825,23 @@ export const AdminPortalModal: React.FC<AdminPortalModalProps> = ({
                       <div className="p-4 border border-slate-200 rounded-lg flex flex-col justify-between gap-3">
                         <div>
                           <div className="text-xs font-bold text-slate-900">
-                            4. Full Backend JSON Database Snapshot (.json)
+                            4. Full Inventory Report (.pdf)
                           </div>
                           <p className="text-[11px] text-slate-600 mt-1">
-                            Raw portable JSON export of all records, serials, chargers, vehicles, transfers, columns, and team configuration.
+                            Print-ready PDF report with branch-wise stock summaries, vehicle colour breakdown, recent transfers, and all active in-stock serial numbers.
                           </p>
                         </div>
                         <button
                           type="button"
-                          onClick={() => handleServerDownload('snapshot')}
-                          disabled={downloadingKey === 'snapshot'}
-                          className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-bold text-slate-900 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg cursor-pointer"
+                          onClick={() => handleServerDownload('pdf')}
+                          disabled={downloadingKey === 'pdf'}
+                          className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-rose-700 hover:bg-rose-800 disabled:opacity-60 rounded-lg cursor-pointer"
                         >
-                          <HardDrive className="w-3.5 h-3.5" />
+                          <FileText className="w-3.5 h-3.5" />
                           <span>
-                            {downloadingKey === 'snapshot'
-                              ? 'Exporting JSON...'
-                              : 'Download Full JSON Snapshot (.json)'}
+                            {downloadingKey === 'pdf'
+                              ? 'Generating PDF...'
+                              : 'Download Full Report (.pdf)'}
                           </span>
                         </button>
                       </div>

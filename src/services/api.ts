@@ -2367,7 +2367,7 @@ export async function apiAdminDeleteTransfer(
 }
 
 export async function apiDownloadAdminFile(
-  kind: 'quantity' | 'serials' | 'snapshot',
+  kind: 'quantity' | 'serials' | 'snapshot' | 'pdf',
   adminToken: string
 ): Promise<{ success: boolean; fileName?: string; error?: string; unauthorized?: boolean }> {
   const base = getApiBaseUrl();
@@ -2375,11 +2375,13 @@ export async function apiDownloadAdminFile(
     quantity: '/api/cloud/excel/export',
     serials: '/api/cloud/excel/serials/export',
     snapshot: '/api/cloud/snapshot/export',
+    pdf: '/api/cloud/pdf/export',
   };
   const fallbackNameMap = {
     quantity: `Battery_Quantity_Stock_${new Date().toISOString().slice(0, 10)}.xlsx`,
     serials: `Battery_Serials_And_History_${new Date().toISOString().slice(0, 10)}.xlsx`,
     snapshot: `battery-stock-backup-${new Date().toISOString().slice(0, 10)}.json`,
+    pdf: `Stock_Inventory_Report_${new Date().toISOString().slice(0, 10)}.pdf`,
   };
 
   try {

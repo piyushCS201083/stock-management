@@ -96,6 +96,7 @@ import {
   exportFullDatabaseSnapshot,
   exportFullDatabaseExcelBuffer,
   exportFullSerialHistoryExcelBuffer,
+  exportFullDatabasePdfBuffer,
   triggerCloudSpaceBackupNow,
   restoreFullDatabaseSnapshot,
   getResetEpoch,
@@ -5257,6 +5258,21 @@ app.get('/api/cloud/excel/serials/export', requireAdmin, async (req, res) => {
       `attachment; filename="Battery_Serials_And_History_${new Date().toISOString().slice(0, 10)}.xlsx"`
     );
     res.send(excelBuffer);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/cloud/pdf/export', requireAdmin, async (req, res) => {
+  try {
+    const pdfBuffer = await exportFullDatabasePdfBuffer();
+    await logAudit('ADMIN_PDF_EXPORT', { timestamp: new Date().toISOString() });
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="Stock_Inventory_Report_${new Date().toISOString().slice(0, 10)}.pdf"`
+    );
+    res.send(pdfBuffer);
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
