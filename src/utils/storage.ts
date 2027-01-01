@@ -1635,5 +1635,92 @@ export function reconcileBranchCategorySerials(options: {
   };
 }
 
+export interface BranchDateRecordSnapshot {
+  record: DayRecord | null;
+  isExactDate: boolean;
+  sourceDate: string | null;
+}
+
+export function getBranchRecordSnapshotAsOfDate(
+  ledgerMap: Record<string, DayRecord> | undefined,
+  branchId: string,
+  targetDate: string, // DD-MM-YYYY
+  columns: BatteryColumn[]
+): BranchDateRecordSnapshot {
+  const targetIso = toISODateString(targetDate) || '';
+  let best: DayRecord | null = null;
+  let bestIso = '';
+  let bestMod = '';
+
+  Object.entries(ledgerMap || {}).forEach(([key, rec]) => {
+    if (!rec || !rec.date) return;
+    const parsed = parseBatteryRecordKey(key);
+    const recBranch = rec.branchId || parsed.branchId || DEFAULT_BRANCH_ID;
+    if (recBranch !== branchId) return;
+    const iso = toISODateString(rec.date) || '';
+    if (!iso || (targetIso && iso > targetIso)) return;
+    const mod = String(rec.lastModified || '');
+    if (!best || iso > bestIso || (iso === bestIso && mod >= bestMod)) {
+      best = rec;
+      bestIso = iso;
+      bestMod = mod;
+    }
+  });
+
+  if (!best) {
+    return { record: null, isExactDate: false, sourceDate: null };
+  }
+
+  const foundRec: DayRecord = best;
+  if (bestIso === targetIso) {
+    return { record: foundRec, isExactDate: true, sourceDate: foundRec.date };
+  }
+
+  const prevTotals = calculateRecordTotals(foundRec, columns);
+  const carryStock: Record<string, number> = {};
+  columns.forEach((col) => {
+    carryStock[col.id] = Math.max(0, Number(prevTotals.closingStock[col.id] || 0));
+  });
+  carryStock['repair'] = Math.max(0, Number(prevTotals.repair.closing || 0));
+  carryStock['service'] = Math.max(0, Number(prevTotals.service.closing || 0));
+  carryStock[LEAD_ACID_BATTERY_COL_ID] = Math.max(0, Number(prevTotals.leadAcid.closing || 0));
+
+  const carryColours: DayRecord['colourLedger'] = foundRec.colourLedger
+    ? Object.fromEntries(
+        Object.entries(foundRec.colourLedger).map(([mId, cmap]) => [
+          mId,
+          Object.fromEntries(
+            Object.entries(cmap || {}).map(([clr, entry]) => {
+              const cls = Math.max(
+                0,
+                Number(entry?.opening || 0) + Number(entry?.in || 0) + Number(entry?.out || 0)
+              );
+              return [clr, { opening: cls, in: 0, out: 0 }];
+            })
+          ),
+        ])
+      )
+    : undefined;
+
+  const virtualRec: DayRecord = {
+    date: targetDate,
+    branchId,
+    stock: carryStock,
+    inStock: {},
+    inCause: {},
+    outStock: {},
+    outCause: {},
+    transactions: [],
+    ...(carryColours ? { colourLedger: carryColours } : {}),
+  };
+
+  return {
+    record: virtualRec,
+    isExactDate: false,
+    sourceDate: foundRec.date,
+  };
+}
+
+
 
 

@@ -2415,6 +2415,46 @@ export async function apiDownloadAdminFile(
   }
 }
 
+export async function apiFetchDateReportPdf(params: {
+  date: string;
+  scope: 'combined' | 'branch';
+  branchId?: string;
+  categories?: StockCategoryId[];
+}): Promise<{ success: boolean; blob?: Blob; fileName?: string; error?: string }> {
+  const base = getApiBaseUrl();
+  const qs = new URLSearchParams();
+  qs.set('date', params.date);
+  qs.set('scope', params.scope);
+  if (params.scope === 'branch' && params.branchId) {
+    qs.set('branchId', params.branchId);
+  }
+  if (Array.isArray(params.categories) && params.categories.length > 0) {
+    qs.set('categories', params.categories.join(','));
+  }
+
+  try {
+    const res = await fetch(`${base}/api/reports/date-pdf?${qs.toString()}`, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: buildBranchHeaders(),
+    });
+    handleMaybeUnauthorized(res);
+    if (!res.ok) {
+      const parsed = await safeParseJsonResponse(res);
+      return { success: false, error: parsed?.error || `Failed to generate PDF (HTTP ${res.status})` };
+    }
+    const disposition = res.headers.get('Content-Disposition') || '';
+    const match = disposition.match(/filename="?([^";]+)"?/i);
+    const fileName =
+      match?.[1] ||
+      `${params.scope === 'branch' ? params.branchId || 'Branch' : 'Combined'}_Stock_Report_${params.date}.pdf`;
+    const blob = await res.blob();
+    return { success: true, blob, fileName };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Failed to generate date PDF report' };
+  }
+}
+
 // =========================================================================
 // Branch / Master Access Login & Real-Time Admin Password Manager APIs
 // =========================================================================

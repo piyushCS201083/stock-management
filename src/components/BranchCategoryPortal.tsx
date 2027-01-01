@@ -21,8 +21,17 @@ import {
   normalizeVehicleColourName,
   parseBatteryRecordKey,
 } from '../types/stock';
-import { calculateRecordTotals } from '../utils/storage';
-import { getIndianCurrentTime, getIndianTodayDate, toISODateString } from '../utils/date';
+import { calculateRecordTotals, getBranchRecordSnapshotAsOfDate } from '../utils/storage';
+import {
+  addDaysToDateString,
+  fromISODateString,
+  getIndianCurrentTime,
+  getIndianTodayDate,
+  getIndianTodayISODate,
+  isAfterTodayIST,
+  toISODateString,
+} from '../utils/date';
+import { apiFetchDateReportPdf } from '../services/api';
 import {
   DispatchResult,
   formatPhoneNumber,
@@ -36,6 +45,7 @@ import {
   BatteryCharging,
   Zap,
   ArrowRight,
+  ChevronLeft,
   ChevronRight,
   ChevronDown,
   ChevronUp,
@@ -71,6 +81,9 @@ import {
   Share2,
   ZoomIn,
   ZoomOut,
+  Calendar,
+  FileText,
+  Loader2,
 } from 'lucide-react';
 
 export interface BranchStockOverviewItem {
@@ -107,6 +120,7 @@ interface DashboardDetailModalProps {
   isOpen: boolean;
   onClose: () => void;
   category: StockCategoryId;
+  reportDate?: string;
   branches?: BranchInfo[];
   records?: Record<string, DayRecord>;
   chargerLedgers?: Record<string, DayRecord>;
@@ -120,6 +134,7 @@ const DashboardDetailModal: React.FC<DashboardDetailModalProps> = ({
   isOpen,
   onClose,
   category,
+  reportDate,
   branches = BRANCHES,
   records = {},
   chargerLedgers = {},
@@ -141,6 +156,7 @@ const DashboardDetailModal: React.FC<DashboardDetailModalProps> = ({
 
   const activeCols = isVehicle ? vehicleColumns : isCharger ? chargerColumns : columns;
   const activeLedgers = isVehicle ? vehicleLedgers : isCharger ? chargerLedgers : records;
+  const effectiveReportDate = reportDate || getIndianTodayDate();
 
   React.useEffect(() => {
     if (!isOpen) return;
@@ -153,24 +169,9 @@ const DashboardDetailModal: React.FC<DashboardDetailModalProps> = ({
 
   const getLatestBranchRec = React.useCallback(
     (ledgerMap: Record<string, DayRecord>, branchId: string): DayRecord | null => {
-      let latestRec: DayRecord | null = null;
-      let latestIso = '';
-      let latestMod = '';
-      for (const [k, rec] of Object.entries(ledgerMap || {})) {
-        if (!rec || !rec.date) continue;
-        const p = parseBatteryRecordKey(k);
-        if ((rec.branchId || p.branchId || DEFAULT_BRANCH_ID) !== branchId) continue;
-        const iso = toISODateString(rec.date) || '';
-        const mod = String(rec.lastModified || '');
-        if (!latestRec || iso > latestIso || (iso === latestIso && mod >= latestMod)) {
-          latestRec = rec;
-          latestIso = iso;
-          latestMod = mod;
-        }
-      }
-      return latestRec;
+      return getBranchRecordSnapshotAsOfDate(ledgerMap, branchId, effectiveReportDate, activeCols).record;
     },
-    []
+    [effectiveReportDate, activeCols]
   );
 
   const modelClosingList = React.useMemo(() => {
@@ -555,7 +556,13 @@ interface PortalWhatsAppModalProps {
   onClose: () => void;
   title: string;
   subtitle: string;
+  initialMode?: 'snapshot' | 'pdf';
+  reportDate: string;
+  pdfScope: 'combined' | 'branch';
+  pdfBranchId?: string;
+  pdfCategories: StockCategoryId[];
   initialMessage: string;
+  pdfCoverMessage: string;
   downloadFilename: string;
   teamMembers: TeamMember[];
   captureNodeRef: React.RefObject<HTMLElement | null>;
@@ -566,16 +573,31 @@ const PortalWhatsAppModal: React.FC<PortalWhatsAppModalProps> = ({
   onClose,
   title,
   subtitle,
+  initialMode = 'snapshot',
+  reportDate,
+  pdfScope,
+  pdfBranchId,
+  pdfCategories,
   initialMessage,
+  pdfCoverMessage,
   downloadFilename,
   teamMembers,
   captureNodeRef,
 }) => {
+  const [activeTab, setActiveTab] = React.useState<'snapshot' | 'pdf'>(initialMode);
   const [messageText, setMessageText] = React.useState(initialMessage);
+  const [pdfMessageText, setPdfMessageText] = React.useState(pdfCoverMessage);
   const [copiedText, setCopiedText] = React.useState(false);
   const [copiedImage, setCopiedImage] = React.useState(false);
   const [photoDataUrl, setPhotoDataUrl] = React.useState<string | null>(null);
   const [isGeneratingPhoto, setIsGeneratingPhoto] = React.useState(false);
+  const [pdfBlob, setPdfBlob] = React.useState<Blob | null>(null);
+  const [pdfFileName, setPdfFileName] = React.useState<string>(
+    downloadFilename.replace(/\.png$/i, '.pdf')
+  );
+  const [isGeneratingPdf, setIsGeneratingPdf] = React.useState(false);
+  const [pdfError, setPdfError] = React.useState<string | null>(null);
+  const [pdfActionNote, setPdfActionNote] = React.useState<string | null>(null);
   const [selectedMemberIds, setSelectedMemberIds] = React.useState<string[]>([]);
   const [dispatchLogs, setDispatchLogs] = React.useState<DispatchResult[]>([]);
   const [previewZoom, setPreviewZoom] = React.useState<'fit' | 'full'>('fit');
@@ -594,6 +616,12 @@ const PortalWhatsAppModal: React.FC<PortalWhatsAppModalProps> = ({
         skipFonts: true,
         width: fullWidth,
         height: fullHeight,
+        filter: (domNode) => {
+          if (domNode instanceof HTMLElement && domNode.dataset?.noSnapshot === 'true') {
+            return false;
+          }
+          return true;
+        },
         style: {
           width: `${fullWidth}px`,
           minWidth: `${fullWidth}px`,
@@ -611,13 +639,61 @@ const PortalWhatsAppModal: React.FC<PortalWhatsAppModalProps> = ({
     }
   }, [captureNodeRef]);
 
+  const generatePdfReport = React.useCallback(async () => {
+    setIsGeneratingPdf(true);
+    setPdfError(null);
+    setPdfActionNote(null);
+    try {
+      const res = await apiFetchDateReportPdf({
+        date: reportDate,
+        scope: pdfScope,
+        branchId: pdfBranchId,
+        categories: pdfCategories,
+      });
+      if (!res.success || !res.blob) {
+        setPdfError(res.error || 'Could not generate PDF report.');
+        setPdfBlob(null);
+        return;
+      }
+      setPdfBlob(res.blob);
+      setPdfFileName(res.fileName || downloadFilename.replace(/\.png$/i, '.pdf'));
+    } catch (err: any) {
+      setPdfError(err?.message || 'Could not generate PDF report.');
+      setPdfBlob(null);
+    } finally {
+      setIsGeneratingPdf(false);
+    }
+  }, [reportDate, pdfScope, pdfBranchId, pdfCategories, downloadFilename]);
+
   React.useEffect(() => {
     if (isOpen) {
+      setActiveTab(initialMode);
       setMessageText(initialMessage);
+      setPdfMessageText(pdfCoverMessage);
+      setPdfBlob(null);
+      setPdfError(null);
+      setPdfActionNote(null);
       setSelectedMemberIds(teamMembers.filter((m) => m.active).map((m) => m.id));
       captureReportPhoto();
+      if (initialMode === 'pdf') {
+        generatePdfReport();
+      }
     }
-  }, [isOpen, initialMessage, teamMembers, captureReportPhoto]);
+  }, [
+    isOpen,
+    initialMode,
+    initialMessage,
+    pdfCoverMessage,
+    teamMembers,
+    captureReportPhoto,
+    generatePdfReport,
+  ]);
+
+  React.useEffect(() => {
+    if (isOpen && activeTab === 'pdf' && !pdfBlob && !isGeneratingPdf && !pdfError) {
+      generatePdfReport();
+    }
+  }, [isOpen, activeTab, pdfBlob, isGeneratingPdf, pdfError, generatePdfReport]);
 
   React.useEffect(() => {
     if (!isOpen) return;
@@ -628,9 +704,12 @@ const PortalWhatsAppModal: React.FC<PortalWhatsAppModalProps> = ({
     return () => window.removeEventListener('keydown', handleKey);
   }, [isOpen, onClose]);
 
+  const activeMessageText = activeTab === 'pdf' ? pdfMessageText : messageText;
+  const setActiveMessageText = activeTab === 'pdf' ? setPdfMessageText : setMessageText;
+
   const handleCopyText = async () => {
     try {
-      await navigator.clipboard.writeText(messageText);
+      await navigator.clipboard.writeText(activeMessageText);
       setCopiedText(true);
       setTimeout(() => setCopiedText(false), 2500);
     } catch (e) {
@@ -646,6 +725,51 @@ const PortalWhatsAppModal: React.FC<PortalWhatsAppModalProps> = ({
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
+  };
+
+  const triggerDownloadPdfBlob = React.useCallback((blob: Blob, name: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }, []);
+
+  const handleDownloadPdf = () => {
+    if (!pdfBlob) return;
+    triggerDownloadPdfBlob(pdfBlob, pdfFileName);
+    setPdfActionNote(`Downloaded "${pdfFileName}". Attach it in WhatsApp along with your message.`);
+  };
+
+  const handleSharePdfToWhatsApp = async () => {
+    if (!pdfBlob) return;
+    setPdfActionNote(null);
+    const pdfFile = new File([pdfBlob], pdfFileName, { type: 'application/pdf' });
+    if (
+      typeof navigator !== 'undefined' &&
+      'share' in navigator &&
+      navigator.canShare &&
+      navigator.canShare({ files: [pdfFile] })
+    ) {
+      try {
+        await navigator.share({
+          title: `${title} (${reportDate})`,
+          text: pdfMessageText,
+          files: [pdfFile],
+        });
+        setPdfActionNote('PDF report shared successfully via device share sheet.');
+        return;
+      } catch (err: any) {
+        if (err?.name === 'AbortError') return;
+      }
+    }
+    triggerDownloadPdfBlob(pdfBlob, pdfFileName);
+    setPdfActionNote(
+      `PDF downloaded (${pdfFileName}). Direct file attachment from browser is unavailable on this desktop browser — use any Chat / Send on WhatsApp button below and attach the downloaded PDF.`
+    );
   };
 
   const handleCopyPhoto = async () => {
@@ -712,13 +836,24 @@ const PortalWhatsAppModal: React.FC<PortalWhatsAppModalProps> = ({
     ]);
   };
 
+  const ensurePdfDownloadedOnWhatsAppOpen = () => {
+    if (activeTab === 'pdf' && pdfBlob) {
+      triggerDownloadPdfBlob(pdfBlob, pdfFileName);
+      setPdfActionNote(
+        `Downloaded "${pdfFileName}" so you can attach it directly in the opened WhatsApp chat.`
+      );
+    }
+  };
+
   const handleSendToAllSelected = () => {
     const selected = teamMembers.filter((m) => selectedMemberIds.includes(m.id));
     if (selected.length === 0) return;
 
+    ensurePdfDownloadedOnWhatsAppOpen();
+
     selected.forEach((member, index) => {
       setTimeout(() => {
-        const url = getWhatsAppUrl(member.phone, messageText);
+        const url = getWhatsAppUrl(member.phone, activeMessageText);
         window.open(url, '_blank', 'noopener,noreferrer');
       }, index * 800);
     });
@@ -750,11 +885,17 @@ const PortalWhatsAppModal: React.FC<PortalWhatsAppModalProps> = ({
         <div className="sticky top-0 z-20 flex items-center justify-between px-6 py-4 bg-emerald-600 text-white shrink-0 rounded-t-2xl">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-lg bg-white/20 flex items-center justify-center shadow-xs shrink-0">
-              <MessageSquare className="w-6 h-6 text-white" />
+              {activeTab === 'pdf' ? (
+                <FileText className="w-6 h-6 text-white" />
+              ) : (
+                <MessageSquare className="w-6 h-6 text-white" />
+              )}
             </div>
             <div>
               <h2 className="text-base sm:text-lg font-bold">{title}</h2>
-              <p className="text-xs text-emerald-100">{subtitle}</p>
+              <p className="text-xs text-emerald-100">
+                Report Date: {reportDate} · {subtitle}
+              </p>
             </div>
           </div>
           <button
@@ -767,147 +908,290 @@ const PortalWhatsAppModal: React.FC<PortalWhatsAppModalProps> = ({
           </button>
         </div>
 
-        <div className="p-5 sm:p-6 space-y-6 flex-1">
-          <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
-            <div>
-              <div className="flex items-center gap-2 text-emerald-800 font-semibold text-sm">
-                <Sparkles className="w-4 h-4 text-emerald-600" />
-                <span>Stock Report Ready to Send</span>
-              </div>
-              <p className="text-xs text-emerald-700 mt-0.5">
-                Copy the formatted summary or report snapshot, or send directly via WhatsApp below.
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={handleCopyText}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-800 bg-white border border-emerald-300 rounded-lg hover:bg-emerald-50 transition-colors cursor-pointer"
-              >
-                {copiedText ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-600" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" />
-                )}
-                <span>{copiedText ? 'Copied Message!' : 'Copy Message'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleCopyPhoto}
-                disabled={!photoDataUrl || isGeneratingPhoto}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 transition-colors disabled:opacity-50 cursor-pointer shadow-xs"
-              >
-                {copiedImage ? <Check className="w-3.5 h-3.5" /> : <Camera className="w-3.5 h-3.5" />}
-                <span>{copiedImage ? 'Copied Photo!' : 'Copy Photo'}</span>
-              </button>
-
-              {typeof navigator !== 'undefined' && 'share' in navigator && (
-                <button
-                  type="button"
-                  onClick={handleNativeShare}
-                  disabled={!photoDataUrl}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  <Share2 className="w-3.5 h-3.5 text-slate-600" />
-                  <span>Share</span>
-                </button>
-              )}
-            </div>
+        <div className="p-5 sm:p-6 space-y-5 flex-1">
+          {/* Format Switcher: Snapshot (Qty Only) vs PDF Report (Qty + All Serials) */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-1.5 bg-slate-100 border border-slate-200 rounded-xl">
+            <button
+              type="button"
+              onClick={() => setActiveTab('snapshot')}
+              className={`flex items-center justify-center gap-2 px-3 py-2.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                activeTab === 'snapshot'
+                  ? 'bg-white text-emerald-800 shadow-xs border border-emerald-300'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Camera className="w-4 h-4 shrink-0" />
+              <span>Snapshot + Qty Message (Quantity Only)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('pdf')}
+              className={`flex items-center justify-center gap-2 px-3 py-2.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                activeTab === 'pdf'
+                  ? 'bg-white text-indigo-800 shadow-xs border border-indigo-300'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <FileText className="w-4 h-4 shrink-0" />
+              <span>PDF Report (Quantities + All Serials)</span>
+            </button>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <div className="flex flex-col space-y-2">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
-                  <Camera className="w-3.5 h-3.5 text-blue-600" />
-                  <span>Report Snapshot Photo</span>
-                </span>
-                <div className="flex items-center gap-1.5 shrink-0">
+          {activeTab === 'snapshot' ? (
+            <>
+              <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div>
+                  <div className="flex items-center gap-2 text-emerald-800 font-semibold text-sm">
+                    <Sparkles className="w-4 h-4 text-emerald-600" />
+                    <span>Quantity-Focused Snapshot Ready ({reportDate})</span>
+                  </div>
+                  <p className="text-xs text-emerald-700 mt-0.5">
+                    Copy the quantity-only summary or snapshot image, or share directly to WhatsApp.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <button
                     type="button"
-                    onClick={() => setPreviewZoom((prev) => (prev === 'full' ? 'fit' : 'full'))}
-                    className="inline-flex items-center gap-1 text-[11px] text-slate-700 bg-white border border-slate-300 px-2 py-0.5 rounded hover:bg-slate-100 font-medium cursor-pointer"
+                    onClick={handleCopyText}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-800 bg-white border border-emerald-300 rounded-lg hover:bg-emerald-50 transition-colors cursor-pointer"
                   >
-                    {previewZoom === 'full' ? (
-                      <ZoomOut className="w-3 h-3 text-slate-600" />
+                    {copiedText ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-600" />
                     ) : (
-                      <ZoomIn className="w-3 h-3 text-slate-600" />
+                      <Copy className="w-3.5 h-3.5" />
                     )}
-                    <span>{previewZoom === 'full' ? 'Fit' : '100% Zoom'}</span>
+                    <span>{copiedText ? 'Copied Message!' : 'Copy Qty Message'}</span>
                   </button>
+
                   <button
                     type="button"
-                    onClick={captureReportPhoto}
-                    disabled={isGeneratingPhoto}
-                    className="text-[11px] text-blue-600 hover:text-blue-800 font-medium underline cursor-pointer"
+                    onClick={handleCopyPhoto}
+                    disabled={!photoDataUrl || isGeneratingPhoto}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-600 rounded-lg hover:bg-emerald-700 transition-colors disabled:opacity-50 cursor-pointer shadow-xs"
                   >
-                    {isGeneratingPhoto ? 'Refreshing...' : 'Re-capture'}
+                    {copiedImage ? <Check className="w-3.5 h-3.5" /> : <Camera className="w-3.5 h-3.5" />}
+                    <span>{copiedImage ? 'Copied Photo!' : 'Copy Snapshot'}</span>
                   </button>
-                  <span className="text-slate-300">·</span>
-                  <button
-                    type="button"
-                    onClick={handleDownloadPhoto}
-                    disabled={!photoDataUrl}
-                    className="inline-flex items-center gap-1 text-[11px] text-slate-600 hover:text-slate-900 font-medium cursor-pointer disabled:opacity-50"
-                  >
-                    <Download className="w-3 h-3" />
-                    <span>Download PNG</span>
-                  </button>
+
+                  {typeof navigator !== 'undefined' && 'share' in navigator && (
+                    <button
+                      type="button"
+                      onClick={handleNativeShare}
+                      disabled={!photoDataUrl}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <Share2 className="w-3.5 h-3.5 text-slate-600" />
+                      <span>Share</span>
+                    </button>
+                  )}
                 </div>
               </div>
 
-              <div className="relative border border-slate-300 bg-slate-50 rounded-lg overflow-hidden flex flex-col min-h-[240px] max-h-[340px]">
-                {isGeneratingPhoto ? (
-                  <div className="flex flex-col items-center justify-center flex-1 gap-2 p-6 text-slate-500">
-                    <div className="w-6 h-6 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin"></div>
-                    <span className="text-xs">Capturing report snapshot...</span>
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <div className="flex flex-col space-y-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
+                      <Camera className="w-3.5 h-3.5 text-blue-600" />
+                      <span>Quantity Snapshot Photo</span>
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewZoom((prev) => (prev === 'full' ? 'fit' : 'full'))}
+                        className="inline-flex items-center gap-1 text-[11px] text-slate-700 bg-white border border-slate-300 px-2 py-0.5 rounded hover:bg-slate-100 font-medium cursor-pointer"
+                      >
+                        {previewZoom === 'full' ? (
+                          <ZoomOut className="w-3 h-3 text-slate-600" />
+                        ) : (
+                          <ZoomIn className="w-3 h-3 text-slate-600" />
+                        )}
+                        <span>{previewZoom === 'full' ? 'Fit' : '100% Zoom'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={captureReportPhoto}
+                        disabled={isGeneratingPhoto}
+                        className="text-[11px] text-blue-600 hover:text-blue-800 font-medium underline cursor-pointer"
+                      >
+                        {isGeneratingPhoto ? 'Refreshing...' : 'Re-capture'}
+                      </button>
+                      <span className="text-slate-300">·</span>
+                      <button
+                        type="button"
+                        onClick={handleDownloadPhoto}
+                        disabled={!photoDataUrl}
+                        className="inline-flex items-center gap-1 text-[11px] text-slate-600 hover:text-slate-900 font-medium cursor-pointer disabled:opacity-50"
+                      >
+                        <Download className="w-3 h-3" />
+                        <span>Download PNG</span>
+                      </button>
+                    </div>
                   </div>
-                ) : photoDataUrl ? (
-                  <div className="w-full h-full p-2.5 overflow-x-auto overflow-y-auto bg-slate-100 flex flex-col items-start justify-start border border-slate-200 rounded">
-                    <img
-                      src={photoDataUrl}
-                      alt={title}
-                      className={`transition-all duration-150 block shadow-sm border border-slate-300 bg-white rounded ${
-                        previewZoom === 'full'
-                          ? 'min-w-[780px] w-full max-w-none h-auto object-contain cursor-zoom-out'
-                          : 'w-full max-w-full h-auto object-contain cursor-zoom-in'
-                      }`}
-                      onClick={() => setPreviewZoom((prev) => (prev === 'full' ? 'fit' : 'full'))}
-                    />
+
+                  <div className="relative border border-slate-300 bg-slate-50 rounded-lg overflow-hidden flex flex-col min-h-[240px] max-h-[340px]">
+                    {isGeneratingPhoto ? (
+                      <div className="flex flex-col items-center justify-center flex-1 gap-2 p-6 text-slate-500">
+                        <div className="w-6 h-6 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin"></div>
+                        <span className="text-xs">Capturing snapshot for {reportDate}...</span>
+                      </div>
+                    ) : photoDataUrl ? (
+                      <div className="w-full h-full p-2.5 overflow-x-auto overflow-y-auto bg-slate-100 flex flex-col items-start justify-start border border-slate-200 rounded">
+                        <img
+                          src={photoDataUrl}
+                          alt={title}
+                          className={`transition-all duration-150 block shadow-sm border border-slate-300 bg-white rounded ${
+                            previewZoom === 'full'
+                              ? 'min-w-[780px] w-full max-w-none h-auto object-contain cursor-zoom-out'
+                              : 'w-full max-w-full h-auto object-contain cursor-zoom-in'
+                          }`}
+                          onClick={() => setPreviewZoom((prev) => (prev === 'full' ? 'fit' : 'full'))}
+                        />
+                      </div>
+                    ) : (
+                      <div className="p-6 text-xs text-slate-400 text-center flex-1 flex items-center justify-center">
+                        Snapshot pending capture. Click Re-capture above.
+                      </div>
+                    )}
                   </div>
-                ) : (
-                  <div className="p-6 text-xs text-slate-400 text-center flex-1 flex items-center justify-center">
-                    Snapshot pending capture. Click Re-capture above.
+                </div>
+
+                <div className="flex flex-col space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
+                      <MessageSquare className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>Quantity-Focused WhatsApp Message</span>
+                    </span>
+                    <span className="text-[11px] text-slate-400 font-mono">
+                      {messageText.length} characters
+                    </span>
+                  </div>
+
+                  <textarea
+                    value={messageText}
+                    onChange={(e) => setMessageText(e.target.value)}
+                    rows={11}
+                    className="w-full p-3 font-mono text-xs text-slate-800 bg-[#e7f5e8]/40 border border-emerald-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/30 resize-none leading-relaxed"
+                    placeholder="Quantity-only WhatsApp report preview..."
+                  />
+                  <p className="text-[11px] text-slate-500">
+                    Strictly quantity-focused (no serial numbers). Adjust freely before sending.
+                  </p>
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-4 space-y-3">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2 text-indigo-950 font-extrabold text-sm">
+                      <FileText className="w-4 h-4 text-indigo-600 shrink-0" />
+                      <span>Full Date PDF Report ({reportDate}) — Qty + All Serials</span>
+                    </div>
+                    <p className="text-xs text-indigo-800">
+                      Includes opening/inward/outward/closing quantities, colour breakdowns, movements on{' '}
+                      <strong>{reportDate}</strong>, and all serial numbers present in stock.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={generatePdfReport}
+                      disabled={isGeneratingPdf}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-indigo-800 bg-white border border-indigo-300 rounded-lg hover:bg-indigo-100 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {isGeneratingPdf ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <FileText className="w-3.5 h-3.5" />
+                      )}
+                      <span>{isGeneratingPdf ? 'Building PDF...' : 'Re-generate PDF'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleDownloadPdf}
+                      disabled={!pdfBlob || isGeneratingPdf}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download PDF</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleSharePdfToWhatsApp}
+                      disabled={!pdfBlob || isGeneratingPdf}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-extrabold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg transition-colors shadow-xs cursor-pointer disabled:opacity-50"
+                    >
+                      <Share2 className="w-3.5 h-3.5" />
+                      <span>Share PDF to WhatsApp</span>
+                    </button>
+                  </div>
+                </div>
+
+                {isGeneratingPdf && (
+                  <div className="flex items-center gap-2 px-3 py-2 bg-white border border-indigo-200 rounded-lg text-xs text-indigo-800">
+                    <Loader2 className="w-4 h-4 animate-spin text-indigo-600 shrink-0" />
+                    <span>Preparing PDF report with all serial numbers for {reportDate}...</span>
+                  </div>
+                )}
+
+                {pdfError && (
+                  <div className="flex items-center gap-2 px-3 py-2 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-800 font-medium">
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                    <span>{pdfError}</span>
+                  </div>
+                )}
+
+                {!isGeneratingPdf && pdfBlob && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-white border border-emerald-200 rounded-lg text-xs">
+                    <div className="flex items-center gap-2 text-emerald-800 font-bold">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                      <span className="font-mono">{pdfFileName}</span>
+                    </div>
+                    <span className="text-[11px] font-mono text-slate-500">
+                      {(pdfBlob.size / 1024).toFixed(1)} KB · Ready to Share / Attach
+                    </span>
+                  </div>
+                )}
+
+                {pdfActionNote && (
+                  <div className="px-3 py-2 bg-emerald-50 border border-emerald-300 rounded-lg text-xs text-emerald-900 font-medium">
+                    {pdfActionNote}
                   </div>
                 )}
               </div>
-            </div>
 
-            <div className="flex flex-col space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
-                  <MessageSquare className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>WhatsApp Message Text</span>
-                </span>
-                <span className="text-[11px] text-slate-400 font-mono">
-                  {messageText.length} characters
-                </span>
+              <div className="flex flex-col space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
+                    <MessageSquare className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>PDF WhatsApp Cover Message</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCopyText}
+                    className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 hover:text-emerald-900 cursor-pointer"
+                  >
+                    {copiedText ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                    <span>{copiedText ? 'Copied!' : 'Copy Text'}</span>
+                  </button>
+                </div>
+                <textarea
+                  value={pdfMessageText}
+                  onChange={(e) => setPdfMessageText(e.target.value)}
+                  rows={6}
+                  className="w-full p-3 font-mono text-xs text-slate-800 bg-[#e7f5e8]/40 border border-emerald-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/30 resize-none leading-relaxed"
+                />
+                <p className="text-[11px] text-slate-500">
+                  Clicking Chat / Send on WhatsApp below automatically downloads the PDF so you can attach it immediately, or tap &quot;Share PDF to WhatsApp&quot; above on mobile.
+                </p>
               </div>
-
-              <textarea
-                value={messageText}
-                onChange={(e) => setMessageText(e.target.value)}
-                rows={11}
-                className="w-full p-3 font-mono text-xs text-slate-800 bg-[#e7f5e8]/40 border border-emerald-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/30 resize-none leading-relaxed"
-                placeholder="WhatsApp report preview..."
-              />
-              <p className="text-[11px] text-slate-500">
-                You can adjust this summary before sending it to your team on WhatsApp.
-              </p>
-            </div>
-          </div>
+            </>
+          )}
 
           <div className="space-y-3 pt-2 border-t border-slate-200">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -974,10 +1258,13 @@ const PortalWhatsAppModal: React.FC<PortalWhatsAppModalProps> = ({
                       </div>
 
                       <a
-                        href={getWhatsAppUrl(member.phone, messageText)}
+                        href={getWhatsAppUrl(member.phone, activeMessageText)}
                         target="_blank"
                         rel="noopener noreferrer"
-                        onClick={() => logDispatch(member.id, member.name, member.phone)}
+                        onClick={() => {
+                          ensurePdfDownloadedOnWhatsAppOpen();
+                          logDispatch(member.id, member.name, member.phone);
+                        }}
                         className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-emerald-700 bg-emerald-100/70 hover:bg-emerald-200/80 rounded transition-colors shrink-0 cursor-pointer"
                         title="Open WhatsApp chat with report prefilled"
                       >
@@ -1007,10 +1294,13 @@ const PortalWhatsAppModal: React.FC<PortalWhatsAppModalProps> = ({
               </div>
               {cleanCustomDigits.length >= 10 ? (
                 <a
-                  href={getWhatsAppUrl(customPhone, messageText)}
+                  href={getWhatsAppUrl(customPhone, activeMessageText)}
                   target="_blank"
                   rel="noopener noreferrer"
-                  onClick={() => logDispatch('custom', 'Direct Number', customPhone)}
+                  onClick={() => {
+                    ensurePdfDownloadedOnWhatsAppOpen();
+                    logDispatch('custom', 'Direct Number', customPhone);
+                  }}
                   className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg transition-colors shrink-0 cursor-pointer"
                 >
                   <Send className="w-3.5 h-3.5" />
@@ -1143,9 +1433,26 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
   const [branchSerialSearchQuery, setBranchSerialSearchQuery] = React.useState<string>('');
   const [insightFilter, setInsightFilter] = React.useState<'all' | 'battery' | 'charger' | 'vehicle'>('all');
   const [isItemInsightsExpanded, setIsItemInsightsExpanded] = React.useState<boolean>(false);
+  const [reportDate, setReportDate] = React.useState<string>(() => getIndianTodayDate());
   const [whatsAppReportScope, setWhatsAppReportScope] = React.useState<'combined' | 'branch' | null>(null);
+  const [whatsAppInitialMode, setWhatsAppInitialMode] = React.useState<'snapshot' | 'pdf'>('snapshot');
   const combinedSectionRef = React.useRef<HTMLElement>(null);
   const branchSectionRef = React.useRef<HTMLElement>(null);
+  const todayDateIST = getIndianTodayDate();
+  const isReportToday = reportDate === todayDateIST;
+
+  const handleSelectReportDate = React.useCallback((nextDDMMYYYY: string) => {
+    if (!nextDDMMYYYY || isAfterTodayIST(nextDDMMYYYY)) return;
+    setReportDate(nextDDMMYYYY);
+  }, []);
+
+  const openWhatsAppDispatch = React.useCallback(
+    (scope: 'combined' | 'branch', mode: 'snapshot' | 'pdf' = 'snapshot') => {
+      setWhatsAppInitialMode(mode);
+      setWhatsAppReportScope(scope);
+    },
+    []
+  );
   const visibleBranches = React.useMemo(() => {
     if (allowedBranchIds && allowedBranchIds.length > 0) {
       const filtered = BRANCHES.filter((b) => allowedBranchIds.includes(b.id));
@@ -1300,27 +1607,186 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
     onSelectBranch?.(branchId);
   };
 
+  const dateScopedCombinedSummary = React.useMemo(() => {
+    const byBranch: Record<
+      string,
+      BranchStockOverviewItem & {
+        isExactDate: boolean;
+        inwardUnits: number;
+        outwardUnits: number;
+      }
+    > = {};
+    let batteriesStd = 0;
+    let batteriesLeadAcid = 0;
+    let batteriesRepair = 0;
+    let batteriesService = 0;
+    let batteries = 0;
+    let chargers = 0;
+    let vehicles = 0;
+    let totalUnits = 0;
+    let anyExactOnDate = false;
+
+    visibleBranches.forEach((b) => {
+      const batSnap = getBranchRecordSnapshotAsOfDate(records, b.id, reportDate, columns);
+      const chgSnap = getBranchRecordSnapshotAsOfDate(
+        chargerLedgers,
+        b.id,
+        reportDate,
+        chargerColumns
+      );
+      const vehSnap = getBranchRecordSnapshotAsOfDate(
+        vehicleLedgers,
+        b.id,
+        reportDate,
+        vehicleColumns
+      );
+
+      const batTotals = batSnap.record ? calculateRecordTotals(batSnap.record, columns) : null;
+      const chgTotals = chgSnap.record
+        ? calculateRecordTotals(chgSnap.record, chargerColumns)
+        : null;
+      const vehTotals = vehSnap.record
+        ? calculateRecordTotals(vehSnap.record, vehicleColumns)
+        : null;
+
+      const bBatStd = Math.max(0, batTotals?.closingStockTotal || 0);
+      const bBatLead = Math.max(0, batTotals?.leadAcid.closing || 0);
+      const bBatRepair = Math.max(0, batTotals?.repair.closing || 0);
+      const bBatService = Math.max(0, batTotals?.service.closing || 0);
+      const bBat = bBatStd + bBatLead + bBatRepair + bBatService;
+
+      const fallbackBranch = isReportToday ? stockSummary?.byBranch[b.id] : undefined;
+      const bChg = chgSnap.record
+        ? Math.max(
+            0,
+            (chgTotals?.closingStockTotal || 0) +
+              (chgTotals?.repair.closing || 0) +
+              (chgTotals?.service.closing || 0)
+          )
+        : fallbackBranch?.chargers ?? 0;
+
+      const bVeh = vehSnap.record
+        ? Math.max(
+            0,
+            (vehTotals?.closingStockTotal || 0) +
+              (vehTotals?.repair.closing || 0) +
+              (vehTotals?.service.closing || 0)
+          )
+        : fallbackBranch?.vehicles ?? 0;
+
+      const bTot = bBat + bChg + bVeh;
+      const isExactDate = batSnap.isExactDate || chgSnap.isExactDate || vehSnap.isExactDate;
+      if (isExactDate) anyExactOnDate = true;
+
+      const inwardUnits =
+        (batSnap.isExactDate
+          ? Math.max(0, batTotals?.inStockTotal || 0) +
+            Math.max(0, batTotals?.repair.in || 0) +
+            Math.max(0, batTotals?.service.in || 0) +
+            Math.max(0, batTotals?.leadAcid.in || 0)
+          : 0) +
+        (chgSnap.isExactDate
+          ? Math.max(0, chgTotals?.inStockTotal || 0) +
+            Math.max(0, chgTotals?.repair.in || 0) +
+            Math.max(0, chgTotals?.service.in || 0)
+          : 0) +
+        (vehSnap.isExactDate
+          ? Math.max(0, vehTotals?.inStockTotal || 0) +
+            Math.max(0, vehTotals?.repair.in || 0) +
+            Math.max(0, vehTotals?.service.in || 0)
+          : 0);
+
+      const outwardUnits =
+        (batSnap.isExactDate
+          ? Math.abs(batTotals?.outStockTotal || 0) +
+            Math.abs(batTotals?.repair.out || 0) +
+            Math.abs(batTotals?.service.out || 0) +
+            Math.abs(batTotals?.leadAcid.out || 0)
+          : 0) +
+        (chgSnap.isExactDate
+          ? Math.abs(chgTotals?.outStockTotal || 0) +
+            Math.abs(chgTotals?.repair.out || 0) +
+            Math.abs(chgTotals?.service.out || 0)
+          : 0) +
+        (vehSnap.isExactDate
+          ? Math.abs(vehTotals?.outStockTotal || 0) +
+            Math.abs(vehTotals?.repair.out || 0) +
+            Math.abs(vehTotals?.service.out || 0)
+          : 0);
+
+      batteriesStd += bBatStd;
+      batteriesLeadAcid += bBatLead;
+      batteriesRepair += bBatRepair;
+      batteriesService += bBatService;
+      batteries += bBat;
+      chargers += bChg;
+      vehicles += bVeh;
+      totalUnits += bTot;
+
+      byBranch[b.id] = {
+        branchId: b.id,
+        latestDate: batSnap.sourceDate || chgSnap.sourceDate || vehSnap.sourceDate || null,
+        batteriesStd: bBatStd,
+        batteriesLeadAcid: bBatLead,
+        batteriesRepair: bBatRepair,
+        batteriesService: bBatService,
+        batteries: bBat,
+        chargers: bChg,
+        vehicles: bVeh,
+        totalUnits: bTot,
+        isExactDate,
+        inwardUnits,
+        outwardUnits,
+      };
+    });
+
+    const getFactoryCompClosing = (ledMap: Record<string, DayRecord>, cols: BatteryColumn[]) => {
+      if (!visibleBranchIdSet.has(FACTORY_BRANCH_ID)) return 0;
+      const snap = getBranchRecordSnapshotAsOfDate(ledMap, FACTORY_BRANCH_ID, reportDate, cols);
+      if (!snap.record) return 0;
+      const t = calculateRecordTotals(snap.record, cols);
+      return Math.max(0, (t.closingStockTotal || 0) + (t.repair.closing || 0) + (t.service.closing || 0));
+    };
+
+    return {
+      byBranch,
+      anyExactOnDate,
+      combined: {
+        batteriesStd,
+        batteriesLeadAcid,
+        batteriesRepair,
+        batteriesService,
+        batteries,
+        chargers,
+        vehicles,
+        chassis: getFactoryCompClosing(chassisLedgers, chassisColumns),
+        motors: getFactoryCompClosing(motorLedgers, motorColumns),
+        controllers: getFactoryCompClosing(controllerLedgers, controllerColumns),
+        totalUnits,
+      },
+    };
+  }, [
+    visibleBranches,
+    visibleBranchIdSet,
+    reportDate,
+    isReportToday,
+    stockSummary,
+    records,
+    columns,
+    chargerLedgers,
+    chargerColumns,
+    vehicleLedgers,
+    vehicleColumns,
+    chassisLedgers,
+    chassisColumns,
+    motorLedgers,
+    motorColumns,
+    controllerLedgers,
+    controllerColumns,
+  ]);
+
   const selectedBranchInsights = React.useMemo(() => {
     const branchId = selectedBranch.id;
-
-    const getLatestRecForBranch = (ledgerMap: Record<string, DayRecord>): DayRecord | null => {
-      let best: DayRecord | null = null;
-      let bestIso = '';
-      let bestMod = '';
-      for (const [k, rec] of Object.entries(ledgerMap || {})) {
-        if (!rec || !rec.date) continue;
-        const parsed = parseBatteryRecordKey(k);
-        if ((rec.branchId || parsed.branchId || DEFAULT_BRANCH_ID) !== branchId) continue;
-        const iso = toISODateString(rec.date) || '';
-        const mod = String(rec.lastModified || '');
-        if (!best || iso > bestIso || (iso === bestIso && mod >= bestMod)) {
-          best = rec;
-          bestIso = iso;
-          bestMod = mod;
-        }
-      }
-      return best;
-    };
 
     const buildCategoryInsights = (
       cat: 'battery' | 'charger' | 'vehicle' | 'chassis' | 'motor' | 'controller',
@@ -1328,7 +1794,8 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
       cols: BatteryColumn[],
       serMap: Record<string, BatterySerialItem>
     ) => {
-      const latestRec = getLatestRecForBranch(ledgerMap);
+      const snap = getBranchRecordSnapshotAsOfDate(ledgerMap, branchId, reportDate, cols);
+      const latestRec = snap.record;
       const totals = latestRec ? calculateRecordTotals(latestRec, cols) : null;
       const mainCols =
         cat === 'battery' ? cols.filter((c) => !isStandaloneBatteryColumn(c)) : cols;
@@ -1411,7 +1878,8 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
 
       return {
         category: cat,
-        latestDate: latestRec?.date || null,
+        latestDate: snap.sourceDate,
+        isExactDate: snap.isExactDate,
         openingTotal,
         inwardTotal,
         outwardTotal,
@@ -1468,6 +1936,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
     const totalTrackedInStockSerials = primaryList.reduce((s, c) => s + c.inStockSerials, 0);
     const latestDate =
       battery?.latestDate || vehicle?.latestDate || charger?.latestDate || null;
+    const hasExactDateEntry = primaryList.some((c) => Boolean((c as any).isExactDate));
 
     let topModel: { name: string; closing: number; categoryLabel: string } | null = null;
     primaryList.forEach((catData) => {
@@ -1497,11 +1966,13 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
       totalRepairAndService,
       totalTrackedInStockSerials,
       latestDate,
+      hasExactDateEntry,
       topModel: topModel as { name: string; closing: number; categoryLabel: string } | null,
       zeroStockAlerts,
     };
   }, [
     selectedBranch.id,
+    reportDate,
     visibleCategories,
     records,
     columns,
@@ -1629,11 +2100,11 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                   </div>
                   <div className="flex items-center gap-2 flex-wrap">
                     <div className="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-bold font-mono tabular-nums">
-                      Combined Stock: {stockSummary.combined.totalUnits} units
+                      Combined Stock ({reportDate}): {dateScopedCombinedSummary.combined.totalUnits} units
                     </div>
                     <button
                       type="button"
-                      onClick={() => setWhatsAppReportScope('combined')}
+                      onClick={() => openWhatsAppDispatch('combined', 'snapshot')}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
                       title="Send Combined All-Branches Stock Report to WhatsApp"
                     >
@@ -1792,6 +2263,82 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
               </div>
 
               <div className="p-4 sm:p-5 space-y-5">
+                {/* Report Date Selector & Quantity Snapshot / All-Serials PDF WhatsApp Dispatch */}
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                  <div className="flex items-center flex-wrap gap-2">
+                    <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-xs font-bold text-slate-800">
+                      <Calendar className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                      <span>Report Date:</span>
+                      <span className="font-mono text-slate-950">{reportDate}</span>
+                    </div>
+                    <div data-no-snapshot="true" className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => handleSelectReportDate(addDaysToDateString(reportDate, -1))}
+                        className="p-1.5 rounded-lg bg-white border border-slate-200 text-slate-600 hover:text-slate-900 hover:bg-slate-100 cursor-pointer"
+                        title="Previous Date"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" />
+                      </button>
+                      <input
+                        type="date"
+                        max={getIndianTodayISODate()}
+                        value={toISODateString(reportDate)}
+                        onChange={(e) => {
+                          const ddmm = fromISODateString(e.target.value);
+                          if (ddmm) handleSelectReportDate(ddmm);
+                        }}
+                        aria-label="Select combined report date"
+                        className="text-xs font-mono font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg px-2 py-1 cursor-pointer focus:outline-none focus:border-blue-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleSelectReportDate(addDaysToDateString(reportDate, 1))}
+                        disabled={isReportToday}
+                        className="p-1.5 rounded-lg bg-white border border-slate-200 text-slate-600 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                        title={isReportToday ? 'Already at today' : 'Next Date'}
+                      >
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                      {!isReportToday && (
+                        <button
+                          type="button"
+                          onClick={() => handleSelectReportDate(todayDateIST)}
+                          className="px-2.5 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 text-[11px] font-bold cursor-pointer"
+                        >
+                          Today
+                        </button>
+                      )}
+                    </div>
+                    <span className="text-[11px] text-slate-500 font-medium">
+                      {dateScopedCombinedSummary.anyExactOnDate
+                        ? `Showing stock & movements as of ${reportDate}`
+                        : `Carried-forward closing balance as of ${reportDate}`}
+                    </span>
+                  </div>
+
+                  <div data-no-snapshot="true" className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => openWhatsAppDispatch('combined', 'snapshot')}
+                      className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
+                      title={`Share quantity-focused snapshot for ${reportDate} on WhatsApp`}
+                    >
+                      <Camera className="w-3.5 h-3.5 shrink-0" />
+                      <span>Share Snapshot (WhatsApp)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openWhatsAppDispatch('combined', 'pdf')}
+                      className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
+                      title={`Generate & send PDF report (includes all serials + quantities) for ${reportDate} on WhatsApp`}
+                    >
+                      <FileText className="w-3.5 h-3.5 shrink-0" />
+                      <span>PDF Report (With Serials)</span>
+                    </button>
+                  </div>
+                </div>
+
                 {/* 3 Combined Category Totals (Interactive Buttons) */}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
                   <div
@@ -1816,14 +2363,14 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                       </div>
                     </div>
                     <div className="text-3xl font-black text-slate-900 font-mono tabular-nums mt-2">
-                      {stockSummary.combined.batteries}
+                      {dateScopedCombinedSummary.combined.batteries}
                     </div>
                     <div className="mt-1 flex items-center justify-between gap-2">
                       <span className="text-[11px] text-slate-600 font-medium tabular-nums">
-                        Std {stockSummary.combined.batteriesStd} · Lead Acid{' '}
-                        {stockSummary.combined.batteriesLeadAcid} · Repair{' '}
-                        {stockSummary.combined.batteriesRepair} · Service{' '}
-                        {stockSummary.combined.batteriesService}
+                        Std {dateScopedCombinedSummary.combined.batteriesStd} · Lead Acid{' '}
+                        {dateScopedCombinedSummary.combined.batteriesLeadAcid} · Repair{' '}
+                        {dateScopedCombinedSummary.combined.batteriesRepair} · Service{' '}
+                        {dateScopedCombinedSummary.combined.batteriesService}
                       </span>
                       <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-blue-700 group-hover:translate-x-0.5 transition-transform shrink-0">
                         <span>Details</span>
@@ -1854,7 +2401,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                       </div>
                     </div>
                     <div className="text-3xl font-black text-slate-900 font-mono tabular-nums mt-2">
-                      {stockSummary.combined.chargers}
+                      {dateScopedCombinedSummary.combined.chargers}
                     </div>
                     <div className="mt-1 flex items-center justify-between gap-2">
                       <span className="text-[11px] text-slate-600 font-medium tabular-nums">
@@ -1889,7 +2436,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                       </div>
                     </div>
                     <div className="text-3xl font-black text-slate-900 font-mono tabular-nums mt-2">
-                      {stockSummary.combined.vehicles}
+                      {dateScopedCombinedSummary.combined.vehicles}
                     </div>
                     <div className="mt-1 flex items-center justify-between gap-2">
                       <span className="text-[11px] text-slate-600 font-medium tabular-nums">
@@ -1931,7 +2478,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                             </div>
                           </div>
                           <span className="text-lg font-extrabold text-slate-900 font-mono tabular-nums shrink-0">
-                            {stockSummary.combined.chassis}
+                            {dateScopedCombinedSummary.combined.chassis}
                           </span>
                         </div>
                       )}
@@ -1955,7 +2502,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                             </div>
                           </div>
                           <span className="text-lg font-extrabold text-slate-900 font-mono tabular-nums shrink-0">
-                            {stockSummary.combined.motors}
+                            {dateScopedCombinedSummary.combined.motors}
                           </span>
                         </div>
                       )}
@@ -1979,7 +2526,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                             </div>
                           </div>
                           <span className="text-lg font-extrabold text-slate-900 font-mono tabular-nums shrink-0">
-                            {stockSummary.combined.controllers}
+                            {dateScopedCombinedSummary.combined.controllers}
                           </span>
                         </div>
                       )}
@@ -1994,17 +2541,17 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                       <thead>
                         <tr className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
                           <th className="py-2.5 px-3 text-left">Branch</th>
-                          <th className="py-2.5 px-3 text-left">Latest Date</th>
+                          <th className="py-2.5 px-3 text-left">As Of Date</th>
                           <th className="py-2.5 px-3 text-right text-blue-900">Batteries</th>
                           <th className="py-2.5 px-3 text-right text-amber-900">Chargers</th>
                           <th className="py-2.5 px-3 text-right text-emerald-900">Vehicles</th>
                           <th className="py-2.5 px-3 text-right">Total Stock</th>
-                          <th className="py-2.5 px-3 text-right">Action</th>
+                          <th data-no-snapshot="true" className="py-2.5 px-3 text-right">Action</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 tabular-nums">
                         {visibleBranches.map((branch) => {
-                          const row = stockSummary.byBranch[branch.id];
+                          const row = dateScopedCombinedSummary.byBranch[branch.id];
                           return (
                             <tr
                               key={`summary-${branch.id}`}
@@ -2015,7 +2562,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                                 {branch.name}
                               </td>
                               <td className="py-2.5 px-3 font-mono text-slate-600 whitespace-nowrap">
-                                {row?.latestDate || '—'}
+                                {row?.isExactDate ? reportDate : row?.latestDate ? `${row.latestDate} (Carry)` : '—'}
                               </td>
                               <td className="py-2.5 px-3 text-right font-mono font-bold text-blue-900">
                                 {row?.batteries ?? 0}
@@ -2029,7 +2576,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                               <td className="py-2.5 px-3 text-right font-mono font-extrabold text-slate-900">
                                 {row?.totalUnits ?? 0}
                               </td>
-                              <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                              <td data-no-snapshot="true" className="py-2.5 px-3 text-right whitespace-nowrap">
                                 <button
                                   type="button"
                                   onClick={(e) => {
@@ -2049,21 +2596,21 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                       <tfoot>
                         <tr className="bg-slate-900 text-white font-bold tabular-nums border-t-2 border-slate-700">
                           <td className="py-2.5 px-3 whitespace-nowrap" colSpan={2}>
-                            Combined Total ({visibleBranches.length} Branches)
+                            Combined Total ({visibleBranches.length} Branches) · {reportDate}
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono text-blue-300">
-                            {stockSummary.combined.batteries}
+                            {dateScopedCombinedSummary.combined.batteries}
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono text-amber-300">
-                            {stockSummary.combined.chargers}
+                            {dateScopedCombinedSummary.combined.chargers}
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono text-emerald-300">
-                            {stockSummary.combined.vehicles}
+                            {dateScopedCombinedSummary.combined.vehicles}
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono text-white">
-                            {stockSummary.combined.totalUnits}
+                            {dateScopedCombinedSummary.combined.totalUnits}
                           </td>
-                          <td className="py-2.5 px-3 text-right text-[11px] text-slate-300">
+                          <td data-no-snapshot="true" className="py-2.5 px-3 text-right text-[11px] text-slate-300">
                             All Stock
                           </td>
                         </tr>
@@ -2240,11 +2787,11 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
                 </div>
                 <div className="flex items-center gap-2 flex-wrap">
                   <div className="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-bold font-mono tabular-nums">
-                    {selectedBranch.shortName} Stock: {selectedBranchInsights.totalUnits} units
+                    {selectedBranch.shortName} Stock ({reportDate}): {selectedBranchInsights.totalUnits} units
                   </div>
                   <button
                     type="button"
-                    onClick={() => setWhatsAppReportScope('branch')}
+                    onClick={() => openWhatsAppDispatch('branch', 'snapshot')}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
                     title={`Send ${selectedBranch.shortName} Stock Report to WhatsApp`}
                   >
@@ -2350,6 +2897,84 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
             </div>
 
             <div className="p-4 sm:p-5 space-y-5">
+              {/* Report Date Selector & Quantity Snapshot / All-Serials PDF WhatsApp Dispatch */}
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="flex items-center flex-wrap gap-2">
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-xs font-bold text-slate-800">
+                    <Calendar className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    <span>Report Date:</span>
+                    <span className="font-mono text-slate-950">{reportDate}</span>
+                  </div>
+                  <div data-no-snapshot="true" className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => handleSelectReportDate(addDaysToDateString(reportDate, -1))}
+                      className="p-1.5 rounded-lg bg-white border border-slate-200 text-slate-600 hover:text-slate-900 hover:bg-slate-100 cursor-pointer"
+                      title="Previous Date"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <input
+                      type="date"
+                      max={getIndianTodayISODate()}
+                      value={toISODateString(reportDate)}
+                      onChange={(e) => {
+                        const ddmm = fromISODateString(e.target.value);
+                        if (ddmm) handleSelectReportDate(ddmm);
+                      }}
+                      aria-label={`Select report date for ${selectedBranch.shortName}`}
+                      className="text-xs font-mono font-semibold text-slate-800 bg-white border border-slate-300 rounded-lg px-2 py-1 cursor-pointer focus:outline-none focus:border-blue-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleSelectReportDate(addDaysToDateString(reportDate, 1))}
+                      disabled={isReportToday}
+                      className="p-1.5 rounded-lg bg-white border border-slate-200 text-slate-600 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                      title={isReportToday ? 'Already at today' : 'Next Date'}
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                    {!isReportToday && (
+                      <button
+                        type="button"
+                        onClick={() => handleSelectReportDate(todayDateIST)}
+                        className="px-2.5 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 text-[11px] font-bold cursor-pointer"
+                      >
+                        Today
+                      </button>
+                    )}
+                  </div>
+                  <span className="text-[11px] text-slate-500 font-medium">
+                    {selectedBranchInsights.hasExactDateEntry
+                      ? `Exact register entries on ${reportDate}`
+                      : selectedBranchInsights.latestDate
+                      ? `Carried forward from ${selectedBranchInsights.latestDate}`
+                      : `No records up to ${reportDate}`}
+                  </span>
+                </div>
+
+                <div data-no-snapshot="true" className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => openWhatsAppDispatch('branch', 'snapshot')}
+                    className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
+                    title={`Share quantity-focused snapshot for ${selectedBranch.shortName} (${reportDate}) on WhatsApp`}
+                  >
+                    <Camera className="w-3.5 h-3.5 shrink-0" />
+                    <span>Share Snapshot (WhatsApp)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openWhatsAppDispatch('branch', 'pdf')}
+                    className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
+                    title={`Generate & send PDF report (includes all serials + quantities) for ${selectedBranch.shortName} (${reportDate}) on WhatsApp`}
+                  >
+                    <FileText className="w-3.5 h-3.5 shrink-0" />
+                    <span>PDF Report (With Serials)</span>
+                  </button>
+                </div>
+              </div>
+
               {/* Branch-Only Category Total KPI Cards */}
               {selectedBranchInsights.primaryList.length > 0 && (
                 <div
@@ -3472,7 +4097,6 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
   );
 
   const buildCombinedWhatsAppMessage = (): string => {
-    if (!stockSummary) return '';
     const factoryCats = visibleBranchIdSet.has(FACTORY_BRANCH_ID)
       ? getCategoriesForBranch(FACTORY_BRANCH_ID)
       : [];
@@ -3482,50 +4106,69 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
       factoryCats.includes('controller');
 
     const lines: string[] = [
-      `📊 *COMBINED STOCK REPORT (${visibleBranches.length} BRANCHES)*`,
-      `📅 *Date:* ${getIndianTodayDate()}`,
+      `📊 *COMBINED STOCK SNAPSHOT — QUANTITY SUMMARY (${visibleBranches.length} BRANCHES)*`,
+      `📅 *Report Date:* ${reportDate}`,
       `━━━━━━━━━━━━━━━━━━━━━━━━━`,
-      `⚡ *COMBINED TOTAL STOCK:* *${stockSummary.combined.totalUnits}* units`,
-      `  • *Batteries:* *${stockSummary.combined.batteries}* (Std ${stockSummary.combined.batteriesStd} | Lead Acid ${stockSummary.combined.batteriesLeadAcid} | Repair ${stockSummary.combined.batteriesRepair} | Service ${stockSummary.combined.batteriesService})`,
-      `  • *Chargers:* *${stockSummary.combined.chargers}*`,
-      `  • *Vehicles:* *${stockSummary.combined.vehicles}*`,
+      `⚡ *COMBINED TOTAL STOCK:* *${dateScopedCombinedSummary.combined.totalUnits}* units`,
+      `  • *Batteries:* *${dateScopedCombinedSummary.combined.batteries}* (Std ${dateScopedCombinedSummary.combined.batteriesStd} | Lead Acid ${dateScopedCombinedSummary.combined.batteriesLeadAcid} | Repair ${dateScopedCombinedSummary.combined.batteriesRepair} | Service ${dateScopedCombinedSummary.combined.batteriesService})`,
+      `  • *Chargers:* *${dateScopedCombinedSummary.combined.chargers}*`,
+      `  • *Vehicles:* *${dateScopedCombinedSummary.combined.vehicles}*`,
     ];
 
     if (showFactoryComponents) {
       lines.push(
-        `  • *Factory Components:* Chassis *${stockSummary.combined.chassis}* | Motor *${stockSummary.combined.motors}* | Controller *${stockSummary.combined.controllers}*`
+        `  • *Factory Components:* Chassis *${dateScopedCombinedSummary.combined.chassis}* | Motor *${dateScopedCombinedSummary.combined.motors}* | Controller *${dateScopedCombinedSummary.combined.controllers}*`
       );
     }
 
-    lines.push(``, `🏢 *BRANCH-BY-BRANCH BREAKDOWN:*`);
+    lines.push(``, `🏢 *BRANCH-BY-BRANCH QUANTITIES:*`);
     visibleBranches.forEach((b) => {
-      const row = stockSummary.byBranch[b.id];
-      const dateSuffix = row?.latestDate ? ` _(${row.latestDate})_` : '';
+      const row = dateScopedCombinedSummary.byBranch[b.id];
+      const movParts: string[] = [];
+      if (row && row.inwardUnits > 0) movParts.push(`+${row.inwardUnits} In`);
+      if (row && row.outwardUnits > 0) movParts.push(`-${row.outwardUnits} Out`);
+      const movSuffix = movParts.length > 0 ? ` [${movParts.join(', ')}]` : '';
       lines.push(
-        `  • *${b.shortName}:* *${row?.totalUnits ?? 0}* units (Bat: ${row?.batteries ?? 0}, Chg: ${row?.chargers ?? 0}, Veh: ${row?.vehicles ?? 0})${dateSuffix}`
+        `  • *${b.shortName}:* *${row?.totalUnits ?? 0}* units (Bat: ${row?.batteries ?? 0}, Chg: ${row?.chargers ?? 0}, Veh: ${row?.vehicles ?? 0})${movSuffix}`
       );
     });
 
     lines.push(
       `━━━━━━━━━━━━━━━━━━━━━━━━━`,
-      `📷 *Combined report snapshot photo ready.*`,
-      `⏱ _Updated at: ${getIndianCurrentTime()}_`
+      `📷 *Quantity-only snapshot image ready.*`,
+      `⏱ _Generated at: ${getIndianCurrentTime()}_`
     );
 
     return lines.join('\n');
   };
 
+  const buildCombinedPdfCoverMessage = (): string => {
+    const lines: string[] = [
+      `📄 *COMBINED STOCK PDF REPORT (QTY + ALL SERIALS)*`,
+      `📅 *Report Date:* ${reportDate}`,
+      `🏢 *Scope:* ${visibleBranches.length} Branches`,
+      `⚡ *Total Closing Stock:* *${dateScopedCombinedSummary.combined.totalUnits}* units (Batteries: ${dateScopedCombinedSummary.combined.batteries}, Chargers: ${dateScopedCombinedSummary.combined.chargers}, Vehicles: ${dateScopedCombinedSummary.combined.vehicles})`,
+      ``,
+      `📎 _Please find the attached PDF report containing full model/branch quantities, date movements, and all present serial numbers as of ${reportDate}._`,
+    ];
+    return lines.join('\n');
+  };
+
   const buildBranchWhatsAppMessage = (): string => {
     const lines: string[] = [
-      `📊 *BRANCH STOCK REPORT — ${selectedBranch.name}*`,
-      `📅 *Date:* ${selectedBranchInsights.latestDate || getIndianTodayDate()}`,
+      `📊 *BRANCH STOCK SNAPSHOT — ${selectedBranch.name}*`,
+      `📅 *Report Date:* ${reportDate}`,
       `━━━━━━━━━━━━━━━━━━━━━━━━━`,
       `⚡ *TOTAL STOCK IN ${selectedBranch.shortName.toUpperCase()}:* *${selectedBranchInsights.totalUnits}* units`,
     ];
 
     selectedBranchInsights.primaryList.forEach((catData) => {
       const catLabel = getCategoryMeta(catData.category).label;
-      lines.push(``, `📦 *${catLabel.toUpperCase()}:* *${catData.totalClosing}* units`);
+      const moveNote =
+        catData.inwardTotal > 0 || catData.outwardTotal > 0
+          ? ` _(Open: ${catData.openingTotal} | +${catData.inwardTotal} In | -${catData.outwardTotal} Out)_`
+          : '';
+      lines.push(``, `📦 *${catLabel.toUpperCase()}:* *${catData.totalClosing}* units${moveNote}`);
       const nonZeroModels = catData.models.filter((m) => m.closing > 0);
       if (nonZeroModels.length > 0) {
         nonZeroModels.forEach((m) => {
@@ -3575,22 +4218,45 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
 
     lines.push(
       `━━━━━━━━━━━━━━━━━━━━━━━━━`,
-      `📷 *Branch report snapshot photo ready.*`,
-      `⏱ _Updated at: ${getIndianCurrentTime()}_`
+      `📷 *Quantity-only snapshot image ready.*`,
+      `⏱ _Generated at: ${getIndianCurrentTime()}_`
     );
 
     return lines.join('\n');
   };
 
+  const buildBranchPdfCoverMessage = (): string => {
+    const summaryParts = selectedBranchInsights.primaryList.map(
+      (c) => `${getCategoryMeta(c.category).label}: ${c.totalClosing}`
+    );
+    const lines: string[] = [
+      `📄 *BRANCH STOCK PDF REPORT — ${selectedBranch.name}*`,
+      `📅 *Report Date:* ${reportDate}`,
+      `⚡ *Total Closing Stock:* *${selectedBranchInsights.totalUnits}* units${summaryParts.length > 0 ? ` (${summaryParts.join(', ')})` : ''}`,
+      ``,
+      `📎 _Please find the attached PDF report containing full quantities, date movements, and all serial numbers for ${selectedBranch.shortName} as of ${reportDate}._`,
+    ];
+    return lines.join('\n');
+  };
+
   const whatsAppModal =
-    whatsAppReportScope === 'combined' && stockSummary ? (
+    whatsAppReportScope === 'combined' ? (
       <PortalWhatsAppModal
         isOpen={true}
         onClose={() => setWhatsAppReportScope(null)}
-        title="Send Combined Stock Report to WhatsApp"
-        subtitle={`All ${visibleBranches.length} accessible branches · Total: ${stockSummary.combined.totalUnits} units`}
+        title="Combined Stock Report — WhatsApp Dispatch"
+        subtitle={`All ${visibleBranches.length} accessible branches · Total: ${dateScopedCombinedSummary.combined.totalUnits} units`}
+        initialMode={whatsAppInitialMode}
+        reportDate={reportDate}
+        pdfScope="combined"
+        pdfCategories={
+          allowedCategories && allowedCategories.length > 0
+            ? allowedCategories
+            : ALL_FACTORY_CATEGORIES
+        }
         initialMessage={buildCombinedWhatsAppMessage()}
-        downloadFilename={`Combined_Stock_Report_${getIndianTodayDate()}.png`}
+        pdfCoverMessage={buildCombinedPdfCoverMessage()}
+        downloadFilename={`Combined_Stock_Snapshot_${reportDate}.png`}
         teamMembers={teamMembers}
         captureNodeRef={combinedSectionRef}
       />
@@ -3598,10 +4264,16 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
       <PortalWhatsAppModal
         isOpen={true}
         onClose={() => setWhatsAppReportScope(null)}
-        title={`Send ${selectedBranch.shortName} Stock Report to WhatsApp`}
+        title={`${selectedBranch.shortName} Stock Report — WhatsApp Dispatch`}
         subtitle={`${selectedBranch.name} · Total: ${selectedBranchInsights.totalUnits} units`}
+        initialMode={whatsAppInitialMode}
+        reportDate={reportDate}
+        pdfScope="branch"
+        pdfBranchId={selectedBranch.id}
+        pdfCategories={visibleCategories}
         initialMessage={buildBranchWhatsAppMessage()}
-        downloadFilename={`${selectedBranch.shortName.replace(/\s+/g, '_')}_Stock_Report_${selectedBranchInsights.latestDate || getIndianTodayDate()}.png`}
+        pdfCoverMessage={buildBranchPdfCoverMessage()}
+        downloadFilename={`${selectedBranch.shortName.replace(/\s+/g, '_')}_Stock_Snapshot_${reportDate}.png`}
         teamMembers={teamMembers}
         captureNodeRef={branchSectionRef}
       />
@@ -3612,6 +4284,7 @@ export const BranchCategoryPortal: React.FC<BranchCategoryPortalProps> = ({
       isOpen={Boolean(selectedDetailCategory)}
       onClose={() => setSelectedDetailCategory(null)}
       category={selectedDetailCategory}
+      reportDate={reportDate}
       branches={viewStep === 'categories' ? [selectedBranch] : visibleBranches}
       records={records}
       chargerLedgers={chargerLedgers}

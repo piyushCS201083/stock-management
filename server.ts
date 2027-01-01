@@ -97,6 +97,7 @@ import {
   exportFullDatabaseExcelBuffer,
   exportFullSerialHistoryExcelBuffer,
   exportFullDatabasePdfBuffer,
+  exportDateScopedPdfBuffer,
   triggerCloudSpaceBackupNow,
   restoreFullDatabaseSnapshot,
   getResetEpoch,
@@ -5295,6 +5296,94 @@ app.get('/api/cloud/pdf/export', requireAdmin, async (req, res) => {
     res.send(pdfBuffer);
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Date-Scoped Branch / Combined Stock PDF Report (Quantities + Date Movements + All Serials)
+app.get('/api/reports/date-pdf', requireBranchAccess, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+  try {
+    const access = req.branchAccess!;
+    const rawDate = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+    let reportDate = '';
+    if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+      const [y, m, d] = rawDate.split('-');
+      reportDate = `${d}-${m}-${y}`;
+    } else if (/^\d{2}-\d{2}-\d{4}$/.test(rawDate)) {
+      reportDate = rawDate;
+    } else {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Kolkata',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).formatToParts(new Date());
+      const y = parts.find((p) => p.type === 'year')?.value || '2026';
+      const m = parts.find((p) => p.type === 'month')?.value || '01';
+      const d = parts.find((p) => p.type === 'day')?.value || '01';
+      reportDate = `${d}-${m}-${y}`;
+    }
+
+    const scope: 'combined' | 'branch' =
+      String(req.query.scope || '').toLowerCase() === 'branch' ? 'branch' : 'combined';
+    const requestedBranchId =
+      typeof req.query.branchId === 'string' ? req.query.branchId.trim() : '';
+
+    const allowedBranchIds =
+      access.role === 'master'
+        ? BRANCHES.map((b) => b.id)
+        : access.allowedBranchIds || [];
+
+    if (scope === 'branch') {
+      if (!requestedBranchId) {
+        return res.status(400).json({ success: false, error: 'branchId is required for branch PDF report.' });
+      }
+      if (!allowedBranchIds.includes(requestedBranchId)) {
+        return res.status(403).json({ success: false, error: 'Access denied for selected branch.' });
+      }
+    }
+
+    const sessionCats =
+      access.role === 'master'
+        ? [...ALL_FACTORY_CATEGORIES]
+        : (access.allowedCategories || [...ALL_STOCK_CATEGORIES]);
+    const requestedCatsRaw =
+      typeof req.query.categories === 'string' ? req.query.categories.trim() : '';
+    const allowedCategories = requestedCatsRaw
+      ? requestedCatsRaw
+          .split(',')
+          .map((c) => c.trim() as StockCategoryId)
+          .filter((c) => sessionCats.includes(c))
+      : sessionCats;
+
+    const effectiveCats = allowedCategories.length > 0 ? allowedCategories : sessionCats;
+
+    const pdfBuffer = await exportDateScopedPdfBuffer({
+      reportDate,
+      scope,
+      branchId: scope === 'branch' ? requestedBranchId : undefined,
+      allowedBranchIds,
+      allowedCategories: effectiveCats,
+    });
+
+    await logAudit('DATE_PDF_EXPORT', {
+      reportDate,
+      scope,
+      branchId: scope === 'branch' ? requestedBranchId : 'combined',
+      performedBy: access.loginId || 'system',
+      timestamp: new Date().toISOString(),
+    });
+
+    const branchLabel =
+      scope === 'branch'
+        ? (BRANCHES.find((b) => b.id === requestedBranchId)?.shortName || requestedBranchId).replace(/[^a-z0-9]+/gi, '_')
+        : 'Combined_All_Branches';
+    const fileName = `${branchLabel}_Stock_Report_${reportDate}.pdf`;
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.send(pdfBuffer);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Failed to generate date PDF report' });
   }
 });
 

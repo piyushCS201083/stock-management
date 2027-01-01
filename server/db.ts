@@ -95,7 +95,11 @@ import {
   buildStockDatabaseExcelBuffer,
   buildSerialHistoryExcelBuffer,
 } from './excelBuilder.ts';
-import { buildFullDatabasePdfBuffer } from './pdfBuilder.ts';
+import {
+  buildFullDatabasePdfBuffer,
+  buildDateStockPdfBuffer,
+  type DateScopedPdfOptions,
+} from './pdfBuilder.ts';
 import {
   commitHashedCredentialsToGitHub,
   getGitHubSyncStatus,
@@ -9527,6 +9531,13 @@ export async function exportFullSerialHistoryExcelBuffer(): Promise<Buffer> {
 export async function exportFullDatabasePdfBuffer(): Promise<Buffer> {
   const snapshot = await exportFullDatabaseSnapshot('pdf_export');
   return buildFullDatabasePdfBuffer(snapshot);
+}
+
+export async function exportDateScopedPdfBuffer(
+  options: DateScopedPdfOptions
+): Promise<Buffer> {
+  const snapshot = await exportFullDatabaseSnapshot('date_pdf_export');
+  return buildDateStockPdfBuffer(snapshot, options);
 }
 
 export async function triggerCloudSpaceBackupNow(
