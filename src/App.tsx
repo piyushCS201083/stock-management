@@ -92,6 +92,7 @@ import {
   FetchRecordsWithMetaResult,
   apiFetchRecordsWithMeta,
   apiSaveRecordWithMeta,
+  apiCommitAtomicStockTransaction,
   flushPendingRecordsToServer,
   getPendingSyncKeys,
   apiTriggerCloudinaryBackup,
@@ -244,6 +245,7 @@ import {
   Shield,
   Cog,
   Cpu,
+  AlertCircle,
   AlertTriangle,
   RefreshCw,
 } from 'lucide-react';
@@ -439,6 +441,11 @@ export default function App() {
   const [isDiscardingGoods, setIsDiscardingGoods] = useState<boolean>(false);
   const [backendStatus, setBackendStatus] = useState<BackendStatus | null>(null);
   const [dbSyncError, setDbSyncError] = useState<string | null>(null);
+  const [conflictAlert, setConflictAlert] = useState<{
+    title: string;
+    message: string;
+    category: StockCategoryId;
+  } | null>(null);
   const [isRetryingDbSync, setIsRetryingDbSync] = useState<boolean>(false);
   const dbConnectionState: 'supabase_connected' | 'disconnected' | 'local_mode' = !backendStatus
     ? 'disconnected'
@@ -4965,32 +4972,6 @@ export default function App() {
     );
     const activeSentList = [...dispatchedUpdates, ...activeSerialUpdates];
 
-    const serverAttributedSerials = new Map<string, BatterySerialItem>();
-
-    // Step 1: Save dispatched serials first so their active slots are freed on server before ledger reconcile & inward checks
-    if (dispatchedUpdates.length > 0) {
-      dispatchedUpdates.forEach((s) => inFlightSerSet.add(s.serialNo));
-      try {
-        const bulkDispRes = await apiBulkSaveSerialsFn(dispatchedUpdates);
-        if (!bulkDispRes.persistedToServer) {
-          serialsPersisted = false;
-          serialSaveError = bulkDispRes.error || 'Dispatched serials failed to save to Supabase';
-        } else if (Array.isArray(bulkDispRes.items)) {
-          bulkDispRes.items.forEach((sv) => {
-            if (sv?.serialNo) serverAttributedSerials.set(sv.serialNo.trim().toUpperCase(), sv);
-          });
-        }
-        if (bulkDispRes.isLocalMode || !bulkDispRes.persistedToRemote) {
-          serialsLocalMode = true;
-        }
-      } catch (err: any) {
-        serialsPersisted = false;
-        serialSaveError = err?.message || 'Dispatched serials failed to save to Supabase';
-      } finally {
-        dispatchedUpdates.forEach((s) => inFlightSerSet.delete(s.serialNo));
-      }
-    }
-
     let saveOutcome: {
       ok: boolean;
       persistedToRemote: boolean;
@@ -4999,107 +4980,73 @@ export default function App() {
     } = { ok: false, persistedToRemote: false, isLocalMode: false };
 
     try {
-      if (
-        prevRecordSnapshot?.lastModified &&
-        !(updated as DayRecord & { expectedLastModified?: string }).expectedLastModified
-      ) {
-        (updated as DayRecord & { expectedLastModified?: string }).expectedLastModified =
-          prevRecordSnapshot.lastModified;
-      }
-
-      // Step 2: Save primary ledger (server runs atomic forward cascade & returns all updatedRecords)
-      const saveResult = await apiSaveRecFn(updated);
-      const saved = saveResult.record;
-      const savedKey = getBatteryRecordKey(saved.branchId || targetBranch, saved.date);
-      const serverReconciledDeleted = new Set<string>(
-        (saveResult.reconciledDeletedSerials || []).map((sn) => sn.trim().toUpperCase())
-      );
-
-      let anyRejected4xx = Boolean(saveResult.rejected4xx);
-      let rejected4xxError = saveResult.rejected4xx ? saveResult.error : undefined;
-
-      // Defer committing ledger state until ALL steps confirm persistedToRemote=true without conflict
-      const confirmedRecordsBuffer: Record<string, DayRecord> = {};
-      if (!anyRejected4xx && saveResult.persistedToRemote && !saveResult.isLocalMode) {
-        confirmedRecordsBuffer[savedKey] = saved;
-        (saveResult.updatedRecords || []).forEach((uRec) => {
-          if (!uRec?.date) return;
-          const uKey = getBatteryRecordKey(uRec.branchId || targetBranch, uRec.date);
-          confirmedRecordsBuffer[uKey] = uRec;
-        });
-      }
-
-      // Persist any cascaded later days not already superseded by server updatedRecords
-      const serverUpdatedKeys = new Set(
-        (saveResult.updatedRecords || [])
-          .filter((r) => Boolean(r?.date))
-          .map((r) => getBatteryRecordKey(r.branchId || targetBranch, r.date))
-      );
-      let allCascadedPersisted = true;
-      let allCascadedRemote = true;
-      for (const downstreamRec of cascadedChanged) {
-        const dKey = getBatteryRecordKey(downstreamRec.branchId || targetBranch, downstreamRec.date);
-        if (anyRejected4xx || serverUpdatedKeys.has(dKey)) {
-          inFlightRecSet.delete(dKey);
-          continue;
+      const expectedCascadedLastModified: Record<string, string> = {};
+      cascadedChanged.forEach((dRec) => {
+        const dKey = getBatteryRecordKey(dRec.branchId || targetBranch, dRec.date);
+        if (currentRecsMap[dKey]?.lastModified) {
+          expectedCascadedLastModified[dKey] = currentRecsMap[dKey].lastModified!;
         }
-        try {
-          const prevDownstream = currentRecsMap[dKey];
-          const downstreamPayload = prevDownstream?.lastModified
-            ? {
-                ...downstreamRec,
-                expectedLastModified: prevDownstream.lastModified,
-              }
-            : downstreamRec;
-          const dRes = await apiSaveRecFn(downstreamPayload);
-          const dSaved = dRes.record;
-          (dRes.reconciledDeletedSerials || []).forEach((sn) =>
-            serverReconciledDeleted.add(sn.trim().toUpperCase())
-          );
-          if (dRes.rejected4xx) {
-            anyRejected4xx = true;
-            if (!rejected4xxError) rejected4xxError = dRes.error;
-            allCascadedPersisted = false;
-            allCascadedRemote = false;
-          } else if (!dRes.persistedToServer) {
-            allCascadedPersisted = false;
-            allCascadedRemote = false;
-          } else if (dRes.isLocalMode || !dRes.persistedToRemote) {
-            allCascadedRemote = false;
-          }
-          if (!dRes.rejected4xx && dRes.persistedToRemote && !dRes.isLocalMode) {
-            confirmedRecordsBuffer[dKey] = dSaved;
-          }
-        } catch {
-          allCascadedPersisted = false;
-          allCascadedRemote = false;
-        } finally {
-          inFlightRecSet.delete(dKey);
-        }
-      }
+      });
 
-      if (anyRejected4xx) {
-        // Server explicitly rejected this save (400 invariant violation or 409 optimistic conflict):
-        // roll back local optimistic ledger & serials so client mirrors server truth.
-        const revertSerialSnapshots = dispatchedUpdates
-          .map((s) => prevSerialsSnapshot[s.serialNo])
-          .filter((s): s is BatterySerialItem => Boolean(s));
-        if (revertSerialSnapshots.length > 0) {
-          await apiBulkSaveSerialsFn(revertSerialSnapshots).catch(() => {});
-        }
+      const txReqId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? `atx_${crypto.randomUUID()}`
+          : `atx_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+
+      // Single atomic server transaction: ledger + cascaded days + dispatched + active serials
+      // Enforces 409 conflict abort, strict non-negative stock, and strict serial-backed stock.
+      activeSentList.forEach((s) => inFlightSerSet.add(s.serialNo));
+      const atomicRes = await apiCommitAtomicStockTransaction({
+        category: targetCategory,
+        record: updated,
+        dispatchedSerials: dispatchedUpdates,
+        activeSerials: activeSerialUpdates,
+        expectedLastModified:
+          prevRecordSnapshot?.lastModified ||
+          (updated as DayRecord & { expectedLastModified?: string }).expectedLastModified,
+        expectedCascadedLastModified:
+          Object.keys(expectedCascadedLastModified).length > 0
+            ? expectedCascadedLastModified
+            : undefined,
+        clientRequestId: txReqId,
+        requireSerialsForMovement: true,
+      });
+
+      if (atomicRes.conflict409) {
+        const conflictMsg =
+          atomicRes.error ||
+          'Another user or session updated this stock record or serial number. Transaction aborted — zero changes saved.';
         bundle.recordsRef.current = currentRecsMap;
-        saveRecsLocal(currentRecsMap);
         setRecsState(currentRecsMap);
         bundle.serialsRef.current = prevSerialsSnapshot;
-        saveSerialsLocal(prevSerialsSnapshot);
         setSerialsState(prevSerialsSnapshot);
-        if (saveResult.statusCode === 409) {
-          syncWithCloudBackend(true, true).catch(() => {});
-        }
-        const rejMsg = rejected4xxError || saveResult.error || 'Rejected by stock invariant';
-        setPendingSyncCount(countAllPendingSyncKeys());
+        setPendingSyncCount(0);
+        setDbSyncError(conflictMsg);
+        setSaveState('error');
+        setConflictAlert({
+          title: 'Transaction Aborted — Conflict Detected',
+          message: conflictMsg,
+          category: targetCategory,
+        });
+        showToast(`⚠ Conflict — transaction aborted: ${conflictMsg}`);
+        return {
+          ok: false,
+          persistedToRemote: false,
+          isLocalMode: false,
+          error: conflictMsg,
+        };
+      }
+
+      if (atomicRes.rejected4xx) {
+        const rejMsg =
+          atomicRes.error || 'Rejected by strict stock/serial invariant — transaction aborted.';
+        bundle.recordsRef.current = currentRecsMap;
+        setRecsState(currentRecsMap);
+        bundle.serialsRef.current = prevSerialsSnapshot;
+        setSerialsState(prevSerialsSnapshot);
+        setPendingSyncCount(0);
         setDbSyncError(rejMsg);
-        setSaveState('saved');
+        setSaveState('error');
         showToast(`❌ ${rejMsg}`);
         return {
           ok: false,
@@ -5109,71 +5056,36 @@ export default function App() {
         };
       }
 
-      // Step 3: Save new/updated active inward serials now that server ledgers reflect updated closing stock
-      const activeToSave = activeSerialUpdates.filter(
-        (s) => !serverReconciledDeleted.has(s.serialNo)
-      );
-      if (activeToSave.length > 0) {
-        activeToSave.forEach((s) => inFlightSerSet.add(s.serialNo));
-        try {
-          const bulkActRes = await apiBulkSaveSerialsFn(activeToSave);
-          if (!bulkActRes.persistedToServer) {
-            serialsPersisted = false;
-            serialSaveError = bulkActRes.error || 'Serial numbers failed to save to Supabase';
-            if (bulkActRes.rejected4xx) {
-              const rolled = { ...bundle.serialsRef.current };
-              activeToSave.forEach((s) => {
-                const prevS = prevSerialsSnapshot[s.serialNo];
-                if (prevS) rolled[s.serialNo] = prevS;
-                else delete rolled[s.serialNo];
-              });
-              updatedSerials = rolled;
-            }
-          } else {
-            if (Array.isArray(bulkActRes.items)) {
-              bulkActRes.items.forEach((sv) => {
-                if (sv?.serialNo) serverAttributedSerials.set(sv.serialNo.trim().toUpperCase(), sv);
-              });
-            }
-            if (bulkActRes.isLocalMode || !bulkActRes.persistedToRemote) {
-              serialsLocalMode = true;
-            }
-          }
-        } catch (err: any) {
-          serialsPersisted = false;
-          serialSaveError = err?.message || 'Serial numbers failed to save to Supabase';
-        } finally {
-          activeToSave.forEach((s) => inFlightSerSet.delete(s.serialNo));
-        }
-      }
-
       const isRemoteConfirmed = Boolean(
-        saveResult.persistedToServer &&
-          allCascadedPersisted &&
-          serialsPersisted &&
-          saveResult.persistedToRemote &&
-          !saveResult.isLocalMode &&
-          allCascadedRemote &&
-          !serialsLocalMode
+        atomicRes.success && atomicRes.persistedToRemote && !atomicRes.isLocalMode
       );
 
       setPendingSyncCount(0);
 
       if (isRemoteConfirmed) {
+        const confirmedRecordsBuffer: Record<string, DayRecord> = {};
+        if (atomicRes.record?.date) {
+          confirmedRecordsBuffer[
+            getBatteryRecordKey(atomicRes.record.branchId || targetBranch, atomicRes.record.date)
+          ] = atomicRes.record;
+        }
+        (atomicRes.updatedRecords || []).forEach((uRec) => {
+          if (!uRec?.date) return;
+          confirmedRecordsBuffer[
+            getBatteryRecordKey(uRec.branchId || targetBranch, uRec.date)
+          ] = uRec;
+        });
+
         const nextRecs = { ...bundle.recordsRef.current, ...confirmedRecordsBuffer };
         bundle.recordsRef.current = nextRecs;
         saveRecsLocal(nextRecs);
         setRecsState(nextRecs);
 
-        // Final client reconciliation pass using confirmed Supabase records + server-attributed serials
-        const finalSerialBase = { ...updatedSerials };
-        serverAttributedSerials.forEach((sv, snKey) => {
-          if (!serverReconciledDeleted.has(snKey)) {
-            finalSerialBase[snKey] = sv;
+        const finalSerialBase = { ...prevSerialsSnapshot };
+        (atomicRes.savedSerials || []).forEach((sv) => {
+          if (sv?.serialNo) {
+            finalSerialBase[sv.serialNo.trim().toUpperCase()] = sv;
           }
-        });
-        serverReconciledDeleted.forEach((sn) => {
-          delete finalSerialBase[sn];
         });
         const { reconciledSerials: finalReconciledSerials } = reconcileBranchCategorySerials({
           category: targetCategory,
@@ -5187,9 +5099,10 @@ export default function App() {
         setSerialsState(finalReconciledSerials);
 
         setDbSyncError(null);
+        setConflictAlert(null);
         setSaveState('saved');
-        const cascadeMsg =
-          cascadedChanged.length > 0 ? ` + synced ${cascadedChanged.length} next day(s)` : '';
+        const cascadeCount = Math.max(0, (atomicRes.updatedRecords?.length || 1) - 1);
+        const cascadeMsg = cascadeCount > 0 ? ` + synced ${cascadeCount} next day(s)` : '';
         const catSerialTag =
           targetCategory === 'battery'
             ? ''
@@ -5200,7 +5113,7 @@ export default function App() {
             : `${getCategoryMeta(targetCategory).label} stock`;
         showToast(
           activeSentList.length > 0
-            ? `✓ Saved ${activeSentList.length} ${catSerialTag}serials & stock to Supabase${cascadeMsg}!`
+            ? `✓ Atomically saved ${activeSentList.length} ${catSerialTag}serial(s) & stock to Supabase${cascadeMsg}!`
             : `✓ ${catStockTag} saved to Supabase${cascadeMsg}!`
         );
         saveOutcome = {
@@ -5209,30 +5122,17 @@ export default function App() {
           isLocalMode: false,
         };
       } else {
-        // Never apply local state or show success unless Supabase confirmed without conflict
-        if (dispatchedUpdates.length > 0 && saveResult.persistedToRemote) {
-          const revertSerialSnapshots = dispatchedUpdates
-            .map((s) => prevSerialsSnapshot[s.serialNo])
-            .filter((s): s is BatterySerialItem => Boolean(s));
-          if (revertSerialSnapshots.length > 0) {
-            await apiBulkSaveSerialsFn(revertSerialSnapshots).catch(() => {});
-          }
-        }
         bundle.recordsRef.current = currentRecsMap;
         setRecsState(currentRecsMap);
         bundle.serialsRef.current = prevSerialsSnapshot;
         setSerialsState(prevSerialsSnapshot);
 
-        const isLocalOnly = Boolean(
-          saveResult.isLocalMode || serialsLocalMode || (!allCascadedRemote && allCascadedPersisted)
-        );
+        const isLocalOnly = Boolean(atomicRes.isLocalMode);
         const errMsg =
-          saveResult.error ||
-          serialSaveError ||
-          (!allCascadedPersisted ? 'Follow-up day carryover failed to save to Supabase' : '') ||
+          atomicRes.error ||
           (isLocalOnly
-            ? 'Supabase database is not connected in this environment (transaction not saved)'
-            : 'Supabase database unavailable');
+            ? 'Supabase database is not connected in this environment (transaction aborted — nothing saved).'
+            : 'Supabase database unavailable — transaction aborted.');
         setDbSyncError(errMsg);
         setSaveState('error');
         showToast(`❌ Transaction NOT saved to Supabase: ${errMsg}`);
@@ -5260,6 +5160,7 @@ export default function App() {
         error: errMsg,
       };
     } finally {
+      activeSentList.forEach((s) => inFlightSerSet.delete(s.serialNo));
       inFlightRecSet.delete(recordKey);
       cascadedChanged.forEach((rec) => {
         const dKey = getBatteryRecordKey(rec.branchId || targetBranch, rec.date);
@@ -8858,6 +8759,49 @@ export default function App() {
         columns={activeColumns}
         category={activeLedgerCategory}
       />
+
+      {conflictAlert && (
+        <div className="fixed inset-0 z-[120] bg-slate-900/60 backdrop-blur-[2px] flex items-center justify-center p-4">
+          <div className="bg-white border border-rose-300 rounded-xl shadow-2xl max-w-md w-full overflow-hidden">
+            <div className="px-5 py-4 bg-rose-50 border-b border-rose-200 flex items-center gap-3">
+              <div className="w-9 h-9 rounded-lg bg-rose-600 text-white flex items-center justify-center shrink-0">
+                <AlertCircle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-rose-950">{conflictAlert.title}</h3>
+                <p className="text-[11px] font-medium text-rose-800">
+                  No changes were saved to stock or serial records.
+                </p>
+              </div>
+            </div>
+            <div className="px-5 py-4 text-xs text-slate-700 leading-relaxed space-y-2">
+              <p className="break-words">{conflictAlert.message}</p>
+              <p className="text-[11px] text-slate-500">
+                Refresh to load the latest verified Supabase state, review your entry, and submit again if still needed.
+              </p>
+            </div>
+            <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConflictAlert(null)}
+                className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100 cursor-pointer"
+              >
+                Dismiss
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConflictAlert(null);
+                  syncWithCloudBackend(true, true).catch(() => {});
+                }}
+                className="px-3.5 py-1.5 rounded-lg bg-rose-700 text-white text-xs font-semibold hover:bg-rose-800 cursor-pointer"
+              >
+                Refresh Latest Data
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

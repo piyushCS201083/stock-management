@@ -7683,5 +7683,72 @@ export async function apiFetchReconciliationAudits(
   }
 }
 
+export interface AtomicStockTransactionResult {
+  success: boolean;
+  record?: DayRecord;
+  updatedRecords?: DayRecord[];
+  savedSerials?: BatterySerialItem[];
+  persistedToRemote: boolean;
+  isLocalMode: boolean;
+  rejected4xx: boolean;
+  conflict409: boolean;
+  statusCode?: number;
+  error?: string;
+}
 
+export async function apiCommitAtomicStockTransaction(payload: {
+  category: StockCategoryId;
+  record: DayRecord;
+  dispatchedSerials?: BatterySerialItem[];
+  activeSerials?: BatterySerialItem[];
+  expectedLastModified?: string;
+  expectedCascadedLastModified?: Record<string, string>;
+  clientRequestId?: string;
+  requireSerialsForMovement?: boolean;
+}): Promise<AtomicStockTransactionResult> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/atomic/stock-transaction`, {
+      method: 'POST',
+      headers: buildBranchHeaders(true),
+      body: JSON.stringify(payload),
+    });
+    const json = await safeParseJsonResponse(res);
+    const isConflict = res.status === 409;
+    const isRejected4xx = res.status >= 400 && res.status < 500;
+    if (!res.ok || !json?.success) {
+      return {
+        success: false,
+        persistedToRemote: false,
+        isLocalMode: json?.storage === 'local_file',
+        rejected4xx: isRejected4xx,
+        conflict409: isConflict,
+        statusCode: res.status,
+        error: json?.error || (isConflict ? 'Transaction conflict detected — aborted.' : `HTTP ${res.status}`),
+      };
+    }
+    const { persistedToRemote, isLocalMode } = evaluateServerPersistence(res.ok, json);
+    return {
+      success: true,
+      record: json.data as DayRecord,
+      updatedRecords: Array.isArray(json.updatedRecords) ? json.updatedRecords : json.data ? [json.data] : [],
+      savedSerials: Array.isArray(json.savedSerials) ? json.savedSerials : [],
+      persistedToRemote,
+      isLocalMode,
+      rejected4xx: false,
+      conflict409: false,
+      statusCode: res.status,
+      error: json?.remoteError,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      persistedToRemote: false,
+      isLocalMode: false,
+      rejected4xx: false,
+      conflict409: false,
+      error: err?.message || 'Network error while committing atomic transaction.',
+    };
+  }
+}
 

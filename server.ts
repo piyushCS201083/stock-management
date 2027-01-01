@@ -115,6 +115,7 @@ import {
   updateBranchUserPermissions,
   deleteBranchLoginUser,
   reconcileZeroStockAndExcessSerialsServer,
+  commitAtomicStockTransactionServer,
   purgeSerialLessStockServer,
   generateReconciliationDryRunReport,
   generateReconciliationReport,
@@ -2330,7 +2331,7 @@ app.post('/api/records', requireBranchAccess, requireBranchCategory('battery'), 
         data: result.record,
         ...dbMeta,
         persistedToRemote: false,
-        error: result.remoteError || 'Remote database write failed; queued for retry',
+        error: result.remoteError || 'Transaction aborted — remote database write failed (not queued).',
       });
     }
     const updatedList =
@@ -2356,6 +2357,98 @@ app.post('/api/records', requireBranchAccess, requireBranchCategory('battery'), 
     return sendRouteError(res, err, 500);
   }
 });
+
+// Atomic single-request stock transaction endpoint (ledger + cascaded days + serials in one lock & commit)
+app.post(
+  '/api/atomic/stock-transaction',
+  requireBranchAccess,
+  async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
+    try {
+      const body = req.body || {};
+      const category = body.category as StockCategoryId;
+      if (!ALL_FACTORY_CATEGORIES.includes(category)) {
+        return res.status(400).json({ success: false, error: 'Valid stock category is required.' });
+      }
+      if (!isCategoryAllowed(req.branchAccess, category)) {
+        return res.status(403).json({
+          success: false,
+          error: `Access denied: your account cannot modify ${category} stock.`,
+        });
+      }
+      const record = body.record;
+      if (!record || !record.date) {
+        return res.status(400).json({ success: false, error: 'Record with valid date is required.' });
+      }
+      const targetBranch =
+        category === 'chassis' || category === 'motor' || category === 'controller'
+          ? FACTORY_BRANCH_ID
+          : record.branchId || DEFAULT_BRANCH_ID;
+      if (!isBranchAllowed(req.branchAccess, targetBranch)) {
+        return res.status(403).json({ success: false, error: 'Access denied for this branch.' });
+      }
+
+      const writeOpts = extractWriteRequestOptions(req);
+      const result = await commitAtomicStockTransactionServer(
+        {
+          category,
+          record,
+          dispatchedSerials: Array.isArray(body.dispatchedSerials) ? body.dispatchedSerials : [],
+          activeSerials: Array.isArray(body.activeSerials) ? body.activeSerials : [],
+          expectedLastModified:
+            typeof body.expectedLastModified === 'string'
+              ? body.expectedLastModified
+              : writeOpts.expectedLastModified,
+          expectedCascadedLastModified:
+            body.expectedCascadedLastModified && typeof body.expectedCascadedLastModified === 'object'
+              ? body.expectedCascadedLastModified
+              : undefined,
+          clientRequestId:
+            typeof body.clientRequestId === 'string'
+              ? body.clientRequestId
+              : writeOpts.clientRequestId,
+          requireSerialsForMovement: body.requireSerialsForMovement !== false,
+        },
+        req.branchAccess?.loginId
+      );
+
+      const dbMeta = getDbResponseMeta();
+      const remoteRequired = isStrictRemoteRequired();
+      if (remoteRequired && !result.persistedToRemote) {
+        return res.status(503).json({
+          success: false,
+          ...dbMeta,
+          persistedToRemote: false,
+          error:
+            result.remoteError ||
+            'Transaction aborted — remote database write failed (not queued).',
+        });
+      }
+
+      const recEventPrefix =
+        category === 'battery' ? 'RECORD' : `${category.toUpperCase()}_RECORD`;
+      const serEventPrefix =
+        category === 'battery' ? 'SERIAL' : `${category.toUpperCase()}_SERIAL`;
+      result.updatedRecords.forEach((rec: any) => {
+        broadcastRealtime(`${recEventPrefix}_UPDATED`, rec, [rec?.branchId || targetBranch]);
+      });
+      if (result.savedSerials.length > 0) {
+        broadcastRealtime(`${serEventPrefix}_BULK_UPDATED`, result.savedSerials, [targetBranch]);
+      }
+
+      return res.json({
+        success: true,
+        data: result.record,
+        updatedRecords: result.updatedRecords,
+        savedSerials: result.savedSerials,
+        ...dbMeta,
+        persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
+        remoteError: result.remoteError,
+      });
+    } catch (err: any) {
+      return sendRouteError(res, err, 500);
+    }
+  }
+);
 
 app.delete('/api/records/:date', requireBranchAccess, requireBranchCategory('battery'), async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
@@ -2427,7 +2520,7 @@ app.post('/api/columns', requireBranchAccess, requireBranchCategory('battery'), 
         data: result.columns,
         ...dbMeta,
         persistedToRemote: false,
-        error: result.remoteError || 'Remote database write failed; queued for retry',
+        error: result.remoteError || 'Transaction aborted — remote database write failed (not queued).',
       });
     }
     invalidateCacheTags(['columns', 'battery']);
@@ -2485,7 +2578,7 @@ app.post('/api/team', requireAdmin, async (req, res) => {
         data: result.team,
         ...dbMeta,
         persistedToRemote: false,
-        error: result.remoteError || 'Remote database write failed; queued for retry',
+        error: result.remoteError || 'Transaction aborted — remote database write failed (not queued).',
       });
     }
     invalidateCacheTags(['team']);
@@ -2801,7 +2894,7 @@ app.post('/api/serials', requireBranchAccess, requireBranchCategory('battery'), 
         data: result.item,
         ...dbMeta,
         persistedToRemote: false,
-        error: result.remoteError || 'Remote database write failed; queued for retry',
+        error: result.remoteError || 'Transaction aborted — remote database write failed (not queued).',
       });
     }
     broadcastRealtime('SERIAL_UPDATED', result.item, [targetBranch]);
@@ -2845,7 +2938,7 @@ app.post('/api/serials/bulk', requireBranchAccess, requireBranchCategory('batter
         data: result.items,
         ...dbMeta,
         persistedToRemote: false,
-        error: result.remoteError || 'Remote database write failed; queued for retry',
+        error: result.remoteError || 'Transaction aborted — remote database write failed (not queued).',
       });
     }
     broadcastRealtime('SERIALS_BULK_UPDATED', result.items, Array.from(targetBranches));
@@ -2961,7 +3054,7 @@ app.post('/api/charger-records', requireBranchAccess, requireBranchCategory('cha
         data: result.record,
         ...dbMeta,
         persistedToRemote: false,
-        error: result.remoteError || 'Remote database write failed; queued for retry',
+        error: result.remoteError || 'Transaction aborted — remote database write failed (not queued).',
       });
     }
     const updatedList =
@@ -3057,7 +3150,7 @@ app.post('/api/charger-columns', requireBranchAccess, requireBranchCategory('cha
         data: result.columns,
         ...dbMeta,
         persistedToRemote: false,
-        error: result.remoteError || 'Remote database write failed; queued for retry',
+        error: result.remoteError || 'Transaction aborted — remote database write failed (not queued).',
       });
     }
     invalidateCacheTags(['charger_columns']);
@@ -3144,7 +3237,7 @@ app.post('/api/charger-serials', requireBranchAccess, requireBranchCategory('cha
         data: result.item,
         ...dbMeta,
         persistedToRemote: false,
-        error: result.remoteError || 'Remote database write failed; queued for retry',
+        error: result.remoteError || 'Transaction aborted — remote database write failed (not queued).',
       });
     }
     broadcastRealtime('CHARGER_SERIAL_UPDATED', result.item, [targetBranch]);
@@ -3188,7 +3281,7 @@ app.post('/api/charger-serials/bulk', requireBranchAccess, requireBranchCategory
         data: result.items,
         ...dbMeta,
         persistedToRemote: false,
-        error: result.remoteError || 'Remote database write failed; queued for retry',
+        error: result.remoteError || 'Transaction aborted — remote database write failed (not queued).',
       });
     }
     broadcastRealtime('CHARGER_SERIALS_BULK_UPDATED', result.items, Array.from(targetBranches));
@@ -3592,7 +3685,7 @@ app.post('/api/vehicle-records', requireBranchAccess, requireBranchCategory('veh
         data: result.record,
         ...dbMeta,
         persistedToRemote: false,
-        error: result.remoteError || 'Remote database write failed; queued for retry',
+        error: result.remoteError || 'Transaction aborted — remote database write failed (not queued).',
       });
     }
     const updatedList =
@@ -3688,7 +3781,7 @@ app.post('/api/vehicle-columns', requireBranchAccess, requireBranchCategory('veh
         data: result.columns,
         ...dbMeta,
         persistedToRemote: false,
-        error: result.remoteError || 'Remote database write failed; queued for retry',
+        error: result.remoteError || 'Transaction aborted — remote database write failed (not queued).',
       });
     }
     invalidateCacheTags(['vehicle_columns']);
@@ -3775,7 +3868,7 @@ app.post('/api/vehicle-serials', requireBranchAccess, requireBranchCategory('veh
         data: result.item,
         ...dbMeta,
         persistedToRemote: false,
-        error: result.remoteError || 'Remote database write failed; queued for retry',
+        error: result.remoteError || 'Transaction aborted — remote database write failed (not queued).',
       });
     }
     broadcastRealtime('VEHICLE_SERIAL_UPDATED', result.item, [targetBranch]);
@@ -3828,7 +3921,7 @@ app.post('/api/vehicle-serials/bulk', requireBranchAccess, requireBranchCategory
         data: result.items,
         ...dbMeta,
         persistedToRemote: false,
-        error: result.remoteError || 'Remote database write failed; queued for retry',
+        error: result.remoteError || 'Transaction aborted — remote database write failed (not queued).',
       });
     }
     broadcastRealtime('VEHICLE_SERIALS_BULK_UPDATED', result.items, Array.from(targetBranches));
@@ -3920,7 +4013,7 @@ app.post('/api/chargers', requireBranchAccess, requireBranchCategory('charger'),
         data: saved,
         ...dbMeta,
         persistedToRemote: false,
-        error: saved.remoteError || 'Remote database write failed; queued for retry',
+        error: saved.remoteError || 'Transaction aborted — remote database write failed (not queued).',
       });
     }
     broadcastRealtime('CHARGER_UPDATED', saved, [branchId]);
@@ -3971,7 +4064,7 @@ app.post('/api/vehicles', requireBranchAccess, requireBranchCategory('vehicle'),
         data: saved,
         ...dbMeta,
         persistedToRemote: false,
-        error: saved.remoteError || 'Remote database write failed; queued for retry',
+        error: saved.remoteError || 'Transaction aborted — remote database write failed (not queued).',
       });
     }
     broadcastRealtime('VEHICLE_UPDATED', saved, [branchId]);
@@ -4080,7 +4173,7 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
             data: result.record,
             ...dbMeta,
             persistedToRemote: false,
-            error: result.remoteError || 'Remote database write failed; queued for retry',
+            error: result.remoteError || 'Transaction aborted — remote database write failed (not queued).',
           });
         }
         const updatedList =
@@ -4177,7 +4270,7 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
             data: result.columns,
             ...dbMeta,
             persistedToRemote: false,
-            error: result.remoteError || 'Remote database write failed; queued for retry',
+            error: result.remoteError || 'Transaction aborted — remote database write failed (not queued).',
           });
         }
         broadcastRealtime(`${upperPrefix}_COLUMNS_UPDATED`, result.columns, [FACTORY_BRANCH_ID]);
@@ -4276,7 +4369,7 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
             data: result.item,
             ...dbMeta,
             persistedToRemote: false,
-            error: result.remoteError || 'Remote database write failed; queued for retry',
+            error: result.remoteError || 'Transaction aborted — remote database write failed (not queued).',
           });
         }
         broadcastRealtime(`${upperPrefix}_SERIAL_UPDATED`, result.item, [FACTORY_BRANCH_ID]);
@@ -4323,7 +4416,7 @@ for (const componentCategory of FACTORY_COMPONENT_CATEGORIES) {
             data: result.items,
             ...dbMeta,
             persistedToRemote: false,
-            error: result.remoteError || 'Remote database write failed; queued for retry',
+            error: result.remoteError || 'Transaction aborted — remote database write failed (not queued).',
           });
         }
         broadcastRealtime(`${upperPrefix}_SERIALS_BULK_UPDATED`, result.items, [FACTORY_BRANCH_ID]);
@@ -4655,7 +4748,7 @@ app.post('/api/transfers', requireBranchAccess, async (req: express.Request & { 
         transfers: filteredTransfers,
         ...dbMeta,
         persistedToRemote: false,
-        error: result.remoteError || 'Remote database write failed; queued for retry',
+        error: result.remoteError || 'Transaction aborted — remote database write failed (not queued).',
       });
     }
     broadcastRealtime('TRANSFERS_UPDATED', result.transfers, [body.fromBranchId, body.toBranchId]);
@@ -4711,7 +4804,7 @@ app.post('/api/transfers/receive', requireBranchAccess, async (req: express.Requ
         newlyReceived: result.newlyReceived,
         ...dbMeta,
         persistedToRemote: false,
-        error: result.remoteError || 'Remote database write failed; queued for retry',
+        error: result.remoteError || 'Transaction aborted — remote database write failed (not queued).',
       });
     }
     if (result.alreadyReceived || result.newlyReceived.length === 0) {
@@ -4802,7 +4895,7 @@ app.post('/api/transfers/discard', requireBranchAccess, async (req: express.Requ
         createdReturns: result.createdReturns,
         ...dbMeta,
         persistedToRemote: false,
-        error: result.remoteError || 'Remote database write failed; queued for retry',
+        error: result.remoteError || 'Transaction aborted — remote database write failed (not queued).',
       });
     }
     const affectedBranches = Array.from(

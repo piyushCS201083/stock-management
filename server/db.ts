@@ -9178,7 +9178,8 @@ export async function saveChargerRecord(
   branchId: string,
   date: string,
   record: Record<string, any>,
-  actorLoginId?: string
+  actorLoginId?: string,
+  options?: { expectedLastModified?: string }
 ): Promise<{
   key: string;
   branchId: string;
@@ -9212,9 +9213,9 @@ export async function saveChargerRecord(
       const closingV = r.closing !== undefined
         ? parseStrictStockInteger(r.closing, `charger_records.${branchId}.${date}.${modelId}.closing`)
         : openV + inV - outAbs;
-      if (closingV < 0) {
+      if (openV < 0 || inV < 0 || closingV < 0) {
         throw new StockInvariantError(
-          `Strict stock rule: charger record "${modelId}" closing stock cannot be negative (${closingV}) on ${date}.`
+          `Strict stock rule: charger record "${modelId}" cannot have negative stock (opening=${openV}, in=${inV}, closing=${closingV}) on ${date}.`
         );
       }
     }
@@ -9226,6 +9227,13 @@ export async function saveChargerRecord(
     const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
     const existing = await getChargerRecords();
     const prevEntry = existing[compositeKey];
+    const cleanExpected = typeof options?.expectedLastModified === 'string' ? options.expectedLastModified.trim() : '';
+    if (cleanExpected && prevEntry?.updatedAt && prevEntry.updatedAt !== cleanExpected) {
+      throw new ConcurrentWriteConflictError(
+        `charger_records:${compositeKey}`,
+        `Stale charger record for "${compositeKey}". Refresh and retry.`
+      );
+    }
     const updatedBy = cleanActor || prevEntry?.updatedBy || undefined;
     const transactions = buildSecondaryCategoryTransactions(
       'charger',
@@ -9291,7 +9299,8 @@ export async function saveVehicleRecord(
   branchId: string,
   date: string,
   record: Record<string, any>,
-  actorLoginId?: string
+  actorLoginId?: string,
+  options?: { expectedLastModified?: string }
 ): Promise<{
   key: string;
   branchId: string;
@@ -9325,9 +9334,9 @@ export async function saveVehicleRecord(
       const closingV = r.closing !== undefined
         ? parseStrictStockInteger(r.closing, `vehicle_records.${branchId}.${date}.${modelId}.closing`)
         : openV + inV - outAbs;
-      if (closingV < 0) {
+      if (openV < 0 || inV < 0 || closingV < 0) {
         throw new StockInvariantError(
-          `Strict stock rule: vehicle record "${modelId}" closing stock cannot be negative (${closingV}) on ${date}.`
+          `Strict stock rule: vehicle record "${modelId}" cannot have negative stock (opening=${openV}, in=${inV}, closing=${closingV}) on ${date}.`
         );
       }
     }
@@ -9339,6 +9348,13 @@ export async function saveVehicleRecord(
     const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
     const existing = await getVehicleRecords();
     const prevEntry = existing[compositeKey];
+    const cleanExpected = typeof options?.expectedLastModified === 'string' ? options.expectedLastModified.trim() : '';
+    if (cleanExpected && prevEntry?.updatedAt && prevEntry.updatedAt !== cleanExpected) {
+      throw new ConcurrentWriteConflictError(
+        `vehicle_records:${compositeKey}`,
+        `Stale vehicle record for "${compositeKey}". Refresh and retry.`
+      );
+    }
     const updatedBy = cleanActor || prevEntry?.updatedBy || undefined;
     const transactions = buildSecondaryCategoryTransactions(
       'vehicle',
@@ -11810,6 +11826,7 @@ export async function receiveBranchTransfers(
   }
 
   return withDbKeyLock('meta:branch_transfers', async () => {
+    await assertRemoteDbReadyIfConfigured();
     const now = new Date().toISOString();
     const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
     const rawExisting = await readRawBranchTransfers();
@@ -12140,8 +12157,20 @@ export async function receiveBranchTransfers(
               },
             ].slice(-500),
           };
-          nextLedgers[ledgerKey] = updatedLedger;
-          touchedLedgers[ledgerKey] = updatedLedger;
+          const simRcv = simulateAndValidateBranchLedgerCascadeServer({
+            ledgersMap: nextLedgers,
+            branchId: trf.toBranchId,
+            editedRecord: updatedLedger,
+            prevRecord: nextLedgers[ledgerKey] || null,
+            columns: store.chargerColumns,
+            category: 'charger',
+            stampIso: now,
+          });
+          Object.assign(nextLedgers, simRcv.nextLedgersMap);
+          touchedLedgers[ledgerKey] = simRcv.updatedRecord;
+          simRcv.cascadedRecords.forEach((cRec) => {
+            touchedLedgers[getBatteryRecordKey(cRec.branchId || trf.toBranchId, cRec.date)] = cRec;
+          });
 
           const updatedBox: ChargerBox = {
             ...box,
@@ -12481,8 +12510,20 @@ export async function discardBranchTransfers(
               },
             ].slice(-500),
           };
-          nextLedgers[ledgerKey] = updatedLedger;
-          touchedLedgers[ledgerKey] = updatedLedger;
+          const simRej = simulateAndValidateBranchLedgerCascadeServer({
+            ledgersMap: nextLedgers,
+            branchId: trf.fromBranchId,
+            editedRecord: updatedLedger,
+            prevRecord: nextLedgers[ledgerKey] || null,
+            columns: store.chargerColumns,
+            category: 'charger',
+            stampIso: now,
+          });
+          Object.assign(nextLedgers, simRej.nextLedgersMap);
+          touchedLedgers[ledgerKey] = simRej.updatedRecord;
+          simRej.cascadedRecords.forEach((cRec) => {
+            touchedLedgers[getBatteryRecordKey(cRec.branchId || trf.fromBranchId, cRec.date)] = cRec;
+          });
 
           const restoredBox: ChargerBox = {
             ...box,
@@ -32002,7 +32043,16 @@ export async function createAndInwardChargerBox(
       ].slice(-500),
     };
 
-    const nextLedgers = { ...store.chargerLedgers, [ledgerKey]: updatedLedger };
+    const simInward = simulateAndValidateBranchLedgerCascadeServer({
+      ledgersMap: store.chargerLedgers,
+      branchId,
+      editedRecord: updatedLedger,
+      prevRecord: store.chargerLedgers[ledgerKey] || null,
+      columns: store.chargerColumns,
+      category: 'charger',
+      stampIso: now,
+    });
+    const nextLedgers = simInward.nextLedgersMap;
     const healedBoxes = detachSerialsFromChargerBoxesMap(
       prunedLegacy.nextBoxes,
       cleanSerials,
@@ -32447,7 +32497,16 @@ export async function bulkInwardChargerExcel(
         },
       ].slice(-500),
     };
-    const nextLedgers = { ...store.chargerLedgers, [ledgerKey]: updatedLedger };
+    const simBulkInward = simulateAndValidateBranchLedgerCascadeServer({
+      ledgersMap: store.chargerLedgers,
+      branchId,
+      editedRecord: updatedLedger,
+      prevRecord: store.chargerLedgers[ledgerKey] || null,
+      columns: store.chargerColumns,
+      category: 'charger',
+      stampIso: now,
+    });
+    const nextLedgers = simBulkInward.nextLedgersMap;
     const trimmedTx = nextBoxTx.slice(0, 1000);
 
     return {
@@ -33918,6 +33977,637 @@ export async function correctNegativeStockHistoryServer(input: CorrectNegativeSt
       reason: cleanReason,
     },
     runCorrection
+  );
+}
+
+/**
+ * Atomic single-request stock transaction across ALL 6 categories.
+ * Enforces under a single ordered lock before writing ANYTHING:
+ *   1. Idempotency (clientRequestId)
+ *   2. Optimistic concurrency (expectedLastModified -> 409 CONFLICT abort)
+ *   3. Strict non-negative stock invariant on edited date & every cascaded future date
+ *   4. Strict real serial rule: no blank/synthetic serials, no duplicate serials,
+ *      no active-serial double-inward (409), no dispatching missing/wrong-branch/already-dispatched serials (409),
+ *      and every positive inward / outward delta MUST be backed by matching serial numbers.
+ *   5. All-or-nothing persistence (PG transaction or Supabase conditional write with rollback).
+ */
+export async function commitAtomicStockTransactionServer(
+  input: {
+    category: StockCategoryId;
+    record: DayRecord;
+    dispatchedSerials?: BatterySerialItem[];
+    activeSerials?: BatterySerialItem[];
+    expectedLastModified?: string;
+    expectedCascadedLastModified?: Record<string, string>;
+    clientRequestId?: string;
+    requireSerialsForMovement?: boolean;
+  },
+  actorLoginId?: string
+): Promise<{
+  record: DayRecord;
+  updatedRecords: DayRecord[];
+  savedSerials: BatterySerialItem[];
+  reconciledDeletedSerials?: string[];
+  persistedToRemote: boolean;
+  remoteError?: string;
+}> {
+  const category = ALL_FACTORY_CATEGORIES.includes(input.category) ? input.category : 'battery';
+  const record = input.record;
+  if (!record || typeof record.date !== 'string' || !record.date.trim()) {
+    throw new StockInvariantError('Valid record date is required.');
+  }
+  const branchId = isFactoryComponentCategory(category)
+    ? FACTORY_BRANCH_ID
+    : typeof record.branchId === 'string' && record.branchId.trim()
+    ? record.branchId.trim()
+    : DEFAULT_BRANCH_ID;
+  const storageKey = getBatteryRecordKey(branchId, record.date);
+  const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
+  const cleanReqId =
+    (input.clientRequestId && String(input.clientRequestId).trim()) ||
+    (typeof (record as any).clientRequestId === 'string' ? (record as any).clientRequestId.trim() : '');
+  const expectedLastModified =
+    (input.expectedLastModified && String(input.expectedLastModified).trim()) ||
+    (typeof (record as any).expectedLastModified === 'string'
+      ? (record as any).expectedLastModified.trim()
+      : '');
+  const requireSerials = input.requireSerialsForMovement !== false;
+
+  const dispatchedInput = Array.isArray(input.dispatchedSerials) ? input.dispatchedSerials : [];
+  const activeInput = Array.isArray(input.activeSerials) ? input.activeSerials : [];
+
+  // Pre-validate every serial item is a real non-synthetic serial number & unique in batch
+  const seenBatchSerials = new Set<string>();
+  const cleanDispatched: BatterySerialItem[] = dispatchedInput.map((it) => {
+    const sn = assertStrictRealSerialItem(it, category);
+    if (seenBatchSerials.has(sn)) {
+      throw createSerialCapacityError(`Duplicate serial number "${sn}" cannot appear twice in the same transaction.`);
+    }
+    seenBatchSerials.add(sn);
+    return {
+      ...it,
+      serialNo: sn,
+      branchId: isFactoryComponentCategory(category) ? FACTORY_BRANCH_ID : it.branchId || branchId,
+      status: 'dispatched',
+    };
+  });
+  const cleanActive: BatterySerialItem[] = activeInput.map((it) => {
+    const sn = assertStrictRealSerialItem(it, category);
+    if (seenBatchSerials.has(sn)) {
+      throw createSerialCapacityError(`Duplicate serial number "${sn}" cannot appear twice in the same transaction.`);
+    }
+    seenBatchSerials.add(sn);
+    return {
+      ...it,
+      serialNo: sn,
+      branchId: isFactoryComponentCategory(category) ? FACTORY_BRANCH_ID : it.branchId || branchId,
+    };
+  });
+
+  const lockKeys =
+    category === 'battery'
+      ? [`battery_ledgers:branch:${branchId}`, `record:${storageKey}`, 'serials:bulk']
+      : category === 'charger'
+      ? ['atomic:charger_box_store', 'meta:charger_ledgers', 'meta:charger_serials']
+      : category === 'vehicle'
+      ? [
+          'meta:vehicle_ledgers',
+          'meta:vehicle_serials',
+          'meta:chassis_ledgers',
+          'meta:chassis_serials',
+          'meta:motor_ledgers',
+          'meta:motor_serials',
+          'meta:controller_ledgers',
+          'meta:controller_serials',
+        ]
+      : [
+          `meta:${COMPONENT_META_KEYS[category as FactoryComponentCategoryId].ledgersKey}`,
+          `meta:${COMPONENT_META_KEYS[category as FactoryComponentCategoryId].serialsKey}`,
+        ];
+
+  return withOrderedDbKeyLocks(lockKeys, () =>
+    runWithServerIdempotency(
+      `atomic_tx:${category}:${storageKey}`,
+      cleanReqId || undefined,
+      {
+        category,
+        storageKey,
+        branchId,
+        stock: record.stock,
+        inStock: record.inStock,
+        outStock: record.outStock,
+        colourLedger: record.colourLedger,
+        dispatched: cleanDispatched.map((s) => s.serialNo),
+        active: cleanActive.map((s) => s.serialNo),
+      },
+      async () => {
+        await assertRemoteDbReadyIfConfigured();
+        const nowIso = new Date().toISOString();
+
+        const [{ ledgersMap, columns }, existingSerialsAll] = await Promise.all([
+          getCategoryLedgersAndColumnsServer(category),
+          category === 'battery'
+            ? getAllSerials()
+            : category === 'charger'
+            ? getAllChargerSerials()
+            : category === 'vehicle'
+            ? getAllVehicleSerials()
+            : getAllComponentSerials(category as FactoryComponentCategoryId),
+        ]);
+
+        const prevRecord = ledgersMap[storageKey] || null;
+
+        // 1. Optimistic concurrency conflict check (abort with 409 on stale snapshot)
+        assertExpectedLastModified(
+          prevRecord,
+          expectedLastModified,
+          `${category}:${storageKey}`
+        );
+
+        const effCols =
+          columns.length > 0
+            ? columns
+            : category === 'battery'
+            ? DEFAULT_BATTERY_COLUMNS
+            : category === 'charger'
+            ? DEFAULT_CHARGER_COLUMNS
+            : category === 'vehicle'
+            ? DEFAULT_VEHICLE_COLUMNS
+            : COMPONENT_META_KEYS[category as FactoryComponentCategoryId].defaultColumns;
+
+        // 2. Attribute & strictly validate every incoming serial against existing DB state
+        const existingByUpper: Record<string, BatterySerialItem> = {};
+        Object.entries(existingSerialsAll || {}).forEach(([k, v]) => {
+          if (v) existingByUpper[(v.serialNo || k).trim().toUpperCase()] = v;
+        });
+
+        let attributedDispatched = cleanDispatched.map((it) =>
+          applySerialActorAttribution(it, existingByUpper[it.serialNo], cleanActor)
+        );
+        let attributedActive = cleanActive.map((it) =>
+          applySerialActorAttribution(it, existingByUpper[it.serialNo], cleanActor)
+        );
+
+        if (category === 'vehicle' && (attributedDispatched.length > 0 || attributedActive.length > 0)) {
+          attributedDispatched = await enrichVehicleItemsFromMfgLogs(attributedDispatched);
+          attributedActive = await enrichVehicleItemsFromMfgLogs(attributedActive);
+        }
+
+        // Reject any serial conflict BEFORE writing anything (409 on active/double-dispatch conflicts)
+        if (attributedActive.length > 0) {
+          try {
+            assertNoActiveSerialConflictServer(category, attributedActive, existingSerialsAll, {
+              rejectIfCurrentlyActive: false,
+            });
+          } catch (err: any) {
+            if (/already present|currently in stock/i.test(String(err?.message || ''))) {
+              const conflictErr = new ConcurrentWriteConflictError(
+                `${category}_serials`,
+                err.message
+              );
+              throw conflictErr;
+            }
+            throw err;
+          }
+        }
+        if (attributedDispatched.length > 0) {
+          try {
+            assertValidOutwardSerialsServer(category, attributedDispatched, existingSerialsAll);
+          } catch (err: any) {
+            if (/already dispatched|in stock at/i.test(String(err?.message || ''))) {
+              throw new ConcurrentWriteConflictError(`${category}_serials`, err.message);
+            }
+            throw err;
+          }
+        }
+
+        // 3. Strictly enforce serial-backed stock movement rule (no stock without serials!)
+        const trackedColIds = Array.from(
+          new Set([
+            ...effCols.map((c) => c.id),
+            ...(category === 'battery' ? [LEAD_ACID_BATTERY_COL_ID] : []),
+            'repair',
+            'service',
+          ])
+        );
+
+        const activeSerialsByCol = new Map<string, number>();
+        attributedActive.forEach((s) => {
+          const cid = resolveSerialModelColumnForCapacity(s, effCols, category);
+          activeSerialsByCol.set(cid, (activeSerialsByCol.get(cid) || 0) + 1);
+        });
+        const dispatchedSerialsByCol = new Map<string, number>();
+        attributedDispatched.forEach((s) => {
+          const cid = resolveSerialModelColumnForCapacity(s, effCols, category);
+          dispatchedSerialsByCol.set(cid, (dispatchedSerialsByCol.get(cid) || 0) + 1);
+        });
+
+        // Build projected serial master map for strict parity checks
+        const projectedSerialsMap: Record<string, BatterySerialItem> = {};
+        Object.entries(existingSerialsAll || {}).forEach(([k, v]) => {
+          if (!v) return;
+          projectedSerialsMap[(v.serialNo || k).trim().toUpperCase()] = v;
+        });
+        attributedDispatched.forEach((s) => {
+          projectedSerialsMap[s.serialNo] = s;
+        });
+        attributedActive.forEach((s) => {
+          projectedSerialsMap[s.serialNo] = s;
+        });
+
+        if (requireSerials) {
+          for (const colId of trackedColIds) {
+            const colLabel = resolveColumnLabelForInvariant(colId, effCols, category);
+            const prevIn = Number(prevRecord?.inStock?.[colId] || 0);
+            const nextIn = Number(record.inStock?.[colId] || 0);
+            const deltaIn = nextIn - prevIn;
+
+            const prevOpen = Number(prevRecord?.stock?.[colId] || 0);
+            const nextOpen = Number(record.stock?.[colId] || 0);
+            const deltaOpen = nextOpen - prevOpen;
+
+            const prevOutMag = Math.abs(Number(prevRecord?.outStock?.[colId] || 0));
+            const nextOutMag = Math.abs(Number(record.outStock?.[colId] || 0));
+            const deltaOutMag = nextOutMag - prevOutMag;
+
+            // Strict rule: any net stock increase (inward or manual opening raise) requires real serials
+            const expectedInSerials = Math.max(0, deltaIn) + (record.hasManualOpeningOverride && deltaOpen > 0 ? deltaOpen : 0);
+            if (expectedInSerials > 0) {
+              const providedActive = activeSerialsByCol.get(colId) || 0;
+              if (providedActive < expectedInSerials) {
+                throw createSerialCapacityError(
+                  `Strict rule: cannot add stock for "${colLabel}" without real serial numbers (added ${expectedInSerials}, provided ${providedActive}). Transaction aborted.`
+                );
+              }
+            }
+
+            // Strict rule: outward increase must be backed by dispatched serials
+            if (deltaOutMag > 0) {
+              const providedOut = dispatchedSerialsByCol.get(colId) || 0;
+              if (providedOut < deltaOutMag) {
+                throw createSerialCapacityError(
+                  `Strict rule: cannot dispatch stock for "${colLabel}" without serial numbers (dispatched ${deltaOutMag}, selected ${providedOut}). Transaction aborted.`
+                );
+              }
+            }
+          }
+        }
+
+        // 4. Build merged record with server-attributed transactions
+        const prevTxIds = new Set((prevRecord?.transactions || []).map((t) => t.id));
+        const incomingTx = Array.isArray(record.transactions) ? record.transactions : [];
+        const stampedIncomingTx: StockTransactionEntry[] = incomingTx.map((tx) =>
+          prevTxIds.has(tx.id)
+            ? tx
+            : {
+                ...tx,
+                category,
+                branchId,
+                performedBy: cleanActor || tx.performedBy || 'system',
+              }
+        );
+        const finalTransactions = mergeServerTransactions(
+          prevRecord?.transactions || [],
+          stampedIncomingTx
+        ).slice(-500);
+
+        const updatedRecord: DayRecord = {
+          ...record,
+          branchId,
+          isAutoGenerated: false,
+          lastModified: nowIso,
+          lastModifiedBy: cleanActor || record.lastModifiedBy || prevRecord?.lastModifiedBy,
+          transactions: finalTransactions,
+        };
+        delete (updatedRecord as any).expectedLastModified;
+        delete (updatedRecord as any).clientRequestId;
+
+        // 5. Simulate & validate strict non-negative invariant across edited day + ALL cascaded future days
+        const cascadePlan = simulateAndValidateBranchLedgerCascadeServer({
+          ledgersMap,
+          branchId,
+          editedRecord: updatedRecord,
+          prevRecord,
+          columns: effCols,
+          category,
+          stampIso: nowIso,
+          includeLeadAcid: category === 'battery',
+        });
+
+        // Validate cascaded downstream expectedLastModified timestamps if provided
+        if (input.expectedCascadedLastModified) {
+          for (const dRec of cascadePlan.cascadedRecords) {
+            const dKey = getBatteryRecordKey(dRec.branchId || branchId, dRec.date);
+            const expLm = input.expectedCascadedLastModified[dKey];
+            if (expLm) {
+              assertExpectedLastModified(ledgersMap[dKey] || null, expLm, `${category}:${dKey}`);
+            }
+          }
+        }
+
+        const allChangedRecords = [cascadePlan.updatedRecord, ...cascadePlan.cascadedRecords];
+        const allIncomingSerials = [...attributedDispatched, ...attributedActive];
+
+        // 6. Verify projected active serial count matches latest closing stock strictly
+        //    (no excess serials > closing stock, and no serial-less closing > active serials on modified columns)
+        const latestClosingByBranch = computeLatestClosingStockByBranchServer(
+          cascadePlan.nextLedgersMap,
+          effCols,
+          category === 'battery'
+        );
+        const branchClosingMap = latestClosingByBranch.get(branchId) || {};
+        for (const colId of trackedColIds) {
+          const prevIn = Number(prevRecord?.inStock?.[colId] || 0);
+          const nextIn = Number(updatedRecord.inStock?.[colId] || 0);
+          const prevOut = Number(prevRecord?.outStock?.[colId] || 0);
+          const nextOut = Number(updatedRecord.outStock?.[colId] || 0);
+          const prevOpen = Number(prevRecord?.stock?.[colId] || 0);
+          const nextOpen = Number(updatedRecord.stock?.[colId] || 0);
+          if (prevIn === nextIn && prevOut === nextOut && prevOpen === nextOpen) continue;
+
+          const latestClosing = Number(branchClosingMap[colId] ?? 0);
+          const activeCount = Object.values(projectedSerialsMap).filter((s) => {
+            if (!s || s.status === 'dispatched') return false;
+            const sb = resolveSerialBranchIdServer(s, category);
+            if (sb !== branchId) return false;
+            return resolveSerialModelColumnForCapacity(s, effCols, category) === colId;
+          }).length;
+
+          const colLabel = resolveColumnLabelForInvariant(colId, effCols, category);
+          if (latestClosing < 0) {
+            throw new StockInvariantError(
+              `Strict stock rule: "${colLabel}" cannot go negative (${latestClosing}). Transaction aborted.`
+            );
+          }
+          if (requireSerials && activeCount > latestClosing) {
+            throw createSerialCapacityError(
+              `Conflict: "${colLabel}" would have ${activeCount} active serial(s) for closing stock ${latestClosing}. Transaction aborted.`
+            );
+          }
+        }
+
+        // 7. Commit ledger + cascaded days + serials ATOMICALLY
+        let persistedToRemote = false;
+        let remoteError: string | undefined;
+
+        if (category === 'battery') {
+          if (isPostgresConnected && pgPool) {
+            try {
+              await runInPgMaintenanceTx(`atomic_tx:battery:${storageKey}`, async (client) => {
+                for (const rec of allChangedRecords) {
+                  const k = getBatteryRecordKey(rec.branchId || branchId, rec.date);
+                  const prevItem = ledgersMap[k] || null;
+                  const pgRes = prevItem
+                    ? await client.query(
+                        `UPDATE stock_records
+                         SET data = $2::jsonb, updated_at = NOW()
+                         WHERE date = $1 AND data IS NOT DISTINCT FROM $3::jsonb
+                         RETURNING date`,
+                        [k, JSON.stringify(rec), JSON.stringify(prevItem)]
+                      )
+                    : await client.query(
+                        `INSERT INTO stock_records (date, data, updated_at)
+                         VALUES ($1, $2::jsonb, NOW())
+                         ON CONFLICT (date) DO NOTHING
+                         RETURNING date`,
+                        [k, JSON.stringify(rec)]
+                      );
+                  if ((pgRes.rowCount || 0) !== 1) {
+                    throw new ConcurrentWriteConflictError(
+                      `stock_records:${k}`,
+                      `Conflict: ledger "${k}" was modified by another user. Transaction aborted — refresh and retry.`
+                    );
+                  }
+                }
+                for (const sItem of allIncomingSerials) {
+                  const prevExact = Object.prototype.hasOwnProperty.call(existingSerialsAll, sItem.serialNo)
+                    ? existingSerialsAll[sItem.serialNo]
+                    : undefined;
+                  const pgRes = prevExact
+                    ? await client.query(
+                        `UPDATE battery_serials
+                         SET data = $2::jsonb, updated_at = NOW()
+                         WHERE serial_no = $1 AND data IS NOT DISTINCT FROM $3::jsonb
+                         RETURNING serial_no`,
+                        [sItem.serialNo, JSON.stringify(sItem), JSON.stringify(prevExact)]
+                      )
+                    : await client.query(
+                        `INSERT INTO battery_serials (serial_no, data, updated_at)
+                         VALUES ($1, $2::jsonb, NOW())
+                         ON CONFLICT (serial_no) DO NOTHING
+                         RETURNING serial_no`,
+                        [sItem.serialNo, JSON.stringify(sItem)]
+                      );
+                  if ((pgRes.rowCount || 0) !== 1) {
+                    throw new ConcurrentWriteConflictError(
+                      `battery_serials:${sItem.serialNo}`,
+                      `Conflict: serial "${sItem.serialNo}" was modified by another user. Transaction aborted — refresh and retry.`
+                    );
+                  }
+                }
+              });
+              persistedToRemote = true;
+              lastVerifiedAt = new Date().toISOString();
+              supabaseLastError = '';
+            } catch (err: any) {
+              if (err instanceof StockInvariantError || err instanceof ConcurrentWriteConflictError) throw err;
+              if (String(err?.code || '') === '23514' || String(err?.code || '') === 'P0001') {
+                throw new StockInvariantError(err?.message || 'PostgreSQL rejected negative stock write.');
+              }
+              maybeRethrowPgConflictError(err, `atomic_tx:battery:${storageKey}`);
+              remoteError = markRemoteDbFailure('postgresql', err);
+            }
+          } else if (isSupabaseReady && supabaseClient) {
+            // Execute conditional serials + cascade RPC with automatic compensation on failure
+            let dispatchedApplied = false;
+            let ledgerApplied = false;
+            try {
+              if (attributedDispatched.length > 0) {
+                const dispPayload = attributedDispatched.map((item) => {
+                  const prevExact = existingSerialsAll[item.serialNo];
+                  return {
+                    serialNo: item.serialNo,
+                    expectedExists: prevExact !== undefined,
+                    expectedData: prevExact !== undefined ? deepCloneJson(prevExact) : null,
+                    data: item,
+                  };
+                });
+                await callSupabaseConditionalWriteRpc(
+                  'rpc_conditional_bulk_write_battery_serials',
+                  { p_items: dispPayload },
+                  `battery_serials:atomic_disp`
+                );
+                dispatchedApplied = true;
+              }
+              const rpcItems = allChangedRecords.map((rec) => {
+                const k = getBatteryRecordKey(rec.branchId || branchId, rec.date);
+                return {
+                  key: k,
+                  data: rec,
+                  expectedLastModified: ledgersMap[k]?.lastModified || null,
+                };
+              });
+              const cRes = await supabaseClient.rpc('rpc_atomic_commit_ledger_cascade', {
+                p_table: 'stock_records',
+                p_records: rpcItems,
+                p_meta_key: null,
+              });
+              if (cRes.error) {
+                const rCode = String(cRes.error?.code || '');
+                const rMsg = String(cRes.error?.message || '');
+                if (/NEGATIVE_STOCK|INVARIANT|23514/i.test(`${rCode} ${rMsg}`)) {
+                  throw new StockInvariantError(rMsg);
+                }
+                if (/CONFLICT_STALE_DATA|CONFLICT_CONCURRENT_INSERT|40001|55P03/i.test(`${rCode} ${rMsg}`)) {
+                  throw new ConcurrentWriteConflictError(`stock_records:${storageKey}`, rMsg);
+                }
+                throw cRes.error;
+              }
+              ledgerApplied = true;
+              if (attributedActive.length > 0) {
+                const actPayload = attributedActive.map((item) => {
+                  const prevExact = existingSerialsAll[item.serialNo];
+                  return {
+                    serialNo: item.serialNo,
+                    expectedExists: prevExact !== undefined,
+                    expectedData: prevExact !== undefined ? deepCloneJson(prevExact) : null,
+                    data: item,
+                  };
+                });
+                await callSupabaseConditionalWriteRpc(
+                  'rpc_conditional_bulk_write_battery_serials',
+                  { p_items: actPayload },
+                  `battery_serials:atomic_act`
+                );
+              }
+              persistedToRemote = true;
+              lastVerifiedAt = new Date().toISOString();
+              supabaseLastError = '';
+            } catch (err: any) {
+              // Roll back dispatched serials if ledger/active failed
+              if (dispatchedApplied && !ledgerApplied) {
+                const rollbackItems = attributedDispatched
+                  .map((s) => existingSerialsAll[s.serialNo])
+                  .filter((s): s is BatterySerialItem => Boolean(s))
+                  .map((orig) => ({
+                    serialNo: orig.serialNo,
+                    expectedExists: true,
+                    expectedData: deepCloneJson(attributedDispatched.find((d) => d.serialNo === orig.serialNo)),
+                    data: orig,
+                  }));
+                if (rollbackItems.length > 0) {
+                  await callSupabaseConditionalWriteRpc(
+                    'rpc_conditional_bulk_write_battery_serials',
+                    { p_items: rollbackItems },
+                    'battery_serials:atomic_rollback'
+                  ).catch(() => {});
+                }
+              }
+              if (err instanceof StockInvariantError || err instanceof ConcurrentWriteConflictError) throw err;
+              remoteError = markRemoteDbFailure('supabase', err);
+            }
+          }
+          if (!isStrictRemoteRequired() || persistedToRemote) {
+            mirrorToLocalFile((local) => {
+              allChangedRecords.forEach((rec) => {
+                local.records[getBatteryRecordKey(rec.branchId || branchId, rec.date)] = rec;
+              });
+              local.serials = local.serials || {};
+              allIncomingSerials.forEach((s) => {
+                local.serials[s.serialNo] = s;
+              });
+            });
+          }
+        } else {
+          // Charger, Vehicle, Chassis, Motor, Controller: atomic metadata batch write!
+          const ledgersKey =
+            category === 'charger'
+              ? 'charger_ledgers'
+              : category === 'vehicle'
+              ? 'vehicle_ledgers'
+              : COMPONENT_META_KEYS[category as FactoryComponentCategoryId].ledgersKey;
+          const serialsKey =
+            category === 'charger'
+              ? 'charger_serials'
+              : category === 'vehicle'
+              ? 'vehicle_serials'
+              : COMPONENT_META_KEYS[category as FactoryComponentCategoryId].serialsKey;
+
+          const batchEntries: Array<{ key: string; value: any }> = [
+            { key: ledgersKey, value: cascadePlan.nextLedgersMap },
+          ];
+          if (allIncomingSerials.length > 0) {
+            batchEntries.push({ key: serialsKey, value: projectedSerialsMap });
+          }
+
+          let boxSyncExtra: { updatedBoxes?: Record<string, ChargerBox>; updatedTransactions?: ChargerBoxTransaction[] } | null = null;
+          let deductRes: any = null;
+          if (category === 'vehicle' && allIncomingSerials.length > 0) {
+            deductRes = await deductUsedVehicleComponentsForVehicleItemsServer(allIncomingSerials, cleanActor);
+            if (deductRes?.didDeduct) {
+              batchEntries.push(
+                { key: 'chassis_ledgers', value: deductRes.chassisLedgers },
+                { key: 'chassis_serials', value: deductRes.chassisSerials },
+                { key: 'motor_ledgers', value: deductRes.motorLedgers },
+                { key: 'motor_serials', value: deductRes.motorSerials },
+                { key: 'controller_ledgers', value: deductRes.controllerLedgers },
+                { key: 'controller_serials', value: deductRes.controllerSerials }
+              );
+            }
+          }
+
+          const batchRes = await writeMetadataBatch(
+            batchEntries,
+            `atomic_tx:${category}:${storageKey}`
+          );
+          persistedToRemote = batchRes.persistedToRemote;
+          remoteError = batchRes.remoteError;
+
+          if (!isStrictRemoteRequired() || persistedToRemote) {
+            if (category === 'charger' && attributedDispatched.length > 0) {
+              boxSyncExtra = await syncChargerBoxesForIndividualMovement(
+                attributedDispatched,
+                'individual_outward',
+                projectedSerialsMap,
+                cleanActor || 'system',
+                updatedRecord.date
+              ).catch(() => null);
+            }
+            mirrorToLocalFile((local) => {
+              if (category === 'charger') {
+                local.chargerLedgers = cascadePlan.nextLedgersMap;
+                if (allIncomingSerials.length > 0) local.chargerSerials = projectedSerialsMap;
+                if (boxSyncExtra?.updatedBoxes) local.chargerBoxes = boxSyncExtra.updatedBoxes;
+                if (boxSyncExtra?.updatedTransactions) local.chargerBoxTransactions = boxSyncExtra.updatedTransactions;
+              } else if (category === 'vehicle') {
+                local.vehicleLedgers = cascadePlan.nextLedgersMap;
+                if (allIncomingSerials.length > 0) local.vehicleSerials = projectedSerialsMap;
+                if (deductRes?.didDeduct) {
+                  local.chassisLedgers = deductRes.chassisLedgers;
+                  local.chassisSerials = deductRes.chassisSerials;
+                  local.motorLedgers = deductRes.motorLedgers;
+                  local.motorSerials = deductRes.motorSerials;
+                  local.controllerLedgers = deductRes.controllerLedgers;
+                  local.controllerSerials = deductRes.controllerSerials;
+                }
+              } else {
+                const cfg = COMPONENT_META_KEYS[category as FactoryComponentCategoryId];
+                local[cfg.localLedgersField] = cascadePlan.nextLedgersMap;
+                if (allIncomingSerials.length > 0) local[cfg.localSerialsField] = projectedSerialsMap;
+              }
+            });
+          }
+        }
+
+        return {
+          record: cascadePlan.updatedRecord,
+          updatedRecords: allChangedRecords,
+          savedSerials: allIncomingSerials,
+          persistedToRemote,
+          remoteError,
+        };
+      }
+    )
   );
 }
 
