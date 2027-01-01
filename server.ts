@@ -143,6 +143,8 @@ import {
   bulkInwardChargerExcel,
   outwardChargerBox,
   scanNegativeStockDiagnosticsServer,
+  correctNegativeStockHistoryServer,
+  StockInvariantError,
   closeDbPool,
 } from './server/db.ts';
 import {
@@ -2105,6 +2107,83 @@ app.get('/api/admin/diagnostics/negative-stock', requireAdmin, async (_req, res)
     res.json({ success: true, ...report, ...getDbResponseMeta() });
   } catch (err: any) {
     res.status(500).json({ success: false, ...getDbResponseMeta(), error: err?.message || 'Diagnostic scan failed' });
+  }
+});
+
+app.post('/api/admin/diagnostics/negative-stock/correct', requireAdmin, async (req: express.Request & { admin?: { sub?: string } }, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const validModes = new Set([
+      'reverse_transaction',
+      'recalculate_cascade',
+      'adjust_historical_baseline',
+    ]);
+    const mode = typeof body.mode === 'string' ? body.mode.trim() : '';
+    if (!validModes.has(mode)) {
+      return res.status(400).json({
+        success: false,
+        ...getDbResponseMeta(),
+        error:
+          'mode must be one of: reverse_transaction, recalculate_cascade, adjust_historical_baseline.',
+      });
+    }
+    const category = typeof body.category === 'string' ? body.category.trim() : 'battery';
+    if (!ALL_STOCK_CATEGORIES.includes(category as StockCategoryId)) {
+      return res.status(400).json({
+        success: false,
+        ...getDbResponseMeta(),
+        error: `Invalid category "${category}".`,
+      });
+    }
+    const branchId = typeof body.branchId === 'string' ? body.branchId.trim() : '';
+    const date = typeof body.date === 'string' ? body.date.trim() : '';
+    const columnId = typeof body.columnId === 'string' ? body.columnId.trim() : undefined;
+    const txId = typeof body.txId === 'string' ? body.txId.trim() : undefined;
+    const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+    const dryRun = body.dryRun !== undefined ? Boolean(body.dryRun) : true;
+    const confirmedByAdmin = Boolean(body.confirmedByAdmin);
+    const clearManualOpeningOverrides = Boolean(body.clearManualOpeningOverrides);
+    const newOpening =
+      body.newOpening !== undefined && body.newOpening !== null && body.newOpening !== ''
+        ? Number(body.newOpening)
+        : undefined;
+
+    const result = await correctNegativeStockHistoryServer({
+      mode: mode as 'reverse_transaction' | 'recalculate_cascade' | 'adjust_historical_baseline',
+      category: category as StockCategoryId,
+      branchId,
+      date,
+      columnId,
+      txId,
+      newOpening,
+      clearManualOpeningOverrides,
+      reason,
+      dryRun,
+      confirmedByAdmin,
+      actor: req.admin?.sub || 'admin',
+    });
+
+    if (!result.dryRun && !result.applied) {
+      return res.status(503).json({
+        success: false,
+        ...result,
+        ...getDbResponseMeta(),
+        error:
+          result.remoteError ||
+          'Correction could not be persisted to the remote database. No audit record was marked applied.',
+      });
+    }
+
+    return res.json({
+      success: true,
+      ...result,
+      ...getDbResponseMeta(),
+    });
+  } catch (err: any) {
+    if (err instanceof StockInvariantError) {
+      return sendRouteError(res, err, 400);
+    }
+    return sendRouteError(res, err, 500);
   }
 });
 

@@ -29,6 +29,7 @@ import {
   saveVehicleLedgerWithStatus,
   saveVehicleRecord,
   scanNegativeStockDiagnosticsServer,
+  correctNegativeStockHistoryServer,
 } from '../server/db.ts';
 import {
   cascadeBranchOpeningStock,
@@ -1302,5 +1303,221 @@ test('INVARIANT #13 (PostgreSQL): Triggers block direct SQL & RPC negative closi
     assert.equal(healedRow.rows[0].data.inStock.repair, 3);
   } finally {
     await db.close();
+  }
+});
+
+// ============================================================================
+// SCENARIO 15: mergeNormalizedRecordMap preserves branchId from rawKey when omitted
+// ============================================================================
+test('INVARIANT #15: getAllRecords preserves branchId from rawKey prefix when rec.branchId is missing', async () => {
+  const env = makeIsolatedLocalEnv({
+    records: {
+      '01-01-2027': {
+        date: '01-01-2027',
+        stock: { repair: 0 },
+        inStock: { repair: 0 },
+        outStock: { repair: 0 },
+        inCause: {},
+        outCause: {},
+        lastModified: '2027-01-01T01:00:00.000Z',
+      } as any,
+      'morar::01-01-2027': {
+        date: '01-01-2027',
+        stock: { repair: -1 },
+        inStock: { repair: 0 },
+        outStock: { repair: 0 },
+        inCause: {},
+        outCause: {},
+        lastModified: '2027-01-01T02:00:00.000Z',
+      } as any,
+    },
+  });
+
+  try {
+    const records = await getAllRecords();
+    assert.ok(records['01-01-2027'], 'chandravadni_naka bare key must remain present');
+    assert.equal(records['01-01-2027'].branchId, 'chandravadni_naka');
+    assert.equal(
+      records['01-01-2027'].stock.repair,
+      0,
+      'morar record missing branchId must NOT overwrite chandravadni_naka'
+    );
+    assert.ok(records['morar::01-01-2027'], 'morar prefixed key must remain isolated');
+    assert.equal(records['morar::01-01-2027'].branchId, 'morar');
+    assert.equal(records['morar::01-01-2027'].stock.repair, -1);
+  } finally {
+    env.cleanup();
+  }
+});
+
+// ============================================================================
+// SCENARIO 16: Expanded diagnostic coverage (byBranch, sourceTable, malformed, continuity, colourLedger chains)
+// ============================================================================
+test('INVARIANT #16: scanNegativeStockDiagnosticsServer populates byBranch, sourceTable, malformedEntries, continuityFailures, and colourLedger chains', async () => {
+  const env = makeIsolatedLocalEnv({
+    records: {
+      '31-12-2026': {
+        date: '31-12-2026',
+        branchId: 'chandravadni_naka',
+        stock: { repair: 0, service: 0, lead_acid_battery: 0 },
+        inStock: { repair: 0, service: 0, lead_acid_battery: 0 },
+        outStock: { repair: 0, service: 0, lead_acid_battery: 0 },
+        inCause: {},
+        outCause: {},
+      },
+      '01-01-2027': {
+        date: '01-01-2027',
+        branchId: 'chandravadni_naka',
+        stock: { repair: -1, service: 'bad-value' as any, lead_acid_battery: 1.5 },
+        inStock: { repair: 0, service: 0, lead_acid_battery: 0 },
+        outStock: { repair: 0, service: 0, lead_acid_battery: 0 },
+        inCause: {},
+        outCause: {},
+      },
+    },
+    vehicleLedgers: {
+      'morar::01-01-2027': {
+        date: '01-01-2027',
+        branchId: 'morar',
+        stock: { vista: 1 },
+        inStock: { vista: 0 },
+        outStock: { vista: 0 },
+        colourLedger: { vista: { Black: { opening: 0, in: 0, out: -1 } } },
+        inCause: {},
+        outCause: {},
+      },
+    },
+  });
+
+  try {
+    const report = await scanNegativeStockDiagnosticsServer();
+    assert.equal(report.readOnly, true);
+    assert.equal(report.dataSource, 'local_file');
+    assert.ok(report.branchesScanned.includes('chandravadni_naka'));
+    assert.ok(report.branchesScanned.includes('morar'));
+    assert.ok(Object.keys(report.byBranch).length >= report.branchesScanned.length);
+    assert.equal(report.byBranch['chandravadni_naka'], 1);
+    assert.equal(report.byBranch['morar'], 1);
+    assert.equal(report.byBranch['vehicle_factory'], 0);
+    assert.equal(report.recordsScannedByCategory.battery, 2);
+    assert.equal(report.recordsScannedByCategory.vehicle, 1);
+    assert.equal(report.negativeOpeningEntries, 1);
+    assert.equal(report.negativeClosingEntries, 2);
+
+    const cnRepair = report.findings.find(
+      (f) => f.category === 'battery' && f.branchId === 'chandravadni_naka' && f.columnId === 'repair' && f.date === '01-01-2027'
+    );
+    assert.ok(cnRepair);
+    assert.equal(cnRepair!.sourceTable, 'stock_records');
+    assert.equal(cnRepair!.sourceField, 'data.stock/inStock/outStock[repair]');
+    assert.equal(cnRepair!.opening, -1);
+    assert.equal(cnRepair!.closing, -1);
+
+    const vehColourChain = report.chains.find(
+      (c) => c.category === 'vehicle' && c.branchId === 'morar' && c.columnId === 'vista::colour:Black'
+    );
+    assert.ok(vehColourChain, 'must build chain for negative colourLedger cell');
+    assert.equal(vehColourChain!.sourceTable, 'battery_metadata:vehicle_ledgers');
+
+    const repairContinuity = report.continuityFailures.find(
+      (cf) => cf.category === 'battery' && cf.branchId === 'chandravadni_naka' && cf.columnId === 'repair'
+    );
+    assert.ok(repairContinuity, 'must flag 31-12-2026 closing 0 -> 01-01-2027 opening -1 break');
+    assert.equal(repairContinuity!.delta, -1);
+
+    assert.ok(
+      report.malformedEntries.some((m) => m.columnId === 'service' && m.reason === 'non_numeric'),
+      'must flag non-numeric stock value instead of silently coercing to 0'
+    );
+    assert.ok(
+      report.malformedEntries.some((m) => m.columnId === 'lead_acid_battery' && m.reason === 'non_integer'),
+      'must flag fractional stock value'
+    );
+  } finally {
+    env.cleanup();
+  }
+});
+
+// ============================================================================
+// SCENARIO 17: correctNegativeStockHistoryServer dry-run & audited baseline fix
+// ============================================================================
+test('INVARIANT #17: correctNegativeStockHistoryServer previews and applies audited baseline correction preserving movements', async () => {
+  const env = makeIsolatedLocalEnv({
+    records: {
+      '31-12-2026': {
+        date: '31-12-2026',
+        branchId: 'chandravadni_naka',
+        stock: { repair: -1 },
+        inStock: { repair: 2 },
+        outStock: { repair: -1 },
+        inCause: {},
+        outCause: {},
+      },
+      '01-01-2027': {
+        date: '01-01-2027',
+        branchId: 'chandravadni_naka',
+        stock: { repair: 0 },
+        inStock: { repair: 0 },
+        outStock: { repair: 0 },
+        inCause: {},
+        outCause: {},
+      },
+    },
+  });
+
+  try {
+    const preview = await correctNegativeStockHistoryServer({
+      mode: 'adjust_historical_baseline',
+      category: 'battery',
+      branchId: 'chandravadni_naka',
+      date: '2026-12-31',
+      columnId: 'repair',
+      newOpening: 0,
+      reason: 'Dry-run preview for OLD FOR REPAIR baseline fix',
+      dryRun: true,
+      actor: 'admin',
+    });
+    assert.equal(preview.dryRun, true);
+    assert.equal(preview.applied, false);
+    assert.equal(preview.remainingNegativeEntriesForSlot, 0);
+    assert.equal(preview.beforeSummary[0].opening, -1);
+    assert.equal(preview.afterSummary[0].opening, 0);
+    assert.equal(preview.afterSummary[0].inStock, 2);
+    assert.equal(preview.afterSummary[0].outStock, -1);
+    assert.equal(preview.afterSummary[0].closing, 1);
+    assert.equal(preview.afterSummary[1].opening, 1);
+    assert.equal(preview.afterSummary[1].closing, 1);
+
+    // Ensure dry-run did not mutate storage
+    const beforeApply = await getAllRecords();
+    assert.equal(beforeApply['31-12-2026'].stock.repair, -1);
+
+    const applied = await correctNegativeStockHistoryServer({
+      mode: 'adjust_historical_baseline',
+      category: 'battery',
+      branchId: 'chandravadni_naka',
+      date: '2026-12-31',
+      columnId: 'repair',
+      newOpening: 0,
+      reason: 'Approved admin baseline correction for repair slot',
+      dryRun: false,
+      confirmedByAdmin: true,
+      actor: 'admin',
+    });
+    assert.equal(applied.dryRun, false);
+    assert.equal(applied.applied, true);
+    assert.ok(applied.auditId);
+
+    const afterRecords = await getAllRecords();
+    assert.equal(afterRecords['31-12-2026'].stock.repair, 0);
+    assert.equal(afterRecords['31-12-2026'].inStock.repair, 2);
+    assert.equal(afterRecords['31-12-2026'].outStock.repair, -1);
+    assert.equal(afterRecords['01-01-2027'].stock.repair, 1);
+
+    const scanAfter = await scanNegativeStockDiagnosticsServer();
+    assert.equal(scanAfter.totalNegativeEntries, 0);
+    assert.equal(scanAfter.continuityFailures.length, 0);
+  } finally {
+    env.cleanup();
   }
 });

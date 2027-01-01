@@ -6968,6 +6968,73 @@ export async function apiResetAdminDiagnostics(adminToken: string): Promise<bool
   }
 }
 
+export async function apiFetchNegativeStockDiagnostics(adminToken: string): Promise<{
+  success: boolean;
+  report?: any;
+  unauthorized?: boolean;
+  error?: string;
+}> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/admin/diagnostics/negative-stock`, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    if (res.status === 401) return { success: false, unauthorized: true };
+    const data = await safeParseJsonResponse(res);
+    if (!res.ok || !data?.success) {
+      return { success: false, error: data?.error || `HTTP ${res.status}` };
+    }
+    return { success: true, report: data };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error' };
+  }
+}
+
+export async function apiCorrectNegativeStock(
+  adminToken: string,
+  payload: {
+    mode: 'reverse_transaction' | 'recalculate_cascade' | 'adjust_historical_baseline';
+    category: StockCategoryId;
+    branchId: string;
+    date: string;
+    columnId?: string;
+    txId?: string;
+    newOpening?: number;
+    clearManualOpeningOverrides?: boolean;
+    reason: string;
+    dryRun?: boolean;
+    confirmedByAdmin?: boolean;
+  }
+): Promise<{
+  success: boolean;
+  result?: any;
+  unauthorized?: boolean;
+  error?: string;
+}> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/admin/diagnostics/negative-stock/correct`, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    if (res.status === 401) return { success: false, unauthorized: true };
+    const data = await safeParseJsonResponse(res);
+    if (!res.ok || !data?.success) {
+      return { success: false, error: data?.error || `HTTP ${res.status}` };
+    }
+    return { success: true, result: data };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error' };
+  }
+}
+
 // =========================================================================
 // Charger Box-Wise Inventory Management APIs
 // =========================================================================
