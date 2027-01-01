@@ -300,7 +300,6 @@ function ensureTodayLedger(
     );
     if (syncedRecord && persistToCloud) {
       saveLocalFn(updatedMap);
-      apiSaveFn(syncedRecord).catch(() => {});
     }
     return updatedMap;
   }
@@ -325,7 +324,6 @@ function ensureTodayLedger(
   const updated = { ...recordsMap, [todayKey]: todayRecord };
   if (persistToCloud) {
     saveLocalFn(updated);
-    apiSaveFn(todayRecord).catch(() => {});
   }
   return updated;
 }
@@ -4216,11 +4214,29 @@ export default function App() {
     let deleteOk = true;
     let saveRes: Awaited<ReturnType<typeof bundle.apiSaveSerial>> | null = null;
     try {
-      if (cleanPrevSerialNo) {
-        deleteOk = await bundle.apiDeleteSerial(cleanPrevSerialNo);
-      }
-      if (deleteOk) {
+      if (cleanPrevSerialNo && targetCategory !== 'vehicle') {
+        // Save the new serial FIRST so any duplicate/conflict abort leaves the previous serial untouched
         saveRes = await bundle.apiSaveSerial(stamped);
+        if (saveRes?.persistedToServer && saveRes?.persistedToRemote && !saveRes?.isLocalMode) {
+          deleteOk = await bundle.apiDeleteSerial(cleanPrevSerialNo);
+        } else {
+          deleteOk = false;
+        }
+      } else {
+        if (cleanPrevSerialNo) {
+          deleteOk = await bundle.apiDeleteSerial(cleanPrevSerialNo);
+        }
+        if (deleteOk) {
+          saveRes = await bundle.apiSaveSerial(stamped);
+          if (
+            cleanPrevSerialNo &&
+            prevExisting &&
+            (!saveRes?.persistedToServer || !saveRes?.persistedToRemote || saveRes?.isLocalMode)
+          ) {
+            // Best-effort rollback of previous vehicle serial if renaming aborted
+            await bundle.apiSaveSerial(prevExisting).catch(() => {});
+          }
+        }
       }
     } finally {
       bundle.inFlightSerSet.delete(stamped.serialNo);
@@ -4235,13 +4251,14 @@ export default function App() {
       deleteOk && saveRes?.persistedToServer && saveRes?.persistedToRemote && !saveRes?.isLocalMode
     );
     if (!isRemoteConfirmed) {
-      const errMsg = !deleteOk
-        ? 'Failed to remove previous serial number from Supabase'
-        : saveRes?.error ||
-          (saveRes?.isLocalMode
+      const errMsg =
+        saveRes?.error ||
+        (!deleteOk
+          ? 'Failed to remove previous serial number from Supabase'
+          : saveRes?.isLocalMode
             ? 'Supabase database is not connected in this environment'
             : 'Supabase database unavailable');
-      if (cleanPrevSerialNo && deleteOk && saveRes?.rejected4xx) {
+      if (cleanPrevSerialNo) {
         syncWithCloudBackend(true, true).catch(() => {});
       }
       setDbSyncError(saveRes?.rejected4xx ? null : errMsg);
@@ -5816,6 +5833,15 @@ export default function App() {
         trfCategory
       );
       if (!saveOutcome || !saveOutcome.ok || !saveOutcome.persistedToRemote) {
+        const msg =
+          saveOutcome?.error ||
+          'Transfer was marked received, but the ledger & serial update aborted due to a conflict or database error.';
+        setConflictAlert({
+          title: 'Transfer Receipt Needs Reconciliation',
+          message: `${msg} Please click Refresh Latest Data and check Admin Reconciliation before retrying so stock is never doubled or missed.`,
+          category: trfCategory,
+        });
+        syncWithCloudBackend(true, true).catch(() => {});
         return;
       }
       if (targetDate !== currentDate) {

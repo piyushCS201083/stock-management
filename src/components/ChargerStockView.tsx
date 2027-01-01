@@ -141,19 +141,22 @@ export const ChargerStockView: React.FC<ChargerStockViewProps> = ({
         },
       };
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = setTimeout(() => {
+      saveTimerRef.current = setTimeout(async () => {
         saveTimerRef.current = null;
         lastLocalEditAtRef.current = Date.now();
-        if (onSaveChargerRecord) {
-          onSaveChargerRecord(branch.id, activeDate, next);
-        } else {
-          apiSaveChargerRecord(branch.id, activeDate, next).catch(() => {});
+        try {
+          const res: any = onSaveChargerRecord
+            ? await onSaveChargerRecord(branch.id, activeDate, next)
+            : await apiSaveChargerRecord(branch.id, activeDate, next);
+          if (!res || res.persistedToServer === false || res.isLocalMode || res.persistedToRemote !== true) {
+            const msg = res?.error || 'Supabase did not confirm this transaction';
+            showToast(`❌ Charger stock NOT saved to Supabase: ${msg}`);
+          } else {
+            showToast('✓ Charger stock saved directly to Supabase & live synced');
+          }
+        } catch (err: any) {
+          showToast(`❌ Charger stock NOT saved to Supabase: ${err?.message || 'Network or DB conflict'}`);
         }
-        showToast(
-          isCloudDbConnected
-            ? '✓ Charger stock synced to Supabase & Cloud Space'
-            : '✓ Charger stock saved & live synced'
-        );
       }, 450);
       return next;
     });

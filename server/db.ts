@@ -34606,8 +34606,33 @@ export async function commitAtomicStockTransactionServer(
               lastVerifiedAt = new Date().toISOString();
               supabaseLastError = '';
             } catch (err: any) {
-              // Roll back dispatched serials if ledger/active failed
-              if (dispatchedApplied && !ledgerApplied) {
+              // Roll back ledger (if applied) and dispatched serials (if applied) so zero partial writes remain
+              if (ledgerApplied) {
+                const rollbackLedgerItems = allChangedRecords
+                  .map((rec) => {
+                    const k = getBatteryRecordKey(rec.branchId || branchId, rec.date);
+                    const prev = ledgersMap[k];
+                    if (!prev) return null;
+                    return {
+                      key: k,
+                      data: prev,
+                      expectedLastModified: rec.lastModified || null,
+                    };
+                  })
+                  .filter(Boolean);
+                if (rollbackLedgerItems.length > 0) {
+                  try {
+                    await supabaseClient.rpc('rpc_atomic_commit_ledger_cascade', {
+                      p_table: 'stock_records',
+                      p_records: rollbackLedgerItems,
+                      p_meta_key: null,
+                    });
+                  } catch {
+                    // Best-effort compensation rollback
+                  }
+                }
+              }
+              if (dispatchedApplied) {
                 const rollbackItems = attributedDispatched
                   .map((s) => existingSerialsAll[s.serialNo])
                   .filter((s): s is BatterySerialItem => Boolean(s))
