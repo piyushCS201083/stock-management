@@ -1,6 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Box,
+  ChevronLeft,
+  ChevronRight,
   Eye,
   FileSpreadsheet,
   History,
@@ -72,6 +74,13 @@ export const ChargerBoxPanel: React.FC<ChargerBoxPanelProps> = ({
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [inwardDateFilter, setInwardDateFilter] = useState('');
   const [transferDateFilter, setTransferDateFilter] = useState('');
+
+  // Pagination (250 items per page)
+  const PAGE_SIZE = 250;
+  const [serialPage, setSerialPage] = useState(1);
+  const [historyPage, setHistoryPage] = useState(1);
+  const serialScrollRef = useRef<HTMLDivElement | null>(null);
+  const historyScrollRef = useRef<HTMLDivElement | null>(null);
 
   // Modals
   const [isCreateOpen, setIsCreateOpen] = useState(false);
@@ -221,6 +230,39 @@ export const ChargerBoxPanel: React.FC<ChargerBoxPanelProps> = ({
     }).length;
     return { totalBoxes, fullReady, partial, inTransit, boxedAvailable, looseAvailable };
   }, [activeBoxes, branchFilter, chargerSerials, serialToBoxMap]);
+
+  useEffect(() => {
+    setSerialPage(1);
+    setHistoryPage(1);
+  }, [searchQuery, branchFilter, statusFilter, inwardDateFilter, transferDateFilter, activeBranchId]);
+
+  const totalSerialPages = Math.max(1, Math.ceil(individualSerialRows.length / PAGE_SIZE));
+  const safeSerialPage = Math.min(serialPage, totalSerialPages);
+  const serialStartIdx = (safeSerialPage - 1) * PAGE_SIZE;
+  const paginatedSerialRows = useMemo(
+    () => individualSerialRows.slice(serialStartIdx, serialStartIdx + PAGE_SIZE),
+    [individualSerialRows, serialStartIdx]
+  );
+
+  const totalHistoryPages = Math.max(1, Math.ceil(filteredTransactions.length / PAGE_SIZE));
+  const safeHistoryPage = Math.min(historyPage, totalHistoryPages);
+  const historyStartIdx = (safeHistoryPage - 1) * PAGE_SIZE;
+  const paginatedTransactions = useMemo(
+    () => filteredTransactions.slice(historyStartIdx, historyStartIdx + PAGE_SIZE),
+    [filteredTransactions, historyStartIdx]
+  );
+
+  const handleSerialPageChange = (nextPage: number) => {
+    const clamped = Math.max(1, Math.min(totalSerialPages, nextPage));
+    setSerialPage(clamped);
+    serialScrollRef.current?.scrollTo({ top: 0 });
+  };
+
+  const handleHistoryPageChange = (nextPage: number) => {
+    const clamped = Math.max(1, Math.min(totalHistoryPages, nextPage));
+    setHistoryPage(clamped);
+    historyScrollRef.current?.scrollTo({ top: 0 });
+  };
 
   const detailBox = useMemo(
     () => (detailBoxId ? boxes.find((b) => b.id === detailBoxId) || null : null),
@@ -555,150 +597,211 @@ export const ChargerBoxPanel: React.FC<ChargerBoxPanelProps> = ({
           </>
         )
       ) : viewMode === 'history' ? (
-        <div className="border border-slate-200 rounded-xl overflow-x-auto max-h-96 overflow-y-auto">
-          <table className="w-full text-xs">
-            <thead className="bg-slate-900 text-white sticky top-0">
-              <tr>
-                <th className="px-3 py-2 text-left font-bold">Date</th>
-                <th className="px-3 py-2 text-left font-bold">Box Number</th>
-                <th className="px-3 py-2 text-left font-bold">Event</th>
-                <th className="px-3 py-2 text-left font-bold">Branch / Route</th>
-                <th className="px-3 py-2 text-center font-bold">Qty</th>
-                <th className="px-3 py-2 text-left font-bold">Details</th>
-                <th className="px-3 py-2 text-left font-bold">By</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 bg-white">
-              {filteredTransactions.length === 0 ? (
+        <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
+          <div ref={historyScrollRef} className="overflow-x-auto max-h-96 overflow-y-auto">
+            <table className="w-full text-xs">
+              <thead className="bg-slate-900 text-white sticky top-0">
                 <tr>
-                  <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
-                    No historical box transactions match the current filters.
-                  </td>
+                  <th className="px-3 py-2 text-left font-bold">Date</th>
+                  <th className="px-3 py-2 text-left font-bold">Box Number</th>
+                  <th className="px-3 py-2 text-left font-bold">Event</th>
+                  <th className="px-3 py-2 text-left font-bold">Branch / Route</th>
+                  <th className="px-3 py-2 text-center font-bold">Qty</th>
+                  <th className="px-3 py-2 text-left font-bold">Details</th>
+                  <th className="px-3 py-2 text-left font-bold">By</th>
                 </tr>
-              ) : (
-                filteredTransactions.slice(0, 250).map((tx) => (
-                  <tr key={tx.id} className="hover:bg-slate-50">
-                    <td className="px-3 py-1.5 font-mono text-[11px] text-slate-600 whitespace-nowrap">
-                      {tx.date || '—'}
-                    </td>
-                    <td className="px-3 py-1.5 font-mono font-bold text-slate-900 whitespace-nowrap">
-                      {tx.boxCode}
-                    </td>
-                    <td className="px-3 py-1.5 whitespace-nowrap">
-                      <span
-                        className={`px-2 py-0.5 text-[10px] font-extrabold uppercase rounded border ${
-                          tx.transactionType === 'box_removed'
-                            ? 'bg-slate-100 text-slate-700 border-slate-300'
-                            : tx.transactionType === 'box_inward' || tx.transactionType === 'box_transfer_receive'
-                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                            : 'bg-blue-50 text-blue-800 border-blue-200'
-                        }`}
-                      >
-                        {tx.transactionType.replace(/_/g, ' ')}
-                      </span>
-                    </td>
-                    <td className="px-3 py-1.5 text-slate-700 whitespace-nowrap">
-                      {tx.sourceBranchId ? getBranchShort(tx.sourceBranchId) : ''}
-                      {tx.sourceBranchId && tx.destinationBranchId ? ' → ' : ''}
-                      {tx.destinationBranchId ? getBranchShort(tx.destinationBranchId) : ''}
-                    </td>
-                    <td className="px-3 py-1.5 text-center font-mono font-bold text-slate-700 tabular-nums">
-                      {tx.quantity}
-                    </td>
-                    <td className="px-3 py-1.5 text-slate-600 max-w-[320px] truncate" title={tx.remarks || ''}>
-                      {tx.remarks || tx.partner || '—'}
-                    </td>
-                    <td className="px-3 py-1.5 font-mono text-[11px] text-slate-500 whitespace-nowrap">
-                      {tx.performedBy || '—'}
+              </thead>
+              <tbody className="divide-y divide-slate-100 bg-white">
+                {filteredTransactions.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
+                      No historical box transactions match the current filters.
                     </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+                ) : (
+                  paginatedTransactions.map((tx) => (
+                    <tr key={tx.id} className="hover:bg-slate-50">
+                      <td className="px-3 py-1.5 font-mono text-[11px] text-slate-600 whitespace-nowrap">
+                        {tx.date || '—'}
+                      </td>
+                      <td className="px-3 py-1.5 font-mono font-bold text-slate-900 whitespace-nowrap">
+                        {tx.boxCode}
+                      </td>
+                      <td className="px-3 py-1.5 whitespace-nowrap">
+                        <span
+                          className={`px-2 py-0.5 text-[10px] font-extrabold uppercase rounded border ${
+                            tx.transactionType === 'box_removed'
+                              ? 'bg-slate-100 text-slate-700 border-slate-300'
+                              : tx.transactionType === 'box_inward' || tx.transactionType === 'box_transfer_receive'
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              : 'bg-blue-50 text-blue-800 border-blue-200'
+                          }`}
+                        >
+                          {tx.transactionType.replace(/_/g, ' ')}
+                        </span>
+                      </td>
+                      <td className="px-3 py-1.5 text-slate-700 whitespace-nowrap">
+                        {tx.sourceBranchId ? getBranchShort(tx.sourceBranchId) : ''}
+                        {tx.sourceBranchId && tx.destinationBranchId ? ' → ' : ''}
+                        {tx.destinationBranchId ? getBranchShort(tx.destinationBranchId) : ''}
+                      </td>
+                      <td className="px-3 py-1.5 text-center font-mono font-bold text-slate-700 tabular-nums">
+                        {tx.quantity}
+                      </td>
+                      <td className="px-3 py-1.5 text-slate-600 max-w-[320px] truncate" title={tx.remarks || ''}>
+                        {tx.remarks || tx.partner || '—'}
+                      </td>
+                      <td className="px-3 py-1.5 font-mono text-[11px] text-slate-500 whitespace-nowrap">
+                        {tx.performedBy || '—'}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+          {filteredTransactions.length > PAGE_SIZE && (
+            <div className="px-3 py-2 text-[11px] text-slate-600 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium tabular-nums">
+                Showing {historyStartIdx + 1}–{Math.min(historyStartIdx + PAGE_SIZE, filteredTransactions.length)} of{' '}
+                {filteredTransactions.length} transactions
+              </span>
+              <div className="inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => handleHistoryPageChange(safeHistoryPage - 1)}
+                  disabled={safeHistoryPage <= 1}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-slate-700 bg-white hover:bg-slate-100 disabled:opacity-45 disabled:pointer-events-none border border-slate-300 rounded cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  <span>Prev {PAGE_SIZE}</span>
+                </button>
+                <span className="px-2 font-mono font-bold text-slate-700 tabular-nums">
+                  Page {safeHistoryPage} / {totalHistoryPages}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleHistoryPageChange(safeHistoryPage + 1)}
+                  disabled={safeHistoryPage >= totalHistoryPages}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-slate-900 bg-amber-300 hover:bg-amber-400 disabled:bg-slate-200 disabled:text-slate-400 disabled:pointer-events-none border border-amber-400 disabled:border-slate-300 rounded cursor-pointer"
+                >
+                  <span>Next {PAGE_SIZE}</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       ) : (
-        <div className="border border-slate-200 rounded-xl overflow-x-auto max-h-96 overflow-y-auto">
-          <table className="w-full text-xs">
-            <thead className="bg-slate-900 text-white sticky top-0">
-              <tr>
-                <th className="px-3 py-2 text-left font-bold">Serial No.</th>
-                <th className="px-3 py-2 text-left font-bold">Box ID</th>
-                <th className="px-3 py-2 text-left font-bold">Branch</th>
-                <th className="px-3 py-2 text-left font-bold">Model</th>
-                <th className="px-3 py-2 text-left font-bold">Status</th>
-                <th className="px-3 py-2 text-left font-bold">Inward Date</th>
-                <th className="px-3 py-2 text-right font-bold">History</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 bg-white">
-              {individualSerialRows.length === 0 ? (
+        <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
+          <div ref={serialScrollRef} className="overflow-x-auto max-h-96 overflow-y-auto">
+            <table className="w-full text-xs">
+              <thead className="bg-slate-900 text-white sticky top-0">
                 <tr>
-                  <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
-                    No charger serial numbers match the current filters.
-                  </td>
+                  <th className="px-3 py-2 text-left font-bold">Serial No.</th>
+                  <th className="px-3 py-2 text-left font-bold">Box ID</th>
+                  <th className="px-3 py-2 text-left font-bold">Branch</th>
+                  <th className="px-3 py-2 text-left font-bold">Model</th>
+                  <th className="px-3 py-2 text-left font-bold">Status</th>
+                  <th className="px-3 py-2 text-left font-bold">Inward Date</th>
+                  <th className="px-3 py-2 text-right font-bold">History</th>
                 </tr>
-              ) : (
-                individualSerialRows.slice(0, 250).map(({ item, cleanSerial, box }) => (
-                  <tr key={cleanSerial} className="hover:bg-slate-50">
-                    <td className="px-3 py-1.5 font-mono font-bold text-slate-900">{cleanSerial}</td>
-                    <td className="px-3 py-1.5">
-                      {box ? (
-                        <button
-                          type="button"
-                          onClick={() => setDetailBoxId(box.id)}
-                          className="font-mono text-[10px] font-bold px-2 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-300 hover:bg-amber-100 cursor-pointer"
-                        >
-                          {box.boxCode}
-                        </button>
-                      ) : (
-                        <span className="text-[10px] font-semibold text-slate-500">Loose</span>
-                      )}
-                    </td>
-                    <td className="px-3 py-1.5 font-semibold text-slate-700">
-                      {getBranchShort(item.branchId)}
-                    </td>
-                    <td className="px-3 py-1.5 text-slate-700">{item.modelName || '—'}</td>
-                    <td className="px-3 py-1.5">
-                      <span
-                        className={`px-2 py-0.5 text-[10px] font-bold rounded border ${
-                          box?.status === 'in_transit'
-                            ? 'bg-blue-50 text-blue-800 border-blue-200'
-                            : item.status === 'in_stock'
-                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                            : 'bg-rose-50 text-rose-800 border-rose-200'
-                        }`}
-                      >
-                        {box?.status === 'in_transit'
-                          ? 'In Transit'
-                          : item.status === 'in_stock'
-                          ? 'Available'
-                          : 'Dispatched'}
-                      </span>
-                    </td>
-                    <td className="px-3 py-1.5 font-mono text-[11px] text-slate-600">
-                      {item.inwardDate || '—'}
-                    </td>
-                    <td className="px-3 py-1.5 text-right">
-                      {onSelectSerialHistory && (
-                        <button
-                          type="button"
-                          onClick={() => onSelectSerialHistory(item)}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded cursor-pointer"
-                        >
-                          <History className="w-3 h-3" />
-                          <span>History</span>
-                        </button>
-                      )}
+              </thead>
+              <tbody className="divide-y divide-slate-100 bg-white">
+                {individualSerialRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
+                      No charger serial numbers match the current filters.
                     </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-          {individualSerialRows.length > 250 && (
-            <div className="px-3 py-2 text-[11px] text-slate-500 bg-slate-50 border-t border-slate-200">
-              Showing first 250 of {individualSerialRows.length} matching serial numbers. Refine search to narrow results.
+                ) : (
+                  paginatedSerialRows.map(({ item, cleanSerial, box }) => (
+                    <tr key={cleanSerial} className="hover:bg-slate-50">
+                      <td className="px-3 py-1.5 font-mono font-bold text-slate-900">{cleanSerial}</td>
+                      <td className="px-3 py-1.5">
+                        {box ? (
+                          <button
+                            type="button"
+                            onClick={() => setDetailBoxId(box.id)}
+                            className="font-mono text-[10px] font-bold px-2 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-300 hover:bg-amber-100 cursor-pointer"
+                          >
+                            {box.boxCode}
+                          </button>
+                        ) : (
+                          <span className="text-[10px] font-semibold text-slate-500">Loose</span>
+                        )}
+                      </td>
+                      <td className="px-3 py-1.5 font-semibold text-slate-700">
+                        {getBranchShort(item.branchId)}
+                      </td>
+                      <td className="px-3 py-1.5 text-slate-700">{item.modelName || '—'}</td>
+                      <td className="px-3 py-1.5">
+                        <span
+                          className={`px-2 py-0.5 text-[10px] font-bold rounded border ${
+                            box?.status === 'in_transit'
+                              ? 'bg-blue-50 text-blue-800 border-blue-200'
+                              : item.status === 'in_stock'
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              : 'bg-rose-50 text-rose-800 border-rose-200'
+                          }`}
+                        >
+                          {box?.status === 'in_transit'
+                            ? 'In Transit'
+                            : item.status === 'in_stock'
+                            ? 'Available'
+                            : 'Dispatched'}
+                        </span>
+                      </td>
+                      <td className="px-3 py-1.5 font-mono text-[11px] text-slate-600">
+                        {item.inwardDate || '—'}
+                      </td>
+                      <td className="px-3 py-1.5 text-right">
+                        {onSelectSerialHistory && (
+                          <button
+                            type="button"
+                            onClick={() => onSelectSerialHistory(item)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded cursor-pointer"
+                          >
+                            <History className="w-3 h-3" />
+                            <span>History</span>
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+          {individualSerialRows.length > PAGE_SIZE && (
+            <div className="px-3 py-2 text-[11px] text-slate-600 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium tabular-nums">
+                Showing {serialStartIdx + 1}–{Math.min(serialStartIdx + PAGE_SIZE, individualSerialRows.length)} of{' '}
+                {individualSerialRows.length} matching serial numbers
+              </span>
+              <div className="inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => handleSerialPageChange(safeSerialPage - 1)}
+                  disabled={safeSerialPage <= 1}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-slate-700 bg-white hover:bg-slate-100 disabled:opacity-45 disabled:pointer-events-none border border-slate-300 rounded cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  <span>Prev {PAGE_SIZE}</span>
+                </button>
+                <span className="px-2 font-mono font-bold text-slate-700 tabular-nums">
+                  Page {safeSerialPage} / {totalSerialPages}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleSerialPageChange(safeSerialPage + 1)}
+                  disabled={safeSerialPage >= totalSerialPages}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-slate-900 bg-amber-300 hover:bg-amber-400 disabled:bg-slate-200 disabled:text-slate-400 disabled:pointer-events-none border border-amber-400 disabled:border-slate-300 rounded cursor-pointer"
+                >
+                  <span>Next {PAGE_SIZE}</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
           )}
         </div>
