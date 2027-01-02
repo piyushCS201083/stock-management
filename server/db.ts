@@ -454,6 +454,38 @@ function resolveColumnLabelForInvariant(
   return colId;
 }
 
+function assertValidLedgerDateServer(dateStr: string): void {
+  const clean = String(dateStr || '').trim();
+  const ddmmyyyy = /^(\d{2})-(\d{2})-(\d{4})$/.exec(clean);
+  const yyyymmdd = /^(\d{4})-(\d{2})-(\d{2})$/.exec(clean);
+  let day = 0;
+  let month = 0;
+  let year = 0;
+  if (ddmmyyyy) {
+    day = Number(ddmmyyyy[1]);
+    month = Number(ddmmyyyy[2]);
+    year = Number(ddmmyyyy[3]);
+  } else if (yyyymmdd) {
+    year = Number(yyyymmdd[1]);
+    month = Number(yyyymmdd[2]);
+    day = Number(yyyymmdd[3]);
+  } else {
+    throw new StockInvariantError(
+      `Invalid ledger date "${clean}". Expected DD-MM-YYYY format between 2020 and 2100.`
+    );
+  }
+  const check = new Date(Date.UTC(year, month - 1, day));
+  const isRealCalendarDate =
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() === month - 1 &&
+    check.getUTCDate() === day;
+  if (!isRealCalendarDate || year < 2020 || year > 2100) {
+    throw new StockInvariantError(
+      `Invalid ledger date "${clean}". Year must be between 2020 and 2100 and the date must exist on the calendar.`
+    );
+  }
+}
+
 function validateDayRecordInvariantServer(
   prevRecord: DayRecord | null,
   nextRecord: DayRecord,
@@ -471,6 +503,7 @@ function validateDayRecordInvariantServer(
 
   const branchId = String(nextRecord.branchId || DEFAULT_BRANCH_ID).trim();
   const dateStr = String(nextRecord.date || '').trim();
+  assertValidLedgerDateServer(dateStr);
   const modelIds = new Set<string>([
     ...columns.map((c) => c.id),
     'repair',
@@ -681,7 +714,8 @@ function simulateAndValidateBranchLedgerCascadeServer(options: {
     columns,
     category === 'vehicle',
     stampIso,
-    includeLeadAcid
+    includeLeadAcid,
+    ledgersMap
   );
 
   for (const dRec of cascadedRecords) {
@@ -808,7 +842,8 @@ function computeDeleteRecordCascadePlanServer(options: {
     columns,
     category === 'vehicle',
     stampIso,
-    category === 'battery'
+    category === 'battery',
+    ledgersMap
   );
   const allCascaded = [reseededFirstAfter, ...furtherCascaded];
   for (const dRec of furtherCascaded) {
@@ -7343,7 +7378,8 @@ function cascadeFactoryLedgerForward(
   ledgersMap: Record<string, DayRecord>,
   fromDate: string,
   columns: BatteryColumn[],
-  carryColourLedger = false
+  carryColourLedger = false,
+  originalLedgersMap?: Record<string, DayRecord>
 ): DayRecord[] {
   const fromIso = toIsoDateServer(fromDate);
   const allCols = [
@@ -7365,8 +7401,81 @@ function cascadeFactoryLedgerForward(
   const updatedList: DayRecord[] = [];
   for (let i = startIdx + 1; i < factoryEntries.length; i++) {
     const [key, curr] = factoryEntries[i];
-    if (curr.hasManualOpeningOverride) break;
-    const prev = factoryEntries[i - 1][1];
+    const [prevKey, prev] = factoryEntries[i - 1];
+    if (curr.hasManualOpeningOverride) {
+      if (!originalLedgersMap) break;
+      const origPrev = originalLedgersMap[prevKey];
+      const nextStock = { ...(curr.stock || {}) };
+      let anyDelta = false;
+      allCols.forEach((colId) => {
+        const prevClosingAfter =
+          Number(prev.stock?.[colId] || 0) +
+          Number(prev.inStock?.[colId] || 0) +
+          Number(prev.outStock?.[colId] || 0);
+        const prevClosingBefore = origPrev
+          ? Number(origPrev.stock?.[colId] || 0) +
+            Number(origPrev.inStock?.[colId] || 0) +
+            Number(origPrev.outStock?.[colId] || 0)
+          : 0;
+        const delta = prevClosingAfter - prevClosingBefore;
+        if (delta !== 0) {
+          nextStock[colId] = Number(curr.stock?.[colId] || 0) + delta;
+          anyDelta = true;
+        }
+      });
+
+      let nextColourLedger = curr.colourLedger;
+      if (carryColourLedger && prev.colourLedger) {
+        nextColourLedger = curr.colourLedger ? JSON.parse(JSON.stringify(curr.colourLedger)) : {};
+        Object.entries(prev.colourLedger).forEach(([mId, prevColours]) => {
+          if (!prevColours) return;
+          const origColours = origPrev?.colourLedger?.[mId] || {};
+          if (!nextColourLedger![mId]) nextColourLedger![mId] = {};
+          Object.entries(prevColours).forEach(([cKey, pVals]) => {
+            const prevClosingAfter =
+              Number(pVals?.opening || 0) + Number(pVals?.in || 0) + Number(pVals?.out || 0);
+            const origMatchKey = Object.keys(origColours).find(
+              (k) => normalizeVehicleColourName(k) === normalizeVehicleColourName(cKey)
+            );
+            const oVals = origMatchKey ? origColours[origMatchKey] : undefined;
+            const prevClosingBefore = oVals
+              ? Number(oVals.opening || 0) + Number(oVals.in || 0) + Number(oVals.out || 0)
+              : 0;
+            const cDelta = prevClosingAfter - prevClosingBefore;
+            if (cDelta !== 0) {
+              const curMatchKey =
+                Object.keys(nextColourLedger![mId]).find(
+                  (k) => normalizeVehicleColourName(k) === normalizeVehicleColourName(cKey)
+                ) || cKey;
+              const existingCell = nextColourLedger![mId][curMatchKey] || {
+                opening: 0,
+                in: 0,
+                out: 0,
+              };
+              nextColourLedger![mId][curMatchKey] = {
+                opening: Number(existingCell.opening || 0) + cDelta,
+                in: Number(existingCell.in || 0),
+                out: Number(existingCell.out || 0),
+              };
+              anyDelta = true;
+            }
+          });
+        });
+      }
+
+      if (!anyDelta) break;
+      const cascadedManual: DayRecord = {
+        ...curr,
+        branchId: FACTORY_BRANCH_ID,
+        stock: nextStock,
+        ...(nextColourLedger ? { colourLedger: nextColourLedger } : {}),
+      };
+      ledgersMap[key] = cascadedManual;
+      factoryEntries[i] = [key, cascadedManual];
+      updatedList.push(cascadedManual);
+      continue;
+    }
+
     const nextStock = { ...(curr.stock || {}) };
     allCols.forEach((colId) => {
       nextStock[colId] =
@@ -8596,7 +8705,8 @@ export async function syncManufacturedVehiclesToFactoryStockServer(options?: {
       nextVehicleLedgers,
       targetDate,
       effVehCols,
-      true
+      true,
+      vehicleLedgers
     );
     factoryCascaded.forEach((r) => {
       touchedRecordMap.set(getBatteryRecordKey(FACTORY_BRANCH_ID, r.date), r);
@@ -8609,7 +8719,9 @@ export async function syncManufacturedVehiclesToFactoryStockServer(options?: {
         fromDate,
         effVehCols,
         true,
-        nowIso
+        nowIso,
+        false,
+        vehicleLedgers
       );
       cascaded.forEach((r) => {
         touchedRecordMap.set(getBatteryRecordKey(bId, r.date), r);
@@ -13429,7 +13541,8 @@ function cascadeBranchLedgerForwardServer(
   columns: BatteryColumn[],
   carryColourLedger = false,
   stampIso?: string,
-  includeLeadAcid = false
+  includeLeadAcid = false,
+  originalLedgersMap?: Record<string, DayRecord>
 ): DayRecord[] {
   const normalizedBranch = branchId && branchId.trim() ? branchId.trim() : DEFAULT_BRANCH_ID;
   const fromIso = toIsoDateServer(fromDate);
@@ -13455,8 +13568,85 @@ function cascadeBranchLedgerForwardServer(
   const updatedList: DayRecord[] = [];
   for (let i = startIdx + 1; i < branchEntries.length; i++) {
     const [key, curr] = branchEntries[i];
-    if (curr.hasManualOpeningOverride) break;
-    const prev = branchEntries[i - 1][1];
+    const [prevKey, prev] = branchEntries[i - 1];
+    if (curr.hasManualOpeningOverride) {
+      // Never resurrect old unbacked historical opening stock across a manual override boundary,
+      // BUT propagate the exact per-column delta caused by THIS backdated edit so real outward/inward
+      // movements never silently diverge from the latest ledger balance.
+      if (!originalLedgersMap) break;
+      const origPrev = originalLedgersMap[prevKey];
+      const nextStock = { ...(curr.stock || {}) };
+      let anyDelta = false;
+      allCols.forEach((colId) => {
+        const prevClosingAfter =
+          Number(prev.stock?.[colId] || 0) +
+          Number(prev.inStock?.[colId] || 0) +
+          Number(prev.outStock?.[colId] || 0);
+        const prevClosingBefore = origPrev
+          ? Number(origPrev.stock?.[colId] || 0) +
+            Number(origPrev.inStock?.[colId] || 0) +
+            Number(origPrev.outStock?.[colId] || 0)
+          : 0;
+        const delta = prevClosingAfter - prevClosingBefore;
+        if (delta !== 0) {
+          nextStock[colId] = Number(curr.stock?.[colId] || 0) + delta;
+          anyDelta = true;
+        }
+      });
+
+      let nextColourLedger = curr.colourLedger;
+      if (carryColourLedger && prev.colourLedger) {
+        nextColourLedger = curr.colourLedger ? JSON.parse(JSON.stringify(curr.colourLedger)) : {};
+        Object.entries(prev.colourLedger).forEach(([mId, prevColours]) => {
+          if (!prevColours) return;
+          const origColours = origPrev?.colourLedger?.[mId] || {};
+          if (!nextColourLedger![mId]) nextColourLedger![mId] = {};
+          Object.entries(prevColours).forEach(([cKey, pVals]) => {
+            const prevClosingAfter =
+              Number(pVals?.opening || 0) + Number(pVals?.in || 0) + Number(pVals?.out || 0);
+            const origMatchKey = Object.keys(origColours).find(
+              (k) => normalizeVehicleColourName(k) === normalizeVehicleColourName(cKey)
+            );
+            const oVals = origMatchKey ? origColours[origMatchKey] : undefined;
+            const prevClosingBefore = oVals
+              ? Number(oVals.opening || 0) + Number(oVals.in || 0) + Number(oVals.out || 0)
+              : 0;
+            const cDelta = prevClosingAfter - prevClosingBefore;
+            if (cDelta !== 0) {
+              const curMatchKey =
+                Object.keys(nextColourLedger![mId]).find(
+                  (k) => normalizeVehicleColourName(k) === normalizeVehicleColourName(cKey)
+                ) || cKey;
+              const existingCell = nextColourLedger![mId][curMatchKey] || {
+                opening: 0,
+                in: 0,
+                out: 0,
+              };
+              nextColourLedger![mId][curMatchKey] = {
+                opening: Number(existingCell.opening || 0) + cDelta,
+                in: Number(existingCell.in || 0),
+                out: Number(existingCell.out || 0),
+              };
+              anyDelta = true;
+            }
+          });
+        });
+      }
+
+      if (!anyDelta) break;
+      const cascadedManual: DayRecord = {
+        ...curr,
+        branchId: normalizedBranch,
+        stock: nextStock,
+        ...(nextColourLedger ? { colourLedger: nextColourLedger } : {}),
+        ...(stampIso ? { lastModified: stampIso } : {}),
+      };
+      ledgersMap[key] = cascadedManual;
+      branchEntries[i] = [key, cascadedManual];
+      updatedList.push(cascadedManual);
+      continue;
+    }
+
     const nextStock = { ...(curr.stock || {}) };
     allCols.forEach((colId) => {
       nextStock[colId] =
@@ -18055,7 +18245,8 @@ export async function adminUpdateSerialMovement(input: {
         categoryColumns,
         category === 'vehicle',
         nowIso,
-        category === 'battery'
+        category === 'battery',
+        ledgersMap
       );
 
       for (const cRec of cascaded) {
@@ -27618,6 +27809,7 @@ export async function resolveDuplicateMovementDiscrepancy(options: {
       removedTx: StockTransactionEntry;
       mode: 'removed_transaction' | 'removed_serial_from_transaction';
       origTxCount: number;
+      stockChanged: boolean;
     } => {
       if (!origRec || !Array.isArray(origRec.transactions)) {
         throw new ReconciliationStaleReportError(
@@ -27671,15 +27863,47 @@ export async function resolveDuplicateMovementDiscrepancy(options: {
         nextTransactions.splice(idx, 1);
       }
 
+      const nextInStock = { ...(origRec.inStock || {}) };
+      const nextOutStock = { ...(origRec.outStock || {}) };
+      let stockChanged = false;
+      if (mode === 'removed_transaction' && targetTx.modelId) {
+        const q = Number(targetTx.quantity || 0);
+        const absQty = Math.abs(q);
+        const isInAction = targetTx.action === 'in' || (targetTx.action !== 'out' && q > 0);
+        const isOutAction = targetTx.action === 'out' || (targetTx.action !== 'in' && q < 0);
+        if (absQty > 0 && isInAction) {
+          const curIn = Number(nextInStock[targetTx.modelId] || 0);
+          if (curIn > 0) {
+            const nextVal = Math.max(0, curIn - absQty);
+            if (nextVal !== curIn) {
+              nextInStock[targetTx.modelId] = nextVal;
+              stockChanged = true;
+            }
+          }
+        } else if (absQty > 0 && isOutAction) {
+          const curOut = Number(nextOutStock[targetTx.modelId] || 0);
+          if (curOut < 0) {
+            const nextVal = Math.min(0, curOut + absQty);
+            if (nextVal !== curOut) {
+              nextOutStock[targetTx.modelId] = nextVal;
+              stockChanged = true;
+            }
+          }
+        }
+      }
+
       return {
         nextRec: {
           ...origRec,
+          inStock: nextInStock,
+          outStock: nextOutStock,
           transactions: nextTransactions,
           lastModified: correctedAt,
         },
         removedTx: deepCloneJson(targetTx),
         mode,
         origTxCount: txs.length,
+        stockChanged,
       };
     };
 
@@ -27828,6 +28052,45 @@ export async function resolveDuplicateMovementDiscrepancy(options: {
               `Ledger record "${matchedCandidate.ledgerKey}" was modified concurrently.`
             );
           }
+          if (mut.stockChanged && origRec) {
+            const allRowsRes = await pgQueryWithRetry(
+              `SELECT date, data FROM stock_records FOR UPDATE`
+            );
+            const origMap: Record<string, DayRecord> = {};
+            const simMap: Record<string, DayRecord> = {};
+            for (const row of allRowsRes.rows || []) {
+              origMap[row.date] = row.data as DayRecord;
+              simMap[row.date] = row.data as DayRecord;
+            }
+            // Restore origRec in origMap before cascading delta forward
+            origMap[matchedCandidate.ledgerKey] = origRec;
+            simMap[matchedCandidate.ledgerKey] = mut.nextRec;
+            const targetBranch =
+              mut.nextRec.branchId ||
+              parseBatteryRecordKey(matchedCandidate.ledgerKey).branchId ||
+              DEFAULT_BRANCH_ID;
+            const cols = await getColumns().catch(() => DEFAULT_BATTERY_COLUMNS);
+            const cascaded = cascadeBranchLedgerForwardServer(
+              simMap,
+              targetBranch,
+              mut.nextRec.date,
+              cols.length > 0 ? cols : DEFAULT_BATTERY_COLUMNS,
+              false,
+              correctedAt,
+              true,
+              origMap
+            );
+            for (const cRec of cascaded) {
+              const cKey = getBatteryRecordKey(cRec.branchId || targetBranch, cRec.date);
+              const altKey = origMap[cKey] ? cKey : cRec.date;
+              if (origMap[altKey]) {
+                await pgQueryWithRetry(
+                  `UPDATE stock_records SET data = $2::jsonb, updated_at = $3 WHERE date = $1`,
+                  [altKey, JSON.stringify(cRec), correctedAt]
+                );
+              }
+            }
+          }
           mode = mut.mode;
           correctionAudit = buildAudit(
             { ledgerKey: matchedCandidate.ledgerKey, removedTransaction: mut.removedTx },
@@ -27837,6 +28100,7 @@ export async function resolveDuplicateMovementDiscrepancy(options: {
               serialNo: details.serialNo || null,
               originalTransactionCount: mut.origTxCount,
               remainingTransactionCount: (mut.nextRec.transactions || []).length,
+              stockChanged: mut.stockChanged,
             }
           );
         } else {
@@ -27847,6 +28111,29 @@ export async function resolveDuplicateMovementDiscrepancy(options: {
           const origMap = (r.rows[0]?.data || {}) as Record<string, DayRecord>;
           const mut = computeLedgerMutation(origMap[matchedCandidate.ledgerKey]);
           const nextMap = { ...origMap, [matchedCandidate.ledgerKey]: mut.nextRec };
+          if (mut.stockChanged && origMap[matchedCandidate.ledgerKey]) {
+            const targetBranch =
+              mut.nextRec.branchId ||
+              parseBatteryRecordKey(matchedCandidate.ledgerKey).branchId ||
+              DEFAULT_BRANCH_ID;
+            const catCols = Array.from(
+              new Set([
+                ...Object.keys(mut.nextRec.stock || {}),
+                ...Object.keys(mut.nextRec.inStock || {}),
+                ...Object.keys(mut.nextRec.outStock || {}),
+              ])
+            ).map((id) => ({ id, name: id }));
+            cascadeBranchLedgerForwardServer(
+              nextMap,
+              targetBranch,
+              mut.nextRec.date,
+              catCols,
+              category === 'vehicle',
+              correctedAt,
+              false,
+              origMap
+            );
+          }
           const upd = await pgQueryWithRetry(
             `UPDATE battery_metadata SET data = $2::jsonb, updated_at = $3 WHERE key = $1 AND data IS NOT DISTINCT FROM $4::jsonb`,
             [ledgerMetaKey, JSON.stringify(nextMap), correctedAt, JSON.stringify(origMap)]
@@ -27866,6 +28153,7 @@ export async function resolveDuplicateMovementDiscrepancy(options: {
               serialNo: details.serialNo || null,
               originalTransactionCount: mut.origTxCount,
               remainingTransactionCount: (mut.nextRec.transactions || []).length,
+              stockChanged: mut.stockChanged,
             }
           );
         }
@@ -27960,6 +28248,45 @@ export async function resolveDuplicateMovementDiscrepancy(options: {
             data: mut.nextRec,
           });
           rpcLockKeys.push(`record:${matchedCandidate.ledgerKey}`);
+          if (mut.stockChanged && origRec) {
+            const { data: allRows } = await sb.from('stock_records').select('date, data');
+            const origMap: Record<string, DayRecord> = {};
+            const simMap: Record<string, DayRecord> = {};
+            for (const rItem of allRows || []) {
+              origMap[rItem.date] = rItem.data as DayRecord;
+              simMap[rItem.date] = rItem.data as DayRecord;
+            }
+            origMap[matchedCandidate.ledgerKey] = origRec;
+            simMap[matchedCandidate.ledgerKey] = mut.nextRec;
+            const targetBranch =
+              mut.nextRec.branchId ||
+              parseBatteryRecordKey(matchedCandidate.ledgerKey).branchId ||
+              DEFAULT_BRANCH_ID;
+            const cols = await getColumns().catch(() => DEFAULT_BATTERY_COLUMNS);
+            const cascaded = cascadeBranchLedgerForwardServer(
+              simMap,
+              targetBranch,
+              mut.nextRec.date,
+              cols.length > 0 ? cols : DEFAULT_BATTERY_COLUMNS,
+              false,
+              correctedAt,
+              true,
+              origMap
+            );
+            for (const cRec of cascaded) {
+              const cKey = getBatteryRecordKey(cRec.branchId || targetBranch, cRec.date);
+              const altKey = origMap[cKey] ? cKey : cRec.date;
+              if (origMap[altKey] && altKey !== matchedCandidate.ledgerKey) {
+                stockRecordUpserts.push({
+                  date: altKey,
+                  expectedExists: true,
+                  expectedData: origMap[altKey],
+                  data: cRec,
+                });
+                rpcLockKeys.push(`record:${altKey}`);
+              }
+            }
+          }
           mode = mut.mode;
           correctionAudit = buildAudit(
             { ledgerKey: matchedCandidate.ledgerKey, removedTransaction: mut.removedTx },
@@ -27969,6 +28296,7 @@ export async function resolveDuplicateMovementDiscrepancy(options: {
               serialNo: details.serialNo || null,
               originalTransactionCount: mut.origTxCount,
               remainingTransactionCount: (mut.nextRec.transactions || []).length,
+              stockChanged: mut.stockChanged,
             }
           );
         } else {
@@ -27978,6 +28306,29 @@ export async function resolveDuplicateMovementDiscrepancy(options: {
             : {}) as Record<string, DayRecord>;
           const mut = computeLedgerMutation(origMap[matchedCandidate.ledgerKey]);
           const nextMap = { ...origMap, [matchedCandidate.ledgerKey]: mut.nextRec };
+          if (mut.stockChanged && origMap[matchedCandidate.ledgerKey]) {
+            const targetBranch =
+              mut.nextRec.branchId ||
+              parseBatteryRecordKey(matchedCandidate.ledgerKey).branchId ||
+              DEFAULT_BRANCH_ID;
+            const catCols = Array.from(
+              new Set([
+                ...Object.keys(mut.nextRec.stock || {}),
+                ...Object.keys(mut.nextRec.inStock || {}),
+                ...Object.keys(mut.nextRec.outStock || {}),
+              ])
+            ).map((id) => ({ id, name: id }));
+            cascadeBranchLedgerForwardServer(
+              nextMap,
+              targetBranch,
+              mut.nextRec.date,
+              catCols,
+              category === 'vehicle',
+              correctedAt,
+              false,
+              origMap
+            );
+          }
           metadataUpserts.push({
             key: ledgerMetaKey,
             expectedExists: lEntry.exists,
@@ -27993,6 +28344,7 @@ export async function resolveDuplicateMovementDiscrepancy(options: {
               serialNo: details.serialNo || null,
               originalTransactionCount: mut.origTxCount,
               remainingTransactionCount: (mut.nextRec.transactions || []).length,
+              stockChanged: mut.stockChanged,
             }
           );
         }
@@ -28051,8 +28403,32 @@ export async function resolveDuplicateMovementDiscrepancy(options: {
         const lMap = {
           ...((localState[ledgerField] as Record<string, DayRecord>) || {}),
         };
+        const origMap = { ...lMap };
         const mut = computeLedgerMutation(lMap[matchedCandidate.ledgerKey]);
         lMap[matchedCandidate.ledgerKey] = mut.nextRec;
+        if (mut.stockChanged && origMap[matchedCandidate.ledgerKey]) {
+          const targetBranch =
+            mut.nextRec.branchId ||
+            parseBatteryRecordKey(matchedCandidate.ledgerKey).branchId ||
+            DEFAULT_BRANCH_ID;
+          const catCols = Array.from(
+            new Set([
+              ...Object.keys(mut.nextRec.stock || {}),
+              ...Object.keys(mut.nextRec.inStock || {}),
+              ...Object.keys(mut.nextRec.outStock || {}),
+            ])
+          ).map((id) => ({ id, name: id }));
+          cascadeBranchLedgerForwardServer(
+            lMap,
+            targetBranch,
+            mut.nextRec.date,
+            catCols,
+            category === 'vehicle',
+            correctedAt,
+            category === 'battery',
+            origMap
+          );
+        }
         localState[ledgerField] = lMap;
         mode = mut.mode;
         correctionAudit = buildAudit(
@@ -28063,6 +28439,7 @@ export async function resolveDuplicateMovementDiscrepancy(options: {
             serialNo: details.serialNo || null,
             originalTransactionCount: mut.origTxCount,
             remainingTransactionCount: (mut.nextRec.transactions || []).length,
+            stockChanged: mut.stockChanged,
           }
         );
       }

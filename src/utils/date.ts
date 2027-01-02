@@ -86,3 +86,27 @@ export function isAfterTodayIST(ddmmyyyy: string): boolean {
   const targetISO = toISODateString(ddmmyyyy);
   return targetISO > todayISO;
 }
+
+export const MIN_LEDGER_YEAR = 2020;
+export const MAX_LEDGER_YEAR = 2100;
+
+// Validate a DD-MM-YYYY ledger date string (blocks partial/corrupt years like 01-01-0002)
+export function isValidLedgerDate(ddmmyyyy: string): boolean {
+  if (!ddmmyyyy || typeof ddmmyyyy !== 'string') return false;
+  const trimmed = ddmmyyyy.trim();
+  const match = /^(\d{2})-(\d{2})-(\d{4})$/.exec(trimmed);
+  if (!match) return false;
+  const day = Number(match[1]);
+  const month = Number(match[2]);
+  const year = Number(match[3]);
+  if (year < MIN_LEDGER_YEAR || year > MAX_LEDGER_YEAR) return false;
+  if (month < 1 || month > 12) return false;
+  if (day < 1 || day > 31) return false;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  return (
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() === month - 1 &&
+    check.getUTCDate() === day
+  );
+}
+
