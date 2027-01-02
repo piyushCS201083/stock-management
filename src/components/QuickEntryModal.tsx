@@ -5,6 +5,7 @@ import {
   BatterySerialItem,
   BRANCHES,
   BranchInfo,
+  BranchTransfer,
   BranchTransferSerialDetail,
   CHARGER_BOX_CAPACITY,
   DayRecord,
@@ -280,18 +281,21 @@ interface QuickEntryModalProps {
   onSaveRecord: (
     updated: DayRecord,
     triggerWhatsApp?: boolean,
-    serialEntries?: SerialEntryPayload[]
+    serialEntries?: SerialEntryPayload[],
+    pendingTransfer?: BranchTransferDispatchPayload
   ) =>
     | Promise<{
         ok: boolean;
         persistedToRemote?: boolean;
         isLocalMode?: boolean;
+        createdTransfer?: BranchTransfer;
         error?: string;
       } | void>
     | {
         ok: boolean;
         persistedToRemote?: boolean;
         isLocalMode?: boolean;
+        createdTransfer?: BranchTransfer;
         error?: string;
       }
     | void;
@@ -4848,7 +4852,12 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
         (updated as DayRecord & { clientRequestId?: string; expectedLastModified?: string }).expectedLastModified =
           record.lastModified;
       }
-      const saveOutcome = await onSaveRecord(updated, andSendWhatsApp, allSerialEntries);
+      const saveOutcome = await onSaveRecord(
+        updated,
+        andSendWhatsApp,
+        allSerialEntries,
+        transferPayload || undefined
+      );
       if (saveOutcome && saveOutcome.ok === false) {
         setSaveError(
           saveOutcome.error ||
@@ -4858,7 +4867,11 @@ export const QuickEntryModal: React.FC<QuickEntryModalProps> = ({
       }
       clientRequestIdRef.current = '';
       clientRequestSignatureRef.current = '';
-      if (transferPayload && onCreateBranchTransfer) {
+      if (
+        transferPayload &&
+        onCreateBranchTransfer &&
+        !(saveOutcome && 'createdTransfer' in saveOutcome && saveOutcome.createdTransfer)
+      ) {
         const transferOutcome = await onCreateBranchTransfer(transferPayload);
         if (transferOutcome && transferOutcome.ok === false) {
           setSaveError(

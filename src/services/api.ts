@@ -1061,7 +1061,7 @@ export async function apiLogWhatsAppDispatch(payload: {
 const STORAGE_KEY_SERIALS = 'battery_stock_serials_v3';
 const STORAGE_KEY_PENDING_SERIAL_SYNC = 'battery_pending_serial_sync_keys_v1';
 const STORAGE_KEY_SERIAL_TOMBSTONES = 'stock_serial_tombstones_v1';
-const MAX_LOCAL_SERIAL_TOMBSTONES = 1500;
+const MAX_LOCAL_SERIAL_TOMBSTONES = 5000;
 
 function readAllLocalSerialTombstones(): Record<string, number> {
   try {
@@ -4688,6 +4688,11 @@ export interface ReceiveTransfersResult {
   updatedChargerBoxes?: Record<string, ChargerBox>;
   updatedChargerLedgers?: Record<string, DayRecord>;
   updatedChargerSerials?: Record<string, BatterySerialItem>;
+  atomicResult?: {
+    record?: DayRecord;
+    updatedRecords?: DayRecord[];
+    savedSerials?: BatterySerialItem[];
+  };
   persistedToServer: boolean;
   persistedToRemote: boolean;
   isLocalMode?: boolean;
@@ -4706,14 +4711,30 @@ export async function apiReceiveTransfersWithMeta(
     serialNos?: string[];
     serialDetails?: BranchTransferSerialDetail[];
   }>,
-  receivingDate?: string
+  receivingDate?: string,
+  atomicCommit?: {
+    category: StockCategoryId;
+    record: DayRecord;
+    dispatchedSerials?: BatterySerialItem[];
+    activeSerials?: BatterySerialItem[];
+    expectedLastModified?: string;
+    expectedCascadedLastModified?: Record<string, string>;
+    clientRequestId?: string;
+    requireSerialsForMovement?: boolean;
+  }
 ): Promise<ReceiveTransfersResult> {
   const base = getApiBaseUrl();
   try {
     const res = await fetch(`${base}/api/transfers/receive`, {
       method: 'POST',
       headers: buildBranchHeaders(true),
-      body: JSON.stringify({ selections, receivedBy, receivedItemsMeta, receivingDate }),
+      body: JSON.stringify({
+        selections,
+        receivedBy,
+        receivedItemsMeta,
+        receivingDate,
+        ...(atomicCommit ? { atomicCommit } : {}),
+      }),
     });
     handleMaybeUnauthorized(res);
     const json = await safeParseJsonResponse(res);
@@ -4735,6 +4756,7 @@ export async function apiReceiveTransfersWithMeta(
         updatedChargerBoxes: json.updatedChargerBoxes,
         updatedChargerLedgers: json.updatedChargerLedgers,
         updatedChargerSerials: json.updatedChargerSerials,
+        atomicResult: json.atomicResult && typeof json.atomicResult === 'object' ? json.atomicResult : undefined,
         persistedToServer: true,
         persistedToRemote,
         isLocalMode,
@@ -6080,6 +6102,7 @@ export interface RealtimeSyncCallbacks {
   }) => void;
   onConnectionChange?: (connected: boolean) => void;
   onReconnected?: () => void;
+  onPermanentSyncComplete?: () => void;
   onSiblingTabSynced?: (serverTime: string) => void;
 }
 
@@ -6442,7 +6465,11 @@ export function subscribeRealtimeSync(callbacks: RealtimeSyncCallbacks): () => v
         }
         break;
       case 'PERMANENT_SYNC_COMPLETE':
-        callbacks.onReconnected?.();
+        if (callbacks.onPermanentSyncComplete) {
+          callbacks.onPermanentSyncComplete();
+        } else {
+          callbacks.onReconnected?.();
+        }
         break;
       case 'FACTORY_RESET':
         clearAllLocalStockStorage(payload?.resetEpoch, payload?.todayIST);
@@ -7726,11 +7753,88 @@ export async function apiFetchReconciliationAudits(
   }
 }
 
+export async function apiDeleteOrphanOrExcessSerial(
+  adminToken: string,
+  payload: {
+    reportId: string;
+    discrepancyId: string;
+    targetKey: string;
+    serialNo: string;
+    expectedRecordVersion: string;
+    expectedSnapshotVersion?: string;
+    expectedBranchId?: string | null;
+    confirmedByAdmin: boolean;
+    individualDeleteAuthorized: boolean;
+    reason: string;
+  }
+): Promise<{
+  success: boolean;
+  correctionAudit?: ReconciliationCorrectionAuditRecord;
+  reportId?: string;
+  discrepancyId?: string;
+  category?: StockCategoryId;
+  removedSerialNo?: string;
+  targetKey?: string;
+  branchId?: string;
+  persistedToRemote?: boolean;
+  httpStatus?: number;
+  stale?: boolean;
+  duplicate?: boolean;
+  unauthorized?: boolean;
+  error?: string;
+}> {
+  const base = getApiBaseUrl();
+  try {
+    const res = await fetch(`${base}/api/admin/reconciliation/delete-orphan-serial`, {
+      method: 'POST',
+      headers: buildAdminHeaders(adminToken, true),
+      body: JSON.stringify(payload),
+    });
+    const json = await safeParseJsonResponse(res);
+    if (res.status === 401) {
+      return {
+        success: false,
+        httpStatus: 401,
+        unauthorized: true,
+        error: json?.error || 'Session expired',
+      };
+    }
+    if (!res.ok || !json?.success) {
+      return {
+        success: false,
+        httpStatus: res.status,
+        stale: Boolean(json?.stale),
+        duplicate: Boolean(json?.duplicate),
+        error: json?.error || `HTTP ${res.status}`,
+      };
+    }
+    return {
+      success: true,
+      httpStatus: res.status,
+      correctionAudit: json.correctionAudit,
+      reportId: json.reportId,
+      discrepancyId: json.discrepancyId,
+      category: json.category,
+      removedSerialNo: json.removedSerialNo,
+      targetKey: json.targetKey,
+      branchId: json.branchId,
+      persistedToRemote: Boolean(json.persistedToRemote),
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Failed to permanently delete unnecessary serial',
+    };
+  }
+}
+
 export interface AtomicStockTransactionResult {
   success: boolean;
   record?: DayRecord;
   updatedRecords?: DayRecord[];
   savedSerials?: BatterySerialItem[];
+  createdTransfer?: BranchTransfer;
+  transfers?: BranchTransfer[];
   persistedToRemote: boolean;
   isLocalMode: boolean;
   rejected4xx: boolean;
@@ -7748,6 +7852,16 @@ export async function apiCommitAtomicStockTransaction(payload: {
   expectedCascadedLastModified?: Record<string, string>;
   clientRequestId?: string;
   requireSerialsForMovement?: boolean;
+  pendingTransfer?: {
+    clientTransferId?: string;
+    fromBranchId?: string;
+    toBranchId: string;
+    date: string;
+    category?: StockCategoryId;
+    items: Array<Omit<BranchTransferItem, 'id' | 'received'> & { id?: string; received?: boolean }>;
+    partner?: string;
+    notes?: string;
+  };
 }): Promise<AtomicStockTransactionResult> {
   const base = getApiBaseUrl();
   try {
@@ -7770,12 +7884,17 @@ export async function apiCommitAtomicStockTransaction(payload: {
         error: json?.error || (isConflict ? 'Transaction conflict detected — aborted.' : `HTTP ${res.status}`),
       };
     }
+    if (Array.isArray(json.transfers)) {
+      saveLocalTransfers(json.transfers);
+    }
     const { persistedToRemote, isLocalMode } = evaluateServerPersistence(res.ok, json);
     return {
       success: true,
       record: json.data as DayRecord,
       updatedRecords: Array.isArray(json.updatedRecords) ? json.updatedRecords : json.data ? [json.data] : [],
       savedSerials: Array.isArray(json.savedSerials) ? json.savedSerials : [],
+      createdTransfer: json.createdTransfer,
+      transfers: Array.isArray(json.transfers) ? json.transfers : undefined,
       persistedToRemote,
       isLocalMode,
       rejected4xx: false,

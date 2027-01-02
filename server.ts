@@ -85,6 +85,7 @@ import {
   getBranchTransfers,
   createBranchTransfer,
   receiveBranchTransfers,
+  receiveBranchTransfersWithAtomicCommitServer,
   discardBranchTransfers,
   deleteBranchTransfer,
   adminUpdateSerialMovement,
@@ -123,6 +124,7 @@ import {
   generateReconciliationReport,
   applyReconciliationWithReport,
   approveAndApplyReconciliationCorrection,
+  deleteOrphanOrExcessSerialIndividual,
   resolveDuplicateMovementDiscrepancy,
   resolveMissingSerialDiscrepancy,
   resolveLocationMismatchDiscrepancy,
@@ -1715,6 +1717,60 @@ app.post(
   }
 );
 
+app.post(
+  '/api/admin/reconciliation/delete-orphan-serial',
+  requireAdmin,
+  async (req: express.Request & { admin?: AdminTokenClaims }, res) => {
+    try {
+      const outcome = await deleteOrphanOrExcessSerialIndividual({
+        reportId: typeof req.body?.reportId === 'string' ? req.body.reportId.trim() : '',
+        discrepancyId:
+          typeof req.body?.discrepancyId === 'string' ? req.body.discrepancyId.trim() : '',
+        targetKey: typeof req.body?.targetKey === 'string' ? req.body.targetKey.trim() : '',
+        serialNo: typeof req.body?.serialNo === 'string' ? req.body.serialNo.trim() : '',
+        expectedRecordVersion:
+          typeof req.body?.expectedRecordVersion === 'string'
+            ? req.body.expectedRecordVersion.trim()
+            : '',
+        expectedSnapshotVersion:
+          typeof req.body?.expectedSnapshotVersion === 'string'
+            ? req.body.expectedSnapshotVersion.trim()
+            : undefined,
+        expectedBranchId:
+          typeof req.body?.expectedBranchId === 'string' ? req.body.expectedBranchId.trim() : undefined,
+        confirmedByAdmin: req.body?.confirmedByAdmin === true,
+        individualDeleteAuthorized: req.body?.individualDeleteAuthorized === true,
+        adminUserId: req.admin?.sub || 'admin',
+        reason: typeof req.body?.reason === 'string' ? req.body.reason.trim() : '',
+      });
+
+      const prefix =
+        outcome.category === 'battery' ? '' : `${outcome.category.toUpperCase()}_`;
+      broadcastRealtime(`${prefix}SERIAL_DELETED`, { serialNo: outcome.removedSerialNo });
+      broadcastRealtime('PERMANENT_SYNC_COMPLETE', {
+        correctionAuditId: outcome.correctionAudit.correctionId,
+        deletedSerialNo: outcome.removedSerialNo,
+      });
+
+      const dbMeta = getDbResponseMeta();
+      res.json({
+        success: true,
+        correctionAudit: outcome.correctionAudit,
+        reportId: outcome.reportId,
+        discrepancyId: outcome.discrepancyId,
+        category: outcome.category,
+        removedSerialNo: outcome.removedSerialNo,
+        targetKey: outcome.targetKey,
+        branchId: outcome.branchId,
+        ...dbMeta,
+        persistedToRemote: outcome.persistedToRemote,
+      });
+    } catch (err: any) {
+      sendReconciliationError(res, err, 'Permanent orphan/excess serial deletion failed');
+    }
+  }
+);
+
 app.get('/api/admin/reconciliation/audits', requireAdmin, async (req, res) => {
   try {
     const rawLimit = Number(req.query.limit);
@@ -2410,6 +2466,17 @@ app.post(
       }
 
       const writeOpts = extractWriteRequestOptions(req);
+      const pendingTransfer =
+        body.pendingTransfer && typeof body.pendingTransfer === 'object' ? body.pendingTransfer : undefined;
+      if (pendingTransfer) {
+        const ptFrom = String(pendingTransfer.fromBranchId || targetBranch).trim();
+        if (!isBranchAllowed(req.branchAccess, ptFrom)) {
+          return res.status(403).json({
+            success: false,
+            error: 'Access denied: cannot create transfer from another branch',
+          });
+        }
+      }
       const result = await commitAtomicStockTransactionServer(
         {
           category,
@@ -2429,6 +2496,7 @@ app.post(
               ? body.clientRequestId
               : writeOpts.clientRequestId,
           requireSerialsForMovement: body.requireSerialsForMovement !== false,
+          ...(pendingTransfer ? { pendingTransfer } : {}),
         },
         req.branchAccess?.loginId
       );
@@ -2456,12 +2524,29 @@ app.post(
       if (result.savedSerials.length > 0) {
         broadcastRealtime(`${serEventPrefix}_BULK_UPDATED`, result.savedSerials, [targetBranch]);
       }
+      const filteredTransfers = Array.isArray(result.transfers)
+        ? result.transfers.filter(
+            (t) =>
+              (isBranchAllowed(req.branchAccess, t.fromBranchId) ||
+                isBranchAllowed(req.branchAccess, t.toBranchId)) &&
+              isCategoryAllowed(req.branchAccess, t.category || 'battery')
+          )
+        : undefined;
+      if (result.createdTransfer && Array.isArray(result.transfers)) {
+        broadcastRealtime(
+          'TRANSFERS_UPDATED',
+          result.transfers,
+          [result.createdTransfer.fromBranchId, result.createdTransfer.toBranchId]
+        );
+      }
 
       return res.json({
         success: true,
         data: result.record,
         updatedRecords: result.updatedRecords,
         savedSerials: result.savedSerials,
+        ...(result.createdTransfer ? { createdTransfer: result.createdTransfer } : {}),
+        ...(filteredTransfers ? { transfers: filteredTransfers } : {}),
         ...dbMeta,
         persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
         remoteError: result.remoteError,
@@ -4790,7 +4875,7 @@ app.post('/api/transfers', requireBranchAccess, async (req: express.Request & { 
 
 app.post('/api/transfers/receive', requireBranchAccess, async (req: express.Request & { branchAccess?: BranchAccessContext }, res) => {
   try {
-    const { selections, receivedBy, receivedItemsMeta, receivingDate } = req.body || {};
+    const { selections, receivedBy, receivedItemsMeta, receivingDate, atomicCommit } = req.body || {};
     if (!Array.isArray(selections) || selections.length === 0) {
       return res.status(400).json({ success: false, error: 'selections array is required' });
     }
@@ -4804,12 +4889,26 @@ app.post('/api/transfers/receive', requireBranchAccess, async (req: express.Requ
         return res.status(403).json({ success: false, error: `Access denied for receiving ${trf.category || 'battery'} stock` });
       }
     }
-    const result = await receiveBranchTransfers(
+    if (atomicCommit && typeof atomicCommit === 'object') {
+      const acCat = atomicCommit.category as StockCategoryId;
+      const acBranch =
+        acCat === 'chassis' || acCat === 'motor' || acCat === 'controller'
+          ? FACTORY_BRANCH_ID
+          : atomicCommit.record?.branchId || DEFAULT_BRANCH_ID;
+      if (!ALL_FACTORY_CATEGORIES.includes(acCat) || !isCategoryAllowed(req.branchAccess, acCat) || !isBranchAllowed(req.branchAccess, acBranch)) {
+        return res.status(403).json({ success: false, error: 'Access denied for atomic receive commit.' });
+      }
+    }
+
+    const result = await receiveBranchTransfersWithAtomicCommitServer(
       selections,
       receivedBy,
       req.branchAccess?.loginId,
       Array.isArray(receivedItemsMeta) ? receivedItemsMeta : undefined,
-      receivingDate ? { receivingDate: String(receivingDate) } : undefined
+      {
+        ...(receivingDate ? { receivingDate: String(receivingDate) } : {}),
+        ...(atomicCommit && typeof atomicCommit === 'object' ? { atomicCommit } : {}),
+      }
     );
     const dbMeta = getDbResponseMeta();
     const remoteRequired = isStrictRemoteRequired();
@@ -4846,6 +4945,21 @@ app.post('/api/transfers/receive', requireBranchAccess, async (req: express.Requ
       )
     );
     broadcastRealtime('TRANSFERS_UPDATED', result.transfers, affectedBranches);
+    if (result.atomicResult) {
+      const acCat = (atomicCommit?.category || 'battery') as StockCategoryId;
+      const acBranch =
+        acCat === 'chassis' || acCat === 'motor' || acCat === 'controller'
+          ? FACTORY_BRANCH_ID
+          : result.atomicResult.record?.branchId || DEFAULT_BRANCH_ID;
+      const recEventPrefix = acCat === 'battery' ? 'RECORD' : `${acCat.toUpperCase()}_RECORD`;
+      const serEventPrefix = acCat === 'battery' ? 'SERIAL' : `${acCat.toUpperCase()}_SERIAL`;
+      result.atomicResult.updatedRecords.forEach((rec: any) => {
+        broadcastRealtime(`${recEventPrefix}_UPDATED`, rec, [rec?.branchId || acBranch]);
+      });
+      if (result.atomicResult.savedSerials.length > 0) {
+        broadcastRealtime(`${serEventPrefix}_BULK_UPDATED`, result.atomicResult.savedSerials, [acBranch]);
+      }
+    }
     if (result.boxTransferHandledServerSide) {
       invalidateCacheTags(['charger_boxes']);
       broadcastRealtime('CHARGER_BOXES_UPDATED', { boxes: result.updatedChargerBoxes }, affectedBranches);
@@ -4869,6 +4983,15 @@ app.post('/api/transfers/receive', requireBranchAccess, async (req: express.Requ
       updatedChargerBoxes: result.updatedChargerBoxes,
       updatedChargerLedgers: result.updatedChargerLedgers,
       updatedChargerSerials: result.updatedChargerSerials,
+      ...(result.atomicResult
+        ? {
+            atomicResult: {
+              record: result.atomicResult.record,
+              updatedRecords: result.atomicResult.updatedRecords,
+              savedSerials: result.atomicResult.savedSerials,
+            },
+          }
+        : {}),
       ...dbMeta,
       persistedToRemote: dbMeta.storage === 'local_file' ? false : result.persistedToRemote,
       remoteError: result.remoteError,

@@ -1092,6 +1092,17 @@ export interface ReconciliationReportFilter {
   dateTo?: string;
 }
 
+export interface OrphanSerialCandidate {
+  serialNo: string;
+  targetKey: string;
+  recordVersion: string;
+  expectedBranchId: string;
+  status: string;
+  isSynthetic?: boolean;
+  linkedBoxId?: string;
+  linkedBoxCode?: string;
+}
+
 export interface ReconciliationReportItem {
   id: string;
   discrepancyType: ReconciliationDiscrepancyType;
@@ -1121,6 +1132,7 @@ export interface ReconciliationReportItem {
   recordVersion?: string;
   proposedCorrection?: ReconciliationProposedCorrection;
   investigationReason?: string;
+  orphanSerialCandidates?: OrphanSerialCandidate[];
   duplicateMovementDetails?: DuplicateMovementDetails;
   missingSerialDetails?: MissingSerialDetails;
   locationMismatchDetails?: LocationMismatchDetails;

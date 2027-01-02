@@ -17,6 +17,7 @@ import * as XLSX from 'xlsx';
 import {
   ALL_FACTORY_CATEGORIES,
   BRANCHES,
+  OrphanSerialCandidate,
   RECONCILIATION_DISCREPANCY_LABELS,
   ReconciliationCorrectionAuditRecord,
   ReconciliationCorrectionState,
@@ -31,17 +32,19 @@ import {
 import {
   apiApplyReconciliation,
   apiApproveReconciliationCorrection,
+  apiDeleteOrphanOrExcessSerial,
   apiFetchReconciliationAudits,
   apiFetchReconciliationReport,
   apiResolveAllDiscrepancies,
   apiResolveDuplicateMovement,
   apiResolveLocationMismatch,
   apiResolveMissingSerial,
+  recordLocalSerialTombstone,
 } from '../services/api';
 
 interface ReconciliationReportPanelProps {
   adminToken: string;
-  onDataReload: () => void;
+  onDataReload: () => void | Promise<void>;
   onShowToast: (msg: string) => void;
   onUnauthorized?: () => void;
 }
@@ -159,6 +162,9 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
     id: string;
     mode: 'move_serial_to_expected' | 'remove_transfer_reference';
   } | null>(null);
+  const [orphanDeleteReason, setOrphanDeleteReason] = useState<Record<string, string>>({});
+  const [orphanDeleteChecked, setOrphanDeleteChecked] = useState<Record<string, boolean>>({});
+  const [orphanDeleteConfirmKey, setOrphanDeleteConfirmKey] = useState<string | null>(null);
 
   // Bulk confirmed reconciliation action state
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -224,6 +230,9 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
     setMissingSerialInputs({});
     setMissingConfirmAction(null);
     setLocConfirmAction(null);
+    setOrphanDeleteReason({});
+    setOrphanDeleteChecked({});
+    setOrphanDeleteConfirmKey(null);
     setResolveAllOpen(false);
     setResolveAllPreview(null);
     setResolveAllConfirmText('');
@@ -374,7 +383,7 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
     const msg = `Corrected ${item.serialNo || item.modelName} (Audit: ${auditId}). Refreshing report...`;
     setApplyBanner({ message: msg, auditId });
     onShowToast(msg);
-    onDataReload();
+    await onDataReload?.();
     await loadReport();
     if (viewMode === 'audits') {
       await loadAudits();
@@ -457,7 +466,7 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
     const msg = `${modeMsg} (Audit: ${auditId}). Refreshing report...`;
     setApplyBanner({ message: msg, auditId });
     onShowToast(msg);
-    onDataReload();
+    await onDataReload?.();
     await loadReport();
     if (viewMode === 'audits') {
       await loadAudits();
@@ -543,7 +552,7 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
         : `Registered missing serial ${res.serialNo || typedSerial} (Audit: ${auditId}). Refreshing report...`;
     setApplyBanner({ message: msg, auditId });
     onShowToast(msg);
-    onDataReload();
+    await onDataReload?.();
     await loadReport();
     if (viewMode === 'audits') {
       await loadAudits();
@@ -616,7 +625,92 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
         : `Removed conflicting reference ${details.refId} for ${details.serialNo} (Audit: ${auditId}). Refreshing report...`;
     setApplyBanner({ message: msg, auditId });
     onShowToast(msg);
-    onDataReload();
+    await onDataReload?.();
+    await loadReport();
+    if (viewMode === 'audits') {
+      await loadAudits();
+    }
+  };
+
+  const handleDeleteOrphanSerial = async (
+    item: ReconciliationReportItem,
+    cand: OrphanSerialCandidate
+  ) => {
+    const candKey = `${item.id}::${cand.targetKey}`;
+    const reason = (orphanDeleteReason[candKey] || '').trim();
+    if (!report?.reportId || !cand.targetKey || !cand.recordVersion) {
+      setItemErrors((prev) => ({
+        ...prev,
+        [item.id]: 'Missing report or serial version metadata. Refresh the report first.',
+      }));
+      return;
+    }
+    if (!orphanDeleteChecked[candKey]) {
+      setItemErrors((prev) => ({
+        ...prev,
+        [item.id]: `Check the permanent deletion confirmation box for ${cand.serialNo} first.`,
+      }));
+      return;
+    }
+    if (reason.length < 10) {
+      setItemErrors((prev) => ({
+        ...prev,
+        [item.id]: `Enter an audit reason of at least 10 characters before permanently deleting ${cand.serialNo}.`,
+      }));
+      return;
+    }
+    if (submittingIds[item.id] || staleReportDetected) return;
+
+    setSubmittingIds((prev) => ({ ...prev, [item.id]: true }));
+    setItemErrors((prev) => {
+      const next = { ...prev };
+      delete next[item.id];
+      return next;
+    });
+
+    const res = await apiDeleteOrphanOrExcessSerial(adminToken, {
+      reportId: report.reportId,
+      discrepancyId: item.id,
+      targetKey: cand.targetKey,
+      serialNo: cand.serialNo,
+      expectedRecordVersion: cand.recordVersion,
+      expectedSnapshotVersion: report.snapshotVersion,
+      expectedBranchId: cand.expectedBranchId,
+      confirmedByAdmin: true,
+      individualDeleteAuthorized: true,
+      reason,
+    });
+
+    setSubmittingIds((prev) => ({ ...prev, [item.id]: false }));
+    setOrphanDeleteConfirmKey(null);
+
+    if (res.unauthorized) {
+      onUnauthorized?.();
+      return;
+    }
+
+    if (!res.success || !res.correctionAudit) {
+      const nextState: ReconciliationCorrectionState = res.stale
+        ? 'stale_report'
+        : 'correction_failed';
+      setItemStates((prev) => ({ ...prev, [item.id]: nextState }));
+      setItemErrors((prev) => ({
+        ...prev,
+        [item.id]: res.error || `Failed to permanently delete serial ${cand.serialNo}`,
+      }));
+      if (res.stale) {
+        setStaleReportDetected(true);
+      }
+      return;
+    }
+
+    recordLocalSerialTombstone(item.category, cand.serialNo);
+    const auditId = res.correctionAudit.correctionId;
+    setItemAuditIds((prev) => ({ ...prev, [item.id]: auditId }));
+    const msg = `Permanently deleted & tombstoned unnecessary serial ${cand.serialNo} (Audit: ${auditId}). Refreshing report...`;
+    setApplyBanner({ message: msg, auditId });
+    onShowToast(msg);
+    await onDataReload?.();
     await loadReport();
     if (viewMode === 'audits') {
       await loadAudits();
@@ -665,7 +759,7 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
         : 'Reconciliation check complete. All active serials preserved (0 auto-deleted) and no status-drift heals were needed.';
     setApplyBanner({ message: msg, auditId: res.correctionAuditId });
     onShowToast(msg);
-    onDataReload();
+    await onDataReload?.();
   };
 
   const handlePurgeSerialLessStock = async () => {
@@ -722,7 +816,7 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
         : 'Serial-less stock check complete. No serial-less stock or synthetic serials remained.';
     setApplyBanner({ message: msg, auditId: res.correctionAuditId });
     onShowToast(msg);
-    onDataReload();
+    await onDataReload?.();
   };
 
   const handleOpenResolveAllPreview = async () => {
@@ -814,7 +908,7 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
         : `Cleanup scan complete. Remaining discrepancies: ${remainingCount}.`;
     setApplyBanner({ message: msg, auditId: res.correctionAuditId });
     onShowToast(msg);
-    onDataReload();
+    await onDataReload?.();
     if (viewMode === 'audits') {
       await loadAudits();
     }
@@ -2222,6 +2316,145 @@ export const ReconciliationReportPanel: React.FC<ReconciliationReportPanelProps>
                                         </div>
                                       );
                                     })()}
+
+                                  {item.orphanSerialCandidates &&
+                                    item.orphanSerialCandidates.length > 0 && (
+                                      <div className="bg-white border border-slate-200 rounded-lg p-3 space-y-3">
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                          <div className="text-[11px] font-bold text-slate-800 uppercase tracking-wide">
+                                            Permanently Delete Unnecessary Serial ({item.orphanSerialCandidates.length})
+                                          </div>
+                                          <span className="text-[11px] text-slate-500">
+                                            Deletes 1 verified serial at a time &amp; records a permanent tombstone so it never returns
+                                          </span>
+                                        </div>
+
+                                        <div className="space-y-2.5">
+                                          {item.orphanSerialCandidates.map((cand) => {
+                                            const candKey = `${item.id}::${cand.targetKey}`;
+                                            const reasonVal = orphanDeleteReason[candKey] || '';
+                                            const isChecked = Boolean(orphanDeleteChecked[candKey]);
+                                            const isConfirming = orphanDeleteConfirmKey === candKey;
+                                            const reasonValid = reasonVal.trim().length >= 10;
+
+                                            return (
+                                              <div
+                                                key={candKey}
+                                                className="border border-slate-200 bg-slate-50/70 rounded-lg p-2.5 space-y-2"
+                                              >
+                                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                                  <div className="flex flex-wrap items-center gap-2">
+                                                    <span className="font-mono text-xs font-bold text-slate-900">
+                                                      {cand.serialNo}
+                                                    </span>
+                                                    <span className="inline-block px-1.5 py-0.5 rounded border border-slate-200 bg-white font-mono text-[10px] text-slate-700">
+                                                      {cand.status}
+                                                    </span>
+                                                    <span className="text-[11px] text-slate-600">
+                                                      Branch: <strong className="text-slate-800">{getBranchName(cand.expectedBranchId)}</strong>
+                                                    </span>
+                                                    {cand.isSynthetic && (
+                                                      <span className="inline-block px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 text-[10px] font-semibold text-amber-900">
+                                                        Synthetic
+                                                      </span>
+                                                    )}
+                                                    {cand.linkedBoxCode && (
+                                                      <span className="inline-block px-1.5 py-0.5 rounded border border-sky-200 bg-sky-50 font-mono text-[10px] font-semibold text-sky-900">
+                                                        Box: {cand.linkedBoxCode}
+                                                      </span>
+                                                    )}
+                                                  </div>
+                                                  <span className="font-mono text-[10px] text-slate-500">
+                                                    ver {cand.recordVersion.slice(0, 10)}
+                                                  </span>
+                                                </div>
+
+                                                <div className="space-y-1.5">
+                                                  <input
+                                                    type="text"
+                                                    value={reasonVal}
+                                                    onChange={(e) => {
+                                                      setOrphanDeleteReason((prev) => ({
+                                                        ...prev,
+                                                        [candKey]: e.target.value,
+                                                      }));
+                                                      if (orphanDeleteConfirmKey === candKey) {
+                                                        setOrphanDeleteConfirmKey(null);
+                                                      }
+                                                    }}
+                                                    placeholder={`Required reason (min 10 chars) for deleting ${cand.serialNo}...`}
+                                                    disabled={isBusy || staleReportDetected}
+                                                    className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-slate-500"
+                                                  />
+                                                  <label className="flex items-start gap-2 text-[11px] text-slate-700 cursor-pointer select-none">
+                                                    <input
+                                                      type="checkbox"
+                                                      checked={isChecked}
+                                                      onChange={(e) => {
+                                                        setOrphanDeleteChecked((prev) => ({
+                                                          ...prev,
+                                                          [candKey]: e.target.checked,
+                                                        }));
+                                                        if (!e.target.checked && orphanDeleteConfirmKey === candKey) {
+                                                          setOrphanDeleteConfirmKey(null);
+                                                        }
+                                                      }}
+                                                      disabled={isBusy || staleReportDetected}
+                                                      className="mt-0.5"
+                                                    />
+                                                    <span>
+                                                      Confirm permanent deletion of <strong className="font-mono">{cand.serialNo}</strong> (removes serial master, cleans dangling transfer/box/mfg references, and permanently tombstones it).
+                                                    </span>
+                                                  </label>
+                                                </div>
+
+                                                <div className="flex flex-wrap items-center justify-end gap-2">
+                                                  {!isConfirming ? (
+                                                    <button
+                                                      type="button"
+                                                      onClick={() => setOrphanDeleteConfirmKey(candKey)}
+                                                      disabled={
+                                                        isBusy ||
+                                                        staleReportDetected ||
+                                                        !isChecked ||
+                                                        !reasonValid
+                                                      }
+                                                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-700 text-white text-xs font-semibold hover:bg-rose-800 disabled:opacity-40 cursor-pointer"
+                                                    >
+                                                      <Trash2 className="w-3.5 h-3.5" />
+                                                      <span>Permanently Delete Serial</span>
+                                                    </button>
+                                                  ) : (
+                                                    <>
+                                                      <span className="text-[11px] font-semibold text-rose-800 mr-1">
+                                                        Permanently delete &amp; tombstone {cand.serialNo}?
+                                                      </span>
+                                                      <button
+                                                        type="button"
+                                                        onClick={() => setOrphanDeleteConfirmKey(null)}
+                                                        disabled={isBusy}
+                                                        className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                                                      >
+                                                        Cancel
+                                                      </button>
+                                                      <button
+                                                        type="button"
+                                                        onClick={() => handleDeleteOrphanSerial(item, cand)}
+                                                        disabled={isBusy}
+                                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-700 text-white text-xs font-semibold hover:bg-rose-800 disabled:opacity-40 cursor-pointer"
+                                                      >
+                                                        <Trash2 className="w-3.5 h-3.5" />
+                                                        <span>{isBusy ? 'Deleting...' : 'Confirm Permanent Delete'}</span>
+                                                      </button>
+                                                    </>
+                                                  )}
+                                                </div>
+                                              </div>
+                                            );
+                                          })}
+                                        </div>
+                                      </div>
+                                    )}
                                 </div>
                               )}
 

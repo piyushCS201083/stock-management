@@ -27,6 +27,7 @@ import type {
   FactoryResetPreviewCounts,
   ManufacturingRecord,
   MissingSerialDetails,
+  OrphanSerialCandidate,
   ReconciliationActionability,
   ReconciliationCorrectionAction,
   ReconciliationCorrectionAuditRecord,
@@ -4045,7 +4046,13 @@ export async function saveSerialWithStatus(
       exists: prevNormItem !== null,
       data: prevNormItem !== null ? deepCloneJson(prevNormItem) : null,
     };
+    const rawTimestamps = buildRawSerialTimestampsMapServer([normalizedItem]);
     const attributedItem = applySerialActorAttribution(normalizedItem, prevItem, actorLoginId);
+
+    await assertNotResurrectingTombstonedSerialServer('battery', [attributedItem], prevItem ? { [prevItem.serialNo.trim().toUpperCase()]: prevItem } : {}, {
+      ...options,
+      rawTimestamps,
+    });
 
     if (attributedItem.status !== 'dispatched') {
       const existingAll = options?.enforceStockCapacity
@@ -4187,10 +4194,15 @@ export async function bulkSaveSerialsWithStatus(
     Object.entries(existingAll).forEach(([k, v]) => {
       if (v) existingByUpper[(v.serialNo || k).trim().toUpperCase()] = v;
     });
+    const rawTimestamps = buildRawSerialTimestampsMapServer(validItems);
     const attributedItems = validItems.map((item) =>
       applySerialActorAttribution(item, existingByUpper[item.serialNo], actorLoginId)
     );
 
+    await assertNotResurrectingTombstonedSerialServer('battery', attributedItems, existingAll, {
+      ...options,
+      rawTimestamps,
+    });
     assertNoActiveSerialConflictServer('battery', attributedItems, existingAll, options);
     assertValidOutwardSerialsServer('battery', attributedItems, existingAll);
     if (options?.enforceStockCapacity) {
@@ -4305,7 +4317,8 @@ export async function bulkSaveSerials(
 
 export async function deleteSerial(
   serialNo: string,
-  branchIdHint?: string
+  branchIdHint?: string,
+  options?: { skipTransferCleanup?: boolean }
 ): Promise<{
   success: boolean;
   persistedToRemote: boolean;
@@ -4368,6 +4381,9 @@ export async function deleteSerial(
           lastVerifiedAt = new Date().toISOString();
           supabaseLastError = '';
           scheduleCloudSpaceBackup(`deleteSerial:${normKey}`);
+          if (existingSerial) {
+            await cleanupDanglingRefsForDeletedSerialServer('battery', normKey, options);
+          }
           return { success: true, persistedToRemote: true };
         } catch (err: any) {
           maybeRethrowPgConflictError(err, `battery_serials:${normKey}`);
@@ -4407,6 +4423,9 @@ export async function deleteSerial(
           lastVerifiedAt = new Date().toISOString();
           supabaseLastError = '';
           scheduleCloudSpaceBackup(`deleteSerial:${normKey}`);
+          if (existingSerial) {
+            await cleanupDanglingRefsForDeletedSerialServer('battery', normKey, options);
+          }
           return { success: true, persistedToRemote: true };
         } catch (err: any) {
           if (err instanceof ConcurrentWriteConflictError) {
@@ -4431,6 +4450,9 @@ export async function deleteSerial(
 
       cleanLocalMirror();
       await persistTombstoneInsideTx();
+      if (existingSerial) {
+        await cleanupDanglingRefsForDeletedSerialServer('battery', normKey, options);
+      }
       scheduleCloudSpaceBackup(`deleteSerial:${normKey}`);
       return { success: true, persistedToRemote: false };
     });
@@ -5146,8 +5168,13 @@ export async function saveChargerSerialWithStatus(
     async () => {
       const existingAll = await getAllChargerSerials();
       const prevItem = existingAll[normalizedSerial] || existingAll[item.serialNo];
+      const rawTimestamps = buildRawSerialTimestampsMapServer([normalizedItem]);
       const attributedItem = applySerialActorAttribution(normalizedItem, prevItem, actorLoginId);
 
+      await assertNotResurrectingTombstonedSerialServer('charger', [attributedItem], existingAll, {
+        ...options,
+        rawTimestamps,
+      });
       assertNoActiveSerialConflictServer('charger', [attributedItem], existingAll, options);
       assertValidOutwardSerialsServer('charger', [attributedItem], existingAll);
       if (options?.enforceStockCapacity && attributedItem.status !== 'dispatched') {
@@ -5249,9 +5276,14 @@ export async function bulkSaveChargerSerialsWithStatus(
       Object.entries(existingAll).forEach(([k, v]) => {
         if (v) existingByUpper[(v.serialNo || k).trim().toUpperCase()] = v;
       });
+      const rawTimestamps = buildRawSerialTimestampsMapServer(validItems);
       const attributedItems = validItems.map((item) =>
         applySerialActorAttribution(item, existingByUpper[item.serialNo], actorLoginId)
       );
+      await assertNotResurrectingTombstonedSerialServer('charger', attributedItems, existingAll, {
+        ...options,
+        rawTimestamps,
+      });
       assertNoActiveSerialConflictServer('charger', attributedItems, existingAll, options);
       assertValidOutwardSerialsServer('charger', attributedItems, existingAll);
       if (options?.enforceStockCapacity) {
@@ -5450,7 +5482,10 @@ function detachSerialsFromChargerBoxesMap(
   return { changed, nextBoxes, affectedBoxIds, removedBoxes };
 }
 
-export async function deleteChargerSerial(serialNo: string): Promise<{
+export async function deleteChargerSerial(
+  serialNo: string,
+  options?: { skipTransferCleanup?: boolean }
+): Promise<{
   success: boolean;
   persistedToRemote: boolean;
   remoteError?: string;
@@ -5558,6 +5593,10 @@ export async function deleteChargerSerial(serialNo: string): Promise<{
           local.chargerBoxTransactions = out.value.nextBoxTx;
         }
       });
+    }
+
+    if (success && out.value.existingItem) {
+      await cleanupDanglingRefsForDeletedSerialServer('charger', norm, options);
     }
 
     return {
@@ -6311,11 +6350,16 @@ export async function saveVehicleSerialWithStatus(
     async () => {
       const existingAll = await getAllVehicleSerials();
       const prevItem = existingAll[normalizedSerial] || existingAll[item.serialNo];
+      const rawTimestamps = buildRawSerialTimestampsMapServer([normalizedItem]);
       const [enrichedItem] = await enrichVehicleItemsFromMfgLogs([
         applySerialActorAttribution(normalizedItem, prevItem, actorLoginId),
       ]);
       const attributedItem = enrichedItem;
 
+      await assertNotResurrectingTombstonedSerialServer('vehicle', [attributedItem], existingAll, {
+        ...options,
+        rawTimestamps,
+      });
       assertNoActiveSerialConflictServer('vehicle', [attributedItem], existingAll, options);
       assertValidOutwardSerialsServer('vehicle', [attributedItem], existingAll);
       if (options?.enforceStockCapacity && attributedItem.status !== 'dispatched') {
@@ -6414,6 +6458,7 @@ export async function bulkSaveVehicleSerialsWithStatus(
     ],
     async () => {
       const existingAll = await getAllVehicleSerials();
+      const rawTimestamps = buildRawSerialTimestampsMapServer(validItems);
       const attributedItems = await enrichVehicleItemsFromMfgLogs(
         validItems.map((item) =>
           applySerialActorAttribution(
@@ -6426,6 +6471,10 @@ export async function bulkSaveVehicleSerialsWithStatus(
           )
         )
       );
+      await assertNotResurrectingTombstonedSerialServer('vehicle', attributedItems, existingAll, {
+        ...options,
+        rawTimestamps,
+      });
       assertNoActiveSerialConflictServer('vehicle', attributedItems, existingAll, options);
       assertValidOutwardSerialsServer('vehicle', attributedItems, existingAll);
       if (options?.enforceStockCapacity) {
@@ -6487,7 +6536,10 @@ export async function bulkSaveVehicleSerials(
   return res.items;
 }
 
-export async function deleteVehicleSerial(serialNo: string): Promise<{
+export async function deleteVehicleSerial(
+  serialNo: string,
+  options?: { skipTransferCleanup?: boolean }
+): Promise<{
   success: boolean;
   persistedToRemote: boolean;
   remoteError?: string;
@@ -6528,6 +6580,9 @@ export async function deleteVehicleSerial(serialNo: string): Promise<{
             });
           }
         });
+      }
+      if (success && deletedItem) {
+        await cleanupDanglingRefsForDeletedSerialServer('vehicle', norm, options);
       }
       return { success, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
     });
@@ -7016,8 +7071,13 @@ export async function saveComponentSerialWithStatus(
   return withDbKeyLock(`meta:${cfg.serialsKey}`, async () => {
     const existingAll = await getAllComponentSerials(category);
     const prevItem = existingAll[normalizedSerial];
+    const rawTimestamps = buildRawSerialTimestampsMapServer([normalizedItem]);
     const attributedItem = applySerialActorAttribution(normalizedItem, prevItem, actorLoginId);
 
+    await assertNotResurrectingTombstonedSerialServer(category, [attributedItem], existingAll, {
+      ...options,
+      rawTimestamps,
+    });
     assertNoActiveSerialConflictServer(category, [attributedItem], existingAll, options);
     assertValidOutwardSerialsServer(category, [attributedItem], existingAll);
     if (options?.enforceStockCapacity && attributedItem.status !== 'dispatched') {
@@ -7072,9 +7132,14 @@ export async function bulkSaveComponentSerialsWithStatus(
 
   return withDbKeyLock(`meta:${cfg.serialsKey}`, async () => {
     const existingAll = await getAllComponentSerials(category);
+    const rawTimestamps = buildRawSerialTimestampsMapServer(validItems);
     const attributedItems = validItems.map((item) =>
       applySerialActorAttribution(item, existingAll[item.serialNo], actorLoginId)
     );
+    await assertNotResurrectingTombstonedSerialServer(category, attributedItems, existingAll, {
+      ...options,
+      rawTimestamps,
+    });
     assertNoActiveSerialConflictServer(category, attributedItems, existingAll, options);
     assertValidOutwardSerialsServer(category, attributedItems, existingAll);
     if (options?.enforceStockCapacity) {
@@ -7101,7 +7166,8 @@ export async function bulkSaveComponentSerialsWithStatus(
 
 export async function deleteComponentSerial(
   category: FactoryComponentCategoryId,
-  serialNo: string
+  serialNo: string,
+  options?: { skipTransferCleanup?: boolean }
 ): Promise<{
   success: boolean;
   persistedToRemote: boolean;
@@ -7154,6 +7220,9 @@ export async function deleteComponentSerial(
             });
           }
         });
+      }
+      if (success && deletedItem) {
+        await cleanupDanglingRefsForDeletedSerialServer(category, norm, options);
       }
       return { success, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
     });
@@ -11570,6 +11639,238 @@ async function saveBranchTransfersList(
   return { transfers, persistedToRemote: res.persistedToRemote, remoteError: res.remoteError };
 }
 
+async function prepareAndCreateBranchTransferInMemory(
+  existing: BranchTransfer[],
+  input: {
+    clientTransferId?: string;
+    fromBranchId: string;
+    toBranchId: string;
+    date: string;
+    category?: StockCategoryId;
+    items: Array<{
+      modelId: string;
+      modelName: string;
+      quantity: number;
+      batchNo?: string;
+      serialNos?: string[];
+      serialDetails?: BranchTransferSerialDetail[];
+      notes?: string;
+    }>;
+    partner?: string;
+    notes?: string;
+    createdBy?: string;
+  },
+  categorySerialsMap: Record<string, BatterySerialItem>,
+  actorLoginId?: string
+): Promise<{
+  duplicate?: { created: BranchTransfer; transfers: BranchTransfer[] };
+  created?: BranchTransfer;
+  updatedList?: BranchTransfer[];
+  transferCategory: StockCategoryId;
+  fromBranchId: string;
+  toBranchId: string;
+  date: string;
+  itemCount: number;
+}> {
+  const fromBranchId = String(input.fromBranchId || '').trim();
+  const toBranchId = String(input.toBranchId || '').trim();
+  const date = String(input.date || '').trim();
+  const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
+
+  if (!fromBranchId || !toBranchId || !date) {
+    throw new Error('fromBranchId, toBranchId, and date are required');
+  }
+  if (fromBranchId === toBranchId) {
+    throw new Error('Source and destination branches must be different');
+  }
+  if (!Array.isArray(input.items) || input.items.length === 0) {
+    throw new Error('At least one transfer item is required');
+  }
+
+  const transferCategory: StockCategoryId = ALL_FACTORY_CATEGORIES.includes(
+    input.category as StockCategoryId
+  )
+    ? (input.category as StockCategoryId)
+    : 'battery';
+
+  const clientTransferId =
+    typeof input.clientTransferId === 'string' && input.clientTransferId.trim()
+      ? input.clientTransferId.trim()
+      : '';
+  if (clientTransferId) {
+    const duplicate = existing.find((t) => t.id === clientTransferId);
+    if (duplicate) {
+      const [hydratedDup] = await hydrateBranchTransfersListServer([duplicate], false);
+      const hydratedExisting = await hydrateBranchTransfersListServer(existing, true);
+      return {
+        duplicate: { created: hydratedDup, transfers: hydratedExisting },
+        transferCategory,
+        fromBranchId,
+        toBranchId,
+        date,
+        itemCount: duplicate.items?.length || 0,
+      };
+    }
+  }
+
+  const serialLookup = new Map<string, BatterySerialItem>();
+  Object.entries(categorySerialsMap || {}).forEach(([k, v]) => {
+    if (!v) return;
+    const sn = (v.serialNo || k || '').trim().toUpperCase();
+    if (sn && !serialLookup.has(sn)) serialLookup.set(sn, v);
+    if (transferCategory === 'vehicle' && v.chassisNo) {
+      const ch = v.chassisNo.trim().toUpperCase();
+      if (ch && !serialLookup.has(ch)) serialLookup.set(ch, v);
+    }
+  });
+
+  const pendingTransferSerials = new Set<string>();
+  existing.forEach((trf) => {
+    if (!trf || !Array.isArray(trf.items)) return;
+    const trfCat: StockCategoryId = ALL_FACTORY_CATEGORIES.includes(trf.category as StockCategoryId)
+      ? (trf.category as StockCategoryId)
+      : 'battery';
+    if (trfCat !== transferCategory) return;
+    trf.items.forEach((it) => {
+      if (!it || it.received || it.discarded) return;
+      (it.serialNos || []).forEach((s) => {
+        const clean = String(s || '').trim().toUpperCase();
+        if (clean) pendingTransferSerials.add(clean);
+      });
+      (it.serialDetails || []).forEach((d) => {
+        const clean = String(d?.serialNo || '').trim().toUpperCase();
+        if (clean) pendingTransferSerials.add(clean);
+      });
+    });
+  });
+
+  const fromBranch = BRANCHES.find((b) => b.id === fromBranchId);
+  const toBranch = BRANCHES.find((b) => b.id === toBranchId);
+  const seenTransferSerials = new Set<string>();
+
+  const normalizedItems: BranchTransferItem[] = input.items.map((item, idx) => {
+    const qty = Math.floor(Number(item.quantity));
+    if (!item.modelId || !Number.isFinite(qty) || qty <= 0) {
+      throw createSerialCapacityError(
+        'Each transfer item must have a valid modelId and positive quantity'
+      );
+    }
+
+    const rawSerialList = [
+      ...(Array.isArray(item.serialNos) ? item.serialNos : []),
+      ...((Array.isArray(item.serialDetails) ? item.serialDetails : []).map((d) => d?.serialNo || '')),
+    ]
+      .map((s) => String(s || '').trim().toUpperCase())
+      .filter(Boolean);
+    const dedupSerials = Array.from(new Set(rawSerialList));
+
+    if (dedupSerials.length !== qty) {
+      throw createSerialCapacityError(
+        `Strict rule: serial numbers are required for every unit transferred (${
+          item.modelName || item.modelId
+        }: expected ${qty}, got ${dedupSerials.length}).`
+      );
+    }
+
+    for (const sn of dedupSerials) {
+      if (isSyntheticSerialToken(sn)) {
+        throw createSerialCapacityError(
+          `Strict rule: synthetic/auto-generated serial "${sn}" cannot be transferred. Please use real serial numbers.`
+        );
+      }
+      if (seenTransferSerials.has(sn)) {
+        throw createSerialCapacityError(
+          `Duplicate serial number "${sn}" cannot appear twice in the same transfer.`
+        );
+      }
+      seenTransferSerials.add(sn);
+
+      const existingRec = serialLookup.get(sn);
+      if (!existingRec) {
+        throw createSerialCapacityError(
+          `Serial "${sn}" is not registered in stock and cannot be transferred.`
+        );
+      }
+      if (existingRec.status !== 'dispatched') {
+        const curBranch = resolveSerialBranchIdServer(existingRec, transferCategory);
+        if (curBranch !== fromBranchId) {
+          const bName = BRANCHES.find((b) => b.id === curBranch)?.name || curBranch;
+          throw createSerialCapacityError(
+            `Serial "${sn}" is currently in stock at ${bName}, not ${fromBranch?.name || fromBranchId}.`
+          );
+        }
+      } else {
+        const curBranch = resolveSerialBranchIdServer(existingRec, transferCategory);
+        if (curBranch !== fromBranchId || existingRec.outwardDate !== date) {
+          throw createSerialCapacityError(
+            `Serial "${sn}" is already dispatched (out of stock${existingRec.outwardDate ? ` on ${existingRec.outwardDate}` : ''}) and cannot be transferred.`
+          );
+        }
+      }
+      if (pendingTransferSerials.has(sn)) {
+        throw createSerialCapacityError(
+          `Serial "${sn}" is already part of another pending transfer and cannot be sent again.`
+        );
+      }
+    }
+
+    const cleanDetails: BranchTransferSerialDetail[] | undefined = Array.isArray(item.serialDetails)
+      ? item.serialDetails
+          .filter((d) => d && typeof d.serialNo === 'string' && d.serialNo.trim())
+          .map((d) => ({
+            serialNo: d.serialNo.trim().toUpperCase(),
+            ...(d.chassisNo ? { chassisNo: d.chassisNo.trim().toUpperCase() } : {}),
+            ...(d.motorNo ? { motorNo: d.motorNo.trim().toUpperCase() } : {}),
+            ...(d.controllerNo ? { controllerNo: d.controllerNo.trim().toUpperCase() } : {}),
+            ...(d.batchNo ? { batchNo: d.batchNo.trim() } : {}),
+            ...(d.containerLotNo ? { containerLotNo: d.containerLotNo.trim().toUpperCase() } : {}),
+            ...(d.chassisLotNo ? { chassisLotNo: d.chassisLotNo.trim().toUpperCase() } : {}),
+            ...(d.motorLotNo ? { motorLotNo: d.motorLotNo.trim().toUpperCase() } : {}),
+            ...(d.controllerLotNo ? { controllerLotNo: d.controllerLotNo.trim().toUpperCase() } : {}),
+          }))
+      : undefined;
+    return {
+      id: `item_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+      modelId: String(item.modelId).trim(),
+      modelName: String(item.modelName || item.modelId).trim(),
+      quantity: qty,
+      batchNo: item.batchNo ? String(item.batchNo).trim() : undefined,
+      serialNos: dedupSerials,
+      ...(cleanDetails && cleanDetails.length > 0 ? { serialDetails: cleanDetails } : {}),
+      notes: item.notes ? String(item.notes).trim() : undefined,
+      received: false,
+    };
+  });
+
+  const rawCreated: BranchTransfer = {
+    id: clientTransferId || `trf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    fromBranchId,
+    fromBranchName: fromBranch?.name || fromBranchId,
+    toBranchId,
+    toBranchName: toBranch?.name || toBranchId,
+    date,
+    category: transferCategory,
+    items: normalizedItems,
+    partner: input.partner ? String(input.partner).trim() : undefined,
+    notes: input.notes ? String(input.notes).trim() : undefined,
+    status: 'pending',
+    createdAt: new Date().toISOString(),
+    createdBy: cleanActor || input.createdBy || undefined,
+  };
+
+  const [created] = await hydrateBranchTransfersListServer([rawCreated], false);
+  const updatedList = [created, ...existing];
+  return {
+    created,
+    updatedList,
+    transferCategory,
+    fromBranchId,
+    toBranchId,
+    date,
+    itemCount: normalizedItems.length,
+  };
+}
+
 export async function createBranchTransfer(
   input: {
     clientTransferId?: string;
@@ -11595,7 +11896,6 @@ export async function createBranchTransfer(
   const fromBranchId = String(input.fromBranchId || '').trim();
   const toBranchId = String(input.toBranchId || '').trim();
   const date = String(input.date || '').trim();
-  const cleanActor = actorLoginId ? String(actorLoginId).trim().toLowerCase() : '';
 
   if (!fromBranchId || !toBranchId || !date) {
     throw new Error('fromBranchId, toBranchId, and date are required');
@@ -11620,24 +11920,6 @@ export async function createBranchTransfer(
   return withOrderedDbKeyLocks(transferLockKeys, async () => {
     await assertRemoteDbReadyIfConfigured();
     const existing = await readRawBranchTransfers();
-
-    const clientTransferId =
-      typeof input.clientTransferId === 'string' && input.clientTransferId.trim()
-        ? input.clientTransferId.trim()
-        : '';
-    if (clientTransferId) {
-      const duplicate = existing.find((t) => t.id === clientTransferId);
-      if (duplicate) {
-        const [hydratedDup] = await hydrateBranchTransfersListServer([duplicate], false);
-        const hydratedExisting = await hydrateBranchTransfersListServer(existing, true);
-        return {
-          created: hydratedDup,
-          transfers: hydratedExisting,
-          persistedToRemote: isRemoteDbConfigured(),
-        };
-      }
-    }
-
     const categorySerialsMap =
       transferCategory === 'battery'
         ? await getAllSerials()
@@ -11647,161 +11929,30 @@ export async function createBranchTransfer(
         ? await getAllVehicleSerials()
         : await getAllComponentSerials(transferCategory as FactoryComponentCategoryId);
 
-    const serialLookup = new Map<string, BatterySerialItem>();
-    Object.entries(categorySerialsMap || {}).forEach(([k, v]) => {
-      if (!v) return;
-      const sn = (v.serialNo || k || '').trim().toUpperCase();
-      if (sn && !serialLookup.has(sn)) serialLookup.set(sn, v);
-      if (transferCategory === 'vehicle' && v.chassisNo) {
-        const ch = v.chassisNo.trim().toUpperCase();
-        if (ch && !serialLookup.has(ch)) serialLookup.set(ch, v);
-      }
-    });
-
-    const pendingTransferSerials = new Set<string>();
-    existing.forEach((trf) => {
-      if (!trf || !Array.isArray(trf.items)) return;
-      const trfCat: StockCategoryId = ALL_FACTORY_CATEGORIES.includes(trf.category as StockCategoryId)
-        ? (trf.category as StockCategoryId)
-        : 'battery';
-      if (trfCat !== transferCategory) return;
-      trf.items.forEach((it) => {
-        if (!it || it.received || it.discarded) return;
-        (it.serialNos || []).forEach((s) => {
-          const clean = String(s || '').trim().toUpperCase();
-          if (clean) pendingTransferSerials.add(clean);
-        });
-        (it.serialDetails || []).forEach((d) => {
-          const clean = String(d?.serialNo || '').trim().toUpperCase();
-          if (clean) pendingTransferSerials.add(clean);
-        });
-      });
-    });
-
-    const fromBranch = BRANCHES.find((b) => b.id === fromBranchId);
-    const toBranch = BRANCHES.find((b) => b.id === toBranchId);
-    const seenTransferSerials = new Set<string>();
-
-    const normalizedItems: BranchTransferItem[] = input.items.map((item, idx) => {
-      const qty = Math.floor(Number(item.quantity));
-      if (!item.modelId || !Number.isFinite(qty) || qty <= 0) {
-        throw createSerialCapacityError(
-          'Each transfer item must have a valid modelId and positive quantity'
-        );
-      }
-
-      const rawSerialList = [
-        ...(Array.isArray(item.serialNos) ? item.serialNos : []),
-        ...((Array.isArray(item.serialDetails) ? item.serialDetails : []).map((d) => d?.serialNo || '')),
-      ]
-        .map((s) => String(s || '').trim().toUpperCase())
-        .filter(Boolean);
-      const dedupSerials = Array.from(new Set(rawSerialList));
-
-      if (dedupSerials.length !== qty) {
-        throw createSerialCapacityError(
-          `Strict rule: serial numbers are required for every unit transferred (${
-            item.modelName || item.modelId
-          }: expected ${qty}, got ${dedupSerials.length}).`
-        );
-      }
-
-      for (const sn of dedupSerials) {
-        if (isSyntheticSerialToken(sn)) {
-          throw createSerialCapacityError(
-            `Strict rule: synthetic/auto-generated serial "${sn}" cannot be transferred. Please use real serial numbers.`
-          );
-        }
-        if (seenTransferSerials.has(sn)) {
-          throw createSerialCapacityError(
-            `Duplicate serial number "${sn}" cannot appear twice in the same transfer.`
-          );
-        }
-        seenTransferSerials.add(sn);
-
-        const existingRec = serialLookup.get(sn);
-        if (!existingRec) {
-          throw createSerialCapacityError(
-            `Serial "${sn}" is not registered in stock and cannot be transferred.`
-          );
-        }
-        if (existingRec.status !== 'dispatched') {
-          const curBranch = resolveSerialBranchIdServer(existingRec, transferCategory);
-          if (curBranch !== fromBranchId) {
-            const bName = BRANCHES.find((b) => b.id === curBranch)?.name || curBranch;
-            throw createSerialCapacityError(
-              `Serial "${sn}" is currently in stock at ${bName}, not ${fromBranch?.name || fromBranchId}.`
-            );
-          }
-        } else {
-          const curBranch = resolveSerialBranchIdServer(existingRec, transferCategory);
-          if (curBranch !== fromBranchId || existingRec.outwardDate !== date) {
-            throw createSerialCapacityError(
-              `Serial "${sn}" is already dispatched (out of stock${existingRec.outwardDate ? ` on ${existingRec.outwardDate}` : ''}) and cannot be transferred.`
-            );
-          }
-        }
-        if (pendingTransferSerials.has(sn)) {
-          throw createSerialCapacityError(
-            `Serial "${sn}" is already part of another pending transfer and cannot be sent again.`
-          );
-        }
-      }
-
-      const cleanDetails: BranchTransferSerialDetail[] | undefined = Array.isArray(item.serialDetails)
-        ? item.serialDetails
-            .filter((d) => d && typeof d.serialNo === 'string' && d.serialNo.trim())
-            .map((d) => ({
-              serialNo: d.serialNo.trim().toUpperCase(),
-              ...(d.chassisNo ? { chassisNo: d.chassisNo.trim().toUpperCase() } : {}),
-              ...(d.motorNo ? { motorNo: d.motorNo.trim().toUpperCase() } : {}),
-              ...(d.controllerNo ? { controllerNo: d.controllerNo.trim().toUpperCase() } : {}),
-              ...(d.batchNo ? { batchNo: d.batchNo.trim() } : {}),
-              ...(d.containerLotNo ? { containerLotNo: d.containerLotNo.trim().toUpperCase() } : {}),
-              ...(d.chassisLotNo ? { chassisLotNo: d.chassisLotNo.trim().toUpperCase() } : {}),
-              ...(d.motorLotNo ? { motorLotNo: d.motorLotNo.trim().toUpperCase() } : {}),
-              ...(d.controllerLotNo ? { controllerLotNo: d.controllerLotNo.trim().toUpperCase() } : {}),
-            }))
-        : undefined;
+    const prepared = await prepareAndCreateBranchTransferInMemory(
+      existing,
+      input,
+      categorySerialsMap,
+      actorLoginId
+    );
+    if (prepared.duplicate) {
       return {
-        id: `item_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
-        modelId: String(item.modelId).trim(),
-        modelName: String(item.modelName || item.modelId).trim(),
-        quantity: qty,
-        batchNo: item.batchNo ? String(item.batchNo).trim() : undefined,
-        serialNos: dedupSerials,
-        ...(cleanDetails && cleanDetails.length > 0 ? { serialDetails: cleanDetails } : {}),
-        notes: item.notes ? String(item.notes).trim() : undefined,
-        received: false,
+        created: prepared.duplicate.created,
+        transfers: prepared.duplicate.transfers,
+        persistedToRemote: isRemoteDbConfigured(),
       };
-    });
+    }
 
-    const rawCreated: BranchTransfer = {
-      id: clientTransferId || `trf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      fromBranchId,
-      fromBranchName: fromBranch?.name || fromBranchId,
-      toBranchId,
-      toBranchName: toBranch?.name || toBranchId,
-      date,
-      category: transferCategory,
-      items: normalizedItems,
-      partner: input.partner ? String(input.partner).trim() : undefined,
-      notes: input.notes ? String(input.notes).trim() : undefined,
-      status: 'pending',
-      createdAt: new Date().toISOString(),
-      createdBy: cleanActor || input.createdBy || undefined,
-    };
-
-    const [created] = await hydrateBranchTransfersListServer([rawCreated], false);
-    const updatedList = [created, ...existing];
+    const created = prepared.created!;
+    const updatedList = prepared.updatedList!;
     const saveRes = await saveBranchTransfersList(updatedList);
     if (!isStrictRemoteRequired() || saveRes.persistedToRemote) {
       await logAudit('CREATE_BRANCH_TRANSFER', {
         transferId: created.id,
-        fromBranchId,
-        toBranchId,
-        date,
-        itemCount: normalizedItems.length,
+        fromBranchId: prepared.fromBranchId,
+        toBranchId: prepared.toBranchId,
+        date: prepared.date,
+        itemCount: prepared.itemCount,
         performedBy: created.createdBy || 'system',
       });
     }
@@ -12277,6 +12428,64 @@ export async function receiveBranchTransfers(
 
     return { transfers: updatedTransfers, newlyReceived, persistedToRemote, remoteError };
   });
+}
+
+export async function receiveBranchTransfersWithAtomicCommitServer(
+  selections: Array<{ transferId: string; itemIds?: string[] }>,
+  receivedBy?: string,
+  actorLoginId?: string,
+  receivedItemsMeta?: Array<{
+    transferId: string;
+    itemId: string;
+    quantity?: number;
+    serialNos?: string[];
+    serialDetails?: BranchTransferSerialDetail[];
+  }>,
+  options?: {
+    receivingDate?: string;
+    atomicCommit?: {
+      category: StockCategoryId;
+      record: DayRecord;
+      dispatchedSerials?: BatterySerialItem[];
+      activeSerials?: BatterySerialItem[];
+      expectedLastModified?: string;
+      expectedCascadedLastModified?: Record<string, string>;
+      clientRequestId?: string;
+      requireSerialsForMovement?: boolean;
+    };
+  }
+) {
+  const prevRawTransfers = options?.atomicCommit
+    ? await withDbKeyLock('meta:branch_transfers', async () => deepCloneJson(await readRawBranchTransfers()))
+    : null;
+
+  const rcvResult = await receiveBranchTransfers(
+    selections,
+    receivedBy,
+    actorLoginId,
+    receivedItemsMeta,
+    { receivingDate: options?.receivingDate }
+  );
+
+  if (!options?.atomicCommit || rcvResult.boxTransferHandledServerSide || rcvResult.alreadyReceived) {
+    return { ...rcvResult, atomicResult: undefined };
+  }
+
+  try {
+    const atomicResult = await commitAtomicStockTransactionServer(options.atomicCommit, actorLoginId);
+    return {
+      ...rcvResult,
+      atomicResult,
+      persistedToRemote: rcvResult.persistedToRemote && atomicResult.persistedToRemote,
+    };
+  } catch (err) {
+    if (prevRawTransfers && rcvResult.newlyReceived.length > 0) {
+      await withDbKeyLock('meta:branch_transfers', async () => {
+        await saveBranchTransfersList(prevRawTransfers, { strictErrors: false }).catch(() => {});
+      }).catch(() => {});
+    }
+    throw err;
+  }
 }
 
 export async function discardBranchTransfers(
@@ -14150,14 +14359,17 @@ async function removeSerialMovementEventForUndo(
       remoteError?: string;
       updatedChargerBoxes?: Record<string, ChargerBox>;
     };
-    if (category === 'battery') delRes = await deleteSerial(existing.serialNo, existing.branchId);
-    else if (category === 'charger') delRes = await deleteChargerSerial(existing.serialNo);
-    else if (category === 'vehicle') delRes = await deleteVehicleSerial(existing.serialNo);
+    if (category === 'battery')
+      delRes = await deleteSerial(existing.serialNo, existing.branchId, { skipTransferCleanup: true });
+    else if (category === 'charger')
+      delRes = await deleteChargerSerial(existing.serialNo, { skipTransferCleanup: true });
+    else if (category === 'vehicle')
+      delRes = await deleteVehicleSerial(existing.serialNo, { skipTransferCleanup: true });
     else {
       const compCat: FactoryComponentCategoryId = isFactoryComponentCategory(category)
         ? category
         : 'chassis';
-      delRes = await deleteComponentSerial(compCat, existing.serialNo);
+      delRes = await deleteComponentSerial(compCat, existing.serialNo, { skipTransferCleanup: true });
     }
     const actuallyDeleted = delRes.success && (!isStrictRemoteRequired() || delRes.persistedToRemote);
     return {
@@ -14458,6 +14670,283 @@ function assertNoSerialBranchRegressionServer(
         err.statusCode = 409;
         throw err;
       }
+    }
+  }
+}
+
+function getSerialItemActivityMsServer(item: BatterySerialItem | undefined | null): number {
+  if (!item) return 0;
+  let best = 0;
+  const check = (iso?: string | null) => {
+    if (!iso) return;
+    const ms = Date.parse(String(iso));
+    if (Number.isFinite(ms) && ms > best) best = ms;
+  };
+  check(item.lastModified);
+  check(item.updatedAt);
+  if (Array.isArray(item.history)) {
+    for (const h of item.history) {
+      check(h?.timestamp);
+    }
+  }
+  return best;
+}
+
+async function lookupSerialTombstonesMapServer(
+  category: StockCategoryId,
+  normSerials: string[]
+): Promise<Map<string, SyncTombstoneEntry>> {
+  const result = new Map<string, SyncTombstoneEntry>();
+  if (normSerials.length === 0) return result;
+  await ensureTombstonesLoaded();
+  const targetEntityType = getSerialTombstoneEntityType(category);
+  const wanted = new Set(normSerials.map((s) => s.trim().toUpperCase()).filter(Boolean));
+  if (wanted.size === 0) return result;
+
+  for (const t of memoryTombstones) {
+    if (!t || t.entityType !== targetEntityType) continue;
+    const k = String(t.entityKey || '').trim().toUpperCase();
+    if (!k || !wanted.has(k)) continue;
+    const prev = result.get(k);
+    if (!prev || Date.parse(t.deletedAt) >= Date.parse(prev.deletedAt)) {
+      result.set(k, t);
+    }
+  }
+
+  // If Postgres or Supabase sync_tombstones table is available, also verify exact keys directly
+  // so old deletions beyond the in-memory LRU cache still block stale resurrection permanently.
+  if (isPostgresConnected && pgPool && tombstonesTableAvailable !== false) {
+    try {
+      const res = await withPgSavepoint(() =>
+        pgQueryWithRetry(
+          `SELECT id, entity_type, entity_key, branch_id, category, deleted_at,
+                  to_char(deleted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
+           FROM sync_tombstones
+           WHERE entity_type = $1
+             AND UPPER(entity_key) = ANY($2::text[])
+           ORDER BY deleted_at DESC, id DESC`,
+          [targetEntityType, Array.from(wanted)]
+        )
+      );
+      for (const r of res.rows || []) {
+        const k = String(r.entity_key || '').trim().toUpperCase();
+        const entry: SyncTombstoneEntry = {
+          id: r.id !== undefined ? Number(r.id) : undefined,
+          entityType: r.entity_type,
+          entityKey: r.entity_key,
+          branchId: r.branch_id || undefined,
+          category: r.category || undefined,
+          deletedAt: formatPgRowCursorTs(r, 'deleted_at'),
+        };
+        const prev = result.get(k);
+        if (!prev || Date.parse(entry.deletedAt) >= Date.parse(prev.deletedAt)) {
+          result.set(k, entry);
+        }
+      }
+    } catch {
+      // Ignore if table unavailable or inside conflicted savepoint
+    }
+  } else if (isSupabaseReady && supabaseClient && tombstonesTableAvailable !== false) {
+    try {
+      const { data, error } = await supabaseClient
+        .from('sync_tombstones')
+        .select('id, entity_type, entity_key, branch_id, category, deleted_at')
+        .eq('entity_type', targetEntityType)
+        .in('entity_key', Array.from(wanted));
+      if (!error && Array.isArray(data)) {
+        for (const r of data) {
+          const k = String(r.entity_key || '').trim().toUpperCase();
+          const entry: SyncTombstoneEntry = {
+            id: r.id !== undefined ? Number(r.id) : undefined,
+            entityType: r.entity_type,
+            entityKey: r.entity_key,
+            branchId: r.branch_id || undefined,
+            category: r.category || undefined,
+            deletedAt: formatPgRowCursorTs(r, 'deleted_at'),
+          };
+          const prev = result.get(k);
+          if (!prev || Date.parse(entry.deletedAt) >= Date.parse(prev.deletedAt)) {
+            result.set(k, entry);
+          }
+        }
+      }
+    } catch {
+      // Best-effort lookup
+    }
+  }
+
+  return result;
+}
+
+function buildRawSerialTimestampsMapServer(
+  items: BatterySerialItem[]
+): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const it of items || []) {
+    if (!it) continue;
+    const norm = String(it.serialNo || '').trim().toUpperCase();
+    if (!norm) continue;
+    const ms = getSerialItemActivityMsServer(it);
+    if (ms > 0) {
+      map.set(norm, Math.max(map.get(norm) || 0, ms));
+    }
+  }
+  return map;
+}
+
+async function assertNotResurrectingTombstonedSerialServer(
+  category: StockCategoryId,
+  incomingItems: BatterySerialItem[],
+  existingAll: Record<string, BatterySerialItem>,
+  options?: { rejectIfCurrentlyActive?: boolean; allowTombstonedRecreate?: boolean; rawTimestamps?: Map<string, number> }
+): Promise<void> {
+  if (options?.rejectIfCurrentlyActive || options?.allowTombstonedRecreate) return;
+  if (!Array.isArray(incomingItems) || incomingItems.length === 0) return;
+
+  const missingSerials: Array<{ item: BatterySerialItem; normSn: string; tsMs: number }> = [];
+  const existingUpper = new Set<string>();
+  Object.entries(existingAll || {}).forEach(([k, v]) => {
+    if (!v) return;
+    const sn = (v.serialNo || k || '').trim().toUpperCase();
+    if (sn) existingUpper.add(sn);
+  });
+
+  for (const item of incomingItems) {
+    if (!item) continue;
+    const normSn = String(item.serialNo || '').trim().toUpperCase();
+    if (!normSn || existingUpper.has(normSn)) continue;
+    const rawTs = options?.rawTimestamps?.get(normSn);
+    const tsMs = typeof rawTs === 'number' && rawTs > 0 ? rawTs : getSerialItemActivityMsServer(item);
+    missingSerials.push({ item, normSn, tsMs });
+  }
+  if (missingSerials.length === 0) return;
+
+  const tombMap = await lookupSerialTombstonesMapServer(
+    category,
+    missingSerials.map((m) => m.normSn)
+  );
+  for (const { normSn, tsMs } of missingSerials) {
+    const tomb = tombMap.get(normSn);
+    if (!tomb) continue;
+    const tombMs = Date.parse(tomb.deletedAt) || 0;
+    // Block stale background sync/push when item timestamp isn't newer than the permanent deletion tombstone.
+    if (tombMs > 0 && (tsMs <= 0 || tsMs <= tombMs)) {
+      throw new ConcurrentWriteConflictError(
+        `${category}_serials:${normSn}`,
+        `Serial "${normSn}" was permanently deleted and cannot be restored by a stale sync push. Re-inward explicitly if registering a brand-new unit.`
+      );
+    }
+  }
+}
+
+async function cleanupDanglingRefsForDeletedSerialServer(
+  category: StockCategoryId,
+  rawSerialNo: string,
+  options?: { skipTransferCleanup?: boolean }
+): Promise<void> {
+  const normSn = String(rawSerialNo || '').trim().toUpperCase();
+  if (!normSn) return;
+
+  // 1. Clean any unreceived pending branch_transfers referencing this permanently deleted serial
+  if (!options?.skipTransferCleanup) try {
+    await withDbKeyLock('meta:branch_transfers', async () => {
+      const existing = await readRawBranchTransfers();
+      if (!Array.isArray(existing) || existing.length === 0) return;
+      let changed = false;
+      const removedIds: Array<{ id: string; branchId: string; category: StockCategoryId }> = [];
+      const nextTransfers: BranchTransfer[] = [];
+
+      for (const trf of existing) {
+        if (!trf || !Array.isArray(trf.items)) {
+          nextTransfers.push(trf);
+          continue;
+        }
+        const trfCat: StockCategoryId = ALL_FACTORY_CATEGORIES.includes(trf.category as StockCategoryId)
+          ? (trf.category as StockCategoryId)
+          : 'battery';
+        if (trfCat !== category) {
+          nextTransfers.push(trf);
+          continue;
+        }
+        let trfMutated = false;
+        let remainingPendingTokens = 0;
+        let hadSerialTrackedPending = false;
+        const nextItems = trf.items.map((it) => {
+          if (!it || it.received || it.discarded) return it;
+          const origSerials = Array.isArray(it.serialNos) ? it.serialNos : [];
+          const origDetails = Array.isArray(it.serialDetails) ? it.serialDetails : [];
+          if (origSerials.length > 0 || origDetails.length > 0) hadSerialTrackedPending = true;
+          const filteredSerials = origSerials.filter((s) => String(s || '').trim().toUpperCase() !== normSn);
+          const filteredDetails = origDetails.filter(
+            (d) => String(d?.serialNo || '').trim().toUpperCase() !== normSn
+          );
+          if (filteredSerials.length !== origSerials.length || filteredDetails.length !== origDetails.length) {
+            trfMutated = true;
+            changed = true;
+          }
+          remainingPendingTokens += Math.max(filteredSerials.length, filteredDetails.length);
+          return {
+            ...it,
+            serialNos: filteredSerials,
+            serialDetails: filteredDetails,
+            quantity: Math.max(0, filteredSerials.length || filteredDetails.length || it.quantity),
+          };
+        }).filter((it) => {
+          if (!it || it.received || it.discarded) return true;
+          const hasTokens =
+            (Array.isArray(it.serialNos) && it.serialNos.length > 0) ||
+            (Array.isArray(it.serialDetails) && it.serialDetails.length > 0);
+          return hasTokens || Number(it.quantity || 0) > 0;
+        });
+
+        const allPendingGone = trf.status === 'pending' && hadSerialTrackedPending && remainingPendingTokens === 0;
+        if (allPendingGone || nextItems.length === 0) {
+          changed = true;
+          removedIds.push({ id: trf.id, branchId: trf.fromBranchId, category: trfCat });
+          continue;
+        }
+        nextTransfers.push(trfMutated ? { ...trf, items: nextItems } : trf);
+      }
+
+      if (changed) {
+        await saveBranchTransfersList(nextTransfers);
+        for (const rt of removedIds) {
+          await recordSyncTombstone('transfer', rt.id, rt.branchId, rt.category).catch(() => {});
+        }
+      }
+    });
+  } catch (err) {
+    console.warn('[DBMS] cleanupDanglingRefsForDeletedSerialServer transfer cleanup skipped:', err);
+  }
+
+  // 2. If deleting a vehicle serial, also remove any orphaned manufacturing log pointing to it
+  if (category === 'vehicle') {
+    try {
+      await withDbKeyLock('meta:manufacturing_logs', async () => {
+        const logs = await getAllManufacturingLogs();
+        let mutated = false;
+        const nextLogs = { ...logs };
+        for (const [id, mfg] of Object.entries(nextLogs)) {
+          if (mfg?.vehicleSerialNo && mfg.vehicleSerialNo.trim().toUpperCase() === normSn) {
+            delete nextLogs[id];
+            mutated = true;
+          }
+        }
+        if (mutated) {
+          const saveRes = await writeMetadataValue(
+            'manufacturing_logs',
+            nextLogs,
+            `cleanupMfgLogsOnVehicleDelete:${normSn}`
+          );
+          if (!isStrictRemoteRequired() || saveRes.persistedToRemote) {
+            mirrorToLocalFile((local) => {
+              local.manufacturingLogs = nextLogs;
+            });
+          }
+        }
+      });
+    } catch (err) {
+      console.warn('[DBMS] cleanupDanglingRefsForDeletedSerialServer mfg log cleanup skipped:', err);
     }
   }
 }
@@ -22607,7 +23096,7 @@ export interface SyncTombstoneEntry {
   deletedAt: string;
 }
 
-const MAX_TOMBSTONES = 500;
+const MAX_TOMBSTONES = 5000;
 let memoryTombstones: SyncTombstoneEntry[] = [];
 let nextLocalTombstoneId = 1;
 let hasLoadedTombstonesFromDb = false;
@@ -22978,6 +23467,62 @@ export async function getSyncTombstonesSince(
           if (!allowAllBranches && t.branchId && !branchSet.has(t.branchId)) return false;
           return true;
         });
+    } catch (err: any) {
+      if (isMissingTableError(err)) {
+        tombstonesTableAvailable = false;
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  if (isSupabaseReady && supabaseClient && tombstonesTableAvailable !== false) {
+    try {
+      const collected: SyncTombstoneEntry[] = [];
+      let curTs = sinceIso;
+      let curId = 0;
+      const pageSize = 500;
+      for (let page = 0; page < 20; page++) {
+        recordDbQuery(false);
+        const { data, error } = await supabaseClient
+          .from('sync_tombstones')
+          .select('id, entity_type, entity_key, branch_id, category, deleted_at')
+          .or(buildPostgrestNumericKeysetOrFilter('deleted_at', 'id', curTs, curId))
+          .order('deleted_at', { ascending: true })
+          .order('id', { ascending: true })
+          .limit(pageSize);
+        if (error) {
+          if (isMissingTableError(error)) {
+            tombstonesTableAvailable = false;
+            break;
+          }
+          throw error;
+        }
+        tombstonesTableAvailable = true;
+        const rows = Array.isArray(data) ? data : [];
+        if (rows.length === 0) break;
+        for (const r of rows) {
+          const ts = formatPgRowCursorTs(r, 'deleted_at');
+          const idNum = r.id !== undefined ? Number(r.id) : 0;
+          curTs = ts;
+          curId = idNum;
+          const t: SyncTombstoneEntry = {
+            id: idNum > 0 ? idNum : undefined,
+            entityType: r.entity_type,
+            entityKey: r.entity_key,
+            branchId: r.branch_id || undefined,
+            category: r.category || undefined,
+            deletedAt: ts,
+          };
+          if (t.category && !catSet.has(t.category)) continue;
+          if (!allowAllBranches && t.branchId && !branchSet.has(t.branchId)) continue;
+          collected.push(t);
+        }
+        if (rows.length < pageSize) break;
+      }
+      if (tombstonesTableAvailable !== false) {
+        return collected;
+      }
     } catch (err: any) {
       if (isMissingTableError(err)) {
         tombstonesTableAvailable = false;
@@ -23687,6 +24232,42 @@ function hasPendingTransferForSerial(
       return tokens.some((s) => String(s || '').trim().toUpperCase() === normSerial);
     })
   );
+}
+
+function isValidInTransitPendingTransferSerial(
+  trf: BranchTransfer,
+  master: BatterySerialItem,
+  category: StockCategoryId,
+  pendingCountForSerial = 1
+): boolean {
+  if (!trf || master.status !== 'dispatched' || trf.isDiscardReturn) return false;
+  if (pendingCountForSerial > 1) return false;
+  const masterBranch = resolveSerialBranchIdServer(master, category);
+  if (masterBranch !== trf.fromBranchId && !isFactoryComponentCategory(category)) return false;
+  if (trf.date && master.outwardDate && master.outwardDate === trf.date) return true;
+  const hist = Array.isArray(master.history) ? master.history : [];
+  return hist.some(
+    (e) =>
+      e &&
+      (e.type === 'out' || e.type === 'service') &&
+      (!e.branchId || e.branchId.trim() === trf.fromBranchId) &&
+      (!trf.date || e.date === trf.date)
+  );
+}
+
+function isValidDiscardReturnPendingSerial(
+  trf: BranchTransfer,
+  master: BatterySerialItem,
+  category: StockCategoryId,
+  pendingCountForSerial = 1
+): boolean {
+  if (!trf || !trf.isDiscardReturn) return false;
+  if (pendingCountForSerial > 1) return false;
+  const masterBranch = resolveSerialBranchIdServer(master, category);
+  if (master.status === 'dispatched') {
+    return masterBranch === trf.toBranchId || masterBranch === trf.fromBranchId || isFactoryComponentCategory(category);
+  }
+  return masterBranch === trf.toBranchId;
 }
 
 function readLocalFileStrictForReconciliation(): DatabaseState {
@@ -24681,6 +25262,14 @@ export async function generateReconciliationReport(
 
       if (item.status !== 'dispatched') {
         if (isAutoGeneratedSerialItem(item)) {
+          const synthRecordVersion = computeSerialRecordVersionServer({
+            category,
+            targetKey: key,
+            item,
+            slotClosingQty,
+            touchingTransfers,
+            touchingBoxes,
+          });
           pushItem({
             discrepancyType: 'orphan_serial',
             severity: 'warning',
@@ -24695,6 +25284,19 @@ export async function generateReconciliationReport(
             description: `Active serial "${normSn}" appears to be a synthetic/placeholder token.`,
             relatedTransactionRef: key,
             eventDate: item.inwardDate || null,
+            recordVersion: synthRecordVersion,
+            orphanSerialCandidates: [
+              {
+                serialNo: normSn,
+                targetKey: key,
+                recordVersion: synthRecordVersion,
+                expectedBranchId: effectiveBranch,
+                status: item.status,
+                isSynthetic: true,
+                ...(item.boxId ? { linkedBoxId: item.boxId } : {}),
+                ...(item.boxCode ? { linkedBoxCode: item.boxCode } : {}),
+              },
+            ],
             investigationReason:
               'Synthetic/placeholder tokens require manual verification before deletion to avoid hiding untracked stock.',
           });
@@ -25023,6 +25625,23 @@ export async function generateReconciliationReport(
 
 
       if (!hasLedgerRecord && activeSerialCount > 0) {
+        const missingLedgerCandidates: OrphanSerialCandidate[] = slotEntries.map((entry) => ({
+          serialNo: entry.normSn,
+          targetKey: entry.key,
+          recordVersion: computeSerialRecordVersionServer({
+            category,
+            targetKey: entry.key,
+            item: entry.item,
+            slotClosingQty: 0,
+            touchingTransfers: getTouchingTransfersForSerial(transfers, category, entry.normSn),
+            touchingBoxes: getTouchingBoxesForSerial(chargerBoxes, category, entry.normSn, entry.item.boxId),
+          }),
+          expectedBranchId: branchId,
+          status: entry.item.status,
+          ...(isAutoGeneratedSerialItem(entry.item) ? { isSynthetic: true } : {}),
+          ...(entry.item.boxId ? { linkedBoxId: entry.item.boxId } : {}),
+          ...(entry.item.boxCode ? { linkedBoxCode: entry.item.boxCode } : {}),
+        }));
         slotSummary.push({
           category,
           branchId,
@@ -25054,6 +25673,7 @@ export async function generateReconciliationReport(
           difference: activeSerialCount,
           sampleSerials: serialList.slice(0, 10),
           affectedSerials: serialList,
+          orphanSerialCandidates: missingLedgerCandidates,
           missingLedger: true,
           missingModelRef,
           isPotentiallyDestructive: false,
@@ -25114,22 +25734,25 @@ export async function generateReconciliationReport(
         // Never propose automatic/bulk deletion of active serials because closing stock is 0,
         // serial count exceeds closing stock, or a model/master reference is missing.
         // Flag all discrepancies as investigation_only with affected serials preserved.
+        const orphanSerialCandidates: OrphanSerialCandidate[] = slotEntries.map((entry) => ({
+          serialNo: entry.normSn,
+          targetKey: entry.key,
+          recordVersion: computeSerialRecordVersionServer({
+            category,
+            targetKey: entry.key,
+            item: entry.item,
+            slotClosingQty: closingQty,
+            touchingTransfers: getTouchingTransfersForSerial(transfers, category, entry.normSn),
+            touchingBoxes: getTouchingBoxesForSerial(chargerBoxes, category, entry.normSn, entry.item.boxId),
+          }),
+          expectedBranchId: branchId,
+          status: entry.item.status,
+          ...(isAutoGeneratedSerialItem(entry.item) ? { isSynthetic: true } : {}),
+          ...(entry.item.boxId ? { linkedBoxId: entry.item.boxId } : {}),
+          ...(entry.item.boxCode ? { linkedBoxCode: entry.item.boxCode } : {}),
+        }));
         const recordVersion =
-          slotEntries.length === 1
-            ? computeSerialRecordVersionServer({
-                category,
-                targetKey: slotEntries[0].key,
-                item: slotEntries[0].item,
-                slotClosingQty: closingQty,
-                touchingTransfers: getTouchingTransfersForSerial(transfers, category, slotEntries[0].normSn),
-                touchingBoxes: getTouchingBoxesForSerial(
-                  chargerBoxes,
-                  category,
-                  slotEntries[0].normSn,
-                  slotEntries[0].item.boxId
-                ),
-              })
-            : undefined;
+          orphanSerialCandidates.length === 1 ? orphanSerialCandidates[0].recordVersion : undefined;
         const investigationReason = missingModelRef
           ? `Model/master reference "${modelId}" is missing. All ${activeSerialCount} active serial(s) are preserved for administrator investigation.`
           : closingQty === 0
@@ -25158,6 +25781,7 @@ export async function generateReconciliationReport(
           difference: diff,
           sampleSerials: serialList.slice(0, 10),
           affectedSerials: serialList,
+          orphanSerialCandidates,
           missingLedger: false,
           missingModelRef,
           isPotentiallyDestructive: false,
@@ -25207,6 +25831,32 @@ export async function generateReconciliationReport(
   // ---------------------------------------------------------------------
   const pendingTransfersByCatSerial = new Map<string, BranchTransfer[]>();
   const targetCatSet = new Set(targetCategories);
+
+  // Precompute total unreceived pending transfer count per (category, serial) so valid single
+  // in-transit outward dispatches are distinguished cleanly from dual-pending transfer bugs.
+  const prePendingCountByCatSerial = new Map<string, number>();
+  for (const trf of transfers) {
+    if (!trf || !Array.isArray(trf.items)) continue;
+    const cat: StockCategoryId = VALID_RECONCILIATION_CATEGORIES.includes(trf.category as StockCategoryId)
+      ? (trf.category as StockCategoryId)
+      : 'battery';
+    if (!targetCatSet.has(cat)) continue;
+    for (const item of trf.items) {
+      if (!item || item.received || item.discarded) continue;
+      const tokens = new Set<string>(
+        [
+          ...(Array.isArray(item.serialNos) ? item.serialNos : []),
+          ...((Array.isArray(item.serialDetails) ? item.serialDetails : []).map((d) => d?.serialNo || '')),
+        ]
+          .map((s) => String(s || '').trim().toUpperCase())
+          .filter(Boolean)
+      );
+      tokens.forEach((sn) => {
+        const k = `${cat}::${sn}`;
+        prePendingCountByCatSerial.set(k, (prePendingCountByCatSerial.get(k) || 0) + 1);
+      });
+    }
+  }
 
   for (const trf of transfers) {
     if (!trf || !Array.isArray(trf.items)) continue;
@@ -25300,7 +25950,13 @@ export async function generateReconciliationReport(
           pendList.push(trf);
           pendingTransfersByCatSerial.set(pendKey, pendList);
 
-          if (master.status === 'dispatched') {
+          const totalPendingCount = prePendingCountByCatSerial.get(pendKey) || 1;
+          const validInTransit = isValidInTransitPendingTransferSerial(trf, master, cat, totalPendingCount);
+          const validDiscardReturn = isValidDiscardReturnPendingSerial(trf, master, cat, totalPendingCount);
+
+          if (validInTransit || validDiscardReturn) {
+            // Legitimate in-transit outward dispatch or discard return ticket awaiting destination confirmation
+          } else if (master.status === 'dispatched') {
             pushItem({
               discrepancyType: 'inconsistent_transfer_state',
               severity: 'critical',
@@ -26287,6 +26943,545 @@ export async function approveAndApplyReconciliationCorrection(options: {
   });
 }
 
+export async function deleteOrphanOrExcessSerialIndividual(options: {
+  reportId: string;
+  discrepancyId: string;
+  targetKey: string;
+  serialNo: string;
+  expectedRecordVersion: string;
+  expectedSnapshotVersion?: string;
+  expectedBranchId?: string;
+  confirmedByAdmin: boolean;
+  individualDeleteAuthorized: boolean;
+  adminUserId: string;
+  reason: string;
+}): Promise<{
+  correctionAudit: ReconciliationCorrectionAuditRecord;
+  reportId: string;
+  discrepancyId: string;
+  category: StockCategoryId;
+  removedSerialNo: string;
+  targetKey: string;
+  branchId: string;
+  persistedToRemote: boolean;
+}> {
+  if (!options.adminUserId || !options.adminUserId.trim()) {
+    throw new ReconciliationValidationError('Authenticated admin user ID is required.');
+  }
+  if (options.confirmedByAdmin !== true) {
+    throw new ReconciliationValidationError('Explicit admin confirmation (confirmedByAdmin: true) is required.');
+  }
+  if (options.individualDeleteAuthorized !== true) {
+    throw new ReconciliationValidationError(
+      'Individual serial deletion requires separate explicit authorization (individualDeleteAuthorized: true).'
+    );
+  }
+  const trimmedReason = String(options.reason || '').trim();
+  if (trimmedReason.length < 10) {
+    throw new ReconciliationValidationError(
+      'Permanent serial deletion requires an explicit audit reason of at least 10 characters.'
+    );
+  }
+
+  const reportId = String(options.reportId || '').trim();
+  const discrepancyId = String(options.discrepancyId || '').trim();
+  const targetKeyInput = String(options.targetKey || '').trim();
+  const requestedSerial = String(options.serialNo || '').trim().toUpperCase();
+  const expectedRecordVersion = String(options.expectedRecordVersion || '').trim();
+  const expectedSnapshotVersion = options.expectedSnapshotVersion
+    ? String(options.expectedSnapshotVersion).trim()
+    : undefined;
+
+  if (!reportId || !discrepancyId || !targetKeyInput || !requestedSerial || !expectedRecordVersion) {
+    throw new ReconciliationValidationError(
+      'reportId, discrepancyId, targetKey, serialNo, and expectedRecordVersion are required.'
+    );
+  }
+
+  const cachedReport = getCachedReconciliationReport(reportId);
+  if (!cachedReport) {
+    throw new ReconciliationStaleReportError(
+      `Reconciliation report "${reportId}" was not found or has expired. Refresh the report before deleting.`
+    );
+  }
+  if (expectedSnapshotVersion && cachedReport.snapshotVersion !== expectedSnapshotVersion) {
+    throw new ReconciliationStaleReportError(
+      'Reconciliation snapshot version does not match the report. Refresh the report before deleting.'
+    );
+  }
+
+  const targetItem = cachedReport.itemsById.get(discrepancyId);
+  if (!targetItem) {
+    throw new ReconciliationValidationError(
+      `Discrepancy "${discrepancyId}" does not exist in reconciliation report "${reportId}".`
+    );
+  }
+  if (
+    targetItem.discrepancyType !== 'orphan_serial' &&
+    targetItem.discrepancyType !== 'stock_quantity_mismatch'
+  ) {
+    throw new ReconciliationValidationError(
+      `Discrepancy "${discrepancyId}" (${targetItem.discrepancyType}) is not eligible for individual orphan/excess serial deletion.`
+    );
+  }
+
+  const candidates = Array.isArray(targetItem.orphanSerialCandidates)
+    ? targetItem.orphanSerialCandidates
+    : [];
+  const matchedCandidate = candidates.find(
+    (c) =>
+      c &&
+      (c.targetKey === targetKeyInput || c.serialNo.toUpperCase() === requestedSerial)
+  );
+  if (!matchedCandidate) {
+    throw new ReconciliationValidationError(
+      `Serial "${requestedSerial}" (${targetKeyInput}) is not listed as an eligible candidate in discrepancy "${discrepancyId}".`
+    );
+  }
+  if (matchedCandidate.recordVersion !== expectedRecordVersion) {
+    throw new ReconciliationStaleReportError(
+      'Expected record version does not match the cached reconciliation report. Refresh the report before retrying.'
+    );
+  }
+
+  const category = targetItem.category;
+  const catLocks = getCategoryLockKeysForReconciliation(category);
+  const normSerial = matchedCandidate.serialNo.trim().toUpperCase();
+  const resolvedTargetKey = matchedCandidate.targetKey;
+  const auditDiscrepancyKey = `${discrepancyId}::${resolvedTargetKey}`;
+
+  const lockKeys = [
+    'meta:branch_transfers',
+    ...(category === 'charger' ? ['atomic:charger_box_store'] : []),
+    ...(category === 'vehicle' ? ['meta:manufacturing_logs'] : []),
+    catLocks.ledgerLockKey,
+    catLocks.serialLockKey,
+    `reconcile:target:${category}:${normSerial}`,
+  ];
+
+  const correctedAt = new Date().toISOString();
+
+  const outcome = await withOrderedDbKeyLocks(lockKeys, async () => {
+    await assertRemoteDbReadyIfConfigured();
+
+    const alreadyApplied = await checkDuplicateCorrectionAuditExists(reportId, auditDiscrepancyKey);
+    if (alreadyApplied) {
+      throw new ReconciliationConflictError(
+        `Serial "${normSerial}" under discrepancy "${discrepancyId}" has already been deleted on report "${reportId}".`
+      );
+    }
+
+    const failedSources: ReconciliationSourceError[] = [];
+    const [ledgersRes, columnsRes, serialsRes, transfersRes, boxesRes] = await Promise.all([
+      runMandatoryReconRead(`${category}_ledgers`, failedSources, () =>
+        readCategoryLedgersStrictForReconciliation(category)
+      ),
+      runMandatoryReconRead(`${category}_columns`, failedSources, () =>
+        readCategoryColumnsStrictForReconciliation(category)
+      ),
+      runMandatoryReconRead(`${category}_serials`, failedSources, () =>
+        readCategorySerialsStrictForReconciliation(category)
+      ),
+      runMandatoryReconRead('branch_transfers', failedSources, () =>
+        readBranchTransfersStrictForReconciliation()
+      ),
+      runMandatoryReconRead('charger_boxes', failedSources, () =>
+        readChargerBoxesStrictForReconciliation()
+      ),
+    ]);
+    if (
+      failedSources.length > 0 ||
+      !ledgersRes.ok ||
+      !columnsRes.ok ||
+      !serialsRes.ok ||
+      !transfersRes.ok ||
+      !boxesRes.ok
+    ) {
+      throw new ReconciliationReadError(failedSources);
+    }
+
+    const ledgersMap = ledgersRes.value;
+    const columns = columnsRes.value;
+    const serialsMap = serialsRes.value;
+    const transfers = transfersRes.value;
+    const chargerBoxes = boxesRes.value;
+
+    const currentItem = serialsMap[resolvedTargetKey] || null;
+    if (!currentItem) {
+      throw new ReconciliationStaleReportError(
+        `Target serial "${normSerial}" no longer exists. Generate a fresh reconciliation report.`
+      );
+    }
+
+    const closingByBranch = computeLatestClosingStockByBranchServer(
+      ledgersMap,
+      columns,
+      category === 'battery'
+    );
+    const effectiveBranch = resolveSerialBranchIdServer(currentItem, category);
+    if (options.expectedBranchId && options.expectedBranchId.trim() !== effectiveBranch) {
+      throw new ReconciliationValidationError(
+        `Branch ownership mismatch for "${normSerial}": expected "${options.expectedBranchId}", found "${effectiveBranch}".`
+      );
+    }
+
+    const colId = resolveSerialModelColumnForCapacity(currentItem, columns, category);
+    const currentClosingQty = Math.max(0, Number(closingByBranch.get(effectiveBranch)?.[colId] ?? 0));
+    const touchingTransfers = getTouchingTransfersForSerial(transfers, category, normSerial);
+    const touchingBoxes = getTouchingBoxesForSerial(chargerBoxes, category, normSerial, currentItem.boxId);
+
+    const liveRecordVersion = computeSerialRecordVersionServer({
+      category,
+      targetKey: resolvedTargetKey,
+      item: currentItem,
+      slotClosingQty: currentClosingQty,
+      touchingTransfers,
+      touchingBoxes,
+    });
+
+    if (liveRecordVersion !== expectedRecordVersion) {
+      throw new ReconciliationStaleReportError(
+        `Inventory record for "${normSerial}" has changed since report "${reportId}" was generated. Refresh the report before retrying.`
+      );
+    }
+
+    const activeSlotCount = Object.values(serialsMap).filter((s) => {
+      if (!s || s.status === 'dispatched') return false;
+      const sb = resolveSerialBranchIdServer(s, category);
+      if (sb !== effectiveBranch) return false;
+      return resolveSerialModelColumnForCapacity(s, columns, category) === colId;
+    }).length;
+
+    const isSynthetic = isAutoGeneratedSerialItem(currentItem);
+    const branchClosingMap = closingByBranch.get(effectiveBranch);
+    const hasLedgerSlot = Boolean(
+      branchClosingMap && Object.prototype.hasOwnProperty.call(branchClosingMap, colId)
+    );
+    const eligibleSlot =
+      isSynthetic || !hasLedgerSlot || currentClosingQty === 0 || activeSlotCount > currentClosingQty;
+
+    if (!eligibleSlot) {
+      throw new ReconciliationStaleReportError(
+        `Slot "${effectiveBranch} / ${colId}" now has ${activeSlotCount} active serial(s) matching closing stock ${currentClosingQty}. "${normSerial}" is no longer excess/orphan.`
+      );
+    }
+
+    const removedSerialNo = currentItem.serialNo || normSerial;
+    const tombstoneKey =
+      category === 'vehicle' || isFactoryComponentCategory(category)
+        ? removedSerialNo.trim().toUpperCase()
+        : removedSerialNo;
+
+    const correctionAudit: ReconciliationCorrectionAuditRecord = {
+      correctionId: `cor_ind_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`,
+      reportId,
+      discrepancyId: auditDiscrepancyKey,
+      category,
+      modelId: targetItem.modelId,
+      modelName: targetItem.modelName,
+      serialNo: removedSerialNo,
+      action: 'remove_zero_stock_orphan_serial',
+      originalValues: {
+        serial: currentItem,
+        targetKey: resolvedTargetKey,
+        slotClosingQty: currentClosingQty,
+        slotActiveCount: activeSlotCount,
+      },
+      correctedValues: {
+        removedActiveKey: resolvedTargetKey,
+        removedSerialNo,
+        historyArchivedInAudit: true,
+        individualDeleteAuthorized: true,
+        permanentTombstoneRecorded: true,
+      },
+      adminUserId: options.adminUserId.trim(),
+      approvedAt: correctedAt,
+      correctedAt,
+      reason: trimmedReason,
+      relatedTransactionRef: targetItem.relatedTransactionRef || null,
+      snapshotVersion: cachedReport.snapshotVersion,
+    };
+
+    const nextSerialsMap =
+      category !== 'battery'
+        ? (() => {
+            const copy = { ...serialsMap };
+            delete copy[resolvedTargetKey];
+            return copy;
+          })()
+        : null;
+
+    let persistedToRemote = false;
+
+    if (isPostgresConnected && pgPool) {
+      try {
+        const activeCtx = pgTxStorage.getStore();
+        if (activeCtx) {
+          await ensurePgSharedMaintenanceLock(activeCtx.client, activeCtx, resolvedTargetKey);
+        }
+
+        if (category === 'battery') {
+          const delRes = await pgQueryWithRetry(
+            `DELETE FROM battery_serials
+             WHERE serial_no = $1
+               AND data IS NOT DISTINCT FROM $2::jsonb`,
+            [resolvedTargetKey, JSON.stringify(currentItem)]
+          );
+          if ((delRes.rowCount || 0) < 1) {
+            throw new ConcurrentWriteConflictError(
+              resolvedTargetKey,
+              `Inventory serial "${resolvedTargetKey}" was modified concurrently before deletion.`
+            );
+          }
+        } else if (catLocks.serialMetaKey && nextSerialsMap) {
+          const metaUpdRes = await pgQueryWithRetry(
+            `UPDATE battery_metadata
+             SET data = $2::jsonb, updated_at = $3
+             WHERE key = $1
+               AND data IS NOT DISTINCT FROM $4::jsonb`,
+            [catLocks.serialMetaKey, JSON.stringify(nextSerialsMap), correctedAt, JSON.stringify(serialsMap)]
+          );
+          if ((metaUpdRes.rowCount || 0) < 1) {
+            throw new ConcurrentWriteConflictError(
+              catLocks.serialMetaKey,
+              `Metadata map "${catLocks.serialMetaKey}" was modified concurrently.`
+            );
+          }
+        }
+
+        await insertRemoteReconciliationAuditStrict(correctionAudit);
+        await recordSyncTombstone(
+          getSerialTombstoneEntityType(category),
+          tombstoneKey,
+          effectiveBranch || undefined,
+          category,
+          { strictErrors: true, deferInMemory: true, strictTableOnly: true }
+        );
+        persistedToRemote = true;
+        lastVerifiedAt = new Date().toISOString();
+        supabaseLastError = '';
+      } catch (pgErr: any) {
+        maybeRethrowPgConflictError(pgErr, resolvedTargetKey);
+        throw pgErr;
+      }
+    } else if (isSupabaseReady && supabaseClient) {
+      const sb = supabaseClient;
+      if (typeof (sb as any).rpc !== 'function') {
+        throw new ReconciliationAuditError(
+          'Atomic individual reconciliation RPC (rpc_apply_individual_reconciliation_correction) is unavailable on this client.'
+        );
+      }
+      const individualPayload = {
+        category,
+        targetKey: resolvedTargetKey,
+        metaKey: catLocks.serialMetaKey || null,
+        operation: category === 'battery' ? 'delete' : 'update',
+        individualDeleteAuthorized: true,
+        expectedBranchId: effectiveBranch || null,
+        expectedData:
+          category === 'battery' ? deepCloneJson(currentItem) : deepCloneJson(serialsMap),
+        newData: category === 'battery' ? null : deepCloneJson(nextSerialsMap),
+        auditRecord: correctionAudit,
+        tombstone: {
+          entityType: getSerialTombstoneEntityType(category),
+          entityKey: tombstoneKey,
+          branchId: effectiveBranch || undefined,
+          category,
+          deletedAt: correctedAt,
+        },
+        lockKeys,
+      };
+      const { data: rpcData, error: rpcErr } = await (sb as any).rpc(
+        'rpc_apply_individual_reconciliation_correction',
+        { p_payload: individualPayload }
+      );
+      if (rpcErr) {
+        const code = String(rpcErr.code || '');
+        const msg = String(rpcErr.message || '');
+        const detail = String(rpcErr.details || rpcErr.detail || '');
+        if (code === '23505' || /DUPLICATE_RECONCILIATION_CORRECTION/i.test(detail)) {
+          throw new ReconciliationConflictError(
+            `Serial "${normSerial}" has already been deleted on report "${reportId}".`
+          );
+        }
+        if (
+          code === '40001' ||
+          /CONFLICT_STALE_DATA|CONFLICT_CONCURRENT_INSERT|MAINTENANCE_LOCK_ACTIVE/i.test(detail + msg)
+        ) {
+          throw new ConcurrentWriteConflictError(
+            resolvedTargetKey,
+            'Individual reconciliation conflict or maintenance lock active. Refresh and retry.'
+          );
+        }
+        throw new ReconciliationAuditError(
+          sanitizeDbErrorMessage(rpcErr) || 'Failed to delete unnecessary serial atomically.'
+        );
+      }
+      if (!rpcData || rpcData.ok !== true) {
+        throw new ReconciliationAuditError('Individual deletion RPC did not confirm commit.');
+      }
+
+      memoryTombstones.unshift({
+        id: Number((rpcData as any).tombstoneId) || nextLocalTombstoneId++,
+        entityType: getSerialTombstoneEntityType(category),
+        entityKey: tombstoneKey,
+        branchId: effectiveBranch || undefined,
+        category,
+        deletedAt: correctedAt,
+      });
+      if (memoryTombstones.length > MAX_TOMBSTONES) {
+        memoryTombstones = memoryTombstones.slice(0, MAX_TOMBSTONES);
+      }
+      setTombstonesTracked(memoryTombstones.length);
+      persistedToRemote = true;
+      lastVerifiedAt = new Date().toISOString();
+      supabaseLastError = '';
+    } else {
+      if (isStrictRemoteRequired()) {
+        throw new RemoteDbUnavailableError('Remote database is disconnected.');
+      }
+      const localState = readLocalFileStrictForReconciliation();
+      const targetMap = {
+        ...((localState[catLocks.localSerialsField] as Record<string, BatterySerialItem>) || {}),
+      };
+      delete targetMap[resolvedTargetKey];
+      localState[catLocks.localSerialsField] = targetMap;
+
+      const existingAudits = Array.isArray(localState.reconciliationCorrectionAudits)
+        ? localState.reconciliationCorrectionAudits
+        : [];
+      if (
+        existingAudits.some(
+          (a) => a && a.reportId === reportId && a.discrepancyId === auditDiscrepancyKey
+        )
+      ) {
+        throw new ReconciliationConflictError(
+          `Serial "${normSerial}" has already been deleted on report "${reportId}".`
+        );
+      }
+      localState.reconciliationCorrectionAudits = [correctionAudit, ...existingAudits];
+
+      const localPendingTombstone: SyncTombstoneEntry = {
+        id: nextLocalTombstoneId++,
+        entityType: getSerialTombstoneEntityType(category),
+        entityKey: tombstoneKey,
+        branchId: effectiveBranch || undefined,
+        category,
+        deletedAt: correctedAt,
+      };
+      const existingTombstones = Array.isArray((localState as any).syncTombstones)
+        ? (localState as any).syncTombstones
+        : [];
+      (localState as any).syncTombstones = [localPendingTombstone, ...existingTombstones].slice(
+        0,
+        MAX_TOMBSTONES
+      );
+
+      const detachResult =
+        category === 'charger' && touchingBoxes.length > 0
+          ? detachSerialsFromChargerBoxesMap(
+              chargerBoxes,
+              [normSerial],
+              nextSerialsMap || {},
+              correctedAt
+            )
+          : null;
+      if (detachResult?.changed) {
+        localState.chargerBoxes = detachResult.nextBoxes;
+        if (detachResult.removedBoxes.length > 0) {
+          const existingBoxTx = Array.isArray(localState.chargerBoxTransactions)
+            ? localState.chargerBoxTransactions
+            : [];
+          const removalTxs = detachResult.removedBoxes.map((b) =>
+            buildBoxRemovedTransaction(
+              b,
+              `Box ${b.boxCode} automatically removed from active inventory after final unnecessary serial (${normSerial}) was permanently deleted.`,
+              correctedAt,
+              options.adminUserId.trim()
+            )
+          );
+          localState.chargerBoxTransactions = [...removalTxs, ...existingBoxTx].slice(0, 1000);
+          for (const rb of detachResult.removedBoxes) {
+            const boxTomb: SyncTombstoneEntry = {
+              id: nextLocalTombstoneId++,
+              entityType: 'charger_box',
+              entityKey: rb.id,
+              branchId: rb.branchId || undefined,
+              category: 'charger',
+              deletedAt: correctedAt,
+            };
+            (localState as any).syncTombstones = [
+              boxTomb,
+              ...((localState as any).syncTombstones || []),
+            ].slice(0, MAX_TOMBSTONES);
+            memoryTombstones.unshift(boxTomb);
+          }
+        }
+      }
+
+      writeJsonFileAtomically(getActiveDataFile(), JSON.stringify(localState, null, 2));
+      memoryTombstones.unshift(localPendingTombstone);
+      if (memoryTombstones.length > MAX_TOMBSTONES) {
+        memoryTombstones = memoryTombstones.slice(0, MAX_TOMBSTONES);
+      }
+      setTombstonesTracked(memoryTombstones.length);
+    }
+
+    // Remote PG/Supabase path: detach from charger_boxes so no missing_serial discrepancy remains
+    if (category === 'charger' && touchingBoxes.length > 0 && (isPostgresConnected || isSupabaseReady)) {
+      const detachRes = detachSerialsFromChargerBoxesMap(
+        chargerBoxes,
+        [normSerial],
+        nextSerialsMap || {},
+        correctedAt
+      );
+      if (detachRes.changed) {
+        const updates: Array<{ key: string; value: any }> = [
+          { key: 'charger_boxes', value: detachRes.nextBoxes },
+        ];
+        if (detachRes.removedBoxes.length > 0) {
+          const prevTx = await getChargerBoxTransactions();
+          const removalTxs = detachRes.removedBoxes.map((b) =>
+            buildBoxRemovedTransaction(
+              b,
+              `Box ${b.boxCode} automatically removed from active inventory after final unnecessary serial (${normSerial}) was permanently deleted.`,
+              correctedAt,
+              options.adminUserId.trim()
+            )
+          );
+          updates.push({
+            key: 'charger_box_transactions',
+            value: [...removalTxs, ...prevTx].slice(0, 1000),
+          });
+        }
+        await writeMetadataBatch(updates, `detachDeletedOrphanCharger:${normSerial}`).catch(() => {});
+        for (const rb of detachRes.removedBoxes) {
+          await recordSyncTombstone('charger_box', rb.id, rb.branchId, 'charger').catch(() => {});
+        }
+        mirrorToLocalFile((local) => {
+          local.chargerBoxes = detachRes.nextBoxes;
+        });
+      }
+    }
+
+    return {
+      correctionAudit,
+      reportId,
+      discrepancyId,
+      category,
+      removedSerialNo,
+      targetKey: resolvedTargetKey,
+      branchId: effectiveBranch,
+      persistedToRemote,
+    };
+  });
+
+  // Clean up any dangling pending transfer / vehicle mfg log references outside main lock
+  await cleanupDanglingRefsForDeletedSerialServer(category, outcome.removedSerialNo);
+
+  return outcome;
+}
+
 function getLocalLedgerFieldForCategory(
   category: StockCategoryId
 ):
@@ -26515,9 +27710,13 @@ export async function resolveDuplicateMovementDiscrepancy(options: {
       }
       const nextHistory = hist.slice();
       nextHistory.splice(idx, 1);
+      const recomputed =
+        nextHistory.length > 0
+          ? recomputeSerialFromHistory(origItem, nextHistory, options.adminUserId)
+          : { ...origItem, history: nextHistory };
       return {
         nextItem: {
-          ...origItem,
+          ...recomputed,
           history: nextHistory,
           lastModified: correctedAt,
         },
@@ -30449,7 +31648,17 @@ function planFullDiscrepancyCleanupAndUndo(
         const masterBranch = resolveSerialBranchIdServer(master, cat);
 
         if (!it.received && !it.discarded) {
-          if (master.status === 'dispatched' || (masterBranch !== trf.fromBranchId && !isFactoryComponentCategory(cat))) {
+          const claimsForKey = pendingSerialClaims.get(`${cat}::${sn}`) || [];
+          const pendCount = Math.max(
+            1,
+            claimsForKey.length - (duplicateClaimDrops.has(`${trfIdx}::${sn}`) ? 1 : 0)
+          );
+          if (
+            isValidInTransitPendingTransferSerial(trf, master, cat, pendCount) ||
+            isValidDiscardReturnPendingSerial(trf, master, cat, pendCount)
+          ) {
+            // Preserve valid unreceived in-transit outward dispatches and valid discard return tickets
+          } else if (master.status === 'dispatched' || (masterBranch !== trf.fromBranchId && !isFactoryComponentCategory(cat))) {
             if (master.status === 'dispatched' && Array.isArray(master.history) && master.history.length > 0) {
               const sortedH = sortSerialHistoryChronologically(master.history);
               const lastH = sortedH[sortedH.length - 1];
@@ -31070,6 +32279,23 @@ function planFullDiscrepancyCleanupAndUndo(
       }
     });
     const upperLook = getUpperLookup(cat);
+    const postPendCounts = new Map<string, number>();
+    for (const trf of state.transfers) {
+      if (!trf || !Array.isArray(trf.items)) continue;
+      const tCat: StockCategoryId = VALID_RECONCILIATION_CATEGORIES.includes(trf.category as StockCategoryId)
+        ? (trf.category as StockCategoryId)
+        : 'battery';
+      if (tCat !== cat) continue;
+      for (const it of trf.items) {
+        if (!it || it.received || it.discarded) continue;
+        const toks = new Set<string>(
+          [...(it.serialNos || []), ...(it.serialDetails || []).map((d) => d?.serialNo || '')]
+            .map((s) => String(s || '').trim().toUpperCase())
+            .filter(Boolean)
+        );
+        toks.forEach((sn) => postPendCounts.set(sn, (postPendCounts.get(sn) || 0) + 1));
+      }
+    }
     for (const trf of state.transfers) {
       if (!trf || !Array.isArray(trf.items)) continue;
       const tCat: StockCategoryId = VALID_RECONCILIATION_CATEGORIES.includes(trf.category as StockCategoryId)
@@ -31089,7 +32315,12 @@ function planFullDiscrepancyCleanupAndUndo(
           }
           const mBranch = resolveSerialBranchIdServer(mFound.item, cat);
           if (!it.received && !it.discarded) {
-            if (mFound.item.status === 'dispatched' || (mBranch !== trf.fromBranchId && !isFactoryComponentCategory(cat))) {
+            const pCnt = postPendCounts.get(sn) || 1;
+            if (
+              !isValidInTransitPendingTransferSerial(trf, mFound.item, cat, pCnt) &&
+              !isValidDiscardReturnPendingSerial(trf, mFound.item, cat, pCnt) &&
+              (mFound.item.status === 'dispatched' || (mBranch !== trf.fromBranchId && !isFactoryComponentCategory(cat)))
+            ) {
               remainingDiscrepanciesAfterPlan += 1;
             }
           } else if (it.received && !it.discarded && mFound.item.status !== 'dispatched' && mBranch === trf.fromBranchId && !isFactoryComponentCategory(cat)) {
@@ -35468,6 +36699,25 @@ export async function commitAtomicStockTransactionServer(
     expectedCascadedLastModified?: Record<string, string>;
     clientRequestId?: string;
     requireSerialsForMovement?: boolean;
+    pendingTransfer?: {
+      clientTransferId?: string;
+      fromBranchId: string;
+      toBranchId: string;
+      date: string;
+      category?: StockCategoryId;
+      items: Array<{
+        modelId: string;
+        modelName: string;
+        quantity: number;
+        batchNo?: string;
+        serialNos?: string[];
+        serialDetails?: BranchTransferSerialDetail[];
+        notes?: string;
+      }>;
+      partner?: string;
+      notes?: string;
+      createdBy?: string;
+    };
   },
   actorLoginId?: string
 ): Promise<{
@@ -35475,6 +36725,8 @@ export async function commitAtomicStockTransactionServer(
   updatedRecords: DayRecord[];
   savedSerials: BatterySerialItem[];
   reconciledDeletedSerials?: string[];
+  createdTransfer?: BranchTransfer;
+  transfers?: BranchTransfer[];
   persistedToRemote: boolean;
   remoteError?: string;
 }> {
@@ -35531,7 +36783,7 @@ export async function commitAtomicStockTransactionServer(
     };
   });
 
-  const lockKeys =
+  const baseLockKeys =
     category === 'battery'
       ? [`battery_ledgers:branch:${branchId}`, `record:${storageKey}`, 'serials:bulk']
       : category === 'charger'
@@ -35551,6 +36803,9 @@ export async function commitAtomicStockTransactionServer(
           `meta:${COMPONENT_META_KEYS[category as FactoryComponentCategoryId].ledgersKey}`,
           `meta:${COMPONENT_META_KEYS[category as FactoryComponentCategoryId].serialsKey}`,
         ];
+  const lockKeys = input.pendingTransfer
+    ? ['meta:branch_transfers', ...baseLockKeys]
+    : baseLockKeys;
 
   return withOrderedDbKeyLocks(lockKeys, () =>
     runWithServerIdempotency(
@@ -35566,6 +36821,7 @@ export async function commitAtomicStockTransactionServer(
         colourLedger: record.colourLedger,
         dispatched: cleanDispatched.map((s) => s.serialNo),
         active: cleanActive.map((s) => s.serialNo),
+        pendingTransferId: input.pendingTransfer?.clientTransferId || undefined,
       },
       async () => {
         await assertRemoteDbReadyIfConfigured();
@@ -35608,6 +36864,7 @@ export async function commitAtomicStockTransactionServer(
           if (v) existingByUpper[(v.serialNo || k).trim().toUpperCase()] = v;
         });
 
+        const rawActiveTimestamps = buildRawSerialTimestampsMapServer(cleanActive);
         let attributedDispatched = cleanDispatched.map((it) =>
           applySerialActorAttribution(it, existingByUpper[it.serialNo], cleanActor)
         );
@@ -35618,6 +36875,16 @@ export async function commitAtomicStockTransactionServer(
         if (category === 'vehicle' && (attributedDispatched.length > 0 || attributedActive.length > 0)) {
           attributedDispatched = await enrichVehicleItemsFromMfgLogs(attributedDispatched);
           attributedActive = await enrichVehicleItemsFromMfgLogs(attributedActive);
+        }
+
+        // Prevent stale retries/sync pushes from resurrecting permanently deleted (tombstoned) serials
+        if (attributedActive.length > 0) {
+          await assertNotResurrectingTombstonedSerialServer(
+            category,
+            attributedActive,
+            existingSerialsAll,
+            { rawTimestamps: rawActiveTimestamps }
+          );
         }
 
         // Reject any serial conflict BEFORE writing anything (409 on active/double-dispatch conflicts)
@@ -35720,6 +36987,19 @@ export async function commitAtomicStockTransactionServer(
           }
         }
 
+        // Validate optional pendingTransfer against projectedSerialsMap BEFORE writing anything!
+        let existingTransfersBefore: BranchTransfer[] | null = null;
+        let preparedTransfer: Awaited<ReturnType<typeof prepareAndCreateBranchTransferInMemory>> | null = null;
+        if (input.pendingTransfer) {
+          existingTransfersBefore = await readRawBranchTransfers();
+          preparedTransfer = await prepareAndCreateBranchTransferInMemory(
+            existingTransfersBefore,
+            { ...input.pendingTransfer, category },
+            projectedSerialsMap,
+            actorLoginId
+          );
+        }
+
         // 4. Build merged record with server-attributed transactions
         const prevTxIds = new Set((prevRecord?.transactions || []).map((t) => t.id));
         const incomingTx = Array.isArray(record.transactions) ? record.transactions : [];
@@ -35813,9 +37093,11 @@ export async function commitAtomicStockTransactionServer(
           }
         }
 
-        // 7. Commit ledger + cascaded days + serials ATOMICALLY
+        // 7. Commit ledger + cascaded days + serials (+ optional pendingTransfer) ATOMICALLY
         let persistedToRemote = false;
         let remoteError: string | undefined;
+        let createdTransfer: BranchTransfer | undefined = preparedTransfer?.duplicate?.created;
+        let updatedTransfersList: BranchTransfer[] | undefined = preparedTransfer?.duplicate?.transfers;
 
         if (category === 'battery') {
           if (isPostgresConnected && pgPool) {
@@ -35872,7 +37154,19 @@ export async function commitAtomicStockTransactionServer(
                     );
                   }
                 }
+                if (preparedTransfer && !preparedTransfer.duplicate && preparedTransfer.updatedList) {
+                  await client.query(
+                    `INSERT INTO battery_metadata (key, data, updated_at)
+                     VALUES ('branch_transfers', $1::jsonb, NOW())
+                     ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
+                    [JSON.stringify(preparedTransfer.updatedList)]
+                  );
+                }
               });
+              if (preparedTransfer && !preparedTransfer.duplicate && preparedTransfer.updatedList) {
+                createdTransfer = preparedTransfer.created;
+                updatedTransfersList = preparedTransfer.updatedList;
+              }
               persistedToRemote = true;
               lastVerifiedAt = new Date().toISOString();
               supabaseLastError = '';
@@ -35885,9 +37179,10 @@ export async function commitAtomicStockTransactionServer(
               remoteError = markRemoteDbFailure('postgresql', err);
             }
           } else if (isSupabaseReady && supabaseClient) {
-            // Execute conditional serials + cascade RPC with automatic compensation on failure
+            // Execute conditional serials + cascade RPC + optional transfer with automatic compensation on failure
             let dispatchedApplied = false;
             let ledgerApplied = false;
+            let activeApplied = false;
             try {
               if (attributedDispatched.length > 0) {
                 const dispPayload = attributedDispatched.map((item) => {
@@ -35946,12 +37241,36 @@ export async function commitAtomicStockTransactionServer(
                   { p_items: actPayload },
                   `battery_serials:atomic_act`
                 );
+                activeApplied = true;
+              }
+              if (preparedTransfer && !preparedTransfer.duplicate && preparedTransfer.updatedList) {
+                await saveBranchTransfersList(preparedTransfer.updatedList, { strictErrors: true });
+                createdTransfer = preparedTransfer.created;
+                updatedTransfersList = preparedTransfer.updatedList;
               }
               persistedToRemote = true;
               lastVerifiedAt = new Date().toISOString();
               supabaseLastError = '';
             } catch (err: any) {
-              // Roll back ledger (if applied) and dispatched serials (if applied) so zero partial writes remain
+              // Roll back active serials, ledger, and dispatched serials so zero partial writes remain
+              if (activeApplied) {
+                const rollbackAct = attributedActive
+                  .map((s) => existingSerialsAll[s.serialNo])
+                  .filter((s): s is BatterySerialItem => Boolean(s))
+                  .map((orig) => ({
+                    serialNo: orig.serialNo,
+                    expectedExists: true,
+                    expectedData: deepCloneJson(attributedActive.find((a) => a.serialNo === orig.serialNo)),
+                    data: orig,
+                  }));
+                if (rollbackAct.length > 0) {
+                  await callSupabaseConditionalWriteRpc(
+                    'rpc_conditional_bulk_write_battery_serials',
+                    { p_items: rollbackAct },
+                    'battery_serials:atomic_act_rollback'
+                  ).catch(() => {});
+                }
+              }
               if (ledgerApplied) {
                 const rollbackLedgerItems = allChangedRecords
                   .map((rec) => {
@@ -36000,6 +37319,10 @@ export async function commitAtomicStockTransactionServer(
             }
           }
           if (!isStrictRemoteRequired() || persistedToRemote) {
+            if (!isRemoteDbConfigured() && preparedTransfer && !preparedTransfer.duplicate && preparedTransfer.updatedList) {
+              createdTransfer = preparedTransfer.created;
+              updatedTransfersList = preparedTransfer.updatedList;
+            }
             mirrorToLocalFile((local) => {
               allChangedRecords.forEach((rec) => {
                 local.records[getBatteryRecordKey(rec.branchId || branchId, rec.date)] = rec;
@@ -36008,6 +37331,9 @@ export async function commitAtomicStockTransactionServer(
               allIncomingSerials.forEach((s) => {
                 local.serials[s.serialNo] = s;
               });
+              if (updatedTransfersList) {
+                local.branchTransfers = updatedTransfersList;
+              }
             });
           }
         } else {
@@ -36048,6 +37374,10 @@ export async function commitAtomicStockTransactionServer(
             }
           }
 
+          if (preparedTransfer && !preparedTransfer.duplicate && preparedTransfer.updatedList) {
+            batchEntries.push({ key: 'branch_transfers', value: preparedTransfer.updatedList });
+          }
+
           const batchRes = await writeMetadataBatch(
             batchEntries,
             `atomic_tx:${category}:${storageKey}`
@@ -36056,6 +37386,10 @@ export async function commitAtomicStockTransactionServer(
           remoteError = batchRes.remoteError;
 
           if (!isStrictRemoteRequired() || persistedToRemote) {
+            if (preparedTransfer && !preparedTransfer.duplicate && preparedTransfer.updatedList) {
+              createdTransfer = preparedTransfer.created;
+              updatedTransfersList = preparedTransfer.updatedList;
+            }
             if (category === 'charger' && attributedDispatched.length > 0) {
               boxSyncExtra = await syncChargerBoxesForIndividualMovement(
                 attributedDispatched,
@@ -36087,14 +37421,30 @@ export async function commitAtomicStockTransactionServer(
                 local[cfg.localLedgersField] = cascadePlan.nextLedgersMap;
                 if (allIncomingSerials.length > 0) local[cfg.localSerialsField] = projectedSerialsMap;
               }
+              if (updatedTransfersList) {
+                local.branchTransfers = updatedTransfersList;
+              }
             });
           }
+        }
+
+        if (createdTransfer && preparedTransfer && !preparedTransfer.duplicate && (!isStrictRemoteRequired() || persistedToRemote)) {
+          await logAudit('CREATE_BRANCH_TRANSFER', {
+            transferId: createdTransfer.id,
+            fromBranchId: preparedTransfer.fromBranchId,
+            toBranchId: preparedTransfer.toBranchId,
+            date: preparedTransfer.date,
+            itemCount: preparedTransfer.itemCount,
+            performedBy: createdTransfer.createdBy || 'system',
+          }).catch(() => {});
         }
 
         return {
           record: cascadePlan.updatedRecord,
           updatedRecords: allChangedRecords,
           savedSerials: allIncomingSerials,
+          ...(createdTransfer ? { createdTransfer } : {}),
+          ...(updatedTransfersList ? { transfers: updatedTransfersList } : {}),
           persistedToRemote,
           remoteError,
         };
